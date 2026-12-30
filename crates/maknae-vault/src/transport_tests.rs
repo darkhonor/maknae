@@ -1,13 +1,12 @@
 #![cfg(test)]
 
-//! In-process negative suite (Stage 2, CI) for both channel classes: mutual TLS for machine
-//! peers, server-authenticated TLS for the certless client. Unit-module so it can reach pub(crate)
-//! config/verifier constructors. Uses tokio duplex (no socket/peer-creds — those are unit
-//! tested in socket.rs and maknae-io's peercred.rs). rcgen mints a test CA + kernel/cli leaves. This is
-//! ADR-0005's negative suite: happy path + each negative fails closed.
+//! In-process negative suite for both channel classes, each under `cnsa2` anchored on the Maknae
+//! issuer: mutual TLS for machine peers, server-authenticated TLS for the certless client.
+//! Unit-module so it can reach pub(crate) config constructors. This is ADR-0005's negative suite:
+//! happy path + each negative fails closed.
 #![allow(clippy::disallowed_methods)]
 use crate::test_pki::TestCa;
-use crate::{CaBundle, ChannelPeer, ControlTrust, PeerAuth, Plane, SanRule, TrustBundle};
+use crate::{CaBundle, ChannelPeer, ControlTrust, PeerAuth, Plane, SanRule};
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rcgen;
 use maknae_crypto::rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -41,15 +40,9 @@ impl Ca {
 const MLDSA87: PlaneKey = PlaneKey::MlDsa87;
 
 fn mk_ca() -> Ca {
-    mk_ca_with(MLDSA87)
-}
-fn mk_ca_with(alg: PlaneKey) -> Ca {
-    mk_ca_rcgen(alg.rcgen_algorithm())
-}
-fn mk_ca_rcgen(alg: &'static rcgen::SignatureAlgorithm) -> Ca {
     let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
     p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let kp = rcgen::KeyPair::generate_for(alg).unwrap();
+    let kp = rcgen::KeyPair::generate_for(MLDSA87.rcgen_algorithm()).unwrap();
     let cert = p.self_signed(&kp).unwrap();
     Ca {
         der: cert.der().to_vec(),
@@ -60,14 +53,6 @@ fn mk_ca_rcgen(alg: &'static rcgen::SignatureAlgorithm) -> Ca {
 
 /// Returns (chain=[leaf, ca], leaf_key_der). `expired=true` → not_after in the past.
 fn mk_leaf(ca: &Ca, uri: &str, expired: bool) -> (Vec<CertificateDer<'static>>, Vec<u8>) {
-    mk_leaf_with(ca, uri, expired, MLDSA87)
-}
-fn mk_leaf_with(
-    ca: &Ca,
-    uri: &str,
-    expired: bool,
-    alg: PlaneKey,
-) -> (Vec<CertificateDer<'static>>, Vec<u8>) {
     let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
     p.distinguished_name = rcgen::DistinguishedName::new();
     p.subject_alt_names = vec![rcgen::SanType::URI(uri.try_into().unwrap())];
@@ -75,7 +60,7 @@ fn mk_leaf_with(
         p.not_before = rcgen::date_time_ymd(1999, 1, 1);
         p.not_after = rcgen::date_time_ymd(2000, 1, 1);
     }
-    let kp = rcgen::KeyPair::generate_for(alg.rcgen_algorithm()).unwrap();
+    let kp = rcgen::KeyPair::generate_for(MLDSA87.rcgen_algorithm()).unwrap();
     let leaf = p.signed_by(&kp, &ca.issuer()).unwrap();
     (
         vec![
@@ -88,20 +73,13 @@ fn mk_leaf_with(
 
 /// A leaf carrying the plane URI PLUS a rogue DNS SAN (defense-in-depth negative).
 fn mk_leaf_extra_san(ca: &Ca, uri: &str) -> (Vec<CertificateDer<'static>>, Vec<u8>) {
-    mk_leaf_extra_san_with(ca, uri, MLDSA87)
-}
-fn mk_leaf_extra_san_with(
-    ca: &Ca,
-    uri: &str,
-    alg: PlaneKey,
-) -> (Vec<CertificateDer<'static>>, Vec<u8>) {
     let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
     p.distinguished_name = rcgen::DistinguishedName::new();
     p.subject_alt_names = vec![
         rcgen::SanType::URI(uri.try_into().unwrap()),
         rcgen::SanType::DnsName("evil.example".try_into().unwrap()),
     ];
-    let kp = rcgen::KeyPair::generate_for(alg.rcgen_algorithm()).unwrap();
+    let kp = rcgen::KeyPair::generate_for(MLDSA87.rcgen_algorithm()).unwrap();
     let leaf = p.signed_by(&kp, &ca.issuer()).unwrap();
     (
         vec![
@@ -112,32 +90,8 @@ fn mk_leaf_extra_san_with(
     )
 }
 
-/// A real intermediate CA signed by `root` (for the root-only-anchor topology test).
-fn mk_intermediate(root: &Ca) -> Ca {
-    mk_intermediate_with(root, MLDSA87)
-}
-fn mk_intermediate_with(root: &Ca, alg: PlaneKey) -> Ca {
-    let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
-    p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let kp = rcgen::KeyPair::generate_for(alg.rcgen_algorithm()).unwrap();
-    let cert = p.signed_by(&kp, &root.issuer()).unwrap();
-    Ca {
-        der: cert.der().to_vec(),
-        kp,
-        params: p,
-    }
-}
-
-fn trust(ca: &CaBundle) -> Arc<TrustBundle> {
-    TrustBundle::from_pins(&[ca], crate::Crl::none()).unwrap()
-}
-
-fn client_verifier(ca: &CaBundle, expect: Plane) -> Arc<maknae_crypto::tls::ClientVerifierHandle> {
-    crate::tls::client_verifier(&trust(ca), SanRule::for_plane(expect, "d")).unwrap()
-}
-
-fn server_verifier(ca: &CaBundle, expect: Plane) -> Arc<maknae_crypto::tls::ServerVerifierHandle> {
-    crate::tls::server_verifier(&trust(ca), SanRule::for_plane(expect, "d")).unwrap()
+fn trust(ca: &CaBundle) -> Arc<ControlTrust> {
+    ControlTrust::from_pin(ca, crate::Crl::none()).unwrap()
 }
 
 fn plane_leaf(expect: Plane) -> PeerAuth {
@@ -151,7 +105,7 @@ fn resolver_for(
     key: Vec<u8>,
 ) -> Arc<crate::resolver::PlaneCertResolver> {
     let key = maknae_crypto::tls::load_private_key(
-        &maknae_crypto::policy().unwrap().tls,
+        &maknae_crypto::control_policy().unwrap().tls,
         PrivateKeyDer::Pkcs8(key.into()),
     )
     .unwrap();
@@ -178,9 +132,17 @@ fn client_cfg(
     expect: Plane,
     with_cert: bool,
 ) -> Arc<maknae_crypto::rustls::ClientConfig> {
-    let verifier = server_verifier(ca, expect);
-    let auth = with_cert.then(|| (chain, PrivateKeyDer::Pkcs8(key.into())));
-    Arc::new(crate::tls::plane_client_config(verifier, auth).unwrap())
+    let expect = SanRule::for_plane(expect, "d");
+    match with_cert {
+        true => crate::tls::control_client_config_with(
+            &trust(ca),
+            expect,
+            chain,
+            PrivateKeyDer::Pkcs8(key.into()),
+        ),
+        false => crate::tls::certless_client_config(&trust(ca), expect),
+    }
+    .unwrap()
 }
 
 const NO_CLIENT_CERT: &str = "peer sent no certificates";
@@ -219,7 +181,6 @@ async fn handshake(
 
 fn cab(ca: &Ca) -> CaBundle {
     CaBundle {
-        root_der: ca.der.clone(),
         int_der: ca.der.clone(),
     }
 }
@@ -250,7 +211,7 @@ async fn a_delegated_descriptor_survives_the_assembled_tls_path() {
     let (kchain, kkey) = mk_leaf(&ca, "spiffe://d/plane/kernel", false);
     let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/cli", false);
     let server = server_cfg(kchain, kkey, &cab(&ca), &PeerAuth::Certless);
-    let client = client_cfg(cchain, ckey, &cab(&ca), Plane::Kernel, true);
+    let client = client_cfg(cchain, ckey, &cab(&ca), Plane::Kernel, false);
 
     // A REAL socket pair — a duplex pipe cannot carry ancillary data at all, which is
     // why every other test here is blind to this property.
@@ -376,40 +337,6 @@ async fn rejects_foreign_ca() {
         let c = client_cfg(cchain.clone(), ckey.clone(), &cab(&ca), Plane::Kernel, true);
         assert!(handshake(s, c).await.is_err(), "{auth:?}");
     }
-}
-
-#[tokio::test]
-async fn root_only_anchor_with_presented_intermediate() {
-    // The load-bearing pin property: RootCertStore holds the ROOT only; the intermediate
-    // must ride the peer-presented chain, never be trusted as an anchor. Real 3-level
-    // topology root→int→leaf (unlike the other tests where root==int).
-    provider();
-    let root = mk_ca();
-    let int = mk_intermediate(&root);
-    let cab = CaBundle {
-        root_der: root.der.clone(),
-        int_der: int.der.clone(),
-    };
-    // leaves signed by the INTERMEDIATE; mk_leaf presents chain [leaf, int].
-    let (kchain, kkey) = mk_leaf(&int, "spiffe://d/plane/kernel", false);
-    let (cchain, ckey) = mk_leaf(&int, "spiffe://d/plane/cli", false);
-    // Happy: present [leaf, int] → path-builds to the pinned root.
-    let s = server_cfg(kchain.clone(), kkey.clone(), &cab, &plane_leaf(Plane::Cli));
-    let c = client_cfg(cchain.clone(), ckey.clone(), &cab, Plane::Kernel, true);
-    handshake(s, c)
-        .await
-        .expect("root-anchored, intermediate-presented mutual auth");
-
-    // Withhold the intermediate: present [leaf] ONLY → cannot path-build to the root → fail.
-    let (mut kleaf, mut cleaf) = (kchain, cchain);
-    kleaf.truncate(1);
-    cleaf.truncate(1);
-    let s2 = server_cfg(kleaf, kkey, &cab, &plane_leaf(Plane::Cli));
-    let c2 = client_cfg(cleaf, ckey, &cab, Plane::Kernel, true);
-    assert!(
-        handshake(s2, c2).await.is_err(),
-        "withheld intermediate must fail (root is the only anchor)"
-    );
 }
 
 #[tokio::test]
@@ -549,34 +476,20 @@ mod accept_reject {
             }
         }
 
-        async fn attempt(
-            &self,
-            trust: &Arc<TrustBundle>,
-            auth: &PeerAuth,
-            client_cfg: Arc<maknae_crypto::rustls::ClientConfig>,
-        ) -> Result<ChannelPeer, RejectReason> {
-            let anchor = crate::stream::Anchor::Data(Arc::clone(trust));
-            self.attempt_on(&anchor, auth, client_cfg).await
-        }
-
         async fn attempt_control(
             &self,
             trust: &Arc<ControlTrust>,
             client_cfg: Arc<maknae_crypto::rustls::ClientConfig>,
         ) -> Result<ChannelPeer, RejectReason> {
-            let anchor = crate::stream::Anchor::Control {
-                trust: Arc::clone(trust),
-                accept: agent_rule(),
-            };
             let auth = PeerAuth::PlaneLeaf {
                 accept: agent_rule(),
             };
-            self.attempt_on(&anchor, &auth, client_cfg).await
+            self.attempt(trust, &auth, client_cfg).await
         }
 
-        async fn attempt_on(
+        async fn attempt(
             &self,
-            anchor: &crate::stream::Anchor,
+            trust: &Arc<ControlTrust>,
             auth: &PeerAuth,
             client_cfg: Arc<maknae_crypto::rustls::ClientConfig>,
         ) -> Result<ChannelPeer, RejectReason> {
@@ -589,10 +502,10 @@ mod accept_reject {
                     .expect("client connect");
                 connector.connect(name, raw).await
             };
-            let server = crate::stream::accept_on_anchor(
+            let server = crate::stream::accept_on(
                 &self.listener,
                 &self.resolver,
-                anchor,
+                trust,
                 auth,
                 Duration::from_secs(5),
             );
@@ -669,21 +582,6 @@ mod accept_reject {
                 .attempt(&trust(&cab(&ca)), &plane_leaf(Plane::Cli), client)
                 .await,
             Err(RejectReason::Handshake)
-        );
-    }
-
-    #[tokio::test]
-    async fn client_class_reports_certless_even_when_the_client_offers_a_leaf() {
-        provider();
-        let ca = mk_ca();
-        let server = Server::new("certless-offered", &ca);
-        let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/cli", false);
-        let client = client_cfg(cchain, ckey, &cab(&ca), Plane::Kernel, true);
-        assert_eq!(
-            server
-                .attempt(&trust(&cab(&ca)), &PeerAuth::Certless, client)
-                .await,
-            Ok(ChannelPeer::Certless)
         );
     }
 
@@ -798,7 +696,7 @@ mod accept_reject {
             };
             crate::stream::finish_handshake_on(
                 &server.resolver,
-                &crate::stream::Anchor::Data(Arc::clone(&trust)),
+                &trust,
                 &PeerAuth::Certless,
                 raw,
                 foreign,
@@ -827,7 +725,7 @@ mod accept_reject {
             .expect("raw accept");
         let got = crate::stream::finish_handshake_on(
             &server.resolver,
-            &crate::stream::Anchor::Data(trust(&cab(&ca))),
+            &trust(&cab(&ca)),
             &PeerAuth::Certless,
             raw,
             crate::PeerCreds { pid: None, ..creds },
@@ -843,7 +741,7 @@ mod accept_reject {
     }
 
     #[tokio::test]
-    async fn swapping_the_trust_bundle_changes_which_peer_verifies() {
+    async fn replacing_the_trust_changes_which_peer_verifies() {
         provider();
         let ca_a = mk_ca();
         let ca_b = mk_ca();
@@ -866,7 +764,7 @@ mod accept_reject {
                 .map(certified),
             cli
         );
-        trust.replace(&[&cab(&ca_b)]).unwrap();
+        trust.replace(&cab(&ca_b)).unwrap();
         assert_eq!(
             server.attempt(&trust, &auth, from_a).await,
             Err(RejectReason::ChainOrCa)
@@ -939,21 +837,6 @@ mod accept_reject {
             "{got:?}"
         );
     }
-
-    #[tokio::test]
-    async fn a_data_listener_still_accepts_a_preferred_client() {
-        let p = control_pki();
-        let server = Server::serving("data-preferred", ml(&p.int, KERNEL));
-        let (chain, key) = ml(&p.int, AGENT);
-        let client = client_cfg(chain, key, &p.pin, Plane::Kernel, true);
-        let got = server
-            .attempt(&trust(&p.pin), &agent_leaf_auth(), client)
-            .await;
-        assert!(
-            matches!(&got, Ok(ChannelPeer::Agent { san, .. }) if san == AGENT),
-            "{got:?}"
-        );
-    }
 }
 
 const KERNEL: &str = "spiffe://d/plane/kernel";
@@ -976,7 +859,7 @@ fn control_pki() -> ControlPki {
 fn control_pki_under(root: TestCa) -> ControlPki {
     provider();
     let int = root.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
-    let pin = root.pin_over(&int);
+    let pin = int.pin();
     let trust = ControlTrust::from_pin(&pin, crate::Crl::none()).unwrap();
     ControlPki {
         root,
@@ -1009,7 +892,10 @@ fn control_server(
     p: &ControlPki,
     (chain, key): (Vec<CertificateDer<'static>>, Vec<u8>),
 ) -> Arc<maknae_crypto::rustls::ServerConfig> {
-    crate::tls::control_server_config(&p.trust, agent_rule(), resolver_for(chain, key)).unwrap()
+    let auth = PeerAuth::PlaneLeaf {
+        accept: agent_rule(),
+    };
+    crate::tls::server_config(&p.trust, &auth, resolver_for(chain, key)).unwrap()
 }
 
 fn control_kernel(p: &ControlPki) -> Arc<maknae_crypto::rustls::ServerConfig> {
@@ -1022,7 +908,11 @@ fn control_agent(p: &ControlPki) -> Arc<maknae_crypto::rustls::ClientConfig> {
 
 #[test]
 fn both_client_builders_send_the_policys_key_shares() {
-    for cfg in [maknae_client(&pki()), control_agent(&control_pki())] {
+    let p = control_pki();
+    let certless =
+        crate::tls::certless_client_config(&p.trust, SanRule::for_plane(Plane::Kernel, "d"))
+            .unwrap();
+    for cfg in [certless, control_agent(&p)] {
         assert_eq!(maknae_crypto::tls::assert_key_shares(&cfg), Ok(()));
     }
 }
@@ -1072,7 +962,7 @@ async fn a_control_connector_refuses_an_ecdsa_link_in_the_server_chain() {
 async fn a_control_listener_refuses_a_client_without_ml_kem_1024() {
     let p = control_pki();
     let agent = ml(&p.int, "spiffe://d/plane/agent/hobi");
-    let client = peer_client_over(&p.pin, &agent, &[maknae_crypto::KxGroup::X25519MlKem768]);
+    let client = peer_client_over(&p.trust, &agent, &[maknae_crypto::KxGroup::X25519MlKem768]);
     let err = negotiate(control_kernel(&p), client).await.unwrap_err();
     assert!(err.contains("NoKxGroupsInCommon"), "{err}");
 }
@@ -1282,10 +1172,6 @@ async fn peer_context_is_captured_at_accept() {
         let (chain, key) = ml(&p.int, "spiffe://d/plane/runner/people");
         resolver_for(chain, key)
     };
-    let anchor = crate::stream::Anchor::Control {
-        trust: Arc::clone(&p.trust),
-        accept: SanRule::for_plane(Plane::Kernel, "d"),
-    };
     let auth = PeerAuth::PlaneLeaf {
         accept: SanRule::for_plane(Plane::Kernel, "d"),
     };
@@ -1310,7 +1196,7 @@ async fn peer_context_is_captured_at_accept() {
             .unwrap();
         let stream = crate::stream::finish_handshake_on(
             &resolver,
-            &anchor,
+            &p.trust,
             &auth,
             raw,
             creds,
@@ -1377,15 +1263,16 @@ fn peer_client(
     p: &Pki,
     groups: &[maknae_crypto::KxGroup],
 ) -> Arc<maknae_crypto::rustls::ClientConfig> {
-    peer_client_over(&cab(&p.ca), &p.cli, groups)
+    peer_client_over(&trust(&cab(&p.ca)), &p.cli, groups)
 }
 
 fn peer_client_over(
-    pin: &CaBundle,
+    trust: &ControlTrust,
     cli: &(Vec<CertificateDer<'static>>, Vec<u8>),
     groups: &[maknae_crypto::KxGroup],
 ) -> Arc<maknae_crypto::rustls::ClientConfig> {
-    let verifier = server_verifier(pin, Plane::Kernel);
+    let verifier =
+        crate::tls::control_server_verifier(trust, SanRule::for_plane(Plane::Kernel, "d")).unwrap();
     Arc::new(
         maknae_crypto::rustls::ClientConfig::builder_with_provider(offering(groups))
             .with_protocol_versions(&[&maknae_crypto::rustls::version::TLS13])
@@ -1393,24 +1280,6 @@ fn peer_client_over(
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_client_auth_cert(cli.0.clone(), PrivateKeyDer::Pkcs8(cli.1.clone().into()))
-            .unwrap(),
-    )
-}
-
-fn peer_server(
-    p: &Pki,
-    groups: &[maknae_crypto::KxGroup],
-) -> Arc<maknae_crypto::rustls::ServerConfig> {
-    let verifier = client_verifier(&cab(&p.ca), Plane::Cli);
-    Arc::new(
-        maknae_crypto::rustls::ServerConfig::builder_with_provider(offering(groups))
-            .with_protocol_versions(&[&maknae_crypto::rustls::version::TLS13])
-            .unwrap()
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(
-                p.kernel.0.clone(),
-                PrivateKeyDer::Pkcs8(p.kernel.1.clone().into()),
-            )
             .unwrap(),
     )
 }
@@ -1541,72 +1410,6 @@ async fn neither_plane_side_resumes_a_session() {
     );
 }
 
-fn group_names(
-    groups: &[&dyn maknae_crypto::rustls::crypto::SupportedKxGroup],
-) -> Vec<maknae_crypto::rustls::NamedGroup> {
-    groups.iter().map(|g| g.name()).collect()
-}
-
-#[test]
-fn both_plane_builders_carry_maknaes_key_exchange_groups() {
-    let p = pki();
-    let want = maknae_crypto::policy()
-        .unwrap()
-        .tls
-        .kx_groups
-        .iter()
-        .map(|g| maknae_crypto::rustls::NamedGroup::from(g.iana()))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        group_names(&maknae_server(&p).crypto_provider().kx_groups),
-        want
-    );
-    assert_eq!(
-        group_names(&maknae_client(&p).crypto_provider().kx_groups),
-        want
-    );
-}
-
-#[tokio::test]
-async fn a_peer_offering_each_supported_group_alone_completes_on_it_with_no_retry() {
-    let p = pki();
-    for g in maknae_crypto::policy()
-        .unwrap()
-        .tls
-        .kx_groups
-        .iter()
-        .copied()
-    {
-        let name = maknae_crypto::rustls::NamedGroup::from(g.iana());
-        assert_eq!(
-            negotiate(maknae_server(&p), peer_client(&p, &[g])).await,
-            Ok((name, maknae_crypto::rustls::HandshakeKind::Full)),
-            "{name:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_rhel_fips_shaped_client_gets_its_first_hybrid_with_no_retry() {
-    use maknae_crypto::KxGroup;
-    let p = pki();
-    let client = peer_client(
-        &p,
-        &[
-            KxGroup::Secp256r1MlKem768,
-            KxGroup::X25519MlKem768,
-            KxGroup::Secp256r1,
-        ],
-    );
-    assert_eq!(
-        negotiate(maknae_server(&p), client).await,
-        Ok((
-            maknae_crypto::rustls::NamedGroup::secp256r1MLKEM768,
-            maknae_crypto::rustls::HandshakeKind::Full
-        ))
-    );
-}
-
 #[tokio::test]
 async fn the_server_takes_ml_kem_1024_over_the_clients_order() {
     use maknae_crypto::KxGroup;
@@ -1630,23 +1433,6 @@ async fn a_peer_offering_only_x25519_is_refused_for_no_common_group() {
 }
 
 #[tokio::test]
-async fn maknaes_client_retries_once_onto_a_hybrid_only_server() {
-    use maknae_crypto::KxGroup;
-    let p = pki();
-    assert_eq!(
-        negotiate(
-            peer_server(&p, &[KxGroup::X25519MlKem768]),
-            maknae_client(&p)
-        )
-        .await,
-        Ok((
-            maknae_crypto::rustls::NamedGroup::X25519MLKEM768,
-            maknae_crypto::rustls::HandshakeKind::FullWithHelloRetryRequest
-        ))
-    );
-}
-
-#[tokio::test]
 async fn maknaes_client_and_server_agree_on_ml_kem_1024() {
     let p = pki();
     assert_eq!(
@@ -1656,232 +1442,6 @@ async fn maknaes_client_and_server_agree_on_ml_kem_1024() {
             maknae_crypto::rustls::HandshakeKind::Full
         ))
     );
-}
-
-mod plane_key_algorithms {
-    use super::*;
-    use maknae_crypto::rustls::client::danger::{
-        HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-    };
-    use maknae_crypto::rustls::pki_types::{ServerName, UnixTime};
-    use maknae_crypto::rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-    use maknae_crypto::rustls::{DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
-    use std::sync::Mutex;
-
-    #[derive(Debug)]
-    struct Recording<V> {
-        inner: Arc<V>,
-        seen: Arc<Mutex<Vec<SignatureScheme>>>,
-    }
-
-    impl ServerCertVerifier for Recording<maknae_crypto::tls::ServerVerifierHandle> {
-        fn verify_server_cert(
-            &self,
-            e: &CertificateDer<'_>,
-            i: &[CertificateDer<'_>],
-            n: &ServerName<'_>,
-            o: &[u8],
-            t: UnixTime,
-        ) -> Result<ServerCertVerified, Error> {
-            self.inner.verify_server_cert(e, i, n, o, t)
-        }
-        fn verify_tls12_signature(
-            &self,
-            m: &[u8],
-            c: &CertificateDer<'_>,
-            d: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, Error> {
-            self.inner.verify_tls12_signature(m, c, d)
-        }
-        fn verify_tls13_signature(
-            &self,
-            m: &[u8],
-            c: &CertificateDer<'_>,
-            d: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, Error> {
-            self.seen.lock().unwrap().push(d.scheme);
-            self.inner.verify_tls13_signature(m, c, d)
-        }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            self.inner.supported_verify_schemes()
-        }
-    }
-
-    impl ClientCertVerifier for Recording<maknae_crypto::tls::ClientVerifierHandle> {
-        fn root_hint_subjects(&self) -> &[DistinguishedName] {
-            self.inner.root_hint_subjects()
-        }
-        fn verify_client_cert(
-            &self,
-            e: &CertificateDer<'_>,
-            i: &[CertificateDer<'_>],
-            n: UnixTime,
-        ) -> Result<ClientCertVerified, Error> {
-            self.inner.verify_client_cert(e, i, n)
-        }
-        fn verify_tls12_signature(
-            &self,
-            m: &[u8],
-            c: &CertificateDer<'_>,
-            d: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, Error> {
-            self.inner.verify_tls12_signature(m, c, d)
-        }
-        fn verify_tls13_signature(
-            &self,
-            m: &[u8],
-            c: &CertificateDer<'_>,
-            d: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, Error> {
-            self.seen.lock().unwrap().push(d.scheme);
-            self.inner.verify_tls13_signature(m, c, d)
-        }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            self.inner.supported_verify_schemes()
-        }
-    }
-
-    struct Seen {
-        by_server: Arc<Mutex<Vec<SignatureScheme>>>,
-        by_client: Arc<Mutex<Vec<SignatureScheme>>>,
-    }
-
-    async fn mutual_tls(
-        cab: &CaBundle,
-        kernel: (Vec<CertificateDer<'static>>, Vec<u8>),
-        cli: (Vec<CertificateDer<'static>>, Vec<u8>),
-    ) -> Result<Seen, String> {
-        let seen = Seen {
-            by_server: Arc::default(),
-            by_client: Arc::default(),
-        };
-        let key = maknae_crypto::tls::load_private_key(
-            &maknae_crypto::policy().unwrap().tls,
-            PrivateKeyDer::Pkcs8(kernel.1.into()),
-        )
-        .unwrap();
-        let resolver = Arc::new(crate::resolver::PlaneCertResolver::new_empty());
-        resolver.slot().store(Some(Arc::new(
-            maknae_crypto::rustls::sign::CertifiedKey::new(kernel.0, key),
-        )));
-        let client_verifier = Arc::new(Recording {
-            inner: client_verifier(cab, Plane::Cli),
-            seen: Arc::clone(&seen.by_server),
-        });
-        let server_verifier = Arc::new(Recording {
-            inner: server_verifier(cab, Plane::Kernel),
-            seen: Arc::clone(&seen.by_client),
-        });
-        let server = Arc::new(crate::tls::plane_server_config(client_verifier, resolver).unwrap());
-        let client = Arc::new(
-            crate::tls::plane_client_config(
-                server_verifier,
-                Some((cli.0, PrivateKeyDer::Pkcs8(cli.1.into()))),
-            )
-            .unwrap(),
-        );
-        handshake(server, client).await.map(|()| seen)
-    }
-
-    #[tokio::test]
-    async fn each_plane_key_completes_mutual_tls_and_both_sides_sign_with_it() {
-        provider();
-        for alg in PlaneKey::ALL {
-            let ca = mk_ca_with(alg);
-            let seen = mutual_tls(
-                &cab(&ca),
-                mk_leaf_with(&ca, "spiffe://d/plane/kernel", false, alg),
-                mk_leaf_with(&ca, "spiffe://d/plane/cli", false, alg),
-            )
-            .await
-            .unwrap_or_else(|e| panic!("{alg:?}: {e}"));
-            let want = vec![alg.signature_scheme()];
-            assert_eq!(
-                *seen.by_client.lock().unwrap(),
-                want,
-                "kernel's CertificateVerify"
-            );
-            assert_eq!(
-                *seen.by_server.lock().unwrap(),
-                want,
-                "cli's CertificateVerify"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_p384_root_over_an_ml_dsa_87_intermediate_and_leaves_completes() {
-        provider();
-        let root = mk_ca_rcgen(&rcgen::PKCS_ECDSA_P384_SHA384);
-        let int = mk_intermediate_with(&root, MLDSA87);
-        let cab = CaBundle {
-            root_der: root.der.clone(),
-            int_der: int.der.clone(),
-        };
-        let seen = mutual_tls(
-            &cab,
-            mk_leaf_with(&int, "spiffe://d/plane/kernel", false, MLDSA87),
-            mk_leaf_with(&int, "spiffe://d/plane/cli", false, MLDSA87),
-        )
-        .await
-        .expect("mixed chain");
-        assert_eq!(
-            *seen.by_client.lock().unwrap(),
-            vec![SignatureScheme::ML_DSA_87]
-        );
-        assert_eq!(
-            *seen.by_server.lock().unwrap(),
-            vec![SignatureScheme::ML_DSA_87]
-        );
-    }
-
-    #[tokio::test]
-    async fn the_negative_suite_fails_closed_for_every_plane_key() {
-        provider();
-        for alg in PlaneKey::ALL {
-            let ca = mk_ca_with(alg);
-            let foreign = mk_ca_with(alg);
-            let kernel = || mk_leaf_with(&ca, "spiffe://d/plane/kernel", false, alg);
-            let cli = || mk_leaf_with(&ca, "spiffe://d/plane/cli", false, alg);
-            let cases = [
-                (
-                    "wrong plane",
-                    kernel(),
-                    mk_leaf_with(&ca, "spiffe://d/plane/kernel", false, alg),
-                ),
-                (
-                    "expired server leaf",
-                    mk_leaf_with(&ca, "spiffe://d/plane/kernel", true, alg),
-                    cli(),
-                ),
-                (
-                    "foreign CA",
-                    mk_leaf_with(&foreign, "spiffe://d/plane/kernel", false, alg),
-                    cli(),
-                ),
-                (
-                    "extra SAN",
-                    kernel(),
-                    mk_leaf_extra_san_with(&ca, "spiffe://d/plane/cli", alg),
-                ),
-            ];
-            for (what, k, c) in cases {
-                assert!(
-                    mutual_tls(&cab(&ca), k, c).await.is_err(),
-                    "{alg:?}: {what} must fail"
-                );
-            }
-            let (kchain, kkey) = kernel();
-            let (cchain, ckey) = cli();
-            let s = server_cfg(kchain, kkey, &cab(&ca), &plane_leaf(Plane::Cli));
-            let c = client_cfg(cchain, ckey, &cab(&ca), Plane::Kernel, false);
-            assert_eq!(
-                handshake(s, c).await,
-                Err(NO_CLIENT_CERT.to_string()),
-                "{alg:?}: absent client cert must fail"
-            );
-        }
-    }
 }
 
 mod members {
@@ -2547,24 +2107,27 @@ mod revocation {
         ControlTrust::from_pin(&p.pin, Arc::clone(crl)).unwrap()
     }
 
-    fn data_trust(p: &ControlPki, crl: &Arc<Crl>) -> Arc<TrustBundle> {
-        TrustBundle::from_pins(&[&p.pin], Arc::clone(crl)).unwrap()
-    }
-
-    struct Listening {
+    pub(super) struct Listening {
         _dir: tempfile::TempDir,
         path: std::path::PathBuf,
         listener: PlaneListener,
     }
 
     impl Listening {
-        fn control((chain, key): Leaf, trust: &Arc<ControlTrust>) -> Self {
+        fn control(leaf: Leaf, trust: &Arc<ControlTrust>) -> Self {
+            Self::bound(leaf, trust, &agent_leaf_auth())
+        }
+
+        pub(super) fn bound(
+            (chain, key): Leaf,
+            trust: &Arc<ControlTrust>,
+            auth: &PeerAuth,
+        ) -> Self {
             let dir = socket_dir();
             let path = dir.path().join("c.sock");
             let identity = ServerIdentity::from_leaf_for_test(chain, key);
             let listener =
-                PlaneListener::bind_control(&path, identity, Arc::clone(trust), agent_rule(), None)
-                    .unwrap();
+                PlaneListener::bind(&path, identity, Arc::clone(trust), auth, None).unwrap();
             Self {
                 _dir: dir,
                 path,
@@ -2572,21 +2135,7 @@ mod revocation {
             }
         }
 
-        fn agent_socket((chain, key): Leaf, trust: &Arc<TrustBundle>) -> Self {
-            let dir = socket_dir();
-            let path = dir.path().join("a.sock");
-            let identity = ServerIdentity::from_leaf_for_test(chain, key);
-            let listener =
-                PlaneListener::bind(&path, identity, Arc::clone(trust), &agent_leaf_auth(), None)
-                    .unwrap();
-            Self {
-                _dir: dir,
-                path,
-                listener,
-            }
-        }
-
-        async fn accept(&self) -> Result<AuthenticatedStream, RejectReason> {
+        pub(super) async fn accept(&self) -> Result<AuthenticatedStream, RejectReason> {
             let (raw, creds) = self.listener.accept_raw().await.unwrap();
             self.listener
                 .finish_handshake(raw, creds, WITHIN)
@@ -2594,7 +2143,23 @@ mod revocation {
                 .map_err(|r| r.reason)
         }
 
-        async fn dial(
+        pub(super) async fn dial_certless(
+            &self,
+            trust: &Arc<ControlTrust>,
+        ) -> (
+            Result<AuthenticatedStream, RejectReason>,
+            Result<AuthenticatedStream, VaultError>,
+        ) {
+            let expect = SanRule::for_plane(Plane::Kernel, "d");
+            let client = PlaneConnector::connect_certless(&self.path, trust, expect);
+            tokio::join!(self.accept(), client)
+        }
+
+        pub(super) fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+
+        pub(super) async fn dial(
             &self,
             (chain, key): Leaf,
             trust: &Arc<ControlTrust>,
@@ -2614,20 +2179,6 @@ mod revocation {
             trust: &Arc<ControlTrust>,
         ) -> Result<ChannelPeer, RejectReason> {
             self.dial(leaf, trust).await.0.map(|s| s.peer().clone())
-        }
-
-        async fn admits_agent(
-            &self,
-            (chain, key): Leaf,
-            pin: &CaBundle,
-        ) -> Result<ChannelPeer, RejectReason> {
-            let cfg = client_cfg(chain, key, pin, Plane::Kernel, true);
-            let client = async {
-                let sock = tokio::net::UnixStream::connect(&self.path).await.unwrap();
-                crate::stream::connect_tls(cfg, sock).await
-            };
-            let (server, _client) = tokio::join!(self.accept(), client);
-            server.map(|s| s.peer().clone())
         }
     }
 
@@ -2684,17 +2235,20 @@ mod revocation {
     }
 
     #[tokio::test]
-    async fn a_listed_agent_leaf_is_refused_at_the_root_anchored_agent_socket_and_its_intermediate_is_not_asked_for(
-    ) {
+    async fn a_listed_client_leaf_is_refused_on_the_agent_socket() {
         let p = control_pki();
         let (listed, unlisted) = (ml(&p.int, AGENT), ml(&p.int, AGENT));
         let crl = listing(&p.int, &[&listed]);
-        let socket = Listening::agent_socket(ml(&p.int, KERNEL), &data_trust(&p, &crl));
+        let socket = Listening::bound(
+            ml(&p.int, KERNEL),
+            &control_trust(&p, &crl),
+            &agent_leaf_auth(),
+        );
         assert_eq!(
-            socket.admits_agent(listed, &p.pin).await,
+            socket.admits(listed, &p.trust).await,
             Err(RejectReason::ChainOrCa)
         );
-        let got = socket.admits_agent(unlisted, &p.pin).await;
+        let got = socket.admits(unlisted, &p.trust).await;
         assert!(is_agent(&got), "{got:?}");
     }
 
@@ -2707,20 +2261,17 @@ mod revocation {
             .admits(ml(&p.int, AGENT), &control_trust(&p, &none))
             .await;
         assert!(is_agent(&got), "{got:?}");
-        let socket = Listening::agent_socket(ml(&p.int, KERNEL), &data_trust(&p, &none));
-        let got = socket.admits_agent(ml(&p.int, AGENT), &p.pin).await;
-        assert!(is_agent(&got), "{got:?}");
-        let unattached = Listening::agent_socket(ml(&p.int, KERNEL), &trust(&p.pin));
-        let got = unattached.admits_agent(ml(&p.int, AGENT), &p.pin).await;
+        let unattached = Listening::control(ml(&p.int, KERNEL), &trust(&p.pin));
+        let got = unattached.admits(ml(&p.int, AGENT), &p.trust).await;
         assert!(is_agent(&got), "{got:?}");
     }
 
     #[tokio::test]
-    async fn one_install_reaches_the_trust_bundle_and_the_control_trust_it_is_attached_to() {
+    async fn one_install_reaches_every_trust_it_is_attached_to() {
         let p = control_pki();
         let kernel = p.int.kernel(PlaneKey::MlDsa87, None);
         let crl = Crl::none();
-        let bundle = data_trust(&p, &crl);
+        let signatures = control_trust(&p, &crl);
         let dialer = control_trust(&p, &crl);
         let resolver = Arc::new(crate::resolver::PlaneCertResolver::new_empty());
         resolver.slot().store(Some(
@@ -2729,11 +2280,11 @@ mod revocation {
         let dir = socket_dir();
         let path = dir.path().join("k.sock");
         let server = Listening {
-            listener: PlaneListener::bind_control(
+            listener: PlaneListener::bind(
                 &path,
                 ServerIdentity::over_resolver_for_test(resolver),
                 Arc::clone(&p.trust),
-                agent_rule(),
+                &agent_leaf_auth(),
                 None,
             )
             .unwrap(),
@@ -2747,7 +2298,7 @@ mod revocation {
         };
         let signed = crate::launch_sig::sign_launch(&kernel, obligation).unwrap();
         let now = maknae_io::now_since_epoch().unwrap();
-        let verify = || crate::launch_sig::verify_launch(&bundle, "d", &signed, now);
+        let verify = || crate::launch_sig::verify_launch(&signatures, "d", &signed, now);
 
         assert_eq!(verify(), Ok(()));
         assert!(server.dial(ml(&p.int, AGENT), &dialer).await.1.is_ok());
@@ -2787,10 +2338,13 @@ mod revocation {
             control.admits(ml(&p.int, AGENT), &p.trust).await,
             Err(RejectReason::ChainOrCa)
         );
-        let socket = Listening::agent_socket(ml(&p.int, KERNEL), &data_trust(&p, &foreign));
-        assert_eq!(
-            socket.admits_agent(ml(&p.int, AGENT), &p.pin).await,
-            Err(RejectReason::ChainOrCa)
+        let clean = Listening::control(ml(&p.int, KERNEL), &p.trust);
+        let (_, client) = clean
+            .dial(ml(&p.int, AGENT), &control_trust(&p, &foreign))
+            .await;
+        assert!(
+            matches!(&client, Err(VaultError::Handshake(_))),
+            "nor does a dial whose list is another issuer's"
         );
     }
 
@@ -2963,5 +2517,109 @@ mod revocation {
                 "flush {flush}"
             );
         }
+    }
+}
+
+mod sockets {
+    use super::revocation::Listening;
+    use super::*;
+    use crate::{RejectReason, VaultError};
+
+    const AGENT: &str = "spiffe://d/plane/agent/hobi";
+
+    #[tokio::test]
+    async fn a_certless_client_completes_a_cnsa2_handshake_on_the_command_socket() {
+        let p = control_pki();
+        let socket = Listening::bound(ml(&p.int, KERNEL), &p.trust, &PeerAuth::Certless);
+        let (server, client) = socket.dial_certless(&p.trust).await;
+        let (server, client) = (server.unwrap(), client.unwrap());
+        assert_eq!(server.peer(), &ChannelPeer::Certless);
+        assert!(
+            matches!(client.peer(), ChannelPeer::Certified { san, .. } if san == KERNEL),
+            "{:?}",
+            client.peer()
+        );
+        for end in [&server, &client] {
+            assert_eq!(
+                end.negotiated_for_test(),
+                (
+                    Some(maknae_crypto::rustls::NamedGroup::MLKEM1024),
+                    Some(maknae_crypto::rustls::CipherSuite::TLS13_AES_256_GCM_SHA384)
+                )
+            );
+        }
+        let hybrid = peer_client_over(
+            &p.trust,
+            &ml(&p.int, AGENT),
+            &[maknae_crypto::KxGroup::X25519MlKem768],
+        );
+        let raw = tokio::net::UnixStream::connect(socket.path())
+            .await
+            .unwrap();
+        let (refused, _) = tokio::join!(socket.accept(), crate::stream::connect_tls(hybrid, raw));
+        assert_eq!(
+            refused.map(|s| s.peer().clone()),
+            Err(RejectReason::Handshake),
+            "a client with no cnsa2 group is refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_that_presents_a_leaf_on_a_certless_listener_is_refused() {
+        let p = control_pki();
+        let socket = Listening::bound(ml(&p.int, KERNEL), &p.trust, &PeerAuth::Certless);
+        let (server, _) = socket.dial(ml(&p.int, AGENT), &p.trust).await;
+        assert_eq!(
+            server.map(|s| s.peer().clone()),
+            Err(RejectReason::UnexpectedClientCert)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_leaf_under_another_issuer_of_the_same_root_is_refused_on_every_listener() {
+        let p = control_pki();
+        let client_issuer = p.root.intermediate("maknae-client", &rcgen::PKCS_ML_DSA_87);
+        let sibling = TestCa::new(MLDSA87).intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
+        for other in [&client_issuer, &sibling] {
+            for auth in [
+                PeerAuth::Certless,
+                agent_leaf_auth(),
+                plane_leaf(Plane::Kernel),
+            ] {
+                let socket = Listening::bound(ml(&p.int, KERNEL), &p.trust, &auth);
+                let (server, _) = socket.dial(ml(other, AGENT), &p.trust).await;
+                assert_eq!(
+                    server.map(|s| s.peer().clone()),
+                    Err(RejectReason::ChainOrCa),
+                    "{auth:?}"
+                );
+            }
+            for auth in [PeerAuth::Certless, agent_leaf_auth()] {
+                let socket = Listening::bound(ml(other, KERNEL), &other.trust(), &auth);
+                let (_, certless) = socket.dial_certless(&p.trust).await;
+                assert!(
+                    matches!(&certless, Err(VaultError::Handshake(m)) if m.contains("invalid peer certificate")),
+                    "{auth:?}: {:?}",
+                    certless.map(|s| s.peer().clone())
+                );
+                let (_, mutual) = socket.dial(ml(&p.int, AGENT), &p.trust).await;
+                assert!(
+                    matches!(&mutual, Err(VaultError::Handshake(m)) if m.contains("invalid peer certificate")),
+                    "{auth:?}: {:?}",
+                    mutual.map(|s| s.peer().clone())
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_presents_no_leaf_on_the_agent_socket_is_refused() {
+        let p = control_pki();
+        let socket = Listening::bound(ml(&p.int, KERNEL), &p.trust, &agent_leaf_auth());
+        let (server, _) = socket.dial_certless(&p.trust).await;
+        assert_eq!(
+            server.map(|s| s.peer().clone()),
+            Err(RejectReason::Handshake)
+        );
     }
 }

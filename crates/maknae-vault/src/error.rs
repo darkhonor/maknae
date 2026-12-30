@@ -228,7 +228,7 @@ impl std::fmt::Display for VaultError {
             VaultError::PeerCertificate(m) => write!(f, "peer certificate refused: {m}"),
             VaultError::ControlAnchor(key) => write!(
                 f,
-                "the control plane anchors the Maknae intermediate, whose key is {key}, not ml-dsa-87"
+                "the Maknae issuer's key is {key}; Maknae's plane accepts only ml-dsa-87"
             ),
             VaultError::Operator(msg) => write!(f, "operator Vault operation failed: {msg}"),
             VaultError::CredentialSource(msg) => write!(f, "credential source failed: {msg}"),

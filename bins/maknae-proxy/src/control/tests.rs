@@ -636,7 +636,7 @@ fn the_proxy_refuses_to_start_without_its_leaf() {
         "{why}"
     );
     assert!(!path.exists(), "nothing listens");
-    std::fs::remove_file(dir.path().join(maknae_vault::ROOT_CA_FILE)).unwrap();
+    std::fs::remove_file(dir.path().join(maknae_vault::INT_CA_FILE)).unwrap();
     assert!(started(&login).starts_with("the plane CA pins: "));
 
     let (_dir, creds, login) = offline_login(&pki);

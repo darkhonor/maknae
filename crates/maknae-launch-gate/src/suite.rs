@@ -15,7 +15,7 @@ use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{InvocationId, TaskId, WireAttr, WireObligation};
 use maknae_vault::launch_sig::LaunchSignatureError;
 use maknae_vault::test_pki::{TestCa, TRUST_DOMAIN};
-use maknae_vault::{PlaneIdentity, TrustBundle};
+use maknae_vault::{ControlTrust, PlaneIdentity};
 use std::collections::BTreeMap;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -175,7 +175,7 @@ impl Rig {
         self.euid
     }
 
-    pub fn trust(&self) -> Arc<TrustBundle> {
+    pub fn trust(&self) -> Arc<ControlTrust> {
         self.ca.trust()
     }
 
@@ -202,17 +202,14 @@ impl Rig {
         &self.ca
     }
 
-    /// The rig's CA as both root and intermediate.
+    /// The rig's CA as the issuer.
     pub fn pin(&self) -> maknae_vault::CaBundle {
-        maknae_vault::CaBundle {
-            root_der: self.ca.der().to_vec(),
-            int_der: self.ca.der().to_vec(),
-        }
+        self.ca.pin()
     }
 
     /// A gate whose trust checks the kernel's signature against `crl`.
     pub fn open_gate_revoking(&self, crl: Arc<maknae_vault::Crl>) -> Result<Gate, GateError> {
-        let trust = TrustBundle::from_pins(&[&self.pin()], crl).expect("the rig's pin");
+        let trust = ControlTrust::from_pin(&self.pin(), crl).expect("the rig's pin");
         Gate::open(
             &self.state_dir(),
             trust,

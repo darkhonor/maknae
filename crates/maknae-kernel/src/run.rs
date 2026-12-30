@@ -9815,7 +9815,6 @@ impl Revocation {
             crl,
             source,
             pin: maknae_vault::CaBundle {
-                root_der: pin.root_der.clone(),
                 int_der: pin.int_der.clone(),
             },
             trust_domain: trust_domain.to_string(),
@@ -14055,7 +14054,7 @@ async fn boot_after_sink(
         .map_err(|e| RunError::Other(e.to_string()))?
         .deployment_id;
     let ca = maknae_vault::load_ca_pin(config_dir).map_err(|e| RunError::Other(e.to_string()))?;
-    let trust = maknae_vault::TrustBundle::from_pins(&[&ca], Arc::clone(&crl))
+    let trust = maknae_vault::ControlTrust::from_pin(&ca, Arc::clone(&crl))
         .map_err(|e| RunError::Other(e.to_string()))?;
     let revocation = Revocation::new(
         crl,
@@ -14261,7 +14260,7 @@ async fn boot_after_sink(
 #[allow(clippy::too_many_arguments)]
 async fn serve_after_mint<B>(
     client: &Arc<maknae_vault::PlaneClient>,
-    trust: &Arc<maknae_vault::TrustBundle>,
+    trust: &Arc<maknae_vault::ControlTrust>,
     ca: &maknae_vault::CaBundle,
     sink: &Arc<maknae_audit_append::AuditSink>,
     transport: maknae_config::TransportConfig,
@@ -14347,23 +14346,15 @@ where
                 Some(agents_gid),
             )
             .map_err(|e| e.to_string())?;
-            let control_trust =
-                maknae_vault::ControlTrust::from_pin(ca, Arc::clone(&reloader.revocation.crl))
-                    .map_err(|e| e.to_string())?;
             let control_class = crate::handler::control_class(socket, trust_domain);
-            let control = match &control_class.peer_auth {
-                PeerAuth::PlaneLeaf { accept } => PlaneListener::bind_control(
-                    &control_class.socket,
-                    Arc::clone(&identity),
-                    control_trust,
-                    accept.clone(),
-                    Some(agents_gid),
-                )
-                .map_err(|e| e.to_string())?,
-                PeerAuth::Certless => {
-                    return Err("the control class must authenticate a plane leaf".into())
-                }
-            };
+            let control = PlaneListener::bind(
+                &control_class.socket,
+                Arc::clone(&identity),
+                Arc::clone(trust),
+                &control_class.peer_auth,
+                Some(agents_gid),
+            )
+            .map_err(|e| e.to_string())?;
             Some(((agent, agent_class), (control, control_class)))
         }
     };
@@ -17551,28 +17542,6 @@ mod tests {
             accept_journal("0123456789ab", 7, reason, &Err("disk full".into())),
             "maknaed: AUDIT WRITE FAILED on the baseline accept outcome: disk full; accepted at revision 7; restarting to apply"
         );
-    }
-
-    /// A shape tripwire (#772): no unit test reaches the bind, so a revert to `bind` would pass.
-    #[test]
-    fn the_control_socket_is_bound_by_bind_control_alone() {
-        let src = include_str!("run.rs");
-        let prod = &src[..src.find("\nmod tests {").expect("a test module")];
-        let code = prod
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(code.matches("handler::control_class(").count(), 1);
-        assert_eq!(code.matches("PlaneListener::bind_control(").count(), 1);
-        let from = code.find("handler::control_class(").unwrap();
-        let rest = &code[from..];
-        let binding = &rest[..rest.find("Some((").expect("the listener pair")];
-        assert!(
-            binding.contains("PlaneListener::bind_control("),
-            "{binding}"
-        );
-        assert!(!binding.contains("PlaneListener::bind("), "{binding}");
     }
 
     #[test]
@@ -24486,7 +24455,7 @@ mod reload_fixture {
         Revocation::new(
             maknae_vault::Crl::none(),
             Arc::clone(crls) as Arc<dyn CrlSource>,
-            &pki.root.pin_over(&pki.int),
+            &pki.int.pin(),
             maknae_vault::test_pki::TRUST_DOMAIN,
         )
     }

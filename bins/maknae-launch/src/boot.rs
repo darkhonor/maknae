@@ -13,7 +13,7 @@ use maknae_io::cgroup::CgroupOps;
 use maknae_io::placement::{Placement, PlacementError};
 use maknae_io::{Anchor, AnchorRequired, HostAccount, IoError, StrategyPref, SwapDevice, SwapKind};
 use maknae_launch_gate::{Clock, Gate, GateError, StopFeed};
-use maknae_vault::TrustBundle;
+use maknae_vault::ControlTrust;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
@@ -26,7 +26,7 @@ pub const SOCKET: &str = "launch.sock";
 const BACKLOG: i32 = 64;
 
 pub struct GateInputs {
-    pub trust: Arc<TrustBundle>,
+    pub trust: Arc<ControlTrust>,
     pub trust_domain: String,
     pub uid: u32,
     pub is_agent: bool,

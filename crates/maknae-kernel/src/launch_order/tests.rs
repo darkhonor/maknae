@@ -1476,7 +1476,7 @@ async fn the_kernel_refuses_a_helper_leaf_for_another_agent() {
     bounded(async move {
         let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
         let int = ca.intermediate("maknae-int", &PKCS_ML_DSA_87);
-        let trust = ControlTrust::from_pin(&ca.pin_over(&int), maknae_vault::Crl::none()).unwrap();
+        let trust = ControlTrust::from_pin(&int.pin(), maknae_vault::Crl::none()).unwrap();
         let (_dir, client) = offline_client(&ca);
         let me = maknae_io::effective_uid();
         let hobi = AgentId::parse("hobi").unwrap();
@@ -1660,7 +1660,6 @@ fn a_ca_pin_the_control_plane_cannot_trust_builds_no_member() {
     let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
     let (_dir, client) = offline_client(&ca);
     let pin = maknae_vault::CaBundle {
-        root_der: vec![0x30],
         int_der: vec![0x30],
     };
     assert!(

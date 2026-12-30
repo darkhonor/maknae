@@ -1,7 +1,5 @@
-//! CA-pin loader. The pinned trust **anchor is the ROOT** (`maknae-root-ca.crt`);
-//! the intermediate is kept for chain-building (the peer presents it, and it also
-//! rides the `pki/sign` response). Stage 2's rustls transport consumes these. The
-//! root is config-pinned (a spoofed Vault cannot swap the trust anchor).
+//! CA-pin loader. The pinned trust anchor is the Maknae issuer (`maknae-int-ca.crt`), never
+//! the root above it.
 use crate::VaultError;
 use std::path::Path;
 use x509_parser::prelude::FromDer;
@@ -9,9 +7,8 @@ use x509_parser::prelude::FromDer;
 pub const ROOT_CA_FILE: &str = "maknae-root-ca.crt";
 pub const INT_CA_FILE: &str = "maknae-int-ca.crt";
 
-/// The pinned CA material (DER). Root is the trust anchor; intermediate builds chains.
+/// The pinned issuer certificate (DER), the one trust anchor.
 pub struct CaBundle {
-    pub root_der: Vec<u8>,
     pub int_der: Vec<u8>,
 }
 
@@ -32,15 +29,14 @@ fn first_cert_der(path: &Path) -> Result<Vec<u8>, VaultError> {
     Ok(pem.contents)
 }
 
-/// Load `<dir>/tls/maknae-root-ca.crt` + `<dir>/tls/maknae-int-ca.crt`.
+/// Load `<dir>/tls/maknae-int-ca.crt`.
 pub fn load_ca_pin(dir: &Path) -> Result<CaBundle, VaultError> {
     load_ca_pin_in(&dir.join("tls"))
 }
 
-/// Load `<tls>/maknae-root-ca.crt` + `<tls>/maknae-int-ca.crt`.
+/// Load `<tls>/maknae-int-ca.crt`.
 pub fn load_ca_pin_in(tls: &Path) -> Result<CaBundle, VaultError> {
     Ok(CaBundle {
-        root_der: first_cert_der(&tls.join(ROOT_CA_FILE))?,
         int_der: first_cert_der(&tls.join(INT_CA_FILE))?,
     })
 }
@@ -77,41 +73,35 @@ mod tests {
     }
 
     #[test]
-    fn loads_root_and_int() {
+    fn the_issuer_is_loaded_with_no_root_beside_it() {
         let d = TempDir::new("ok");
-        std::fs::write(d.0.join("tls/maknae-root-ca.crt"), self_signed_pem()).unwrap();
-        std::fs::write(d.0.join("tls/maknae-int-ca.crt"), self_signed_pem()).unwrap();
+        let pem = self_signed_pem();
+        std::fs::write(d.0.join("tls").join(INT_CA_FILE), &pem).unwrap();
         let b = load_ca_pin(&d.0).unwrap();
-        assert!(!b.root_der.is_empty());
-        assert!(!b.int_der.is_empty());
+        let (_, want) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).unwrap();
+        assert_eq!(b.int_der, want.contents);
     }
 
     #[test]
-    fn missing_root_fails_closed() {
-        let d = TempDir::new("noroot");
-        std::fs::write(d.0.join("tls/maknae-int-ca.crt"), self_signed_pem()).unwrap();
+    fn a_missing_issuer_fails_closed_whatever_the_root() {
+        let d = TempDir::new("noint");
+        std::fs::write(d.0.join("tls").join(ROOT_CA_FILE), self_signed_pem()).unwrap();
         assert!(matches!(load_ca_pin(&d.0), Err(VaultError::Io { .. })));
     }
 
     #[test]
-    fn malformed_pem_fails_closed() {
-        let d = TempDir::new("bad");
-        std::fs::write(d.0.join("tls/maknae-root-ca.crt"), "not a pem").unwrap();
-        std::fs::write(d.0.join("tls/maknae-int-ca.crt"), self_signed_pem()).unwrap();
-        assert!(matches!(load_ca_pin(&d.0), Err(VaultError::Pem(_))));
-    }
-
-    #[test]
-    fn valid_envelope_garbage_der_fails_at_load() {
-        // A valid CERTIFICATE PEM envelope whose base64 decodes to non-cert bytes
-        // must fail NOW (not later in the transport).
-        let d = TempDir::new("garbageder");
-        std::fs::write(
-            d.0.join("tls/maknae-root-ca.crt"),
+    fn a_malformed_or_garbage_issuer_fails_at_load() {
+        for bad in [
+            "not a pem",
             "-----BEGIN CERTIFICATE-----\nAAAAAAAA\n-----END CERTIFICATE-----\n",
-        )
-        .unwrap();
-        std::fs::write(d.0.join("tls/maknae-int-ca.crt"), self_signed_pem()).unwrap();
-        assert!(matches!(load_ca_pin(&d.0), Err(VaultError::Pem(_))));
+            "-----BEGIN PRIVATE KEY-----\nAAAAAAAA\n-----END PRIVATE KEY-----\n",
+        ] {
+            let d = TempDir::new("bad");
+            std::fs::write(d.0.join("tls").join(INT_CA_FILE), bad).unwrap();
+            assert!(
+                matches!(load_ca_pin(&d.0), Err(VaultError::Pem(_))),
+                "{bad}"
+            );
+        }
     }
 }

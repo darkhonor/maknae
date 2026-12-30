@@ -921,16 +921,16 @@ pub(crate) fn cli_config() -> Result<(PathBuf, Document, TransportConfig), Strin
     Ok((dir, document, transport))
 }
 
-/// The user's plane client, minted, and the trust bundle its connections pin.
+/// The user's plane client, minted, and the trust its connections pin.
 pub(crate) async fn minted_plane(
     document: &Document,
     dir: &Path,
     token: &maknae_io::MaknaeSecret,
-) -> Result<(PlaneClient, std::sync::Arc<maknae_vault::TrustBundle>), String> {
+) -> Result<(PlaneClient, std::sync::Arc<maknae_vault::ControlTrust>), String> {
     let client = PlaneClient::for_user(document, dir, crate::agent::token_copy(token)?)
         .map_err(|e| e.to_string())?;
     let ca = load_ca_pin(dir).map_err(|e| e.to_string())?;
-    let trust = maknae_vault::TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none())
+    let trust = maknae_vault::ControlTrust::from_pin(&ca, maknae_vault::Crl::none())
         .map_err(|e| e.to_string())?;
     client.mint().await.map_err(|e| e.to_string())?;
     Ok((client, trust))
@@ -981,6 +981,11 @@ async fn execute(verb: Verb) -> Result<bool, String> {
     outcome
 }
 
+/// The kernel's leaf as the person's dials expect it, in their client's trust domain.
+pub(crate) fn kernel_rule(client: &PlaneClient) -> maknae_vault::SanRule {
+    maknae_vault::SanRule::for_plane(maknae_vault::Plane::Kernel, client.deployment_id())
+}
+
 /// Readies the leaf before a request; `Err` is what the person is told.
 async fn leaf_ready(
     leaf: &impl crate::agent_session::Leaf,
@@ -1014,9 +1019,10 @@ async fn round_trip(
     content: Option<maknae_proto::Bytes>,
     transport: &maknae_config::TransportConfig,
     client: &PlaneClient,
-    trust: &std::sync::Arc<maknae_vault::TrustBundle>,
+    trust: &std::sync::Arc<maknae_vault::ControlTrust>,
     login_expires_at: u64,
 ) -> Result<bool, String> {
+    let kernel = &kernel_rule(client);
     if let Verb::SessionList { cwd } = &verb {
         let entries = maknae_agent::conversations::list_all(|v| async move {
             send_verb(
@@ -1024,8 +1030,8 @@ async fn round_trip(
                 None,
                 maknae_loop::mutation::WriteCheck::Unchecked,
                 transport,
-                client,
-                trust,
+                std::sync::Arc::clone(trust),
+                kernel.clone(),
                 &mut |l| errln!("{l}"),
             )
             .await
@@ -1043,8 +1049,8 @@ async fn round_trip(
             None,
             maknae_loop::mutation::WriteCheck::Unchecked,
             transport,
-            client,
-            trust,
+            std::sync::Arc::clone(trust),
+            kernel.clone(),
             &mut |l| errln!("{l}"),
         )
         .await
@@ -1126,8 +1132,8 @@ async fn round_trip(
                         None,
                         maknae_loop::mutation::WriteCheck::Unchecked,
                         transport,
-                        client,
-                        trust,
+                        std::sync::Arc::clone(trust),
+                        kernel.clone(),
                         &mut |l| errln!("{l}"),
                     )
                     .await?
@@ -1153,8 +1159,8 @@ async fn round_trip(
                     None,
                     maknae_loop::mutation::WriteCheck::Unchecked,
                     transport,
-                    client,
-                    trust,
+                    std::sync::Arc::clone(trust),
+                    kernel.clone(),
                     &mut |l| errln!("{l}"),
                 )
                 .await
@@ -1173,8 +1179,8 @@ async fn round_trip(
                     None,
                     maknae_loop::mutation::WriteCheck::Unchecked,
                     transport,
-                    client,
-                    trust,
+                    std::sync::Arc::clone(trust),
+                    kernel.clone(),
                     &mut |l| errln!("{l}"),
                 )
                 .await
@@ -1188,8 +1194,8 @@ async fn round_trip(
         content,
         maknae_loop::mutation::WriteCheck::Unchecked,
         transport,
-        client,
-        trust,
+        std::sync::Arc::clone(trust),
+        kernel.clone(),
         &mut |l| errln!("{l}"),
     )
     .await?

@@ -135,9 +135,13 @@ fn listen(plane: &Plane, socket: ControlSocket) -> Result<PlaneListener, String>
         ControlSocket::Inherited(fd) => {
             PlaneListener::control_from_inherited(fd, identity, trust, kernel)
         }
-        ControlSocket::Bound { path, group } => {
-            PlaneListener::bind_control(&path, identity, trust, kernel, Some(group))
-        }
+        ControlSocket::Bound { path, group } => PlaneListener::bind(
+            &path,
+            identity,
+            trust,
+            &maknae_vault::PeerAuth::PlaneLeaf { accept: kernel },
+            Some(group),
+        ),
     }
     .map_err(|e| format!("the control socket: {e}"))
 }

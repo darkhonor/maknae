@@ -20,7 +20,7 @@ use maknae_proto::{
 };
 use maknae_vault::launch_sig::{verify_launch, LaunchSignatureError};
 use maknae_vault::standing::{Apply, BoxFuture, StopSet};
-use maknae_vault::TrustBundle;
+use maknae_vault::ControlTrust;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::os::fd::{AsFd, OwnedFd};
@@ -280,7 +280,7 @@ struct Hooks {
 
 pub struct Gate {
     dir: StateDir,
-    trust: Arc<TrustBundle>,
+    trust: Arc<ControlTrust>,
     trust_domain: String,
     uid: u32,
     clock: Clock,
@@ -310,7 +310,7 @@ impl Gate {
     /// refuses every launch and is never overwritten.
     pub fn open(
         state_dir: &Path,
-        trust: Arc<TrustBundle>,
+        trust: Arc<ControlTrust>,
         trust_domain: &str,
         uid: u32,
         clock: Clock,
@@ -322,7 +322,7 @@ impl Gate {
     /// it refuses every launch until its [`StopFeed`] has applied the kernel's first state.
     pub fn open_fed(
         state_dir: &Path,
-        trust: Arc<TrustBundle>,
+        trust: Arc<ControlTrust>,
         trust_domain: &str,
         uid: u32,
         clock: Clock,
@@ -340,7 +340,7 @@ impl Gate {
 
     fn opened(
         state_dir: &Path,
-        trust: Arc<TrustBundle>,
+        trust: Arc<ControlTrust>,
         trust_domain: &str,
         uid: u32,
         clock: Clock,

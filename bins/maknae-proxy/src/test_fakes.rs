@@ -132,7 +132,7 @@ impl Pki {
         &self,
         crl: Arc<maknae_vault::Crl>,
     ) -> Arc<maknae_vault::ControlTrust> {
-        maknae_vault::ControlTrust::from_pin(&self.root.pin_over(&self.int), crl).unwrap()
+        maknae_vault::ControlTrust::from_pin(&self.int.pin(), crl).unwrap()
     }
 
     /// The proxy's control listener on a socket bound at `path`, under a proxy leaf; on the runtime.

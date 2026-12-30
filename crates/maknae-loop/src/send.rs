@@ -7,7 +7,7 @@ use maknae_proto::{
     FrameCaps, Payload, Request, RespResult, ATTEMPT_REQUEST_MAX, CONTROL_REQUEST_MAX,
     PROTOCOL_VERSION,
 };
-use maknae_vault::{PlaneClient, PlaneConnector, TrustBundle};
+use maknae_vault::{ControlTrust, PlaneConnector, SanRule};
 use std::sync::Arc;
 
 fn response_caps(transport: &maknae_config::TransportConfig) -> FrameCaps {
@@ -275,12 +275,12 @@ pub async fn send_verb(
     content: Option<maknae_proto::Bytes>,
     check: crate::mutation::WriteCheck,
     transport: &maknae_config::TransportConfig,
-    client: &PlaneClient,
-    trust: &Arc<TrustBundle>,
+    trust: Arc<ControlTrust>,
+    kernel: SanRule,
     diag: &mut (dyn FnMut(String) + Send),
 ) -> Result<SentOutcome, String> {
     send_via(
-        PlaneConnector::connect(&transport.socket_path, client, trust),
+        PlaneConnector::connect_certless(&transport.socket_path, &trust, kernel),
         None,
         request_verb,
         content,
@@ -2177,8 +2177,8 @@ mod tests {
     #[allow(dead_code)]
     fn assert_send_verb_future_is_send(
         t: &maknae_config::TransportConfig,
-        c: &PlaneClient,
-        trust: &Arc<TrustBundle>,
+        trust: Arc<ControlTrust>,
+        kernel: SanRule,
     ) {
         fn s<T: Send>(_: T) {}
         s(send_verb(
@@ -2186,8 +2186,8 @@ mod tests {
             None,
             crate::mutation::WriteCheck::Unchecked,
             t,
-            c,
             trust,
+            kernel,
             &mut |_| {},
         ));
     }

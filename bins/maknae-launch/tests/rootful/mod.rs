@@ -14,10 +14,10 @@ use maknae_loop::agent::{AgentPlane, PersonaFiles, TaskTrust};
 use maknae_loop::keys::{AgentKeys, KeySupply};
 use maknae_loop::outcome::SentOutcome;
 use maknae_loop::own_credentials::{OwnCredentialError, OwnCredentials};
-use maknae_loop::plane::{LoopPlane, PlaneDial};
+use maknae_loop::plane::{CommandDial, LoopPlane, PlaneDial};
 use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{BindingRequest, ForgeTokens, GitRef, InvocationId, SecretText, TaskId, Verb};
-use maknae_vault::{PlaneClient, TrustBundle, VaultApi};
+use maknae_vault::{ControlTrust, PlaneClient, SanRule, VaultApi};
 use std::collections::BTreeMap;
 use std::fs;
 use std::future::Future;
@@ -415,14 +415,8 @@ impl OwnCredentials for PersonKeys {
     }
 }
 
-type PersonPlane = LoopPlane<PersonKeys, PlaneDial>;
+type PersonPlane = LoopPlane<PersonKeys, CommandDial>;
 type AgentFront = AgentPlane<AgentKeys, PersonaFiles, PlaneDial>;
-
-fn token_copy(token: &MaknaeSecret) -> MaknaeSecret {
-    let mut copy = maknae_io::Zeroizing::new(String::with_capacity(token.expose().len()));
-    copy.push_str(token.expose());
-    maknae_vault::user_token(copy).unwrap()
-}
 
 struct PersonLogin {
     doc: maknae_config::Document,
@@ -465,23 +459,21 @@ fn person_login() -> PersonLogin {
 
 struct PersonLink {
     transport: maknae_config::TransportConfig,
-    client: PlaneClient,
-    trust: Arc<TrustBundle>,
+    trust: Arc<ControlTrust>,
+    kernel: SanRule,
 }
 
 async fn person_link(login: &PersonLogin) -> PersonLink {
     let transport =
         maknae_config::transport_from_section(login.doc.section(maknae_config::TRANSPORT_SECTION))
             .unwrap();
-    let client =
-        PlaneClient::for_user(&login.doc, &login.dir, token_copy(&login.keys.token)).unwrap();
-    client.mint().await.expect("the person's leaf is minted");
+    let vault = maknae_vault::vault_config_from_document(&login.doc).unwrap();
     let ca = maknae_vault::load_ca_pin(&login.dir).unwrap();
-    let trust = TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none()).unwrap();
+    let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
     PersonLink {
         transport,
-        client,
         trust,
+        kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, &vault.deployment_id),
     }
 }
 
@@ -491,8 +483,8 @@ async fn person_plane() -> PersonPlane {
     let write_max = link.transport.prompt_max_bytes;
     LoopPlane::new(
         link.transport,
-        link.client,
         link.trust,
+        link.kernel,
         None,
         write_max,
         login.keys,
@@ -512,7 +504,7 @@ async fn agent_plane() -> AgentFront {
     let client = Arc::new(PlaneClient::for_agent(&login, secret).unwrap());
     client.mint().await.expect("the agent's leaf is minted");
     let ca = maknae_vault::load_ca_pin(config_dir).unwrap();
-    let trust = TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none()).unwrap();
+    let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
     let seal_key =
         maknae_seal::SealPublicKey::from_pem(&maknae_vault::read_seal_pub_pem().unwrap()).unwrap();
     let mut transport = maknae_config::transport_from_section(None).unwrap();
@@ -1285,8 +1277,8 @@ async fn the_kernel_refuses_a_spent_or_another_callers_reattach() {
             None,
             maknae_loop::mutation::WriteCheck::Unchecked,
             &link.transport,
-            &link.client,
-            &link.trust,
+            Arc::clone(&link.trust),
+            link.kernel.clone(),
             &mut |line| eprintln!("{line}"),
         )
         .await;

@@ -22,7 +22,7 @@ use maknae_proto::{
     BindingRequest, Bytes, ConversationId, ConversationView, SecretText, SignedAddendum,
     SignedTask, TaskCursor, TaskId, TaskRef, TaskReportPage, TaskView, Turn,
 };
-use maknae_vault::TrustBundle;
+use maknae_vault::ControlTrust;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -31,7 +31,7 @@ pub const PERSONA_MAX_BYTES: u64 = 64 * 1024;
 
 /// What a delivered task's kernel signature is checked against.
 pub struct TaskTrust {
-    pub trust: Arc<TrustBundle>,
+    pub trust: Arc<ControlTrust>,
     pub trust_domain: String,
     pub agent: AgentId,
 }

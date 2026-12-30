@@ -119,9 +119,8 @@ pub enum Vouched {
     KernelLeafListed,
 }
 
-/// Refuses `der` unless the kernel's leaf `kernel` verifies through it under both of `pin`'s
-/// anchors, the root as the data plane holds it and the intermediate as the control plane does,
-/// or is refused only as revoked.
+/// Refuses `der` unless `pin`'s issuer may sign lists and the kernel's leaf `kernel` verifies
+/// through it anchored on that issuer, or is refused only as revoked.
 pub fn vouch(
     der: &[u8],
     pin: &CaBundle,
@@ -131,30 +130,42 @@ pub fn vouch(
     use maknae_crypto::rustls::client::danger::ServerCertVerifier;
     use maknae_crypto::rustls::pki_types::{ServerName, UnixTime};
     use maknae_crypto::rustls::{CertificateError, Error};
+    if !may_sign_lists(&pin.int_der) {
+        return Err(refused(
+            "the issuer's key usage does not admit list signing",
+        ));
+    }
     let candidate = Crl::none();
     candidate.install(der)?;
-    let rule = || crate::SanRule::for_plane(crate::Plane::Kernel, trust_domain);
-    let data = crate::TrustBundle::from_pins(&[pin], Arc::clone(&candidate))?;
-    let control = crate::ControlTrust::from_pin(pin, candidate)?;
+    let rule = crate::SanRule::for_plane(crate::Plane::Kernel, trust_domain);
+    let trust = crate::ControlTrust::from_pin(pin, candidate)?;
     let chain = crate::tls::pem_chain_to_der(kernel)?;
     let (leaf, intermediates) = chain
         .split_first()
         .ok_or(VaultError::Pem("the kernel's identity has no leaf"))?;
     let name = ServerName::try_from("maknae.invalid").map_err(|e| refused(&e.to_string()))?;
-    let mut vouched = Vouched::Clear;
-    for verifier in [
-        crate::tls::server_verifier(&data, rule())?,
-        crate::tls::control_server_verifier(&control, rule())?,
-    ] {
-        match verifier.verify_server_cert(leaf, intermediates, &name, &[], UnixTime::now()) {
-            Ok(_) => {}
-            Err(Error::InvalidCertificate(CertificateError::Revoked)) => {
-                vouched = Vouched::KernelLeafListed;
-            }
-            Err(e) => return Err(refused(&format!("the kernel's leaf does not verify: {e}"))),
-        }
+    match crate::tls::control_server_verifier(&trust, rule)?.verify_server_cert(
+        leaf,
+        intermediates,
+        &name,
+        &[],
+        UnixTime::now(),
+    ) {
+        Ok(_) => Ok(Vouched::Clear),
+        Err(Error::InvalidCertificate(CertificateError::Revoked)) => Ok(Vouched::KernelLeafListed),
+        Err(e) => Err(refused(&format!("the kernel's leaf does not verify: {e}"))),
     }
-    Ok(vouched)
+}
+
+/// webpki checks a list issuer's key usage only on a certificate in the path, never on the
+/// anchor, so it is checked here.
+fn may_sign_lists(issuer_der: &[u8]) -> bool {
+    use x509_parser::certificate::X509Certificate;
+    let Ok((_, cert)) = X509Certificate::from_der(issuer_der) else {
+        return false;
+    };
+    cert.key_usage()
+        .is_ok_and(|usage| usage.is_none_or(|usage| usage.value.crl_sign()))
 }
 
 #[derive(Debug)]
@@ -352,7 +363,7 @@ mod tests {
         maknae_crypto::init().unwrap();
         let root = TestCa::new(K);
         let int = root.intermediate("int", K.rcgen_algorithm());
-        let pin = root.pin_over(&int);
+        let pin = int.pin();
         let kernel = int.kernel(K, None);
         let own = crate::test_pki::identity_serial(&kernel);
         let check = |der: &[u8]| vouch(der, &pin, &kernel, crate::test_pki::TRUST_DOMAIN);
@@ -385,7 +396,7 @@ mod tests {
         maknae_crypto::init().unwrap();
         let root = TestCa::new(K);
         let int = root.intermediate("int", K.rcgen_algorithm());
-        let pin = root.pin_over(&int);
+        let pin = int.pin();
         let kernel = int.kernel(K, None);
         let own = crate::test_pki::identity_serial(&kernel);
         let check = |der: &[u8]| vouch(der, &pin, &kernel, crate::test_pki::TRUST_DOMAIN);
@@ -408,8 +419,8 @@ mod tests {
         let kernel = rotated.kernel(K, None);
         let list = rotated.crl(&[]);
         let check = |pin: CaBundle| vouch(&list, &pin, &kernel, crate::test_pki::TRUST_DOMAIN);
-        check(root.pin_over(&rotated)).unwrap();
-        assert!(check(root.pin_over(&pinned)).is_err());
+        check(rotated.pin()).unwrap();
+        assert!(check(pinned.pin()).is_err());
     }
 
     #[test]
@@ -422,7 +433,7 @@ mod tests {
             let kernel = issuer.kernel(K, None);
             vouch(
                 &int.crl(&[]),
-                &root.pin_over(issuer),
+                &issuer.pin(),
                 &kernel,
                 crate::test_pki::TRUST_DOMAIN,
             )

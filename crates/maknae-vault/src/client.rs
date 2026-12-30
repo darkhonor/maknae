@@ -2643,7 +2643,7 @@ mod tests {
                 ca_dir: fx.0.clone(),
                 ..login
             }),
-            Some(VaultError::Io { path, .. }) if path.ends_with("maknae-root-ca.crt")
+            Some(VaultError::Io { path, .. }) if path.ends_with(crate::INT_CA_FILE)
         ));
     }
 

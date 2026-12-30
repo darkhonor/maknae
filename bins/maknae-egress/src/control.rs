@@ -82,9 +82,13 @@ fn listen(plane: &Plane, socket: ControlSocket) -> Result<PlaneListener, String>
         ControlSocket::Inherited(fd) => {
             PlaneListener::control_from_inherited(fd, identity, trust, kernel)
         }
-        ControlSocket::Bound { path, group } => {
-            PlaneListener::bind_control(&path, identity, trust, kernel, Some(group))
-        }
+        ControlSocket::Bound { path, group } => PlaneListener::bind(
+            &path,
+            identity,
+            trust,
+            &maknae_vault::PeerAuth::PlaneLeaf { accept: kernel },
+            Some(group),
+        ),
     }
     .map_err(|e| format!("the control socket: {e}"))
 }
@@ -777,11 +781,7 @@ mod tests {
             ));
             let plane = Plane {
                 client,
-                trust: ControlTrust::from_pin(
-                    &rig.root.pin_over(&rig.int),
-                    maknae_vault::Crl::none(),
-                )
-                .unwrap(),
+                trust: ControlTrust::from_pin(&rig.int.pin(), maknae_vault::Crl::none()).unwrap(),
                 kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN),
                 crl: maknae_vault::Crl::none(),
             };
@@ -1211,8 +1211,7 @@ mod tests {
         let journal = Arc::clone(&said);
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let bound = std::os::unix::net::UnixListener::bind(dir.path().join("c.sock")).unwrap();
-        let trust = ControlTrust::from_pin(&rig.root.pin_over(&rig.int), maknae_vault::Crl::none())
-            .unwrap();
+        let trust = ControlTrust::from_pin(&rig.int.pin(), maknae_vault::Crl::none()).unwrap();
         let (chain, key) = rig.as_plane(maknae_vault::Plane::Egress);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1295,8 +1294,7 @@ mod tests {
             PlaneKey::MlDsa87,
             None,
         ));
-        let trust = ControlTrust::from_pin(&rig.root.pin_over(&rig.int), maknae_vault::Crl::none())
-            .unwrap();
+        let trust = ControlTrust::from_pin(&rig.int.pin(), maknae_vault::Crl::none()).unwrap();
         let sockets = tempfile::tempdir_in("/tmp").unwrap();
         let path = sockets.path().join("control.sock");
         let me = maknae_io::effective_uid();
@@ -1356,7 +1354,7 @@ mod tests {
             .int
             .crl(&[&maknae_vault::test_pki::identity_serial(&leaf)]);
         kernel.install_identity_for_test(leaf);
-        let pin = rig.root.pin_over(&rig.int);
+        let pin = rig.int.pin();
         let dialer = ControlTrust::from_pin(&pin, maknae_vault::Crl::none()).unwrap();
         let crl = maknae_vault::Crl::none();
         let trust = ControlTrust::from_pin(&pin, Arc::clone(&crl)).unwrap();

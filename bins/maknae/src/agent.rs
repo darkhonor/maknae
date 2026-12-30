@@ -759,10 +759,11 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
     let mode = crate::login::host_runtime_mode()?;
     let start = crate::login::started_in(mode, crate::login::host_run_start());
     let launcher = crate::login::run_launcher(euid, start);
+    let kernel = crate::cli::kernel_rule(&client);
     let mut plane = LoopPlane::new(
         transport,
-        client,
         trust,
+        kernel,
         context.output_tokens(),
         write_max,
         keys,
@@ -778,7 +779,7 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
     let built = match crate::conversation_scope::build(sensitive, remotes, site, &personal, &cwd) {
         Ok(built) => built,
         Err(why) => {
-            if let Err(e) = plane.into_client().shutdown().await {
+            if let Err(e) = client.shutdown().await {
                 crate::stderr::line(&mut std::io::stderr(), format_args!("maknae-vault: {e}"));
             }
             return Err(why);
@@ -801,7 +802,7 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
     let mut session = match opened {
         Ok(session) => session,
         Err(e) => {
-            if let Err(e) = plane.into_client().shutdown().await {
+            if let Err(e) = client.shutdown().await {
                 crate::stderr::line(&mut std::io::stderr(), format_args!("maknae-vault: {e}"));
             }
             return Err(open_failure(&e, &cwd));
@@ -822,7 +823,7 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
     .await;
     print_diagnostics(&mut plane);
     let unseen = plane.take_board_unseen();
-    if let Err(e) = plane.into_client().shutdown().await {
+    if let Err(e) = client.shutdown().await {
         crate::stderr::line(&mut std::io::stderr(), format_args!("maknae-vault: {e}"));
     }
     let (ended, closed) = result.map_err(|e| e.to_string())?;

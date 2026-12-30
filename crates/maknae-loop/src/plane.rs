@@ -21,7 +21,7 @@ use maknae_proto::{CatalogDigest, SlotValue, ToolCall};
 use maknae_proto::{ConversationId, ConversationView, ProviderChoice, TaskId, Turn, Verb};
 use maknae_vault::{
     AuthenticatedStream, ControlTrust, Plane as PlaneKind, PlaneClient, PlaneConnector,
-    PlaneSubject, SanRule, TrustBundle, VaultError,
+    PlaneSubject, SanRule, VaultError,
 };
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -64,14 +64,16 @@ pub trait Dial: Send + Sync {
     fn dial(&self) -> impl Future<Output = Result<Self::Stream, VaultError>> + Send;
 }
 
+/// A dial that presents the client's leaf and expects the kernel's in the client's trust domain:
+/// an agent's on the agent socket, a member's on the control socket.
 pub struct PlaneDial {
     socket: PathBuf,
     client: Arc<PlaneClient>,
-    trust: Arc<TrustBundle>,
+    trust: Arc<ControlTrust>,
 }
 
 impl PlaneDial {
-    pub fn new(socket: PathBuf, client: Arc<PlaneClient>, trust: Arc<TrustBundle>) -> Self {
+    pub fn new(socket: PathBuf, client: Arc<PlaneClient>, trust: Arc<ControlTrust>) -> Self {
         Self {
             socket,
             client,
@@ -83,36 +85,37 @@ impl PlaneDial {
 impl Dial for PlaneDial {
     type Stream = AuthenticatedStream;
     fn dial(&self) -> impl Future<Output = Result<AuthenticatedStream, VaultError>> + Send {
-        PlaneConnector::connect(&self.socket, &self.client, &self.trust)
-    }
-}
-
-/// The dial to the kernel's control socket, over the control plane's own trust (#772).
-pub struct ControlDial {
-    socket: PathBuf,
-    client: Arc<PlaneClient>,
-    trust: Arc<ControlTrust>,
-}
-
-impl ControlDial {
-    pub fn new(socket: PathBuf, client: Arc<PlaneClient>, trust: Arc<ControlTrust>) -> Self {
-        Self {
-            socket,
-            client,
-            trust,
-        }
-    }
-}
-
-impl Dial for ControlDial {
-    type Stream = AuthenticatedStream;
-    fn dial(&self) -> impl Future<Output = Result<AuthenticatedStream, VaultError>> + Send {
         PlaneConnector::connect_control(
             &self.socket,
             &self.client,
             &self.trust,
             SanRule::for_plane(PlaneKind::Kernel, self.client.deployment_id()),
         )
+    }
+}
+
+/// A person's dial on the command socket: no certificate, the kernel's leaf checked as `kernel`
+/// names it.
+pub struct CommandDial {
+    socket: PathBuf,
+    trust: Arc<ControlTrust>,
+    kernel: SanRule,
+}
+
+impl CommandDial {
+    pub fn new(socket: PathBuf, trust: Arc<ControlTrust>, kernel: SanRule) -> Self {
+        Self {
+            socket,
+            trust,
+            kernel,
+        }
+    }
+}
+
+impl Dial for CommandDial {
+    type Stream = AuthenticatedStream;
+    fn dial(&self) -> impl Future<Output = Result<AuthenticatedStream, VaultError>> + Send {
+        PlaneConnector::connect_certless(&self.socket, &self.trust, self.kernel.clone())
     }
 }
 
@@ -282,48 +285,17 @@ pub struct LoopPlane<K: KeySupply + OwnCredentials, D: Dial = PlaneDial, L: Laun
     ordered: bool,
 }
 
-impl<K: KeySupply + OwnCredentials> LoopPlane<K, PlaneDial> {
+impl<K: KeySupply + OwnCredentials> LoopPlane<K, CommandDial> {
     pub fn new(
         transport: TransportConfig,
-        client: PlaneClient,
-        trust: Arc<TrustBundle>,
+        trust: Arc<ControlTrust>,
+        kernel: SanRule,
         output_tokens: Option<u64>,
         write_max: usize,
         keys: K,
     ) -> Self {
-        let socket = transport.socket_path.clone();
-        Self::over(
-            transport,
-            socket,
-            Arc::new(client),
-            trust,
-            output_tokens,
-            write_max,
-            keys,
-        )
-    }
-
-    fn over(
-        transport: TransportConfig,
-        socket: PathBuf,
-        client: Arc<PlaneClient>,
-        trust: Arc<TrustBundle>,
-        output_tokens: Option<u64>,
-        write_max: usize,
-        keys: K,
-    ) -> Self {
-        let dial = PlaneDial {
-            socket,
-            client,
-            trust,
-        };
+        let dial = CommandDial::new(transport.socket_path.clone(), trust, kernel);
         Self::dialled(dial, transport, output_tokens, write_max, keys)
-    }
-}
-
-impl<K: KeySupply + OwnCredentials, L: Launcher> LoopPlane<K, PlaneDial, L> {
-    pub fn into_client(self) -> Arc<PlaneClient> {
-        Arc::clone(&self.link.dial.client)
     }
 }
 
@@ -353,19 +325,17 @@ impl LoopPlane<AgentKeys, PlaneDial> {
     /// client its keys read with.
     pub fn for_agent(
         transport: TransportConfig,
-        trust: Arc<TrustBundle>,
+        trust: Arc<ControlTrust>,
         output_tokens: Option<u64>,
         write_max: usize,
         keys: AgentKeys,
     ) -> Result<Self, String> {
         let client = Arc::clone(keys.reader());
         agent_subject(client.subject(), keys.agent())?;
-        let socket = transport.agent_socket_path.clone();
-        Ok(Self::over(
+        let dial = PlaneDial::new(transport.agent_socket_path.clone(), client, trust);
+        Ok(Self::dialled(
+            dial,
             transport,
-            socket,
-            client,
-            trust,
             output_tokens,
             write_max,
             keys,
@@ -1471,12 +1441,8 @@ mod tests {
         )
     }
 
-    fn trust(dir: &std::path::Path) -> Arc<TrustBundle> {
-        TrustBundle::from_pins(
-            &[&maknae_vault::load_ca_pin(dir).unwrap()],
-            maknae_vault::Crl::none(),
-        )
-        .unwrap()
+    fn trust() -> Arc<ControlTrust> {
+        maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87).trust()
     }
 
     #[tokio::test]
@@ -1503,32 +1469,27 @@ mod tests {
             agent_socket_path: "/run/maknae/sentinel-agent.sock".into(),
             ..Default::default()
         };
-        let plane =
-            LoopPlane::for_agent(transport.clone(), trust(dir.path()), None, 4096, keys).unwrap();
+        let plane = LoopPlane::for_agent(transport.clone(), trust(), None, 4096, keys).unwrap();
         assert_eq!(plane.link.dial.socket, transport.agent_socket_path);
         assert!(Arc::ptr_eq(&plane.link.dial.client, &reader));
+        let kernel = SanRule::for_plane(PlaneKind::Kernel, "dev-01");
         let cli = LoopPlane::new(
             transport.clone(),
-            agent_client(dir.path(), "hobi"),
-            trust(dir.path()),
+            trust(),
+            kernel.clone(),
             None,
             4096,
             FakeKeys,
         );
         assert_eq!(cli.link.dial.socket, transport.socket_path);
+        assert_eq!(cli.link.dial.kernel, kernel);
     }
 
     #[test]
     fn the_agent_loop_refuses_a_client_that_is_not_its_agents() {
         let dir = tempfile::TempDir::new().unwrap();
         let keys = agent_keys(agent_client(dir.path(), "suga"), "hobi");
-        let refused = LoopPlane::for_agent(
-            TransportConfig::default(),
-            trust(dir.path()),
-            None,
-            4096,
-            keys,
-        );
+        let refused = LoopPlane::for_agent(TransportConfig::default(), trust(), None, 4096, keys);
         assert!(
             matches!(&refused, Err(m) if m.contains("agent suga's, not agent hobi's")),
             "{:?}",
@@ -1542,6 +1503,60 @@ mod tests {
         }
         let got = agent_subject(&PlaneSubject::Helper(hobi.clone()), &hobi).unwrap_err();
         assert!(got.contains("helper's, not agent hobi's"), "{got}");
+    }
+
+    #[tokio::test]
+    async fn the_agents_dial_presents_its_leaf_and_refuses_a_listener_that_is_not_the_kernel() {
+        use maknae_crypto::plane_key::PlaneKey;
+        let dir = tempfile::TempDir::new().unwrap();
+        let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
+        let hobi = AgentId::parse("hobi").unwrap();
+        let agent_san = maknae_vault::agent_uri_san("dev-01", &hobi);
+        let client = Arc::new(agent_client(dir.path(), "hobi"));
+        client.install_identity_for_test(ca.leaf(&agent_san, PlaneKey::MlDsa87, None));
+        let sockets = tempfile::tempdir_in("/tmp").unwrap();
+        for (served, is_kernel) in [
+            ("spiffe://dev-01/plane/kernel", true),
+            ("spiffe://dev-01/plane/runner/people", false),
+        ] {
+            let path = sockets.path().join(format!("{is_kernel}.sock"));
+            let (chain, key) = ca.leaf_der(served, &maknae_crypto::rcgen::PKCS_ML_DSA_87);
+            let listener = maknae_vault::PlaneListener::bind(
+                &path,
+                maknae_vault::ServerIdentity::from_leaf_for_test(chain, key),
+                ca.trust(),
+                &maknae_vault::PeerAuth::PlaneLeaf {
+                    accept: SanRule::Agent {
+                        trust_domain: "dev-01".into(),
+                    },
+                },
+                None,
+            )
+            .unwrap();
+            let dial = PlaneDial::new(path, Arc::clone(&client), ca.trust());
+            let served = async {
+                let (raw, creds) = listener.accept_raw().await.unwrap();
+                listener
+                    .finish_handshake(raw, creds, std::time::Duration::from_secs(10))
+                    .await
+                    .map(|s| s.peer().clone())
+            };
+            let (seen, dialled) = tokio::join!(served, dial.dial());
+            match is_kernel {
+                true => {
+                    assert!(
+                        matches!(&seen, Ok(maknae_vault::ChannelPeer::Agent { san, .. }) if *san == agent_san),
+                        "{seen:?}"
+                    );
+                    assert!(dialled.is_ok());
+                }
+                false => assert!(
+                    matches!(&dialled, Err(VaultError::Handshake(_))),
+                    "{:?}",
+                    dialled.map(|s| s.peer().clone())
+                ),
+            }
+        }
     }
 
     fn unwrapped(v: &Verb) -> Verb {

@@ -1,6 +1,6 @@
 //! A test CA and the plane identities it issues (#609).
 use crate::agent_enroll::AgentId;
-use crate::{agent_uri_san, CaBundle, Plane, PlaneIdentity, TrustBundle};
+use crate::{agent_uri_san, CaBundle, ControlTrust, Plane, PlaneIdentity};
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rcgen;
 use maknae_crypto::rustls::pki_types::pem::PemObject;
@@ -79,11 +79,10 @@ impl TestCa {
         &self.der
     }
 
-    /// The pin a host holds when `self` is the root and `int` the Maknae intermediate.
-    pub fn pin_over(&self, int: &TestCa) -> CaBundle {
+    /// The pin a host holds when `self` is the Maknae issuer.
+    pub fn pin(&self) -> CaBundle {
         CaBundle {
-            root_der: self.der.clone(),
-            int_der: int.der.clone(),
+            int_der: self.der.clone(),
         }
     }
 
@@ -91,15 +90,9 @@ impl TestCa {
         &self.pem
     }
 
-    pub fn trust(&self) -> Arc<TrustBundle> {
-        TrustBundle::from_pins(
-            &[&CaBundle {
-                root_der: self.der.clone(),
-                int_der: self.der.clone(),
-            }],
-            crate::Crl::none(),
-        )
-        .unwrap()
+    /// The trust that anchors `self` as the issuer, with no list installed.
+    pub fn trust(&self) -> Arc<ControlTrust> {
+        ControlTrust::from_pin(&self.pin(), crate::Crl::none()).unwrap()
     }
 
     pub fn leaf(&self, uri: &str, alg: PlaneKey, years: Option<Years>) -> PlaneIdentity {

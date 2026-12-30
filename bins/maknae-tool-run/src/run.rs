@@ -549,22 +549,20 @@ pub fn targets(
     })
 }
 
-pub const CA_FILES: [&str; 2] = ["tls/maknae-root-ca.crt", "tls/maknae-int-ca.crt"];
+pub const CA_FILE: &str = "tls/maknae-int-ca.crt";
 
-/// The CA pin, each file `owner`'s from `from` down with nothing on the way another may write.
+/// The Maknae issuer, its file `owner`'s from `from` down with nothing on the way another may write.
 pub fn trust_bundle(
     ca_dir: &Path,
     owner: u32,
     from: &Path,
     crl: &Arc<maknae_vault::Crl>,
-) -> Result<Arc<maknae_vault::TrustBundle>, String> {
-    for file in CA_FILES {
-        let path = ca_dir.join(file);
-        maknae_io::root_owned_target_from(from, &path, owner, maknae_io::Kind::File)
-            .map_err(|e| format!("the CA pin {} cannot be trusted: {e}", path.display()))?;
-    }
+) -> Result<Arc<maknae_vault::ControlTrust>, String> {
+    let path = ca_dir.join(CA_FILE);
+    maknae_io::root_owned_target_from(from, &path, owner, maknae_io::Kind::File)
+        .map_err(|e| format!("the CA pin {} cannot be trusted: {e}", path.display()))?;
     let ca = maknae_vault::load_ca_pin(ca_dir).map_err(|e| e.to_string())?;
-    maknae_vault::TrustBundle::from_pins(&[&ca], Arc::clone(crl)).map_err(|e| e.to_string())
+    maknae_vault::ControlTrust::from_pin(&ca, Arc::clone(crl)).map_err(|e| e.to_string())
 }
 
 /// The uid every launch's pulls must reach the proxy as.
@@ -946,11 +944,9 @@ mod tests {
         let tls = at.join("etc/tls");
         dir(&at.join("etc"), 0o755);
         dir(&tls, 0o755);
-        for file in CA_FILES {
-            let pin = at.join("etc").join(file);
-            std::fs::write(&pin, ca.pem()).unwrap();
-            std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
-        }
+        let pin = at.join("etc").join(CA_FILE);
+        std::fs::write(&pin, ca.pem()).unwrap();
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
         let me = maknae_io::effective_uid();
         assert!(trust_bundle(&at.join("etc"), me, &at, &maknae_vault::Crl::none()).is_ok());
         let other = trust_bundle(&at.join("etc"), me + 1, &at, &maknae_vault::Crl::none())
@@ -959,7 +955,7 @@ mod tests {
         assert!(
             other.starts_with(&format!(
                 "the CA pin {} cannot be trusted: ",
-                tls.join("maknae-root-ca.crt").display()
+                tls.join("maknae-int-ca.crt").display()
             )),
             "{other}"
         );

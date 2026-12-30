@@ -5,7 +5,6 @@ use maknae_io::MaknaeSecret;
 use maknae_loop::tasker::{TaskerClient, TaskerError};
 use maknae_vault::{PasswordFeed, VaultApi, VaultError, MAX_TOKEN_BYTES};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -273,8 +272,7 @@ async fn catalog(
     token: &MaknaeSecret,
 ) -> Result<Vec<Forge>, String> {
     let (client, trust) = crate::cli::minted_plane(document, dir, token).await?;
-    let client = Arc::new(client);
-    let forges = TaskerClient::new(transport, Arc::clone(&client), trust)
+    let forges = TaskerClient::new(transport, trust, crate::cli::kernel_rule(&client))
         .forges()
         .await;
     if let Err(e) = client.shutdown().await {

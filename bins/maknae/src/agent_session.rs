@@ -402,7 +402,7 @@ async fn connect() -> Result<Plane, String> {
     let client = Arc::new(client);
     let input_cap = transport.prompt_max_bytes;
     Ok(Plane {
-        tasker: TaskerClient::new(transport, Arc::clone(&client), trust),
+        tasker: TaskerClient::new(transport, trust, crate::cli::kernel_rule(&client)),
         client,
         logins: crate::agent::ForgeLogins {
             api: session.api,

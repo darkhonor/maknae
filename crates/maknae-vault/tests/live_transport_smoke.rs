@@ -1,8 +1,7 @@
-//! Gated live loopback — runbook ch.2. Stands up BOTH planes in one process against the
-//! operator's real Vault (the kernel dir with its seeded standing raw SecretID, the CLI
-//! dir with a `maknae login` token), mints both leaves, and does a real round-trip over
-//! the certless client channel (the CLI authenticates the kernel leaf, the kernel
-//! captures peer-creds) over a real UDS. #[ignore]; operator-present only.
+//! Gated live loopback — runbook ch.2. Mints the kernel's leaf against the operator's real
+//! Vault (the kernel dir with its seeded standing raw SecretID) and does a real round-trip over
+//! the certless client channel (the CLI authenticates the kernel leaf, the kernel captures
+//! peer-creds) over a real UDS. #[ignore]; operator-present only.
 //!
 //!   MAKNAE_KERNEL_CONFIG_DIR=/etc/maknae MAKNAE_CLI_CONFIG_DIR=~/.maknae \
 //!     cargo test -p maknae-vault --test live_transport_smoke -- --ignored --nocapture
@@ -12,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
-#[ignore = "needs live Vault + a kernel SecretID and a CLI maknae login token + a real UDS (operator-gated)"]
+#[ignore = "needs live Vault + a kernel SecretID + a real UDS (operator-gated)"]
 async fn plane_to_plane_roundtrip() {
     maknae_crypto::init().unwrap();
     let kdir = std::env::var("MAKNAE_KERNEL_CONFIG_DIR").expect("set MAKNAE_KERNEL_CONFIG_DIR");
@@ -34,7 +33,7 @@ async fn plane_to_plane_roundtrip() {
     let listener = maknae_vault::PlaneListener::bind(
         &sock,
         maknae_vault::ServerIdentity::attach(&kclient).unwrap(),
-        maknae_vault::TrustBundle::from_pins(&[&kca], maknae_vault::Crl::none()).unwrap(),
+        maknae_vault::ControlTrust::from_pin(&kca, maknae_vault::Crl::none()).unwrap(),
         &maknae_vault::PeerAuth::Certless,
         None,
     )
@@ -50,18 +49,8 @@ async fn plane_to_plane_roundtrip() {
     )
     .unwrap();
     let vault = maknae_vault::vault_config_from_document(&cdoc).unwrap();
-    let api =
-        maknae_vault::VaultApi::new(&vault.addr, &cdir.join("tls").join("vault-ca.crt")).unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let token = maknae_vault::load_user_token(cdir, api.vault_addr(), now)
-        .expect("run `maknae login` with MAKNAE_CONFIG_DIR set to the CLI config dir first");
-    let cclient = maknae_vault::PlaneClient::for_user(&cdoc, cdir, token).unwrap();
-    cclient.mint().await.expect("cli mint");
-    let ctrust = maknae_vault::TrustBundle::from_pins(
-        &[&maknae_vault::load_ca_pin(cdir).unwrap()],
+    let ctrust = maknae_vault::ControlTrust::from_pin(
+        &maknae_vault::load_ca_pin(cdir).unwrap(),
         maknae_vault::Crl::none(),
     )
     .unwrap();
@@ -81,7 +70,9 @@ async fn plane_to_plane_roundtrip() {
         s.flush().await.unwrap();
         buf
     });
-    let mut c = maknae_vault::PlaneConnector::connect(&sock, &cclient, &ctrust)
+    let kernel =
+        maknae_vault::SanRule::for_plane(maknae_vault::Plane::Kernel, &vault.deployment_id);
+    let mut c = maknae_vault::PlaneConnector::connect_certless(&sock, &ctrust, kernel)
         .await
         .expect("connect");
     // Deployment-agnostic: assert the plane suffix, not a hard-coded deployment_id.
@@ -99,7 +90,6 @@ async fn plane_to_plane_roundtrip() {
     assert_eq!(&resp, b"pong!");
     assert_eq!(&srv.await.unwrap(), b"hello");
     kclient.shutdown().await.expect("revoke-self on shutdown");
-    cclient.shutdown().await.expect("revoke-self on shutdown");
     let _ = std::fs::remove_dir_all(&sockdir);
     println!(
         "LIVE TRANSPORT OK: kernel<->cli certless client channel + peer-creds round-trip over UDS"

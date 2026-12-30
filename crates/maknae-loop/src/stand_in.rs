@@ -9,7 +9,7 @@ use maknae_launch_gate::suite::{exit_channel, script, Harness};
 use maknae_launch_gate::{invocation_of, Clock, CutHandle, Gate, GateError, Refusal, Registration};
 use maknae_proto::launch::{decode_launch_frame, encode_launch_frame, LAUNCH_FRAME_MAX};
 use maknae_proto::{InvocationId, LaunchSeq, LauncherId, TaskId, WireObligation};
-use maknae_vault::TrustBundle;
+use maknae_vault::ControlTrust;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
@@ -52,7 +52,7 @@ impl StandIn {
     /// `clock` is unix milliseconds; the gate's state lives in `runtime_dir`.
     pub fn new(
         runtime_dir: &Path,
-        trust: Arc<TrustBundle>,
+        trust: Arc<ControlTrust>,
         trust_domain: &str,
         uid: u32,
         behaviour: Behaviour,

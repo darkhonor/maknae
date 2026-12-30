@@ -1,7 +1,7 @@
 //! The kernel-signed `tool.launch` obligation (#771): the helper launches only what the kernel
 //! signed, so a front end cannot forge or edit a launch.
 use crate::task_sig::{signature_over, verify_signed, TaskSignatureError};
-use crate::{PlaneIdentity, TrustBundle, VaultError};
+use crate::{ControlTrust, PlaneIdentity, VaultError};
 use maknae_proto::launch::launch_signing_bytes;
 use maknae_proto::WireObligation;
 use std::time::Duration;
@@ -30,7 +30,7 @@ pub fn sign_launch(
 }
 
 pub fn verify_launch(
-    trust: &TrustBundle,
+    trust: &ControlTrust,
     trust_domain: &str,
     ob: &WireObligation,
     now: Duration,
@@ -248,12 +248,32 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_signed_by_the_kernels_leaf_verifies_anchored_on_the_issuer() {
+        let root = TestCa::new(KEY);
+        let int = root.intermediate("int", KEY.rcgen_algorithm());
+        let signed = sign_launch(&int.kernel(KEY, None), launch()).unwrap();
+        assert_eq!(verify(&int, &signed), Ok(()));
+        let mut leaf_alone = signed;
+        leaf_alone.signature.as_mut().unwrap().chain.clear();
+        assert_eq!(verify(&int, &leaf_alone), Ok(()));
+    }
+
+    #[test]
+    fn a_launch_signed_by_a_leaf_of_another_issuer_does_not_verify() {
+        let root = TestCa::new(KEY);
+        let int = root.intermediate("int", KEY.rcgen_algorithm());
+        let other = root.intermediate("other", KEY.rcgen_algorithm());
+        let signed = sign_launch(&other.kernel(KEY, None), launch()).unwrap();
+        assert_eq!(verify(&other, &signed), Ok(()));
+        assert_eq!(verify(&int, &signed), Err(LaunchSignatureError::NotKernel));
+    }
+
+    #[test]
     fn a_launch_obligation_signed_by_a_listed_leaf_does_not_verify() {
         let root = TestCa::new(KEY);
         let int = root.intermediate("int", KEY.rcgen_algorithm());
         let crl = crate::Crl::none();
-        let trust =
-            TrustBundle::from_pins(&[&root.pin_over(&int)], std::sync::Arc::clone(&crl)).unwrap();
+        let trust = ControlTrust::from_pin(&int.pin(), std::sync::Arc::clone(&crl)).unwrap();
         let (listed, unlisted) = (int.kernel(KEY, None), int.kernel(KEY, None));
         let check = |identity: &PlaneIdentity| {
             let signed = sign_launch(identity, launch()).unwrap();

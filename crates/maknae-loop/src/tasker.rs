@@ -1,6 +1,6 @@
 //! The tasker's verbs and the agent list, one connection each.
 use crate::outcome::SentOutcome;
-use crate::plane::{Dial, Link, PlaneDial};
+use crate::plane::{CommandDial, Dial, Link};
 use crate::send::Carry;
 use maknae_agent::hints::Forge;
 use maknae_config::AgentId;
@@ -9,7 +9,7 @@ use maknae_proto::{
     Payload, SecretText, StoppedAllView, TaskCursor, TaskPage, TaskRef, TaskReportPage,
     TaskSubmission, TaskView, Verb, TASK_SCHEMA, TASK_VERSION,
 };
-use maknae_vault::{PlaneClient, TrustBundle};
+use maknae_vault::{ControlTrust, SanRule};
 use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,20 +27,20 @@ pub struct AgentRoster {
     pub banner: Option<BannerSpec>,
 }
 
-pub struct TaskerClient<D: Dial = PlaneDial> {
+pub struct TaskerClient<D: Dial = CommandDial> {
     link: Arc<Link<D>>,
     /// A poisoned guard still holds a whole value: it is only ever assigned or taken.
     unseen: Mutex<Option<BoardUnseen>>,
 }
 
-impl TaskerClient<PlaneDial> {
+impl TaskerClient<CommandDial> {
     pub fn new(
         transport: maknae_config::TransportConfig,
-        client: Arc<PlaneClient>,
-        trust: Arc<TrustBundle>,
+        trust: Arc<ControlTrust>,
+        kernel: SanRule,
     ) -> Self {
         let socket = transport.socket_path.clone();
-        Self::over(PlaneDial::new(socket, client, trust), transport)
+        Self::over(CommandDial::new(socket, trust, kernel), transport)
     }
 }
 

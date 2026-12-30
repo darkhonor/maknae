@@ -35,14 +35,14 @@ use std::time::{Duration, Instant};
 use maknae_config::{
     load_config, transport_from_section, SectionSpec, TransportConfig, TRANSPORT_SECTION,
 };
-use maknae_io::{MaknaeSecret, Zeroizing};
+use maknae_io::Zeroizing;
 use maknae_loop::web::{self, ListenerCheck, WebKind, WebPermitted};
 use maknae_proto::{
     class_of, decode_response, encode_request_zeroizing, read_frame_of_class, write_frame,
     FrameCaps, FrameClass, Payload, ProtoErrCode, Request, RespResult, SecretText, Verb,
     ATTEMPT_REQUEST_MAX, CONTROL_REQUEST_MAX, PROTOCOL_VERSION,
 };
-use maknae_vault::{load_ca_pin, PlaneClient, PlaneConnector, TrustBundle, VAULT_SECTION};
+use maknae_vault::{load_ca_pin, ControlTrust, PlaneConnector, SanRule, VAULT_SECTION};
 
 const TEST: &str = "a_web_call_reaches_its_listed_site_through_the_proxy_and_nothing_else";
 const ROLE: &str = "MAKNAE_E2E_ROLE";
@@ -323,8 +323,6 @@ async fn client() {
     ));
     assert_eq!(moved.status, 302);
     assert_eq!(moved.location, Some(fixture(TARGET)));
-
-    plane.close().await;
 }
 
 fn report(line: &str) {
@@ -350,8 +348,8 @@ fn search(query: &str) -> Verb {
 }
 
 struct Plane {
-    client: PlaneClient,
-    trust: Arc<TrustBundle>,
+    trust: Arc<ControlTrust>,
+    kernel: SanRule,
     transport: TransportConfig,
 }
 
@@ -363,17 +361,12 @@ impl Plane {
         });
         let doc = load_config(dir, &specs).unwrap();
         let transport = transport_from_section(doc.section(TRANSPORT_SECTION)).unwrap();
-        let mut raw = Zeroizing::new(std::fs::read_to_string(dir.join("token")).unwrap());
-        let trimmed = Zeroizing::new(raw.trim().to_owned());
-        raw.clear();
-        let token = MaknaeSecret::vault_token(trimmed).unwrap();
-        let client = PlaneClient::for_user(&doc, dir, token).unwrap();
-        client.mint().await.unwrap();
+        let vault = maknae_vault::vault_config_from_document(&doc).unwrap();
         let ca = load_ca_pin(dir).unwrap();
-        let trust = TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none()).unwrap();
+        let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
         Plane {
-            client,
             trust,
+            kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, &vault.deployment_id),
             transport,
         }
     }
@@ -381,10 +374,13 @@ impl Plane {
     /// The kernel's answer to one web verb: its grant, or the refusal's code. Each grant's
     /// identity is written to stdout for the parent's trail check.
     async fn web(&self, verb: Verb) -> Result<WebPermitted, ProtoErrCode> {
-        let mut stream =
-            PlaneConnector::connect(&self.transport.socket_path, &self.client, &self.trust)
-                .await
-                .unwrap();
+        let mut stream = PlaneConnector::connect_certless(
+            &self.transport.socket_path,
+            &self.trust,
+            self.kernel.clone(),
+        )
+        .await
+        .unwrap();
         let class = class_of(&verb);
         let cap = match class {
             FrameClass::Control => CONTROL_REQUEST_MAX,
@@ -437,10 +433,6 @@ impl Plane {
             RespResult::Err(e) => Err(e.code),
             RespResult::Ok(other) => panic!("not a web reply: {other:?}"),
         }
-    }
-
-    async fn close(self) {
-        let _ = self.client.shutdown().await;
     }
 }
 
