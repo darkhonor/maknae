@@ -32,10 +32,10 @@ profile maknaed /usr/bin/maknaed {
   /usr/share/maknae/grammars/            r,
   /usr/share/maknae/grammars/**          r,
 
-  # systemd-decrypted credential. LoadCredentialEncrypted= makes systemd (root)
-  # TPM2-decrypt the sealed SecretID into a per-service ramfs at
-  # $CREDENTIALS_DIRECTORY (/run/credentials/maknaed.service/). The daemon MUST
-  # read this decrypted credential at boot to AppRole-auth — read only. (This is
+  # systemd-decrypted credentials. LoadCredentialEncrypted= makes systemd (root)
+  # TPM2-decrypt the sealed keys into a per-service ramfs at
+  # $CREDENTIALS_DIRECTORY (/run/credentials/maknaed.service/). The daemon reads
+  # them at boot — read only. (This is
   # the AppArmor equivalent of the .te's init_var_run_t credential-read allow;
   # the ENCRYPTED .cred under /etc/maknae/private is read by systemd, not here.)
   /run/credentials/maknaed.service/      r,
@@ -60,6 +60,8 @@ profile maknaed /usr/bin/maknaed {
   /run/maknae/**                         rw,
   /run/maknae-agent/                     rw,
   /run/maknae-agent/**                   rw,
+  /run/maknae-issue/                     rw,
+  /run/maknae-issue/**                   rw,
   # #240: the deputy's activation socket (maknae-egress.socket).
   /run/maknae-egress/egress.sock         rw,
   # #874: the members' order and relay sockets, and the deputy's and the proxy's control sockets.
@@ -71,12 +73,6 @@ profile maknaed /usr/bin/maknaed {
   /run/maknae-tool/relay-agents.sock     rw,
   /run/maknae-launch-order/*.sock        rw,
 
-  # Network — Vault egress is MANDATORY for maknae (unlike Microkosmos's opt-in):
-  # the daemon cannot AppRole-auth or fetch/renew PKI leaves without reaching
-  # Vault, so TCP is unconditional. (SELinux's finer-grained port label has no
-  # AppArmor analog; confinement of *which* endpoint is left to the network layer
-  # and Vault policy.)
-  network tcp,
   # #240b (self-review): the daemon binds, listens and accepts on its AF_UNIX
   # control socket; stated explicitly, as the deputy's profile states it,
   # rather than left to abstractions/base and parser defaults. Load-bearing

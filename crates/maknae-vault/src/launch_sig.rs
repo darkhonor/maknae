@@ -164,6 +164,18 @@ mod tests {
     }
 
     #[test]
+    fn a_root_read_back_from_its_pem_signs_what_the_original_trusts() {
+        let ca = TestCa::new(KEY);
+        let back = TestCa::root_from_pem(ca.pem(), &ca.key_pem()).unwrap();
+        assert_eq!(back.der(), ca.der());
+        let signed = sign_launch(&back.kernel(KEY, None), launch()).unwrap();
+        assert_eq!(verify(&ca, &signed), Ok(()));
+        let other = TestCa::new(KEY);
+        let refused = TestCa::root_from_pem(ca.pem(), &other.key_pem()).err();
+        assert_eq!(refused.as_deref(), Some("the key is not the certificate's"));
+    }
+
+    #[test]
     fn every_param_of_a_signed_launch_is_covered_by_its_signature() {
         let ca = TestCa::new(KEY);
         let identity = ca.kernel(KEY, None);

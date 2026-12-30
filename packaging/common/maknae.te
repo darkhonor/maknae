@@ -72,6 +72,10 @@ type maknae_audit_t;
 logging_log_file(maknae_audit_t)
 type maknae_runtime_t;
 files_pid_file(maknae_runtime_t)
+type maknae_issue_run_t;
+files_pid_file(maknae_issue_run_t)
+type maknae_issue_sock_t;
+files_type(maknae_issue_sock_t)
 # #488: the kernel graph store (/var/lib/maknae).
 # #772: the component sockets, which the launch helpers and the runner may reach and
 # nothing else of maknaed's.
@@ -151,8 +155,8 @@ gen_require(`
 allow maknae_egress_t var_run_t:dir { search getattr open read };
 allow maknae_egress_t init_var_run_t:dir { search getattr open read };
 allow maknae_egress_t tmpfs_t:file { read open getattr };
-# #240b: the two network legs. Vault: the SAME operator-labeled port as
-# maknaed (maknae_vault_port_t, maknae-selinux-ports.sh). Provider:
+# #240b: the two network legs. Vault: the operator-labeled port
+# (maknae_vault_port_t, maknae-selinux-ports.sh). Provider:
 # corenet_tcp_connect_http_port.
 #
 # CORRECTED 2026-09-14. The #240a comment here promised the provider leg "a
@@ -288,6 +292,9 @@ allow maknaed_t var_run_t:sock_file { create setattr getattr unlink };
 allow maknaed_t self:unix_stream_socket { create bind listen accept connect read write getattr setopt getopt shutdown connectto };
 type_transition maknaed_t { maknae_runtime_t var_run_t }:sock_file maknae_component_sock_t "component.sock";
 allow maknaed_t maknae_component_sock_t:sock_file { create setattr getattr unlink };
+allow maknaed_t maknae_issue_run_t:dir { open read search getattr add_name write remove_name };
+type_transition maknaed_t { maknae_issue_run_t var_run_t }:sock_file maknae_issue_sock_t "issue.sock";
+allow maknaed_t maknae_issue_sock_t:sock_file { create setattr getattr unlink };
 # #240: the daemon is the CLIENT of the deputy's activation socket
 # (/run/maknae-egress/egress.sock — maknae_runtime_t by the .fc, in a dir the
 # grant above already lets it search). A connect is `write` on the sock_file
@@ -329,15 +336,6 @@ allow maknaed_t { maknae_egress_t init_t }:unix_stream_socket connectto;
 # dgram-only journal interface.
 logging_send_syslog_msg(maknaed_t)
 
-# Vault egress is MANDATORY for maknae (unlike Microkosmos's opt-in) — the daemon
-# cannot function without Vault, so NO boolean. The operative least-privilege
-# control is the PORT LABEL: the operator MUST label their Vault port with
-# maknae_vault_port_t (shipped helper maknae-selinux-ports.sh). Only the labeled
-# port is reachable.
-allow maknaed_t self:tcp_socket { create connect setopt getopt read write bind getattr shutdown };
-allow maknaed_t maknae_vault_port_t:tcp_socket name_connect;
-corenet_tcp_bind_generic_node(maknaed_t)
-corenet_tcp_sendrecv_generic_node(maknaed_t)
 sysnet_dns_name_resolve(maknaed_t)
 
 # Standard daemon needs
@@ -447,14 +445,13 @@ miscfiles_read_localization(maknae_proxy_t)
 
 neverallow maknae_proxy_t { maknae_private_t maknae_secret_t maknae_egress_etc_t maknae_egress_bounds_t }:file { read open };
 neverallow maknae_proxy_t { maknae_state_t maknae_audit_t }:{ dir file } *;
-# #875: the proxy as a control-plane member: its Vault login files, Vault, and the listener
+# #875: the proxy as a control-plane member: its files under /etc/maknae/proxy and the listener
 # systemd creates for maknae-proxy-control.socket, labelled as the egress daemon's is.
 type maknae_proxy_etc_t;
 files_type(maknae_proxy_etc_t)
 allow maknae_proxy_t maknae_proxy_etc_t:dir { open read search getattr };
 allow maknae_proxy_t maknae_proxy_etc_t:file { read open getattr };
 allow maknaed_t maknae_proxy_etc_t:dir { getattr search };
-allow maknae_proxy_t maknae_vault_port_t:tcp_socket name_connect;
 dev_read_urand(maknae_proxy_t)
 dev_search_sysfs(maknae_proxy_t)
 selinux_get_fs_mount(maknae_proxy_t)
@@ -510,3 +507,10 @@ neverallow { maknaed_t maknae_egress_t maknae_proxy_t } maknae_agentd_cred_t:dir
 neverallow { maknaed_t maknae_egress_t maknae_proxy_t } maknae_agentd_cred_t:file { read open };
 neverallow { maknaed_t maknae_agentd_t maknae_egress_t } maknae_proxy_cred_t:dir { search read open };
 neverallow { maknaed_t maknae_agentd_t maknae_egress_t } maknae_proxy_cred_t:file { read open };
+
+# The components' certificates come from maknaed on /run/maknae-issue/issue.sock; on el9 the
+# directory is var_run_t, which each caller already searches.
+allow { maknae_egress_t maknae_proxy_t maknae_agentd_t } maknae_issue_run_t:dir { search getattr };
+allow { maknae_egress_t maknae_proxy_t maknae_agentd_t } maknae_issue_sock_t:sock_file { getattr write };
+allow { maknae_egress_t maknae_proxy_t maknae_agentd_t } maknaed_t:unix_stream_socket connectto;
+allow maknae_egress_t self:unix_stream_socket connect;

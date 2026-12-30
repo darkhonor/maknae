@@ -122,9 +122,14 @@ pub fn rig() -> Rig {
 }
 
 pub fn rig_in(parent: &Path) -> Rig {
+    maknae_crypto::init().expect("the crypto profile installs");
+    rig_with(parent, TestCa::new(KEY))
+}
+
+/// A rig whose CA is `ca`, made on the rig's key algorithm.
+pub fn rig_with(parent: &Path, ca: TestCa) -> Rig {
     maknae_io::RamLocks::process();
     maknae_crypto::init().expect("the crypto profile installs");
-    let ca = TestCa::new(KEY);
     let kernel = ca.kernel(KEY, None);
     let now = maknae_io::now_since_epoch().expect("a clock").as_millis() as u64;
     Rig {

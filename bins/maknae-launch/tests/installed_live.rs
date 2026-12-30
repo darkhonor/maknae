@@ -10,7 +10,7 @@ mod rootful;
 use maknae_io::credential::LaunchCredentials;
 use maknae_io::{MaknaeSecretBytes, Zeroizing};
 use maknae_launch::boot::{trust_inputs, TrustSource, LAUNCHES, LAUNCH_CGROUP};
-use maknae_launch_gate::suite::{credentials, rig_in, Rig};
+use maknae_launch_gate::suite::{credentials, rig_in, rig_with, Rig};
 use maknae_launch_gate::{person_helper_socket, LaunchExit, LaunchInputs, Launcher};
 use maknae_loop::helper::HelperLauncher;
 use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
@@ -20,6 +20,7 @@ use maknae_proto::{
     WireAttr, WireObligation, PROXY_FRAME_MAX,
 };
 use maknae_security::tool_launch;
+use maknae_vault::test_pki::{certificate_pem, TestCa};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
@@ -74,6 +75,13 @@ fn write_person_trust(home: &Path, rig: &Rig) -> Result<(), String> {
     )
 }
 
+/// The test CA `installed_live.sh up` put in place of the host's public issuer, with its key.
+fn host_issuer() -> TestCa {
+    let cert = maknae_vault::read_public_issuer().expect("the host's public issuer");
+    let key = fs::read_to_string(input("MAKNAE_828_ISSUER_KEY")).unwrap();
+    TestCa::root_from_pem(&certificate_pem(&cert.int_der), &key).unwrap()
+}
+
 struct Person {
     rig: Rig,
     uid: u32,
@@ -114,7 +122,7 @@ fn own_context() -> String {
 fn person() -> &'static Person {
     static PERSON: OnceLock<Person> = OnceLock::new();
     PERSON.get_or_init(|| {
-        let rig = rig_in(common::scratch());
+        let rig = rig_with(common::scratch(), host_issuer());
         let home = maknae_io::session_home().expect("the person has a home");
         write_person_trust(&home, &rig).unwrap();
         let out = Command::new("/usr/bin/systemctl")
@@ -425,6 +433,20 @@ async fn a_stop_ends_the_launch_and_cleans_up() {
     assert_eq!(exit, LaunchExit::Stopped);
     assert!(!launch_dir.exists(), "{} is left", launch_dir.display());
     assert!(!cgroup.exists(), "{} is left", cgroup.display());
+}
+
+/// Writes a test CA's certificate and key into the directory the runner names, as `issuer.pem`
+/// and `issuer.key`. It returns at once unless the runner names one.
+#[test]
+#[ignore = "the runner's test issuer"]
+fn write_the_test_issuer() {
+    let Some(dir) = std::env::var_os("MAKNAE_828_ISSUER_OUT") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let ca = rig_in(common::scratch()).ca().clone();
+    write_private(&dir.join("issuer.key"), ca.key_pem().as_bytes()).unwrap();
+    write_private(&dir.join("issuer.pem"), ca.pem().as_bytes()).unwrap();
 }
 
 /// Stands in for `maknaed` on the proxy's kernel socket: every connection is admitted to the

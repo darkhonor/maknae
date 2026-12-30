@@ -234,6 +234,10 @@ case "$1" in
         # operator enables it explicitly (matches the rpm's preset-disabled default
         # and the documented install -> enroll -> `systemctl enable --now` flow).
         systemctl daemon-reload 2>/dev/null || :
+        if [ -z "${2:-}" ]; then
+            systemctl enable maknae-first-start.service 2>/dev/null \
+                || echo "maknae: systemctl enable maknae-first-start.service failed; the CA and component keys are made when maknaed first starts" >&2
+        fi
         # On UPGRADE ($2 = prior version), restart ONLY if the daemon was running,
         # onto the new binary — preserving the operator's enabled/running state.
         if [ -n "${2:-}" ]; then

@@ -1,7 +1,7 @@
 [Unit]
 Description=Maknae launch helper for uid %i
-Requires=maknae-launch-order@%i.socket maknae-launch-relay@%i.socket
-After=maknae-launch-order@%i.socket maknae-launch-relay@%i.socket
+Requires=maknae-first-start.service maknae-launch-order@%i.socket maknae-launch-relay@%i.socket
+After=maknae-first-start.service maknae-launch-order@%i.socket maknae-launch-relay@%i.socket
 
 [Service]
 Type=notify

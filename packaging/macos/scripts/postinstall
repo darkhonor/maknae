@@ -319,4 +319,10 @@ restart_agents() {
 }
 restart_agents /Library/LaunchDaemons || exit 1
 
+# Loaded now, so RunAtLoad makes the certificate authority and component keys before enrollment.
+FIRST_LABEL="io.maknae.first-start"
+launchctl bootout "system/$FIRST_LABEL" 2>/dev/null || :
+launchctl bootstrap system "/Library/LaunchDaemons/$FIRST_LABEL.plist" \
+    || echo "maknae: could not load $FIRST_LABEL; the certificate authority and component keys are made at the next boot" >&2
+
 exit 0

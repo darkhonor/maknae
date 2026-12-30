@@ -32,8 +32,7 @@ impl TestCa {
 
     /// A self-signed root on any algorithm, plane key or not.
     pub fn root_on(alg: &'static rcgen::SignatureAlgorithm) -> Self {
-        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
-        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let params = root_params();
         let kp = rcgen::KeyPair::generate_for(alg).unwrap();
         let cert = params.self_signed(&kp).unwrap();
         TestCa {
@@ -71,6 +70,27 @@ impl TestCa {
             kp,
             params,
         }
+    }
+
+    /// A root `root_on` made, from its certificate and `key_pem`'s PKCS#8 key.
+    pub fn root_from_pem(cert_pem: &str, key_pem: &str) -> Result<Self, String> {
+        let der = CertificateDer::from_pem_slice(cert_pem.as_bytes())
+            .map_err(|e| e.to_string())?
+            .to_vec();
+        let kp = rcgen::KeyPair::from_pem(key_pem).map_err(|e| e.to_string())?;
+        if public_key(&der) != kp.public_key_raw() {
+            return Err("the key is not the certificate's".into());
+        }
+        Ok(TestCa {
+            pem: cert_pem.to_owned(),
+            der,
+            kp: Arc::new(kp),
+            params: root_params(),
+        })
+    }
+
+    pub fn key_pem(&self) -> zeroize::Zeroizing<String> {
+        zeroize::Zeroizing::new(self.kp.serialize_pem())
     }
 
     pub fn der(&self) -> &[u8] {
@@ -287,6 +307,12 @@ pub fn crl_params(serials: &[&[u8]], (from, to): Years) -> rcgen::CertificateRev
             .collect(),
         key_identifier_method: rcgen::KeyIdMethod::Sha256,
     }
+}
+
+fn root_params() -> rcgen::CertificateParams {
+    let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params
 }
 
 /// `der` as a `CERTIFICATE` PEM block, as the files under `tls/` hold it.

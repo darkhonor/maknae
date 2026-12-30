@@ -20,7 +20,7 @@ profile maknae-agentd /usr/bin/maknae-agentd {
   /etc/maknae/agents/*/                        r,
   /etc/maknae/agents/*/{agent.yaml,persona.md,enrollment.yaml} r,
   /etc/maknae/tls/                             r,
-  /etc/maknae/tls/{maknae-root-ca,maknae-int-ca,vault-ca}.crt r,
+  /etc/maknae/tls/{maknae-int-ca,vault-ca}.crt r,
   /etc/ssl/maknae/                             r,
   /etc/ssl/maknae/seal.pub                     r,
 
@@ -30,6 +30,7 @@ profile maknae-agentd /usr/bin/maknae-agentd {
   /run/maknae-agent/                           r,
   /run/maknae-agent/maknaed.sock               rw,
   /run/maknae-agent/control.sock               rw,
+  /run/maknae-issue/issue.sock                 rw,
   network unix stream,
   unix (create, connect, send, receive, getattr, getopt, setopt, shutdown) type=stream,
   deny unix addr=@**,

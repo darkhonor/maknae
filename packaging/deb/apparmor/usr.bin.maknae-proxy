@@ -24,6 +24,7 @@ profile maknae-proxy /usr/bin/maknae-proxy {
 
   @{run}/maknae/                         r,
   @{run}/maknae/proxy.sock               rw,
+  @{run}/maknae-issue/issue.sock         rw,
 
   @{PROC}/@{pid}/net/                    r,
   @{PROC}/@{pid}/net/tcp                 r,

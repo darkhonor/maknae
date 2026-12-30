@@ -1,0 +1,12 @@
+[Unit]
+Description=Make maknae's certificate authority and component keys where missing
+Documentation=https://github.com/darkhonor/maknae
+After=tpm2.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/maknae first-start
+
+[Install]
+WantedBy=multi-user.target

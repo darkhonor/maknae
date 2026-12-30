@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The host runner for installed_live.rs (#828). Test hosts only: it adds accounts, a
-# registry, a trust anchor and a site key, and turns dontaudit off while it runs.
+# registry, a trust anchor and a site key, puts a test CA in place of the host's public
+# issuer, and turns dontaudit off while it runs.
 #   installed_live.sh up <test binary>   provision the host
 #   installed_live.sh run [user...]      run the SELinux probe, then the suite as each person
 #                                         (default: all three)
@@ -29,6 +30,8 @@ libexec=/usr/local/libexec/installed-live-828
 anchor=/etc/pki/ca-trust/source/anchors/installed-live-828.pem
 site=/etc/maknae-launch/launch.yaml
 key=/etc/maknae-launch/keys/installed-live-828.pub
+issuer=/etc/pki/maknae/maknae-int-ca.crt
+issuer_kept="$issuer.installed-live-828"
 kernel_socket=/run/maknae/proxy.sock
 registry_name=installed-live-828-registry
 registry_user=t828reg
@@ -61,6 +64,8 @@ up() {
   rpm -q maknae maknae-launch >/dev/null || die "maknae and maknae-launch are not installed"
   for t in podman cosign openssl semanage sesearch ausearch; do command -v "$t" >/dev/null || die "$t is not installed"; done
   [ ! -e "$state" ] && [ ! -e "$registry_home" ] || die "$state or $registry_home exists: run down first"
+  [ ! -e "$issuer_kept" ] || die "$issuer_kept exists: the test issuer is still in place; run down first"
+  [ -f "$issuer" ] || die "$issuer is absent: this host has no public issuer to stand in for"
   install -d -m 0700 "$state" "$state/tls"
   ip="$(lan_ip)"; [ -n "$ip" ] || die "no LAN address"
 
@@ -130,6 +135,12 @@ up() {
     fapolicyd-cli --file add "$libexec" --trust-file installed-live-828 && fapolicyd-cli --update
     touch "$state/fapolicyd"
   fi
+  MAKNAE_828_ISSUER_OUT="$state" "$libexec/installed_live" --ignored --exact write_the_test_issuer >/dev/null \
+    || die "the test issuer was not written"
+  cp -a "$issuer" "$issuer_kept"
+  install -m 0644 -o root -g root "$state/issuer.pem" "$issuer"
+  install -m 0640 -o root -g maknae "$state/issuer.key" "$libexec/issuer.key"
+  restorecon "$issuer" "$libexec/issuer.key"
 
   ssh-keygen -q -t ecdsa -b 384 -N '' -C installed-live-828 -f "$state/ssh"
   for p in $people; do
@@ -159,6 +170,7 @@ up() {
     echo "MAKNAE_828_UNSIGNED=$ip:$port/t828/unsigned@$unsigned"
     echo "MAKNAE_828_REGISTRY=$ip:$port"
     echo "MAKNAE_828_PROXY=127.0.0.1:9797"
+    echo "MAKNAE_828_ISSUER_KEY=$libexec/issuer.key"
   } >"$state/env"
   say "up: $(tr '\n' ' ' <"$state/env")"
 }
@@ -353,6 +365,7 @@ down() {
   local u
   systemctl stop "$kernel_unit" 2>/dev/null || :
   rm -f "$kernel_socket"
+  [ -f "$issuer_kept" ] && { mv -f "$issuer_kept" "$issuer"; restorecon "$issuer"; }
   if [ -f "$state/maknae-proxy.was-active" ]; then systemctl restart maknae-proxy || :; else systemctl stop maknae-proxy || :; fi
   [ -f "$state/maknaed.was-active" ] && { systemctl start maknaed || say "maknaed did not start again"; }
   rm -f "$anchor"; update-ca-trust

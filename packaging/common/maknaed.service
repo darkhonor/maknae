@@ -7,7 +7,8 @@ Documentation=https://github.com/darkhonor/maknae
 # call would cut the very exchange the drain waits for. Ordering only, no
 # dependency: a host with no provider registered need not have the deputy
 # enabled, and an inactive unit imposes no ordering.
-After=network-online.target maknae-egress.socket maknae-egress.service nss-user-lookup.target systemd-userdbd.socket
+Requires=maknae-first-start.service
+After=maknae-first-start.service network-online.target maknae-egress.socket maknae-egress.service nss-user-lookup.target systemd-userdbd.socket
 Wants=network-online.target systemd-userdbd.socket
 
 [Service]
@@ -44,15 +45,15 @@ TimeoutStopSec=857
 # #874: a ToolRun's credentials are locked in RAM until the runner takes them, at most
 # relay_max_launches (32 by default) at once, each at most 18 values of two 64 KiB pages.
 LimitMEMLOCK=80M
-# systemd (root) TPM-decrypts the sealed SecretID into $CREDENTIALS_DIRECTORY
+# systemd (root) TPM-decrypts the sealed keys into $CREDENTIALS_DIRECTORY
 # (0400, _maknae-only, memory-backed).
-LoadCredentialEncrypted=maknaed-secret-id:/etc/maknae/private/maknaed-secret-id.cred
+LoadCredentialEncrypted=maknae-internal-issuer-key:/etc/maknae/private/maknae-internal-issuer-key.cred
 LoadCredentialEncrypted=maknaed-graph-key:/etc/maknae/private/maknaed-graph-key.cred
 # #318: the unit's environment is NOT clean by default. DefaultEnvironment=
 # (system.conf) and `systemctl set-environment` reach EVERY spawned service, so
 # a proxied enterprise estate hands the daemon HTTPS_PROXY as routine practice.
 UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy VAULT_ADDR VAULT_TOKEN VAULT_SKIP_VERIFY VAULT_CACERT VAULT_CAPATH VAULT_CLIENT_CERT VAULT_CLIENT_KEY VAULT_NAMESPACE SSL_CERT_FILE SSL_CERT_DIR
-RuntimeDirectory=maknae maknae-agent
+RuntimeDirectory=maknae maknae-agent maknae-issue
 RuntimeDirectoryMode=0751
 StateDirectory=maknae maknae/conversations maknae/tasks maknae/board
 StateDirectoryMode=0700

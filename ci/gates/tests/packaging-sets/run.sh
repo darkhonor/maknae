@@ -123,14 +123,34 @@ for u in maknae-launch-order@ maknae-launch-relay@; do
   grep -q '^WantedBy=' "$lt/$u.socket" && bad "$u.socket is enabled on its own" || ok "$u.socket starts only with an agent's helper"
 done
 for line in "Sockets=maknae-launch-order@%i.socket maknae-launch-relay@%i.socket" \
-    "Requires=maknae-launch-order@%i.socket maknae-launch-relay@%i.socket"; do
+    "Requires=maknae-first-start.service maknae-launch-order@%i.socket maknae-launch-relay@%i.socket"; do
   key "$lt/maknae-launch@.service" "$line"
 done
 for line in "Sockets=maknae-egress.socket maknae-egress-control.socket" \
-    "Requires=maknae-egress.socket maknae-egress-control.socket" TimeoutStopSec=75 \
-    "LoadCredentialEncrypted=maknae-egress-secret-id:/etc/maknae/private/maknae-egress-secret-id.cred"; do
+    "Requires=maknae-first-start.service maknae-egress.socket maknae-egress-control.socket" \
+    "LoadCredentialEncrypted=maknae-egress-secret-id:/etc/maknae/private/maknae-egress-secret-id.cred" \
+    "LoadCredentialEncrypted=maknae-egress-identity-key:/etc/maknae/private/maknae-egress-identity-key.cred"; do
   [ "$(grep -cxF -- "$line" "$ct/maknae-egress.service")" = 1 ] && ok "maknae-egress.service: $line" || bad "maknae-egress.service: not exactly one '$line'"
 done
+for line in Type=oneshot RemainAfterExit=yes "ExecStart=/usr/bin/maknae first-start" After=tpm2.target; do
+  key "$ct/maknae-first-start.service" "$line"
+done
+grep -q '^Wants=' "$ct/maknae-first-start.service" && bad "maknae-first-start.service pulls a unit in" || ok "maknae-first-start.service pulls in nothing, tpm2.target included"
+[ "$(grep -cxF 'enable maknae-first-start.service' "$ct/80-maknae.preset")" = 1 ] \
+  && ok "the preset enables maknae-first-start.service" || bad "the preset does not enable maknae-first-start.service once"
+for u in "$ct/maknaed.service" "$ct/maknae-egress.service" "$ct/maknae-proxy.service" "$ct/maknae-agent@.service" \
+    "$lt/maknae-launch@.service" "$lt/maknae-tool-run.service" "$lt/maknae-tool-run-agent.service"; do
+  for k in Requires After; do
+    [ "$(grep -c "^$k=" "$u")" = 1 ] && grep -q "^$k=\(.* \)\?maknae-first-start.service\( \|$\)" "$u" \
+      && ok "${u##*/}: $k= names maknae-first-start.service" || bad "${u##*/}: $k= does not name maknae-first-start.service"
+  done
+done
+for line in "RuntimeDirectory=maknae maknae-agent maknae-issue" RuntimeDirectoryMode=0751; do
+  key "$ct/maknaed.service" "$line"
+done
+line="LoadCredentialEncrypted=maknae-internal-issuer-key:/etc/maknae/private/maknae-internal-issuer-key.cred"
+[ "$(grep -cxF -- "$line" "$ct/maknaed.service")" = 1 ] && ok "maknaed.service: $line" || bad "maknaed.service: not exactly one '$line'"
+grep -q 'maknaed-secret-id' "$ct/maknaed.service" && bad "maknaed.service still loads a SecretID" || ok "maknaed.service loads no SecretID"
 key "$ct/maknae-egress-control.socket" BindsTo=maknae-egress.socket
 key "$ct/maknae-egress.socket" Wants=maknae-egress-control.socket
 grep -q '^WantedBy=' "$ct/maknae-egress-control.socket" && bad "maknae-egress-control.socket is enabled on its own" \
@@ -139,8 +159,8 @@ member "$ct/maknae-proxy-control.socket" /run/maknae-proxy/control.sock control 
 for u in "$ct/maknae-egress.service" "$ct/maknae-proxy.service" "$lt/maknae-launch@.service" "$lt/maknae-tool-run.service" "$lt/maknae-tool-run-agent.service"; do
   key "$u" RestartSec=5s
 done
-for line in "Sockets=maknae-proxy-control.socket" "Requires=maknae-proxy-control.socket" User=_maknae-proxy \
-    "LoadCredentialEncrypted=maknae-proxy-secret-id:/etc/maknae/private/maknae-proxy-secret-id.cred" \
+for line in "Sockets=maknae-proxy-control.socket" "Requires=maknae-first-start.service maknae-proxy-control.socket" User=_maknae-proxy \
+    "LoadCredentialEncrypted=maknae-proxy-identity-key:/etc/maknae/private/maknae-proxy-identity-key.cred" \
     MemoryDenyWriteExecute=yes "SystemCallFilter=~@privileged @resources"; do
   [ "$(grep -cxF -- "$line" "$ct/maknae-proxy.service")" = 1 ] && ok "maknae-proxy.service: $line" || bad "maknae-proxy.service: not exactly one '$line'"
 done
@@ -169,9 +189,8 @@ gone="$(grep -rlE '/run/maknae-tool/agent\.sock|/run/maknae-agent/component\.soc
 for pair in "maknae-tool-run:people" "maknae-tool-run-agent:agents"; do
   IFS=: read -r u aud <<<"$pair"
   for line in "ExecStart=/usr/libexec/maknae/maknae-tool-run --audience $aud" Type=notify \
-      "Requires=$u.socket $u-relay.socket" "Sockets=$u.socket $u-relay.socket" \
-      "LoadCredential=maknae-tool-run-$aud-approle-id:/etc/maknae/private/maknae-tool-run-$aud-approle-id" \
-      "LoadCredentialEncrypted=maknae-tool-run-$aud-secret-id:/etc/maknae/private/maknae-tool-run-$aud-secret-id.cred" \
+      "Requires=maknae-first-start.service $u.socket $u-relay.socket" "Sockets=$u.socket $u-relay.socket" \
+      "LoadCredentialEncrypted=maknae-tool-run-$aud-identity-key:/etc/maknae/private/maknae-tool-run-$aud-identity-key.cred" \
       ProtectSystem=full PrivateTmp=yes NoNewPrivileges=yes LimitCORE=0 \
       "StateDirectory=maknae-tool-run/$aud" StateDirectoryMode=0711 "RuntimeDirectory=maknae-tool-run/$aud" \
       RuntimeDirectoryMode=0711 RuntimeDirectoryPreserve=yes Delegate=yes Restart=always \

@@ -61,6 +61,7 @@ Source44:       maknae-launch-order@.socket
 Source45:       maknae-launch-relay@.socket
 Source46:       maknae-egress-control.socket
 Source47:       maknae-proxy-control.socket
+Source48:       maknae-first-start.service
 
 ExclusiveArch:  x86_64
 
@@ -150,6 +151,7 @@ install -D -m 0755 %{SOURCE18} %{buildroot}%{_bindir}/maknae-agentd
 install -D -m 0755 %{SOURCE23} %{buildroot}%{_bindir}/maknae-proxy
 
 # systemd unit
+install -D -m 0644 %{SOURCE48} %{buildroot}%{_unitdir}/maknae-first-start.service
 install -D -m 0644 %{SOURCE2} %{buildroot}%{_unitdir}/maknaed.service
 install -D -m 0644 %{SOURCE11} %{buildroot}%{_unitdir}/maknae-egress.service
 install -D -m 0644 %{SOURCE12} %{buildroot}%{_unitdir}/maknae-egress.socket
@@ -221,7 +223,7 @@ install -D -m 0644 maknae_launch.pp.bz2 %{buildroot}%{_datadir}/selinux/packages
 %selinux_relabel_pre -s %{selinuxtype}
 
 %post
-%systemd_post maknaed.service maknae-egress.service maknae-egress.socket maknae-proxy.service
+%systemd_post maknae-first-start.service maknaed.service maknae-egress.service maknae-egress.socket maknae-proxy.service
 # Root-held until the audit lifecycle below hands it back to _maknae.
 d=%{_localstatedir}/log/maknae
 if [ ! -d "$d" ] || [ -h "$d" ] || ! chown 0:0 "$d" || ! setfacl -P -b "$d" || ! chmod 0700 "$d" \
@@ -362,7 +364,7 @@ if [ $1 -eq 0 ]; then
     done
     systemctl daemon-reload || echo "maknae: systemctl daemon-reload failed; run it by hand" >&2
 fi
-%systemd_preun maknaed.service maknae-egress.service maknae-egress.socket maknae-egress-control.socket maknae-proxy.service maknae-proxy-control.socket maknae-policy-sync.path maknae-policy-sync.service
+%systemd_preun maknaed.service maknae-egress.service maknae-egress.socket maknae-egress-control.socket maknae-proxy.service maknae-proxy-control.socket maknae-policy-sync.path maknae-policy-sync.service maknae-first-start.service
 
 %postun
 # /run/maknae-egress is the socket unit's RuntimeDirectory= (#240); an existing
@@ -370,7 +372,7 @@ fi
 # in %post too. One transaction: systemd orders the socket before its service
 # from maknae-egress.service's Requires=/After=, not from this argv.
 %systemd_postun_with_restart maknaed.service maknae-egress.socket maknae-egress-control.socket maknae-egress.service maknae-proxy-control.socket maknae-proxy.service
-%systemd_postun maknae-policy-sync.path maknae-policy-sync.service
+%systemd_postun maknae-policy-sync.path maknae-policy-sync.service maknae-first-start.service
 if [ $1 -eq 0 ]; then
     fapolicyd-cli --update 2>/dev/null || :
     # A local maknae_vault_port_t or maknae_proxy_port_t label references the module's type and blocks its removal (#584).
@@ -427,6 +429,7 @@ fi
 %{_bindir}/maknae-egress
 %{_bindir}/maknae-agentd
 %{_bindir}/maknae-proxy
+%{_unitdir}/maknae-first-start.service
 %{_unitdir}/maknaed.service
 %{_unitdir}/maknae-egress.service
 %{_unitdir}/maknae-egress.socket

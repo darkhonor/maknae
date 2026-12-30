@@ -38,6 +38,7 @@ profile maknae-egress /usr/bin/maknae-egress {
   # Its own socket directory (systemd creates the socket and passes the fd).
   @{run}/maknae-egress/                  r,
   @{run}/maknae-egress/egress.sock       rw,
+  @{run}/maknae-issue/issue.sock         rw,
 
   # No @{PROC} or cgroup grants, deliberately: the deputy's runtime has a fixed
   # worker count over a std listener that binds nothing, so tokio's somaxconn

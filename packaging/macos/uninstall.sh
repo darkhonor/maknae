@@ -37,6 +37,9 @@ AGENT_LABELS="$(agent_labels /Library/LaunchDaemons)" || {
     exit 1
 }
 
+launchctl bootout system/io.maknae.first-start 2>/dev/null || :
+rm -f /Library/LaunchDaemons/io.maknae.first-start.plist
+
 # Agents first: each revokes its login through a live kernel and Vault.
 for LABEL in $AGENT_LABELS io.maknae.policy-sync io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-proxy; do
     rc="$(print_rc "$LABEL")"
@@ -73,7 +76,8 @@ rm -rf /usr/local/var/run/maknae /usr/local/var/log/maknae /usr/local/share/makn
 rm -rf /usr/local/var/run/maknae-egress /usr/local/var/log/maknae-egress
 rm -rf /usr/local/var/run/maknae-proxy /usr/local/var/run/maknae-proxy-control /usr/local/var/log/maknae-proxy
 rm -rf /usr/local/var/run/maknae-agent /usr/local/var/log/maknae-agent
-rm -f /Library/Logs/maknae-policy-sync.log
+rm -rf /usr/local/var/run/maknae-issue
+rm -f /Library/Logs/maknae-policy-sync.log /Library/Logs/maknae-first-start.log
 rm -rf /usr/local/lib/maknae
 
 # Before the accounts go: the ACEs name _maknae-egress and _maknae-proxy and must still resolve.

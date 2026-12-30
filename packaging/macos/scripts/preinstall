@@ -146,7 +146,8 @@ for d in /usr/local /usr/local/var /usr/local/var/db /usr/local/var/run /usr/loc
          /usr/local/lib/maknae /usr/local/var/run/maknae "$RECEIPT_DIR" /usr/local/var/db/maknae/state /usr/local/var/db/maknae/state/conversations /usr/local/var/db/maknae/state/tasks /usr/local/var/db/maknae/state/board \
          /usr/local/var/run/maknae-egress /usr/local/var/log/maknae-egress \
          /usr/local/var/run/maknae-proxy /usr/local/var/run/maknae-proxy-control /usr/local/var/log/maknae-proxy \
-         /usr/local/var/run/maknae-agent /usr/local/var/log/maknae-agent; do
+         /usr/local/var/run/maknae-agent /usr/local/var/log/maknae-agent \
+         /usr/local/var/run/maknae-issue; do
     [ ! -L "$d" ] || { echo "maknae: $d is a symlink — refusing to install through it" >&2; exit 1; }
 done
 refuse_unsafe_ancestors
@@ -263,11 +264,13 @@ install -d -m 0750 -o "$PROXY_UID" -g "$MAKNAE_GID" /usr/local/var/run/maknae-pr
 install -d -m 0755 -o 0             -g 0               /usr/local/var/log/maknae-agent
 # The D1 row for the agent socket: born group `maknae-agents`, so the chown is a no-op.
 install -d -m 0750 -o "$MAKNAE_UID" -g "$AGENTS_GID" /usr/local/var/run/maknae-agent
+install -d -m 0751 -o "$MAKNAE_UID" -g "$MAKNAE_GID" /usr/local/var/run/maknae-issue
 for pair in "/usr/local/var/run/maknae-egress:$EGRESS_UID $MAKNAE_GID 750" \
             "/usr/local/var/run/maknae-proxy:$MAKNAE_UID $PROXY_GID 750" \
             "/usr/local/var/run/maknae-proxy-control:$PROXY_UID $MAKNAE_GID 750" \
             "/usr/local/var/log/maknae-proxy:$PROXY_UID $PROXY_GID 750" \
             "/usr/local/var/run/maknae-agent:$MAKNAE_UID $AGENTS_GID 750" \
+            "/usr/local/var/run/maknae-issue:$MAKNAE_UID $MAKNAE_GID 751" \
             "/usr/local/var/log/maknae:$MAKNAE_UID $MAKNAE_GID 750" \
             "/usr/local/var/log/maknae-egress:$EGRESS_UID $EGRESS_GID 750" \
             "/usr/local/var/log/maknae-agent:0 0 755"; do
