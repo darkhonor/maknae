@@ -395,6 +395,6 @@
   <text x="44" y="2827" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">83. image × beat: not a peer — #772</text>
   <text x="44" y="2843" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">84. image × audit: reaches it only as the scrubbed cause of a kernel-ordered launch that did not start, in its launch.outcome record —</text>
   <text x="44" y="2855" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">crates/maknae-kernel/src/launch_order.rs</text>
-  <text x="40" y="2889" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/control-plane-access.toml@bfefbc3d48 · maknae 906944cc · 2026-12-30</text>
+  <text x="40" y="2889" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/control-plane-access.toml@bfefbc3d48 · maknae fcdad2d2 · 2026-12-30</text>
   <text x="1130" y="2889" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">Access-control matrix — B. W. Lampson, "Protection", 1971 (ACM SIGOPS OSR 8(1), 1974)</text>
 </svg>
