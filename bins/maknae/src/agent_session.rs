@@ -9,7 +9,8 @@ use crate::screen::store::{Conversation, EntryId, EntryKind};
 use crate::screen::term::{both_terminals, Session, TermError};
 use crate::screen::{Commands, HeaderLine, MenuItem};
 use crate::stderr::errln;
-use crate::tasking::book::{alloc_of, Alloc, Answer, Book, Entered, Failure, Op, Standing};
+use crate::tasking::book::{alloc_of, Alloc, Answer, Entered, Failure, Op, Standing};
+use crate::tasking::session;
 use crate::tasking::text;
 use maknae_agent::hints::{choose, token_servers, ChooseBound, Forge, Links, RemoteUrl, Remotes};
 use maknae_agent::plane::{leaf_step, LeafStep};
@@ -594,7 +595,7 @@ pub(crate) struct Left {
 }
 
 impl Left {
-    fn of(book: &Book) -> Left {
+    fn of(book: &session::Session) -> Left {
         Left {
             cut: book.steering_in_flight(),
             unsent: book.unsent(),
@@ -686,7 +687,12 @@ fn ms(start: Instant) -> u64 {
 }
 
 /// Sends the book's next due op, if any.
-fn pump(book: &mut Book, ops: &mpsc::UnboundedSender<Op>, now: u64, conv: &mut Conversation) {
+fn pump(
+    book: &mut session::Session,
+    ops: &mpsc::UnboundedSender<Op>,
+    now: u64,
+    conv: &mut Conversation,
+) {
     if let Some(op) = book.next_op(now, conv) {
         if ops.send(op).is_err() {
             book.done(Err(Failure::Unreachable { after_write: false }), now, conv);
@@ -694,7 +700,7 @@ fn pump(book: &mut Book, ops: &mpsc::UnboundedSender<Op>, now: u64, conv: &mut C
     }
 }
 
-fn apply(book: &mut Book, event: Event, now: u64, conv: &mut Conversation) {
+fn apply(book: &mut session::Session, event: Event, now: u64, conv: &mut Conversation) {
     match event {
         Event::Done(answer, unseen) => {
             book.done(answer, now, conv);
@@ -707,7 +713,7 @@ fn apply(book: &mut Book, event: Event, now: u64, conv: &mut Conversation) {
 }
 
 struct Screen {
-    book: Book,
+    book: session::Session,
     ops: mpsc::UnboundedSender<Op>,
     start: Instant,
 }
@@ -786,7 +792,7 @@ async fn full_screen<T: Tasker, L: Leaf, S: TokenSupply>(
     let (event_tx, event_rx) = mpsc::channel(4);
     let start = Instant::now();
     let mut conversation = Conversation::for_prompt_ceiling(maknae_config::PROMPT_MAX_CEILING);
-    let mut book = Book::new(kernel.agent.as_str(), standing, false);
+    let mut book = session::Session::new(kernel.agent.as_str(), standing, false);
     pump(&mut book, &op_tx, 0, &mut conversation);
     let screen = Screen {
         book,
@@ -880,7 +886,7 @@ async fn plain<T: Tasker, L: Leaf, S: TokenSupply>(
             return (End::Failed, Left::default());
         }
     };
-    let mut book = Book::new(kernel.agent.as_str(), standing, true);
+    let mut book = session::Session::new(kernel.agent.as_str(), standing, true);
     let end = plain_lines(kernel, &mut book, wait, lines, &mut ending).await;
     let left = Left::of(&book);
     (left.end(end), left)
@@ -901,7 +907,7 @@ impl Said {
         }
     }
 
-    fn say(&mut self, book: &Book, lines: &mut Lines) -> Result<(), TermError> {
+    fn say(&mut self, book: &session::Session, lines: &mut Lines) -> Result<(), TermError> {
         let link = book.link();
         if link != self.link {
             let first = self.link == text::CONNECTING && link == text::CONNECTED;
@@ -925,7 +931,7 @@ impl Said {
 
 async fn plain_lines<T: Tasker, L: Leaf, S: TokenSupply>(
     kernel: &Kernel<T, L, S>,
-    book: &mut Book,
+    book: &mut session::Session,
     wait: bool,
     lines: &mut Lines,
     ending: &mut Ending,

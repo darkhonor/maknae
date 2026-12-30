@@ -3,4 +3,5 @@
 //! and the terminal.
 pub mod book;
 pub mod commands;
+pub mod session;
 pub mod text;

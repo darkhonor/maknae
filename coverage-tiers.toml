@@ -586,6 +586,8 @@ files = [
   # #630: the agent session's task book. A bare /stop that reaches a reported task stops the wrong one; an acknowledgement sent before its report is drawn removes a report nobody saw; a close read from report text lets an agent forge "stopped".
   "bins/maknae/src/tasking/book.rs",
   "bins/maknae/src/tasking/commands.rs",
+  # #885: the terminal's only way to the task book. A forwarder that drops a call loses what was typed or answered.
+  "bins/maknae/src/tasking/session.rs",
   "bins/maknae/src/tasking/text.rs",
   # #168: the tasker's binding candidates. A look-alike host read as a forge binds a task to a repository the tasker never named; a remote's userinfo copied out of .git/config puts a token in the echo.
   "crates/maknae-agent/src/hints.rs",
