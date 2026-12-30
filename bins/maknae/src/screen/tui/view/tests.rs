@@ -1033,6 +1033,25 @@ fn the_input_is_wrapped_again_only_when_its_text_or_width_changes() {
 }
 
 #[test]
+fn the_input_rows_of_a_huge_paste_are_released_once_it_is_cleared() {
+    let mut f = Fixture::said(TRUE);
+    f.editor = Editor::new(1 << 20);
+    f.typed(&"\n".repeat(100_000));
+    f.draw(80, 24);
+    assert!(f.view.input.capacity() > 100_000);
+    f.editor.apply(&Key::Ctrl('c'));
+    let (buf, _) = f.draw(80, 24);
+    assert_eq!(input_rows(&buf), ["What are we working on?"]);
+    assert!(f.view.input.capacity() < 16, "{}", f.view.input.capacity());
+    f.typed("one\ntwo");
+    f.draw(80, 24);
+    let kept = f.view.input.capacity();
+    f.editor.apply(&Key::Backspace);
+    f.draw(80, 24);
+    assert_eq!(f.view.input.capacity(), kept);
+}
+
+#[test]
 fn the_cursor_column_counts_escapes_tabs_and_whole_units() {
     let mut f = Fixture::said(TRUE);
     f.typed("a\u{1b}b\tce\u{301}z");

@@ -161,6 +161,9 @@ impl View {
         let revision = (scene.editor.revision(), text_cols);
         if self.input_of != Some(revision) {
             text_rows(scene.editor.text(), text_cols, &mut self.input);
+            if self.input.capacity() / 4 > self.input.len() {
+                self.input.shrink_to_fit();
+            }
             self.input_of = Some(revision);
             #[cfg(test)]
             {
