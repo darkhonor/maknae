@@ -310,7 +310,7 @@ impl Encoder {
             self.put(symbol.as_bytes())?;
         }
         let ascii = matches!(symbol.as_bytes(), [0x20..=0x7e]);
-        self.at = (ascii && width == 1 && end < self.size.cols).then_some((end, y));
+        self.at = (ascii && width == 1).then_some((end, y));
         self.covered = (y, x + 1..end);
         Ok(())
     }
@@ -544,6 +544,40 @@ mod tests {
         let bytes = frame(&mut enc, &[(2, 1, &a), (3, 1, &b), (4, 1, &c)]);
         assert_eq!(moves(&bytes), [b"\x1b[2;3H"]);
         assert_eq!(replay(&bytes, 2, 10).cells[1][2..5], ["a", "b", "c"]);
+        enc.put_back(bytes);
+        let e = plain("\u{e9}");
+        let bytes = frame(&mut enc, &[(0, 0, &a), (1, 0, &e), (2, 0, &b)]);
+        assert_eq!(moves(&bytes), [&b"\x1b[1;1H"[..], b"\x1b[1;3H"]);
+    }
+
+    #[test]
+    fn a_symbol_three_columns_wide_is_blanked_across_all_of_them() {
+        let mut enc = Encoder::new(size(1, 6));
+        let mut t = Term::new(1, 6);
+        let letters = ["a", "b", "c", "d"].map(plain);
+        let first: Vec<(u16, u16, &Cell)> =
+            (0..4).map(|x| (x, 0, &letters[usize::from(x)])).collect();
+        let bytes = frame(&mut enc, &first);
+        t.feed(&bytes);
+        enc.put_back(bytes);
+        let (wide, blank, x) = (plain("\u{2764}\u{fe0f}a"), plain(" "), plain("X"));
+        assert_eq!(wide.cell_width(), 3);
+        t.feed(&frame(
+            &mut enc,
+            &[(0, 0, &wide), (1, 0, &blank), (2, 0, &blank), (3, 0, &x)],
+        ));
+        let row = t.row(0);
+        assert!(!row.contains(['b', 'c', 'd']), "{row:?}");
+        assert_eq!(t.cells[0][3], "X", "{row:?}");
+    }
+
+    #[test]
+    fn a_cell_drawn_again_in_the_same_frame_replaces_the_first() {
+        let mut enc = Encoder::new(size(1, 4));
+        let (a, b) = (plain("a"), plain("b"));
+        enc.draw([(0, 0, &a)].into_iter()).unwrap();
+        let bytes = frame(&mut enc, &[(0, 0, &b)]);
+        assert_eq!(replay(&bytes, 1, 4).cells[0][0], "b");
     }
 
     #[test]
@@ -891,6 +925,7 @@ mod tests {
         assert!(enc.frame.as_ref().unwrap().is_empty());
         let bytes = frame(&mut enc, &[(1, 1, &a)]);
         let t = replay(&bytes, 2, 4);
+        assert!(!t.cursor_shown);
         assert_eq!(
             (t.rows(), t.cells[1][1].as_str()),
             (vec!["".to_string(), "a".to_string()], "a")

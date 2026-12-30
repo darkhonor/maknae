@@ -278,6 +278,34 @@ mod tests {
     }
 
     #[test]
+    fn the_mark_takes_back_only_the_bytes_it_needs() {
+        let marked = |marks: usize| format!("a{}", "\u{301}".repeat(marks));
+        let room = format!("{}bc", marked(77));
+        assert_eq!(room.len(), 10 * CELL_BYTES - CUT.len());
+        let mut buf = row(20);
+        let text = format!("{room}e\u{301}\u{301}");
+        assert_eq!(
+            place_row(&mut buf, 0, 0, 10, &text, Style::default()),
+            Placed {
+                cols: 4,
+                whole: false
+            }
+        );
+        assert_eq!(shown(&buf, 0), format!("{room}{CUT}"));
+
+        let mut buf = row(20);
+        let text = format!("{}\u{7}", marked(79));
+        assert_eq!(
+            place_row(&mut buf, 0, 0, 10, &text, Style::default()),
+            Placed {
+                cols: 1,
+                whole: false
+            }
+        );
+        assert_eq!(shown(&buf, 0), CUT);
+    }
+
+    #[test]
     fn text_that_measures_nothing_is_placed_as_the_replacement() {
         for (text, want) in [
             ("\u{363}", REPLACEMENT.to_string()),
