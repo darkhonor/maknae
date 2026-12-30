@@ -10,6 +10,7 @@ use maknae_proto::{
     TaskState, TaskView,
 };
 use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -548,8 +549,24 @@ fn run(case: &Case) {
     }
 }
 
+/// Serde also reads an object's fields from an array in order, so only these keys may hold one.
+fn arrays_are_lists(value: &Value, key: &str) -> bool {
+    match value {
+        Value::Array(items) => {
+            matches!(key, "steps" | "entries" | "tasks")
+                && items.iter().all(|item| arrays_are_lists(item, ""))
+        }
+        Value::Object(fields) => fields.iter().all(|(k, v)| arrays_are_lists(v, k)),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => true,
+    }
+}
+
 fn parse(rule: &str, json: &str) -> Result<Case, String> {
-    let case: Case = serde_json::from_str(json).map_err(|e| format!("{rule}: {e}"))?;
+    let why = |e: serde_json::Error| format!("{rule}: {e}");
+    if !arrays_are_lists(&serde_json::from_str(json).map_err(why)?, "") {
+        return Err(format!("{rule}: an array where an object belongs"));
+    }
+    let case: Case = serde_json::from_str(json).map_err(why)?;
     if case.rule != rule {
         return Err(format!("{rule}: the file's rule is {}", case.rule));
     }
@@ -652,6 +669,14 @@ fn the_runner_refuses_what_it_does_not_know() {
         "missing field `announce`",
     );
     refused(&inline(r#"{"tick":{"ms":1},"leave":{}}"#), "expected value");
+    refused(
+        &inline(r#"{"tick":[1]}"#),
+        "an array where an object belongs",
+    );
+    refused(
+        &inline(r#"{"answer":{"tasks":[[71,1,"working",null]]}}"#),
+        "an array where an object belongs",
+    );
     refused(&inline(""), "no steps");
     refused(
         &inline(tick).replace(r#""inline""#, r#""other""#),
