@@ -576,6 +576,20 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_past_the_newest_has_no_rows() {
+        let mut page = Page::new(Conversation::new(1 << 16, 4096));
+        page.store.push(EntryKind::Request, "one").unwrap();
+        let mut longer = Conversation::new(1 << 16, 4096);
+        longer.push(EntryKind::Request, "one").unwrap();
+        let past = longer.push(EntryKind::Request, "two").unwrap();
+        assert_eq!(page.store.next(page.store.last().unwrap()), None);
+        assert_eq!(page.item_rows(past, 10), 0);
+        let mut out = Vec::new();
+        page.rows_of(past, 10, 0..1, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn an_entry_is_seen_once_every_row_was_drawn_and_not_before() {
         let mut page = Page::new(Conversation::new(1 << 16, 4096));
         let id = page
