@@ -573,6 +573,7 @@ manage_dirs_pattern(maknae_tool_run_agents_t, maknae_tool_run_agents_held_t, mak
 manage_files_pattern(maknae_tool_run_agents_t, maknae_tool_run_agents_held_t, maknae_tool_run_agents_held_t)
 type_transition maknae_tool_run_domain maknae_tool_run_runtime_t:dir container_var_run_t "runroot";
 type_transition maknae_tool_run_domain maknae_tool_run_runtime_t:dir container_var_lib_t "root";
+fs_tmpfs_filetrans(maknae_tool_run_domain, container_runtime_tmpfs_t, file, "libpod_lock")
 maknae_tool_runners(`container_filetrans_named_content')
 
 maknae_tool_runners(`container_manage_lib_dirs')
