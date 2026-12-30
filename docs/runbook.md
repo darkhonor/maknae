@@ -1633,7 +1633,7 @@ maknae cert-revoke <serial>
   sudo jq -c 'select(.action == "cert.issue" and .outcome.result == "permit") | {ts, object, reason: .outcome.reason}' /var/log/maknae/audit.jsonl | tail
   ```
 
-- **The answer.** On success the CLI prints `serial <hex> is revoked; its certificate ends by <until> (Unix time), and the serial stays listed until 72 hours after that`. A serial `maknaed` never issued is accepted and listed too, for 72 hours from now, and the command exits 0. When a step did not complete, the CLI prints `maknae: daemon refused: Internal: …` and names it:
+- **The answer.** On success the CLI prints `serial <hex> is revoked; its certificate ends by <until> (Unix time), and the serial stays listed until 72 hours after that. The kernel replaces its own; any other component stays cut off until it is restarted`. A serial `maknaed` never issued is accepted and listed too, for 72 hours from now, and the command exits 0. When a step did not complete, the CLI prints `maknae: daemon refused: Internal: …` and names it:
   - `the revocation is in force; its record is not on the trail yet`: the `cert.revoke` record could not be written. `maknaed` keeps it, journals `maknaed: AUDIT WRITE FAILED on a cert.revoke record, kept for the next try (<reason>): <error>`, and tries again after the next policy reload or live change and when it stops.
   - `the serial is listed now, but its save is not confirmed`: a restart may forget the revocation. Run the command again.
   - `the revocation is saved, but this command could not install a list naming the serial`, or `the revocation's save is not confirmed, and this command could not install a list naming the serial`: run it again.

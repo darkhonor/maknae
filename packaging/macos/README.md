@@ -6,7 +6,7 @@
 
 | Artifact | Tool | State |
 |---|---|---|
-| `maknaed` + `maknae` + `maknae-egress` **Apple Silicon** binaries | `cargo auditable build --release --target aarch64-apple-darwin` | **built** (`build-pkg.sh`) |
+| `maknaed`, `maknae`, `maknae-egress`, `maknae-agentd` and `maknae-proxy` **Apple Silicon** binaries | `cargo auditable build --release --target aarch64-apple-darwin` | **built** (`build-pkg.sh`) |
 | launchd plists for `maknaed`, `maknae-egress`, `maknae-proxy`, first start and the opt-in sync-back job | hand-authored; `plutil -lint` in smoke | **authored** (`io.maknae.maknaed.plist`, `io.maknae.maknae-egress.plist`, `io.maknae.maknae-proxy.plist`, `io.maknae.first-start.plist`, `io.maknae.policy-sync.plist`); a fresh install `launchctl disable`s all but first start, which `scripts/postinstall` loads at once and launchd runs at every boot |
 | `_maknae` + `_maknae-egress` daemon users | `dscl` in the installer `preinstall` | **authored** (`scripts/preinstall`) |
 | **AWS-LC FIPS module (`libaws_lc_fips_*.dylib`)** | shipped to `/usr/local/lib/maknae`, pinned by **absolute install name** | **shipped** |
