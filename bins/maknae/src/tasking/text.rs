@@ -78,7 +78,7 @@ pub fn state_word(state: TaskState) -> &'static str {
     }
 }
 
-const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+pub(crate) const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub const ADD_USAGE: &str = "usage: /add [n] <text>";
 pub const STOP_USAGE: &str = "usage: /stop [n | all]";
@@ -275,9 +275,9 @@ impl Out<'_> {
         let glyph = if task.running {
             SPINNER[usize::try_from(at_ms / SPIN_MS).unwrap_or(0) % SPINNER.len()]
         } else {
-            '·'
+            "·"
         };
-        self.put(glyph.encode_utf8(&mut [0; 4]));
+        self.put(glyph);
         self.put(" ");
         self.task(task.number);
         self.put(" ");

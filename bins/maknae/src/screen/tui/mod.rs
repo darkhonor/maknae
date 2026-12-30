@@ -5,6 +5,7 @@ pub(crate) mod encode;
 pub(crate) mod measure;
 pub(crate) mod place;
 pub(crate) mod screen;
+pub(crate) mod theme;
 
 /// The largest window the screen lays out; a larger one is drawn at this size.
 pub(crate) const MAX_ROWS: u16 = 512;
