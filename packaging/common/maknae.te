@@ -291,10 +291,12 @@ allow maknaed_t var_run_t:dir { add_name write remove_name };
 allow maknaed_t var_run_t:sock_file { create setattr getattr unlink };
 allow maknaed_t self:unix_stream_socket { create bind listen accept connect read write getattr setopt getopt shutdown connectto };
 type_transition maknaed_t { maknae_runtime_t var_run_t }:sock_file maknae_component_sock_t "component.sock";
-allow maknaed_t maknae_component_sock_t:sock_file { create setattr getattr unlink };
+allow maknaed_t maknae_component_sock_t:sock_file { create setattr getattr unlink write };
+allow init_t maknae_component_sock_t:sock_file { getattr unlink };
 allow maknaed_t maknae_issue_run_t:dir { open read search getattr add_name write remove_name };
 type_transition maknaed_t { maknae_issue_run_t var_run_t }:sock_file maknae_issue_sock_t "issue.sock";
-allow maknaed_t maknae_issue_sock_t:sock_file { create setattr getattr unlink };
+allow maknaed_t maknae_issue_sock_t:sock_file { create setattr getattr unlink write };
+allow init_t maknae_issue_sock_t:sock_file { getattr unlink };
 # #240: the daemon is the CLIENT of the deputy's activation socket
 # (/run/maknae-egress/egress.sock — maknae_runtime_t by the .fc, in a dir the
 # grant above already lets it search). A connect is `write` on the sock_file

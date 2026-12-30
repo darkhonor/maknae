@@ -704,7 +704,10 @@ for d in maknae_tool_t maknae_tool_relay_t maknae_launch_user_t; do
   never "$d" maknae_issue_sock_t sock_file write
 done
 for p in add_name remove_name write; do has maknaed_t maknae_issue_run_t dir "$p"; done
-for p in create setattr unlink; do has maknaed_t maknae_issue_sock_t sock_file "$p"; done
+for t in maknae_issue_sock_t maknae_component_sock_t; do
+  for p in create setattr unlink write; do has maknaed_t "$t" sock_file "$p"; done
+  has init_t "$t" sock_file unlink
+done
 for parent in maknae_issue_run_t var_run_t; do
   tt="$(sesearch "$pol" -T -s maknaed_t -t "$parent" -c sock_file 2>&1)"
   grep -Eq 'maknae_issue_sock_t "?issue\.sock"?;' <<<"$tt" \
@@ -715,7 +718,6 @@ for d in maknae_launch_t maknae_launch_user_t $runners; do
   never "$d" maknae_runtime_t sock_file write
   never "$d" var_run_t sock_file write
 done
-has maknaed_t maknae_component_sock_t sock_file create
 never maknae_tool_t maknaed_t unix_stream_socket connectto
 never maknae_tool_t maknae_component_sock_t sock_file write
 for parent in maknae_runtime_t var_run_t; do
