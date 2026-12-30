@@ -11,6 +11,8 @@ What a host needs first, platforms, operating systems, hardware, kernel settings
 
 Every Maknae component proves who it is with a certificate from the host's own certificate authority. Vault issues none. `maknae first-start` makes that authority, and the keys each component asks for its certificate with, before anything else runs.
 
+A component's certificate lives 72 hours; an agent's and its helper's, 1 hour. Each component asks for a new one at two thirds of that, and checks its certificate's age at least once a minute, so a host that was suspended renews shortly after it wakes.
+
 ### What first start makes
 
 - **The CA.** One root, `Maknae Root CA`, valid 10 years, and two issuers under it, `Maknae Internal Issuer` and `Maknae Client Issuer`, valid 5 years each. Every key is ML-DSA-87. The internal issuer signs every component's certificate and the revocation list; the client issuer is made and not yet used.
@@ -36,7 +38,7 @@ The root key is read only by `maknae first-start` and `maknae ca renew`. `maknae
 
 ### When it runs
 
-- **Linux.** The package installs and enables `maknae-first-start.service`, a one-shot unit that runs `/usr/bin/maknae first-start` at boot, after `tpm2.target`. Every Maknae unit requires it and starts after it, so starting any of them runs it first.
+- **Linux.** The package installs and enables `maknae-first-start.service`, a one-shot unit that runs `/usr/bin/maknae first-start` at boot, after `tpm2.target`. Each unit that uses what it makes requires it and starts after it (`maknaed`, `maknae-egress`, `maknae-proxy`, each `maknae-agent@`, an agent's helper `maknae-launch@` and the two tool runners), so starting any of them runs it first.
 - **macOS.** The package's postinstall loads the LaunchDaemon `io.maknae.first-start`, which runs `maknae first-start` at once and at every boot. It logs to `/Library/Logs/maknae-first-start.log`.
 
 You can also run it yourself, which `maknae enroll` asks for on a host where it has not run:
@@ -106,6 +108,21 @@ The old issuer's certificate stays valid under the root until its end. Nothing a
 
 **A compromised root, or private files that may have been copied.** Do the same, but in step 2 remove the root's key (`maknae-root-ca-key.cred`, or the item `io.maknae.maknae.root-ca-key`), every identity key (`/etc/maknae/private/*-identity-key.cred`, or the identity items) and every registry file (`/etc/maknae/identity/*.pub`). First start then makes a new root, both issuers and the fixed components' identity keys. Before starting the agents, give each its keys again with `sudo maknae enroll agent <id> --refresh-access`. If the sealing key may have been copied too, replace it with `sudo maknae enroll --rotate-seal-key` (with the arguments you enrolled with), then store again every credential sealed to the old key.
 
+### When the issue socket is not bound
+
+When `maknaed` cannot bind the issue socket it starts all the same, serves everything else, and journals:
+
+```
+maknaed: the issue socket /run/maknae-issue/issue.sock is not bound: <error>; no component can be issued a leaf
+```
+
+The CLI holds no certificate and keeps working. No component can get a leaf: one that starts journals `asking for the plane leaf failed (…); asking again in <n>s` and serves nothing, and one already running keeps its leaf until the leaf ends, then restarts and waits the same way. The `<error>` names the cause:
+
+- `refusing UDS dir <dir>: owned by uid <n> not us`, or `refusing UDS dir <dir>: mode <mode> is group/other-writable`: the directory must be `_maknae`'s and writable by no one else. On Linux the unit creates `/run/maknae-issue` (`RuntimeDirectory=`, mode `0751`); on macOS the package's preinstall creates `/usr/local/var/run/maknae-issue`, `_maknae` `0751`. Restore its owner and mode.
+- `UDS bind failed: <path> is already served by a live listener`: another process holds the socket. Stop it.
+
+Then restart `maknaed` (`sudo systemctl restart maknaed`; on macOS, `sudo launchctl kickstart -k system/io.maknae.maknaed`).
+
 ---
 
 ## Chapter 2 — The client channel
@@ -170,27 +187,16 @@ transport; this chapter proves the whole daemon.
 
 ### Prerequisites
 
-The host meets [Requirements](requirements.md). This chapter also needs:
+The host meets [Requirements](requirements.md). This chapter runs the packaged daemon: the `maknaed` unit on Linux, the `io.maknae.maknaed` LaunchDaemon on macOS. It also needs:
 
+- The package installed ([Chapter 4 §1](#1-install); on macOS, [`packaging/macos/README.md`](../packaging/macos/README.md)).
 - First start has run on this host (Chapter 1), so the internal issuer's certificate and key exist.
-- A host you can `ssh` into as the operator account that will run the CLI — this chapter
-  is written as a two-terminal exercise: one terminal starts `maknaed` in the foreground,
-  the other `ssh`-es in fresh and runs `maknae`.
+- `sudo maknae enroll` has run ([Chapter 4 §3](#3-enroll)). It writes `/etc/maknae/maknae.yaml`, the kernel graph key the daemon's unit loads and your CLI configuration in `~/.maknae`, and adds you to the `maknae` group.
+- A host you can `ssh` into as the operator who enrolled. This chapter is written as a two-terminal exercise: one terminal starts `maknaed` and follows its journal, the other `ssh`-es in fresh and runs `maknae`.
 
-### 1. Provision the `maknae` group + the operator's membership
+### 1. The `maknae` group
 
-Done once per host, as in Chapter 2 §1.
-
-```bash
-# Linux
-sudo groupadd --system maknae               # idempotent: ignore "already exists"
-sudo usermod -aG maknae "$(whoami)"
-# log out/in (or `newgrp maknae`) for the new group membership to take effect in your shell
-
-# macOS
-sudo dscl . -create /Groups/maknae
-sudo dscl . -append /Groups/maknae GroupMembership "$(whoami)"
-```
+The package creates the group, and enroll adds you to it. Log out and back in (or `newgrp maknae`) so your shell carries it.
 
 > Group membership is the **outer fence only** (`authorize_connection`, `maknae-kernel/src/authz.rs`)
 > — a peer uid outside `maknae` is denied before a request is even read. Since #77 a
@@ -201,76 +207,49 @@ sudo dscl . -append /Groups/maknae GroupMembership "$(whoami)"
 
 ### 2. The daemon's issuer
 
-`maknaed` signs its own certificate with the host's internal issuer. It reads the certificate from `tls/maknae-int-ca.crt` in its config dir, and the key from `$CREDENTIALS_DIRECTORY/maknae-internal-issuer-key`, or on macOS from the System-keychain item that `private/maknaed-issuer-key.keychain` names. It refuses to start without both, or when the key is not the certificate's. It reads nothing from Vault.
+`maknaed` signs its own certificate with the host's internal issuer. It reads the certificate from `/etc/maknae/tls/maknae-int-ca.crt`, which it refuses unless the file and every directory above it are root's and writable by no one else. It reads the key from its unit's credential `maknae-internal-issuer-key` (`LoadCredentialEncrypted=maknae-internal-issuer-key:/etc/maknae/private/maknae-internal-issuer-key.cred` in `maknaed.service`), and on macOS from the System-keychain item that `/etc/maknae/private/maknaed-issuer-key.keychain` names, which opens only for the signed `maknaed`. It refuses to start without both, or when the key is not the certificate's. It reads nothing from Vault. First start made both (Chapter 1).
 
-First start made both for `/etc/maknae` (Chapter 1). The packaged unit loads the key (`LoadCredentialEncrypted=maknae-internal-issuer-key:/etc/maknae/private/maknae-internal-issuer-key.cred` in `maknaed.service`). A run outside the unit must be given the same credential directory, for example through `systemd-run` with that line; this form is not yet measured. On macOS the item opens only for the signed `maknaed`, so use the packaged daemon (Chapter 4).
+### 3. The socket directories
 
-### 3. Create the socket dir
+`maknaed` binds a pathname UDS at `transport.socket_path` (`maknae-config/src/transport.rs`; `/run/maknae/maknaed.sock` on Linux, `/usr/local/var/run/maknae/maknaed.sock` on macOS). The **parent directory** must be the daemon's own and not group- or other-writable: `maknae-vault`'s `verify_parent_dir` (Chapter 2 §1) refuses to bind otherwise. On Linux the unit creates `/run/maknae`, `/run/maknae-agent` and `/run/maknae-issue` (`RuntimeDirectory=`, mode `0751`).
 
-`maknaed` binds a pathname UDS under `transport.socket_path`
-(`maknae-config/src/transport.rs`; default `/run/maknae/maknaed.sock`, overridable in
-`maknae.yaml`'s `transport:` section). The **parent directory** must be owner-only —
-`maknae-vault`'s `verify_parent_dir` (Chapter 2 §1) refuses to bind if it is group/other
-**writable**, so `0750` (group-readable+executable, not writable) is correct; `0770`/`0777`
-are not.
-
-```bash
-# Linux — a dev/manual run (no systemd unit yet):
-sudo mkdir -p /run/maknae
-sudo chown "$(whoami)":maknae /run/maknae
-sudo chmod 0750 /run/maknae
-
-# macOS:
-sudo mkdir -p /usr/local/var/run/maknae
-sudo chown "$(whoami)":maknae /usr/local/var/run/maknae
-sudo chmod 0750 /usr/local/var/run/maknae
-```
-
-On a host mode `maknaed` also binds the agent socket, `transport.agent_socket_path`, and the agents' control socket, `control.sock` in the same directory, both group-owned by `maknae-agents`. It refuses to start when that group does not exist or when either socket cannot be bound. For a manual run, create the group (`sudo groupadd --system maknae-agents`, or `sudo dseditgroup -o create maknae-agents` on macOS), add your account to it so the daemon can group-own the socket, and create the directory the same way with group `maknae-agents`: `/run/maknae-agent` on Linux, `/usr/local/var/run/maknae-agent` on macOS.
-
-Point `maknae.yaml`'s `transport.socket_path` at whichever of these you created (or leave
-the default and use `/run/maknae/maknaed.sock` on Linux).
+On a host mode `maknaed` also binds the agent socket, `transport.agent_socket_path`, and the agents' control socket, `control.sock` in the same directory, both group-owned by `maknae-agents`, which the package creates. It refuses to start when that group does not exist or when either socket cannot be bound.
 
 ### 4. Start `maknaed`
 
-In terminal 1 (stays in the foreground — there is no daemonization/systemd unit yet at
-this stage):
-
-The daemon refuses to start without a `deployment` section or a `proxy` section, and refuses a `vault` section. Its `maknae.yaml` (`0600`, in a `0700` directory) holds at least:
-
-```yaml
-core:
-  deployment_id: <your trust domain: 1 to 255 bytes of [a-z0-9._-]>
-deployment:
-  mode: linux-host        # macos-host on macOS
-proxy:
-  max_identities: 4096
-  max_identities_per_subject: 256
-```
+In terminal 1:
 
 ```bash
-export MAKNAE_CONFIG_DIR="$HOME/.maknae"     # the daemon's OWN config dir (§2)
-cargo run -p maknaed -- "$MAKNAE_CONFIG_DIR"
+# Linux
+sudo systemctl start maknaed
+journalctl -u maknaed -f
+
+# macOS
+sudo launchctl enable system/io.maknae.maknaed
+sudo launchctl bootstrap system /Library/LaunchDaemons/io.maknae.maknaed.plist
+sudo tail -f /usr/local/var/log/maknae/maknaed.err
 ```
 
 `maknaed` runs its full boot sequence in order (spec §6.1/§6): install + assert the
-aws-lc-rs FIPS provider → boot Maknae's own config (`transport`/`audit` sections,
-optional) → open the fail-closed JSONL audit sink (AU-5: an unopenable sink is a boot
-failure, not a silent no-op) → load the internal issuer and sign the kernel's own leaf →
-bind the group-gated socket and the issue socket → serve. Any failure at any of these steps
-exits non-zero with a `maknaed: refusing to start: ...` message on stderr — there is no
-"start anyway, serve degraded" path.
+aws-lc-rs FIPS provider → boot Maknae's own config (`/etc/maknae/maknae.yaml`, which must
+carry a `deployment` and a `proxy` section and no `vault` section) → open the fail-closed
+JSONL audit sink (AU-5: an unopenable sink is a boot failure, not a silent no-op) → load
+the internal issuer and sign the kernel's own leaf → bind the group-gated socket → serve.
+Any failure at any of these steps exits non-zero with a `maknaed: refusing to start: ...`
+line in the journal — there is no "start anyway, serve degraded" path. The issue socket is
+the exception: when it cannot be bound, `maknaed` journals `maknaed: the issue socket <path>
+is not bound: <error>; no component can be issued a leaf` and serves everything else
+([When the issue socket is not bound](#when-the-issue-socket-is-not-bound)).
 
-A quiescent, successfully-bound daemon prints nothing further and blocks; it responds to
+A quiescent, successfully-bound daemon prints nothing further; it responds to
 `SIGTERM`/`SIGINT` with a graceful drain (finishes in-flight handlers, then exits).
 
 ### 5. `ssh` in and run the acceptance verbs
 
-In terminal 2, a **fresh** session proves that the CLI connects from a cold start, with nothing carried over from a warm terminal. The CLI holds no certificate and needs no Vault login for these verbs. It reads its own config dir, a `0700` directory whose `0600` `maknae.yaml` holds `core.deployment_id`, a `vault` block with at least `addr`, and `transport.socket_path` when the socket is not the default; and it verifies the daemon against the public copy of the internal issuer that first start wrote (Chapter 2 §2):
+In terminal 2, a **fresh** session proves that the CLI connects from a cold start, with nothing carried over from a warm terminal. The CLI holds no certificate and needs no Vault login for these verbs. It reads `~/.maknae`, which enroll wrote (`MAKNAE_CONFIG_DIR` names another directory), and it verifies the daemon against the public copy of the internal issuer that first start wrote (Chapter 2 §2):
 
 ```bash
 ssh <operator>@<host>
-export MAKNAE_CONFIG_DIR="$HOME/.maknae-cli"   # the CLI's OWN config dir
 maknae ping
 maknae whoami
 ```
@@ -297,7 +276,7 @@ now, as of the last applied reload), and `maknae baseline-show` and
 and `maknae notice-acknowledge` ([Stop notices and containment incidents](#stop-notices-and-containment-incidents)).
 The packaged `authz.yaml` grants the `admin` role `admin.status`,
 `admin.subject.list`, `admin.baseline.show`, `admin.baseline.accept`, `admin.release`,
-`admin.notice.list` and `admin.notice.acknowledge`;
+`admin.notice.list`, `admin.notice.acknowledge` and `admin.cert.revoke`;
 `admin.config.show` and `admin.contain` ship **ungranted** and answer `not authorized` until a site
 adds it to a `roles:` grant. A refusal of an ungranted term is the default
 posture, not a fault to debug — check the grant before the daemon.
@@ -317,11 +296,10 @@ stdout and a non-zero exit.
 
 ### 6. Read the audit trail
 
-Back in terminal 1's config dir (or wherever `audit.jsonl_path` resolved to — default
-`<config_dir>/audit.jsonl` if the `audit:` section is absent):
+In terminal 1, at `audit.jsonl_path`, which enroll sets to `/var/log/maknae/audit.jsonl`:
 
 ```bash
-tail -f ~/.maknae/audit.jsonl
+sudo tail -f /var/log/maknae/audit.jsonl
 ```
 
 Each `ping`/`whoami` call lands (at least) one line — audit-then-respond ordering
@@ -417,13 +395,13 @@ canonical-sorted — `maknae-audit-append/src/record.rs` — not declaration ord
 ### 7. Grants, destinations and subjects (`authz.yaml`)
 
 Three additive keys govern what a role, and with `subjects:` an individual account, may DO beyond the built-in rules. The packaged
-`authz.yaml` grants `admin` seven administrative terms, and both `admin` and `user` the five conversation terms, `session.task`, `tool.catalog`, `board.post`, `board.read`, `board.manage` and `tool.invoke`; it allowlists nothing: no prompt is permitted
+`authz.yaml` grants `admin` eight administrative terms, and both `admin` and `user` the five conversation terms, `session.task`, `tool.catalog`, `board.post`, `board.read`, `board.manage` and `tool.invoke`; it allowlists nothing: no prompt is permitted
 until you write a `destinations:` entry.
 
 ```yaml
 roles:                       # #162: per-role action grants; deny beats allow inside a role
   admin:
-    allow: ["admin.status", "admin.subject.list", "admin.baseline.show", "admin.baseline.accept", "admin.release", "session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "board.post", "board.read", "board.manage", "tool.invoke", "admin.notice.list", "admin.notice.acknowledge"]   # as packaged
+    allow: ["admin.status", "admin.subject.list", "admin.baseline.show", "admin.baseline.accept", "admin.release", "session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "board.post", "board.read", "board.manage", "tool.invoke", "admin.notice.list", "admin.notice.acknowledge", "admin.cert.revoke"]   # as packaged
   user:
     allow: ["session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "board.post", "board.read", "board.manage", "tool.invoke"]   # as packaged
 destinations:                # #172: per-role egress allowlist for session.prompt
@@ -433,7 +411,7 @@ destinations:                # #172: per-role egress allowlist for session.promp
 
 - **Which terms a role may hold.** `admin`: `admin.status`, `admin.config.show`,
   `admin.subject.list`, `admin.baseline.show`, `admin.baseline.accept`,
-  `admin.contain`, `admin.release`, `admin.notice.list`, `admin.notice.acknowledge`, `session.prompt`, `session.new`, `session.close`,
+  `admin.contain`, `admin.release`, `admin.notice.list`, `admin.notice.acknowledge`, `admin.cert.revoke`, `session.prompt`, `session.new`, `session.close`,
   `session.list`, `session.delete`, `session.task`, `tool.catalog`, `board.post`, `board.read`, `board.manage` and `tool.invoke`. `user`: the six `session.*` terms, `tool.catalog`, `board.post`, `board.read`, `board.manage` and `tool.invoke` — writing an `admin.*` term under `user` refuses at boot, naming both the role and
   the term. `guest` and `adversary` are structural and take no grants; a `roles:` or
   `destinations:` key naming them refuses at boot too.
@@ -616,7 +594,7 @@ open indefinitely.
 
 ### Teardown
 
-`SIGTERM`/`SIGINT` the `maknaed` process (Ctrl-C in terminal 1) for a graceful drain; the
+Stop `maknaed` for a graceful drain (`sudo systemctl stop maknaed`; on macOS, `sudo launchctl bootout system/io.maknae.maknaed`); the
 socket file and the memory-only kernel leaf are gone when it exits. The CLI holds nothing
 between invocations: each `maknae` run connects, asks and exits.
 
@@ -651,7 +629,7 @@ A locally built package is unsigned. On a host that enforces GPG checks for loca
 
 ### 2. The Vault port (SELinux)
 
-Nothing to run. Under SELinux, Maknae's services may connect to Vault only on a port labeled `maknae_vault_port_t`: the Egress Daemon for its minting login and each Agent Daemon for its own login. `maknaed` does not connect to Vault. `maknae enroll` labels the port of `--vault-addr` before it contacts Vault, and refuses, with nothing written, if it cannot. Vault cannot listen on `443` (`http_port_t`). A changed port leaves the old label; `sudo /usr/libexec/maknae/maknae-selinux-ports.sh remove <port>` removes it.
+Nothing to run. Under SELinux, the Egress Daemon and each Agent Daemon may connect to Vault only on a port labeled `maknae_vault_port_t`: the Egress Daemon to unwrap the user's key on each turn and for its minting login, each Agent Daemon for its own login. `maknaed`, the runners and the launch helpers do not connect to Vault. The proxy holds no Vault login, and its domain may connect to every port. `maknae enroll` labels the port of `--vault-addr` before it contacts Vault, and refuses, with nothing written, if it cannot. Vault cannot listen on `443` (`http_port_t`). A changed port leaves the old label; `sudo /usr/libexec/maknae/maknae-selinux-ports.sh remove <port>` removes it.
 
 ### 3. Enroll
 
@@ -793,6 +771,7 @@ roles:
       - "tool.invoke"
       - "admin.notice.list"
       - "admin.notice.acknowledge"
+      - "admin.cert.revoke"
   user:
     allow:
       - "session.prompt"
@@ -835,7 +814,6 @@ Before any re-run of step 10, repeat `rm -f ~/projects/maknae-242/output.txt`. A
 sudo systemctl enable --now maknae-egress.socket
 sudo systemctl enable maknaed && sudo systemctl restart maknaed
 systemctl is-active maknaed maknae-egress.socket
-unset MAKNAE_CONFIG_DIR                      # Chapter 3 sets it; enroll's CLI config is ~/.maknae
 maknae login                                 # see first-provider step U1
 maknae ping                                  # expect: pong
 ```
@@ -1664,7 +1642,7 @@ maknae cert-revoke <serial>
 - **Revoking the kernel's own leaf.** `maknaed` signs itself a new leaf at once and presents it from then on. It journals `maknaed: crl: the revocation list names the kernel's own leaf; it is installed and sent, and members and agents refuse the kernel until it presents a new leaf`.
 - **When the list is published.** `maknaed` signs a new revocation list with the internal issuer at boot, after each revocation and after each unenroll, and journals `maknaed: crl: a new revocation list is installed: <n> entries`. The revocations are kept in the kernel graph store, so a restart keeps them.
 - **What the list does.** The kernel sends it to every member, to each Agent Daemon and to each person's helper. Each one refuses a listed leaf at its next handshake and in each signature check. An open session whose peer is listed ends, and an agent's ends with the termination reason `leaf-revoked`. A member that cannot install a list it is sent keeps the one it holds and writes one line to standard error. The `maknae` CLI is not sent the list.
-- **A component makes itself a new leaf.** A revoked component asks for another leaf with the same identity key at its next start or renewal, and is refused until it holds one; `sudo systemctl restart <its unit>` gives it one at once. To stop it for good, stop the component, or, for an agent, unenroll it. If its identity key may have been copied, replace the key as in [Replace a compromised issuer](#replace-a-compromised-issuer).
+- **A revoked component stays cut off until it is restarted.** Restart it (`sudo systemctl restart <its unit>`; on macOS, `sudo launchctl kickstart -k system/<its label>`), and it asks the issue socket for a new leaf with the same identity key. To stop it for good, stop the component, or, for an agent, unenroll it. If its identity key may have been copied, replace the key as in [Replace a compromised issuer](#replace-a-compromised-issuer).
 - **The list's size.** Each serial stays listed until 72 hours after its certificate ends, then drops off. The kernel refuses a list over 5 MiB.
 - **What it does not do.** A component restarted while `maknaed` is down holds no list until `maknaed` reaches it again. A list closes only the sessions whose peer it names.
 
@@ -2275,9 +2253,9 @@ An Agent Daemon runs under its own service account, one per agent, and reaches `
      --provider openai --model <model> --key-subpath openai --key-field api_key --context-tokens <n>
    ```
 
-   `--bind-cidr` is the address Vault sees, after any NAT, proxy or tunnel between this host and Vault ([configuration §6.4](configuration.md#64-enrolling-an-agent-daemon)). A SecretID bound to any other address fails every login: the agent's journal repeats `minting the plane leaf failed (AppRole login failed: … (status code 400))`, and no task is ever claimed. Vault's audit log shows the address it saw as `request.remote_address`; enroll again with that address and `--rotate`.
+   `--bind-cidr` is the address Vault sees, after any NAT, proxy or tunnel between this host and Vault ([configuration §6.4](configuration.md#64-enrolling-an-agent-daemon)). A SecretID bound to any other address fails every login: the agent's journal repeats `maknae-agentd: the Vault login could not be obtained (AppRole login failed: … (status code 400)); retrying in <n>s`, and no task is ever claimed. Vault's audit log shows the address it saw as `request.remote_address`; enroll again with that address and `--rotate`.
 
-   Every agent is bound to `user`; enroll also writes a commented starter `/etc/maknae/agents/hobi/policy.yaml` when none exists and never replaces one. `--persona self` lets the agent keep its own persona instead of `persona.md`; a `persona.md` in the agent's home is outside its tasks right, so its `policy.yaml` must grant `Read(~/persona.md)` for the daemon to read it. Enroll seals the SecretID on this host, writes `/etc/maknae/agents/hobi/enrollment.yaml` and `agent.yaml`, and gives the `hobi` account read access to those files, `persona.md`, the directories above them and the three certificates in `/etc/maknae/tls`, and to nothing else. If enroll reports that it could not grant an entry, the agent is enrolled but cannot read its configuration: fix the cause and run `sudo maknae enroll agent hobi --refresh-access`. On Linux enroll also gives the agent a seal key pair when either half is missing: the private key is sealed with `systemd-creds` to `/etc/maknae/private/agent-hobi-seal-key.cred`, which the instance's drop-in loads as `agent-hobi-seal-key`, and the public key goes to `/etc/maknae/egress/agents/hobi.seal.pub` (`root:_maknae-egress 0640`, in a `root:_maknae-egress 0750` directory), where the Egress Daemon reads it to seal each GitHub App token it mints for the agent ([Mint GitHub App tokens](#mint-github-app-tokens)). `--rotate-seal-key` replaces both halves, also with `--refresh-access`. On Linux enroll then starts the agent as `maknae-agent@hobi.service`, after naming its home to the AppArmor profile and reloading it on a Debian host; on macOS as the launchd job `io.maknae.maknae-agentd.hobi`, whose stderr is `/usr/local/var/log/maknae-agent/hobi/agentd.err`. Run `--refresh-access` too after replacing `persona.md` or changing the account's home; it touches no Vault, and on Linux it rewrites the instance's drop-in and restarts it. On a host with the launch package (`/usr/lib/systemd/system/maknae-launch@.service` present), enroll also binds the agent's launch helper to it: the drop-in `maknae-agent@hobi.service.d/maknae-launch.conf` makes the agent want and start after `maknae-launch@<uid>.service`, and `maknae-launch@<uid>.service.d/maknae-agent.conf` binds the helper to the agent, starts it after the agent's fence, lets it write the agent's home (the helper's unit makes the rest of the system read-only), keeps it running and names its agent (`MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent hobi`, `Restart=always`), and refuses a sixth start within ten minutes. Every start counts toward that limit, those the agent's own restarts pull in included, not only failed ones. A helper that fails costs the agent its tool launches, not the agent. Enroll and `--refresh-access` clear the helper's start limit along with the agent's; to clear it by hand, run `sudo systemctl reset-failed maknae-launch@<uid>.service` and restart the agent. An earlier helper drop-in that binds the same agent under another uid (the account recreated with a new uid before a `--rotate` re-enroll) is removed, and that helper is stopped. Such a re-enroll also removes what the old uid still holds. Every start removes the agent's fence drop-in from `user@<old uid>.service`. Once the agent runs under the new uid, enroll removes the old uid's read grants on the agent's own directory and files, its read grants on the shared files (`/etc/maknae`, `tls`, the CA certificates, `agents`) unless another enrolled agent now has that uid, and its network fence table `inet maknae_agent_<old uid>` unless an enrolled agent or a live account now has that uid. Enroll prints one line for each thing it leaves to the uid's new holder, and does not retry those. Until the rest is gone, the old uid stays in the agent's state file, and `--refresh-access`, the next enroll or `remove-agent` retries it. On a host without the launch package enroll removes both drop-ins. The helper reads only the named agent's `enrollment.yaml`, and refuses to start without `--agent` (`uid <n> is in maknae-agents but no --agent was given; run sudo maknae enroll agent <id> --refresh-access`) or when the enrollment's uid is not its own. Enrollment is idempotent: after installing, upgrading or removing the launch package, run `sudo maknae enroll agent <id> --refresh-access` for each agent to bring it into line. An upgrade restarts each agent's helper, and one whose drop-in predates `--agent` refuses until that refresh.
+   Every agent is bound to `user`; enroll also writes a commented starter `/etc/maknae/agents/hobi/policy.yaml` when none exists and never replaces one. `--persona self` lets the agent keep its own persona instead of `persona.md`; a `persona.md` in the agent's home is outside its tasks right, so its `policy.yaml` must grant `Read(~/persona.md)` for the daemon to read it. Enroll seals the SecretID on this host, writes `/etc/maknae/agents/hobi/enrollment.yaml` and `agent.yaml`, and gives the `hobi` account read access to those files, `persona.md`, the directories above them and two certificates in `/etc/maknae/tls`, `maknae-int-ca.crt` and `vault-ca.crt`, and to nothing else. If enroll reports that it could not grant an entry, the agent is enrolled but cannot read its configuration: fix the cause and run `sudo maknae enroll agent hobi --refresh-access`. On Linux enroll also gives the agent a seal key pair when either half is missing: the private key is sealed with `systemd-creds` to `/etc/maknae/private/agent-hobi-seal-key.cred`, which the instance's drop-in loads as `agent-hobi-seal-key`, and the public key goes to `/etc/maknae/egress/agents/hobi.seal.pub` (`root:_maknae-egress 0640`, in a `root:_maknae-egress 0750` directory), where the Egress Daemon reads it to seal each GitHub App token it mints for the agent ([Mint GitHub App tokens](#mint-github-app-tokens)). `--rotate-seal-key` replaces both halves, also with `--refresh-access`. Enroll and `--refresh-access` also give the agent an identity key when it has none, and on Linux one for its helper: sealed with `systemd-creds` to `/etc/maknae/private/agent-hobi-identity-key.cred` and `helper-hobi-identity-key.cred` (on macOS the System-keychain item `io.maknae.maknae-agentd.identity-key`, account `hobi`), with their public keys registered as `/etc/maknae/identity/maknae-agent-hobi.pub` and `maknae-helper-hobi.pub`. A key in place is kept. With them the agent and its helper ask `maknaed`'s issue socket for their leaves. On Linux enroll then starts the agent as `maknae-agent@hobi.service`, after naming its home to the AppArmor profile and reloading it on a Debian host; on macOS as the launchd job `io.maknae.maknae-agentd.hobi`, whose stderr is `/usr/local/var/log/maknae-agent/hobi/agentd.err`. Run `--refresh-access` too after replacing `persona.md` or changing the account's home; it touches no Vault, and on Linux it rewrites the instance's drop-in and restarts it. On a host with the launch package (`/usr/lib/systemd/system/maknae-launch@.service` present), enroll also binds the agent's launch helper to it: the drop-in `maknae-agent@hobi.service.d/maknae-launch.conf` makes the agent want and start after `maknae-launch@<uid>.service`, and `maknae-launch@<uid>.service.d/maknae-agent.conf` binds the helper to the agent, starts it after the agent's fence, lets it write the agent's home (the helper's unit makes the rest of the system read-only), keeps it running and names its agent (`MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent hobi`, `Restart=always`), and refuses a sixth start within ten minutes. Every start counts toward that limit, those the agent's own restarts pull in included, not only failed ones. A helper that fails costs the agent its tool launches, not the agent. Enroll and `--refresh-access` clear the helper's start limit along with the agent's; to clear it by hand, run `sudo systemctl reset-failed maknae-launch@<uid>.service` and restart the agent. An earlier helper drop-in that binds the same agent under another uid (the account recreated with a new uid before a `--rotate` re-enroll) is removed, and that helper is stopped. Such a re-enroll also removes what the old uid still holds. Every start removes the agent's fence drop-in from `user@<old uid>.service`. Once the agent runs under the new uid, enroll removes the old uid's read grants on the agent's own directory and files, its read grants on the shared files (`/etc/maknae`, `tls`, the two certificates, `agents`) unless another enrolled agent now has that uid, and its network fence table `inet maknae_agent_<old uid>` unless an enrolled agent or a live account now has that uid. Enroll prints one line for each thing it leaves to the uid's new holder, and does not retry those. Until the rest is gone, the old uid stays in the agent's state file, and `--refresh-access`, the next enroll or `remove-agent` retries it. On a host without the launch package enroll removes both drop-ins. The helper reads only the named agent's `enrollment.yaml`, and refuses to start without `--agent` (`uid <n> is in maknae-agents but no --agent was given; run sudo maknae enroll agent <id> --refresh-access`) or when the enrollment's uid is not its own. Enrollment is idempotent: after installing, upgrading or removing the launch package, run `sudo maknae enroll agent <id> --refresh-access` for each agent to bring it into line. An upgrade restarts each agent's helper, and one whose drop-in predates `--agent` refuses until that refresh.
 
    On Linux enroll also fences the agent's account, before it starts the agent: an nftables table, `inet maknae_agent_<uid>`, lets the account's uid and its `/etc/subuid` ranges reach only `maknae-proxy`'s `listen:` addresses, the addresses the agent's Vault name resolves to on the Vault port, and port 53 at the `nameserver`s in `/etc/resolv.conf`, and drops the rest ([configuration §6.4](configuration.md#64-enrolling-an-agent-daemon), Network fence). Enroll reads those inputs before it mints anything, so it refuses, with nothing minted, while `/etc/maknae/proxy.yaml` is missing or invalid or the Vault name does not resolve. Each input is read at enroll only: run `sudo maknae enroll agent hobi --refresh-access` after the Vault name moves to another address, after the resolvers in `resolv.conf` change (DHCP or NetworkManager can rewrite it), and after `proxy.yaml`'s `listen:` changes. Until you do, the agent cannot reach that destination. A host whose `resolv.conf` names no `nameserver` gives the agent no DNS (glibc's fallback to `127.0.0.1` is not admitted), so its Vault address must then be a literal address or a name in `/etc/hosts`.
 
@@ -2349,7 +2327,7 @@ An Agent Daemon runs under its own service account, one per agent, and reaches `
    sudo maknae enroll remove-agent hobi
    ```
 
-   On Linux it first stops `maknae-agent@hobi.service` and, when the launch package is installed, the agent's helper `maknae-launch@<uid>.service`, in one call, then disables the agent and removes its drop-ins, the helper's `maknae-agent.conf` among them (found by its contents when the account is gone), and, on a Debian host, the home it named to the AppArmor profile; the fence stays enabled and loaded; on macOS it boots out `io.maknae.maknae-agentd.hobi`, removes its plist and `/usr/local/var/log/maknae-agent/hobi`, and runs `launchctl enable` on the label so no `launchctl disable` outlives the agent. It then removes the account's read access, then `agent.yaml` and `enrollment.yaml` and, on Linux, both halves of the agent's seal key, disables the Vault entity, destroys the SecretIDs and removes the sealed SecretID, and on Linux tears the fence down last: it stops and disables `maknae-agent-fence@hobi.service`, removes its `rules.conf` drop-in and the `user@<uid>.service.d/maknae-fence-hobi.conf` drop-in, runs `systemctl daemon-reload`, stops `user@<uid>.service`, and deletes the table only when `pgrep -u <uid>` finds no process still running as the account. A process it finds (a `sudo -u hobi`, `su` or `ssh` session, say), or a `pgrep` that cannot answer, keeps the table, because deleting it would give that process an unfenced network: the command names the processes' ids; stop them, then run `nft delete table inet maknae_agent_<uid>`. Processes under the account's subordinate ids are not checked. A run that fails earlier leaves the fence unit enabled, so the account stays fenced, across a reboot too. If the teardown itself fails, it says the agent was removed except for its network fence and names each step to finish by hand. Before it changes anything it writes the account's uid into the agent's state file if that file lacks it, so a run after a failed one still deletes the table; when no uid is recorded anywhere it deletes no table, exits non-zero and says how to find and delete the table by hand. Then reload: until a reload succeeds, the agent stays admitted. After it, the agent's next request is refused, each of its open tasks is closed `agent-gone` for its tasker to collect, and the account is an ordinary account again. `policy.yaml`, `persona.md` and the directory stay; delete them by hand if you will not re-enroll. On macOS, if the `hobi` account was deleted first, it warns that the account's ACEs stay on `/etc/maknae` and its files and continues; remove them by hand with `chmod -h -a`. When the command fails, run it again before deleting the directory; it still completes once the directory is gone. A login token the agent already holds stays valid until `agent_token_max_ttl`, refused only while the entity stays disabled. When the role and the entity were both already absent, nothing is disabled, and a held token lives until `agent_token_max_ttl`. Re-enrolling re-enables the entity, and such a token works again until `agent_token_max_ttl`.
+   On Linux it first stops `maknae-agent@hobi.service` and, when the launch package is installed, the agent's helper `maknae-launch@<uid>.service`, in one call, then disables the agent and removes its drop-ins, the helper's `maknae-agent.conf` among them (found by its contents when the account is gone), and, on a Debian host, the home it named to the AppArmor profile; the fence stays enabled and loaded; on macOS it boots out `io.maknae.maknae-agentd.hobi`, removes its plist and `/usr/local/var/log/maknae-agent/hobi`, and runs `launchctl enable` on the label so no `launchctl disable` outlives the agent. It then removes the account's read access, then the agent's and its helper's registry entries in `/etc/maknae/identity` and their sealed identity keys (on macOS the agent's identity item), then `agent.yaml` and `enrollment.yaml` and, on Linux, both halves of the agent's seal key, disables the Vault entity, destroys the SecretIDs and removes the sealed SecretID, and on Linux tears the fence down last: it stops and disables `maknae-agent-fence@hobi.service`, removes its `rules.conf` drop-in and the `user@<uid>.service.d/maknae-fence-hobi.conf` drop-in, runs `systemctl daemon-reload`, stops `user@<uid>.service`, and deletes the table only when `pgrep -u <uid>` finds no process still running as the account. A process it finds (a `sudo -u hobi`, `su` or `ssh` session, say), or a `pgrep` that cannot answer, keeps the table, because deleting it would give that process an unfenced network: the command names the processes' ids; stop them, then run `nft delete table inet maknae_agent_<uid>`. Processes under the account's subordinate ids are not checked. A run that fails earlier leaves the fence unit enabled, so the account stays fenced, across a reboot too. If the teardown itself fails, it says the agent was removed except for its network fence and names each step to finish by hand. Before it changes anything it writes the account's uid into the agent's state file if that file lacks it, so a run after a failed one still deletes the table; when no uid is recorded anywhere it deletes no table, exits non-zero and says how to find and delete the table by hand. Then reload: until a reload succeeds, the agent stays admitted. After it, the agent's next request is refused, each of its open tasks is closed `agent-gone` for its tasker to collect, and the account is an ordinary account again. `policy.yaml`, `persona.md` and the directory stay; delete them by hand if you will not re-enroll. On macOS, if the `hobi` account was deleted first, it warns that the account's ACEs stay on `/etc/maknae` and its files and continues; remove them by hand with `chmod -h -a`. When the command fails, run it again before deleting the directory; it still completes once the directory is gone. A login token the agent already holds stays valid until `agent_token_max_ttl`, refused only while the entity stays disabled. When the role and the entity were both already absent, nothing is disabled, and a held token lives until `agent_token_max_ttl`. Re-enrolling re-enables the entity, and such a token works again until `agent_token_max_ttl`.
 
 ## Mint GitHub App tokens
 

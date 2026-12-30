@@ -321,7 +321,7 @@ maknae: no model access: no providers are defined in <B's home>/.maknae/provider
 
 **Command.**
 
-1. The administrator runs the full enroll from [runbook](runbook.md) Chapter 4, step 3, with `--rotate-seal-key` added. It needs the administrator Vault token. It also rotates `maknaed`'s own SecretID and rewrites the root `maknae.yaml`, so set any raised `transport.prompt_max_bytes` again afterwards:
+1. The administrator runs the full enroll from [runbook](runbook.md) Chapter 4, step 3, with `--rotate-seal-key` added. It needs no Vault token unless the Egress Daemon mints GitHub App tokens. It also rewrites the root `maknae.yaml`, so set any raised `transport.prompt_max_bytes` again afterwards:
 
    ```bash
    sudo maknae enroll \

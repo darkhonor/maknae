@@ -1,4 +1,4 @@
-# ADR-0043: Maknae's own certificate authority — a root made at first start and kept offline, an internal issuer in `maknaed` that signs every component's leaf on a socket of its own, identity keys registered per component, revocation kept in the graph, and Vault for secrets alone
+# ADR-0043: Maknae's own certificate authority — a root made at first start, sealed on the host and kept out of the daemon, an internal issuer in `maknaed` that signs every component's leaf on a socket of its own, identity keys registered per component, revocation kept in the graph, and Vault for secrets alone
 
 - **Status:** Accepted (2026-12-29)
 - **Date:** 2026-12-31
@@ -43,7 +43,7 @@ Vault still has a job: it holds people's and agents' provider keys and forge cre
 
    The root key is read only by `maknae first-start` and `maknae ca renew`, run as root. It is never in the daemon.
 
-3. **First start makes what is missing, and only that.** `sudo maknae first-start` runs at boot from `maknae-first-start.service` (`Type=oneshot`, `RemainAfterExit=yes`, `After=tpm2.target`), which every Maknae system unit `Requires=` and follows. On macOS the LaunchDaemon `io.maknae.first-start` runs it at load, and the package's postinstall bootstraps that job.
+3. **First start makes what is missing, and only that.** `sudo maknae first-start` runs at boot from `maknae-first-start.service` (`Type=oneshot`, `RemainAfterExit=yes`, `After=tpm2.target`), which each unit that reads what it makes `Requires=` and follows: `maknaed`, `maknae-egress`, `maknae-proxy`, `maknae-agent@`, an agent's helper `maknae-launch@` and the two runners. The socket units, the sync-back job, the agent fence and a person's helper (a user unit) do not. On macOS the LaunchDaemon `io.maknae.first-start` runs it at load, and the package's postinstall bootstraps that job.
    - It refuses a caller that is not root, and takes a lock on `/etc/maknae` so that it never runs beside another first start or a `ca renew`.
    - With no root key it makes the whole CA. With the root in place and an issuer's key missing, it makes a new issuer under the existing root and writes its certificate over the old one in place. A CA key present without its certificate is refused, and nothing is written.
    - It makes the Egress Daemon's sealing key pair when none is in place, and the identity key of each fixed component (decision 4).
@@ -54,7 +54,7 @@ Vault still has a job: it holds people's and agents' provider keys and forge cre
 
 4. **Each component proves itself with an identity key of its own.**
    - An identity key is an ML-DSA-87 key pair. It signs a request for a leaf; it is never the leaf's key, and a new leaf has a new key.
-   - First start makes the keys of the people's runner, the agents' runner, the Egress Daemon and the proxy (macOS: the Egress Daemon and the proxy, since macOS has no runners). `maknae enroll agent` makes an agent's key and its helper's, and `maknae enroll remove-agent` removes them before anything else of the agent.
+   - First start makes the keys of the people's runner, the agents' runner, the Egress Daemon and the proxy (macOS: the Egress Daemon and the proxy, since macOS has no runners). `maknae enroll agent` makes an agent's key and, on Linux, its helper's. `maknae enroll remove-agent` stops the agent and its helper and removes the account's read access, then removes both keys and their registry files before the agent's configuration files and anything in Vault.
    - The private key is sealed where the component's unit loads it: `/etc/maknae/private/<name>-identity-key.cred` on Linux (`agent-<id>-identity-key.cred` and `helper-<id>-identity-key.cred` for an agent), a System-keychain item on macOS.
    - The public key is registered in `/etc/maknae/identity/<name>.pub`: one file per component, `root` `0644`, in a `root` `0755` directory, the key in lowercase hex with no newline, at most 5 184 bytes. `<name>` is `maknae-tool-run-people`, `maknae-tool-run-agents`, `maknae-egress`, `maknae-proxy`, `maknae-agent-<id>` or `maknae-helper-<id>`.
    - The kernel reads the file at each request, so an enrollment and a removal take effect with no reload, and nothing is cached.
@@ -71,17 +71,18 @@ Vault still has a job: it holds people's and agents' provider keys and forge cre
    - A component with no leaf asks again after 1 s, doubling to 60 s, and serves nothing until it holds one.
    - *Asserted by:* `a_registered_component_at_its_own_uid_is_issued_a_leaf_with_the_kernels_name_usages_and_lifetime`, `a_proof_from_an_unregistered_key_is_refused`, `a_registered_key_presented_from_another_uid_is_refused`, `a_registered_key_presented_from_another_selinux_domain_is_refused_and_no_context_is_judged_by_uid`, `an_unenrolled_agents_request_is_refused_though_its_key_is_still_registered`, `a_request_naming_the_kernel_is_refused` and `a_request_whose_csr_does_not_verify_is_refused` in `crates/maknae-kernel/src/issue_socket.rs`; `a_proof_made_on_one_connection_does_not_verify_on_another`, `the_proof_covers_the_domain_the_binding_and_the_length_prefixed_name_and_request` and `the_wait_doubles_from_one_second_and_stops_at_sixty` in `crates/maknae-vault/src/issue.rs`.
 
-6. **One request in flight per uid.** The threat is an agent's own process, which may open the issue socket as often as it likes.
-   - The kernel serves at most one issue connection per peer uid at a time. Before the handshake it drops a second connection from a uid that has one open, a connection from a uid that is no component's, and one whose credentials or context were not captured.
+6. **At most two connections per uid.** The threat is an agent's own process, which may open the issue socket as often as it likes.
+   - The kernel serves at most two issue connections per peer uid at a time. Before the handshake it drops a third connection from a uid that has two open, with the reason `uid <uid> already has 2 issue connections open`, a connection from a uid that is no component's, and one whose credentials or context were not captured.
    - Each drop is a `connection` deny record on the bounded queue the accept loop uses for its own refusals, so a flood costs the loop no audit write.
-   - Two components share a uid in two cases: the two runners at uid 0, and an agent with its helper. The one that is dropped asks again, and finds the slot free once the other's single exchange ends.
-   - *Asserted by:* `a_uid_holds_one_slot_until_it_leaves`, `a_second_connection_from_a_uid_with_one_open_is_dropped_before_the_handshake_and_recorded`, `a_peer_at_no_components_uid_is_dropped_before_the_handshake_and_recorded` and `two_runners_at_one_uid_both_hold_a_leaf_after_the_dropped_one_asks_again` in `crates/maknae-kernel/src/issue_socket.rs`.
+   - Two components share a uid in two cases: the two runners at uid 0, and an agent with its helper. Each pair is served at once.
+   - *Asserted by:* `a_uid_holds_two_slots_and_a_slot_frees_when_it_is_left`, `a_peer_at_no_components_uid_is_dropped_before_the_handshake_and_recorded`, `a_uid_is_served_again_once_its_connection_ends_issued_or_refused` and `two_runners_at_one_uid_are_served_at_once_and_a_third_connection_is_refused` in `crates/maknae-kernel/src/issue_socket.rs`.
 
 7. **The kernel's own leaf, lifetimes and rotation.**
    - `maknaed` loads the internal issuer's certificate from `/etc/maknae/tls/` and its key from its unit's credential (macOS: its keychain item), and signs its own `plane/kernel` leaf locally. It refuses to start when the key is not the certificate's.
    - It dials nothing to start and reads nothing from Vault. Its trust domain is `core.deployment_id`.
    - An agent's and a helper's leaf lives 3 600 s (1 hour). The kernel's, each runner's, the Egress Daemon's and the proxy's live 259 200 s (72 hours).
    - Each holder makes a new key and asks again at two thirds of its leaf's life. A failed renewal is retried while the component keeps serving on the leaf it holds; at the leaf's end the component restarts.
+   - Each holder re-reads its leaf's age at least once a minute, on the wall clock, so a host that was suspended renews shortly after it wakes.
    - The issuer refuses to sign a leaf that would outlive the issuer's own certificate (refusal `issuer`), so an issuer nobody renewed stops issuing instead of issuing past its end.
    - *Asserted by:* `the_kernel_signs_its_own_leaf_at_start_and_it_verifies_anchored_on_the_issuer`, `an_agents_leaf_ends_one_hour_after_it_is_signed_and_a_runners_seventy_two` and `the_kernel_refuses_to_start_on_an_issuer_key_that_is_not_the_certificates` in `crates/maknae-kernel/src/issuer.rs`; `a_leaf_that_would_outlive_its_issuer_is_refused` in `crates/maknae-crypto/src/ca.rs`.
 
@@ -92,6 +93,7 @@ Vault still has a job: it holds people's and agents' provider keys and forge cre
    - A revoked serial is a `Revoked` node in the graph's control layer, keyed by the serial, holding when it was revoked and the latest its certificate ends: the leaf's end when the kernel holds the leaf, else now + 259 200 s, the longest a leaf lives. A serial leaves the store at the next revocation or boot once that end is 259 200 s past. There is no cap on the number stored.
    - The internal issuer signs a list of every stored serial, due 259 200 s after it is signed. The kernel signs and installs it at boot and after every revocation, and sends it to every member, every agent and every person's helper in parts, as before. Every verifier refuses a listed leaf.
    - Revoking the kernel's own leaf makes the kernel sign itself a new one at once.
+   - Any other component whose leaf an admin revokes stays cut off until it is restarted; it then asks for a new leaf with the same identity key.
    - If the save or the list fails, the admin is told which, and the record says so. A `cert.revoke` record that cannot be written is kept and tried again after each policy reload or live change and at stop; the admin is told `the revocation is in force; its record is not on the trail yet`.
    - *Asserted by:* `a_signed_leaf_is_held_until_it_expires_and_kept_72_hours_past_and_a_forgotten_name_holds_none` and `the_list_names_every_serial_given_with_its_time_and_is_due_in_seventy_two_hours` in `crates/maknae-kernel/src/issuer.rs`; `an_agent_holding_its_bound_of_leaves_is_refused_and_a_member_is_not` in `crates/maknae-kernel/src/issue_socket.rs`; `a_listed_serial_is_refused_and_an_unlisted_one_admitted` in `crates/maknae-crypto/src/ca.rs`.
 
@@ -125,7 +127,7 @@ The root stays out of the daemon, so the CA itself is not lost with it. A compro
 - **Two root runners, without SELinux, are not separated.** Both are uid 0. On a host without enforcing SELinux each can read the other's identity key and ask for the other's leaf, as it could read the other's credentials before.
 - **Issued serials are held in memory.** After a kernel restart an unenroll can revoke only the leaves issued since. An older leaf of that agent lasts at most its hour, and every request under it is refused as unenrolled either way.
 - **On macOS the root key's and the client issuer's keychain items trust the `maknae` binary, not uid 0.** The binary's root check, made before any keychain call, is the control. A user who runs `maknae` is refused before it reads either item.
-- **A process at an agent's uid can hold that uid's one request.** It can keep the agent and its helper from renewing, and no one else.
+- **A process at an agent's uid can hold that uid's two connections.** It can keep the agent and its helper from renewing, and no one else.
 - **A replaced issuer's old certificate stays valid under the root.** It is distrusted only because nothing anchors on the root.
 - **An issuer renewed after the root's fifth year ends after the root.** `ca renew` gives the issuer five more years whatever the root has left. Nothing anchors on the root, so leaves keep verifying, but the chain to the root no longer does once the root has ended.
 - **A `cert.revoke` record not yet written is held in memory.** If `maknaed` ends before it is appended, the trail never shows that revocation, though the graph still keeps it and the list still names it.

@@ -467,7 +467,7 @@ Dated as-built amendment. Four statements.
 - A deny: reason `refused: <refusal>; peer context <context>`, or `; no peer context` where the socket reported none, the claimed name as the object when the request named one, posture `unauthorized`. The refusals are `request`, `unknown-name`, `not-enrolled`, `not-registered`, `peer`, `proof`, `leaf-limit` and `issuer`.
 - A leaf whose record cannot be appended is not issued and not held.
 
-**2. Connection refusals on the issue socket.** A connection closed before the handshake is a `connection` record, `deny`, posture `unauthorized`, reason `uid <uid> is no component's`, `uid <uid> already has an issue connection open`, or `peer credentials not captured: …` / `peer security context not captured: …`. These go on the accept loop's bounded queue, as the other sockets' pre-handshake refusals do (amendment 2026-09-25, #265).
+**2. Connection refusals on the issue socket.** A connection closed before the handshake is a `connection` record, `deny`, posture `unauthorized`, reason `uid <uid> is no component's`, `uid <uid> already has 2 issue connections open`, or `peer credentials not captured: …` / `peer security context not captured: …`. These go on the accept loop's bounded queue, as the other sockets' pre-handshake refusals do (amendment 2026-09-25, #265).
 
 **3. `cert.revoke`.** Event `cert`, `permit`, posture `authorized`, one record per revoked serial.
 - At an unenroll: `revoked: serial <hex>, until <unix>; by unenroll of agent <id>`.

@@ -42,7 +42,7 @@ macOS on Apple Silicon, installed from the `.pkg` (`packaging/macos/README.md`).
 
 ### Every Linux host
 
-- **A TPM 2.0, or a vTPM on a VM.** `maknae enroll` seals the daemon's Vault SecretID, the kernel graph key, the Egress Daemon's sealing key and the proxy's Vault SecretID to it with `systemd-creds --with-key=tpm2`, and refuses, with nothing written, when a round-trip through the TPM fails. A host with no TPM, such as a Raspberry Pi, is not a host-package target. macOS uses the System keychain instead.
+- **A TPM 2.0, or a vTPM on a VM.** `maknae first-start` and `maknae enroll` seal Maknae's keys to it with `systemd-creds --with-key=tpm2`: the certificate authority's keys, the Egress Daemon's sealing key, each component's identity key, the kernel graph key and each agent's SecretID. Enroll refuses, with nothing written, when a round-trip through the TPM fails. A host with no TPM, such as a Raspberry Pi, is not a host-package target. macOS uses the System keychain instead.
 
 ### Tool launches (Linux)
 

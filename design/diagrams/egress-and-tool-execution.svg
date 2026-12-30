@@ -116,10 +116,6 @@
 <path d="M740 540 L740 430 L845 430 L845 256 L930 256 L930 238" fill="none" stroke="#5F5E5A" stroke-width="1.5" marker-end="url(#arrow)"/>
 <circle cx="845" cy="400" r="10" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="1.25"/>
 <text x="845" y="404" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#5F5E5A" text-anchor="middle">9</text>
-<path d="M755 180 L860 180" fill="none" stroke="#5F5E5A" stroke-width="1.5" marker-end="url(#arrow)"/>
-<circle cx="808" cy="180" r="10" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="1.25"/>
-<text x="808" y="184" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#5F5E5A" text-anchor="middle">10</text>
-<text x="808" y="165" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#2C2C2A" text-anchor="middle">direct</text>
 <path d="M318 160 L318 88 L1100 88 L1100 160" fill="none" stroke="#5F5E5A" stroke-width="1.5" marker-end="url(#arrow)"/>
 <circle cx="805" cy="88" r="10" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="1.25"/>
 <text x="805" y="92" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#5F5E5A" text-anchor="middle">14</text>
@@ -176,8 +172,8 @@
 <text x="64" y="1087" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#2C2C2A" text-anchor="start">upstream (§6.4); its Vault child-token credential class is #765.</text>
 <circle cx="616" cy="836" r="10" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="1.25"/>
 <text x="616" y="840" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#5F5E5A" text-anchor="middle">10</text>
-<text x="634" y="834" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#2C2C2A" text-anchor="start">The trust plane calls Vault directly: maknaed for its own AppRole and plane</text>
-<text x="634" y="847" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#2C2C2A" text-anchor="start">certificates.</text>
+<text x="634" y="834" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#2C2C2A" text-anchor="start">maknaed calls no Vault: it signs every plane certificate with its own internal</text>
+<text x="634" y="847" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#2C2C2A" text-anchor="start">issuer (ADR-0043).</text>
 <circle cx="616" cy="866" r="10" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="1.25"/>
 <text x="616" y="870" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#5F5E5A" text-anchor="middle">11</text>
 <text x="634" y="864" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#2C2C2A" text-anchor="start">A model turn: maknaed decides session.prompt and hands maknae-egress the sealed</text>
@@ -191,7 +187,7 @@
 <text x="634" y="937" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#2C2C2A" text-anchor="start">Vault, directly (ADR-0028 decision 6).</text>
 <circle cx="616" cy="956" r="10" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="1.25"/>
 <text x="616" y="960" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#5F5E5A" text-anchor="middle">14</text>
-<text x="634" y="954" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#2C2C2A" text-anchor="start">The maknae CLI and TUI call Vault directly (login, certificate, wrapped reads):</text>
+<text x="634" y="954" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#2C2C2A" text-anchor="start">The maknae CLI and TUI call Vault directly (login, wrapped reads):</text>
 <text x="634" y="967" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#2C2C2A" text-anchor="start">Maknae's own trust-plane traffic, which stays direct (§10 item 1).</text>
 <circle cx="616" cy="986" r="10" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="1.25"/>
 <text x="616" y="990" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#5F5E5A" text-anchor="middle">15</text>

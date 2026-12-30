@@ -149,10 +149,10 @@ maknae whoami   # -> uid=<n>
 
 The packaged `authz.yaml` grants the `admin` role `admin.status`,
 `admin.subject.list`, `admin.baseline.show`, `admin.baseline.accept`,
-`admin.release`, `admin.notice.list` and `admin.notice.acknowledge`, so the
+`admin.release`, `admin.notice.list`, `admin.notice.acknowledge` and `admin.cert.revoke`, so the
 enrolled administrator can run `maknae status`, `maknae subject-list`,
-`maknae baseline-show`, `maknae baseline-accept`, `maknae release` and
-`maknae notice-acknowledge`. `maknae config-show` and `maknae contain` ship **ungranted**
+`maknae baseline-show`, `maknae baseline-accept`, `maknae release`,
+`maknae notice-acknowledge` and `maknae cert-revoke`. `maknae config-show` and `maknae contain` ship **ungranted**
 and return `not authorized` until a site grants them (ADR-0010).
 
 On **upgrade**, re-run `maknae enroll` before restarting the daemon if the

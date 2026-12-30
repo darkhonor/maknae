@@ -117,7 +117,7 @@ sudo chmod 0640 /etc/maknae/config.d/10-provider.yaml
 
 ### 4. Allow the prompt
 
-Nothing may reach a model until policy says so. The packaged `authz.yaml` already has a `roles:` key granting `admin` its seven administrative terms, and both `admin` and `user` the five conversation terms, `session.task`, `tool.catalog`, `board.post`, `board.read`, `board.manage` and `tool.invoke`, and a second `roles:` key refuses the whole file, so edit it in place (`sudoedit /etc/maknae/authz.yaml`): add a `destinations:` key. The end of the file then reads:
+Nothing may reach a model until policy says so. The packaged `authz.yaml` already has a `roles:` key granting `admin` its eight administrative terms, and both `admin` and `user` the five conversation terms, `session.task`, `tool.catalog`, `board.post`, `board.read`, `board.manage` and `tool.invoke`, and a second `roles:` key refuses the whole file, so edit it in place (`sudoedit /etc/maknae/authz.yaml`): add a `destinations:` key. The end of the file then reads:
 
 ```yaml
 roles:
@@ -141,6 +141,7 @@ roles:
       - "tool.invoke"
       - "admin.notice.list"
       - "admin.notice.acknowledge"
+      - "admin.cert.revoke"
   user:
     allow:
       - "session.prompt"
@@ -244,6 +245,7 @@ Enroll writes `~/.maknae` only for the account that ran it. Each further local u
          - "tool.invoke"
          - "admin.notice.list"
          - "admin.notice.acknowledge"
+         - "admin.cert.revoke"
      user:
        allow:
          - "session.prompt"
@@ -606,7 +608,7 @@ A connection that fails without any answer from the provider is not in this tabl
 | `maknae: stopped: the conversation has reached the platform's frame bound` | your own `transport.prompt_max_bytes` in `~/.maknae` is smaller than your window needs; or, with none set, the conversation's framing outgrew the margin in `context_tokens × 6` bytes (very many small turns: the meter counts text, not framing) | remove the setting, and the loop derives its cap from `context_tokens`; otherwise start a new conversation |
 | `journalctl -u maknae-egress` (on macOS, `maknae-egress.err`) shows file or prompt text after `provider answered …` | some servers quote the rejected request in their error body | expected: the journal can hold up to 4 KiB of conversation content; limit who reads it (`docs/configuration.md` §6.2). On macOS the `.err` file holds the same content, and nothing rotates it |
 
-**Rotating the seal key.** Run the full enroll again with `--rotate-seal-key`; it needs your administrator Vault token, as in step 2:
+**Rotating the seal key.** Run the full enroll again with `--rotate-seal-key`; as in step 2, it needs no Vault token unless the Egress Daemon mints GitHub App tokens:
 
 ```bash
 sudo maknae enroll \
@@ -616,7 +618,7 @@ sudo maknae enroll \
   --rotate-seal-key
 ```
 
-Then restart the Egress Daemon with the command enroll prints; until then every turn is refused with `OpenFailed(Seal)`. A re-enroll also rotates `maknaed`'s own Vault SecretID, rewrites the root `maknae.yaml` (set any raised `transport.prompt_max_bytes` again) and rewrites the `vault` block of your own `~/.maknae/maknae.yaml`. It does not touch `providers.yaml` or any other user's files.
+Then restart the Egress Daemon with the command enroll prints; until then every turn is refused with `OpenFailed(Seal)`. A re-enroll also rewrites the root `maknae.yaml` (set any raised `transport.prompt_max_bytes` again) and rewrites the `vault` block of your own `~/.maknae/maknae.yaml`. It does not touch `providers.yaml` or any other user's files.
 
 ## On macOS
 
@@ -646,5 +648,5 @@ The CLI's rows. `maknae login` keeps your Vault token in your default keychain, 
 - **Another user cannot read your key.** Vault's policy limits each login to its own `<user_prefix>/<username>/`, and the kernel derives the key path from the uid that connected, never from a file.
 - **Every action is decided before it happens and recorded.** That covers each prompt, read and write, and it holds for refusals too.
 - **The protected paths hold.** Every path in `/etc/maknae/sensitive.yaml`, such as `~/.ssh`, `~/.aws`, `/etc/shadow` and `/proc/*/environ`, is refused to every file verb whatever `authz.yaml` grants, and nothing from it reaches the model, which is told only that the path is protected by policy.
-- **On macOS the daemon's Vault SecretID and the deputy's sealing key are System-keychain items that only their own signed binaries can read.** The signed daemon read its item on a real install (measured); the deputy's read is inferred from the successful provider turns. They are bound to code identity under a root-held key, not to hardware. An administrator can approve a read in a console session (measured), and root can copy the keychain and its key and decrypt them off the host (inferred). See ADR-0018 decision 6.
+- **On macOS the daemon's internal issuer key and the deputy's sealing key are System-keychain items that only their own signed binaries can read.** The deputy's read is inferred from the successful provider turns; the daemon's read of its issuer item has not been measured on a real install. They are bound to code identity under a root-held key, not to hardware. An administrator can approve a read in a console session (measured), and root can copy the keychain and its key and decrypt them off the host (inferred). See ADR-0018 decision 6.
 - **What you did not ask for does not leave.** Only the conversation leaves the host, including file contents the agent was allowed to read.
