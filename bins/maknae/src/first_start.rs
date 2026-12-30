@@ -252,6 +252,7 @@ fn plane_of(key: &SealedKey) -> Result<maknae_vault::KeychainPlane, EnrollError>
 }
 
 impl KeyStore for HostStore<'_> {
+    #[cfg_attr(not(target_os = "macos"), expect(unused_variables))]
     fn can_load(&self, key: SealedKey) -> bool {
         match self {
             HostStore::Creds(_) => true,
