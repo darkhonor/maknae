@@ -2,8 +2,9 @@ use super::session::{Session, SPIN_MS};
 use super::testing::{outcome_unknown_line, untrusted};
 use super::text;
 use crate::screen::rows::{shown, Page};
+use crate::screen::{HeaderState, Summary};
 use maknae_client::{
-    Answer, Body, Conversation, Entered, Failure, Flow, Op, Sent, Standing, Unbound,
+    Answer, Body, Conversation, Entered, Failure, Flow, Op, Sent, Standing, TaskLine, Unbound,
     COLLECT_IDLE_MS, COLLECT_OPEN_MS, POLL_EVERY_MS, SWEEP_PAGES, UNSAID_CAP,
 };
 use maknae_proto::{
@@ -1949,4 +1950,55 @@ fn stopping_clears_the_status_rows_before_any_tick() {
     assert_eq!(run.book.status(), ["⠋ #1 working 0:00"]);
     run.book.stop(&mut run.conv);
     assert!(run.book.status().is_empty(), "{:?}", run.book.status());
+}
+
+#[test]
+fn the_summary_counts_tasks_and_held_and_names_the_newest() {
+    let mut run = Run::with(
+        Standing::Enrolled,
+        false,
+        vec![],
+        vec![
+            view(1, 1, TaskState::Working),
+            view(2, 2, TaskState::Held),
+            view(3, 3, TaskState::Queued),
+        ],
+    );
+    run.wait(1_200);
+    assert_eq!(
+        run.book.summary(),
+        Summary {
+            state: HeaderState::Connected,
+            tasks: 3,
+            held: 1,
+            reports_waiting: 0,
+            notice_waiting: false,
+            newest: Some(TaskLine {
+                number: 3,
+                state: Some(TaskState::Queued),
+                elapsed_secs: 1,
+                running: true,
+            }),
+            at_ms: 1_200,
+        }
+    );
+}
+
+#[test]
+fn the_summary_reports_what_waits_for_room() {
+    let mut run = full_run();
+    let waiting = |run: &Run| {
+        let summary = run.book.summary();
+        (summary.reports_waiting, summary.notice_waiting)
+    };
+    assert_eq!(waiting(&run), (0, false));
+    run.enter(&format!("/add 1 {}", "m".repeat(100)));
+    assert_eq!(waiting(&run), (0, true));
+    run.now = COLLECT_IDLE_MS;
+    assert!(matches!(run.op(), Op::Collect { after: None }));
+    run.answer(reports(vec![
+        report(1, 2, &"b".repeat(100), None),
+        report(1, 3, &"c".repeat(100), None),
+    ]));
+    assert_eq!(waiting(&run), (2, true));
 }

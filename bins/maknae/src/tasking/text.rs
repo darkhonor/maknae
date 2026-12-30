@@ -2,7 +2,7 @@ use super::session::SPIN_MS;
 use crate::screen::escape::display_piece;
 use crate::screen::escape::Safe;
 use crate::screen::escape::DISPLAY_PIECE_MAX;
-use crate::screen::MenuItem;
+use crate::screen::{HeaderState, MenuItem};
 use maknae_client::{
     Body, Cause, Command, Escaper, Failure, Notice, Reason, Repo, Sent, Steer, Subject, TaskLine,
     Unbound, Untrusted,
@@ -62,6 +62,39 @@ pub fn close_line(close: TaskClose) -> &'static str {
         TaskClose::Withdrawn => "your authority to task this agent was withdrawn",
         TaskClose::ParentEnded => "the task that asked for it ended",
     }
+}
+
+/// The runbook's words for the header.
+pub(crate) fn header_state(state: HeaderState) -> &'static str {
+    match state {
+        HeaderState::LoginEnded => LOGIN_ENDED,
+        HeaderState::Unreachable => UNREACHABLE,
+        HeaderState::Unreadable => UNREADABLE,
+        HeaderState::NoIdentity => NO_IDENTITY,
+        HeaderState::Clock => CLOCK,
+        HeaderState::Removed => "removed",
+        HeaderState::Contained => "on hold (contained)",
+        HeaderState::Withdrawn => "you can no longer task this agent",
+        HeaderState::Connecting => CONNECTING,
+        HeaderState::Connected => CONNECTED,
+    }
+}
+
+/// The spinner's frame at `at_ms`.
+pub(crate) fn spin(at_ms: u64) -> char {
+    let frame = SPINNER[usize::try_from(at_ms / SPIN_MS).unwrap_or(0) % SPINNER.len()];
+    frame.chars().next().unwrap_or('·')
+}
+
+/// A task's number, state and elapsed time: its status row without the indicator.
+pub(crate) fn task_words(task: &TaskLine) -> String {
+    collect(|out| {
+        out.task(task.number);
+        out.put(" ");
+        out.put(task.state.map_or("", state_word));
+        out.put(" ");
+        out.elapsed(task.elapsed_secs);
+    })
 }
 
 pub fn held_line() -> &'static str {
@@ -272,18 +305,10 @@ impl Out<'_> {
     }
 
     fn status(&mut self, task: &TaskLine, at_ms: u64) {
-        let glyph = if task.running {
-            SPINNER[usize::try_from(at_ms / SPIN_MS).unwrap_or(0) % SPINNER.len()]
-        } else {
-            "·"
-        };
-        self.put(glyph);
+        let glyph = if task.running { spin(at_ms) } else { '·' };
+        self.put(glyph.encode_utf8(&mut [0; 4]));
         self.put(" ");
-        self.task(task.number);
-        self.put(" ");
-        self.put(task.state.map_or("", state_word));
-        self.put(" ");
-        self.elapsed(task.elapsed_secs);
+        self.put(&task_words(task));
     }
 
     fn state(&mut self, task: u32, state: TaskState, close: Option<TaskClose>) {
@@ -2045,5 +2070,32 @@ mod tests {
         );
         assert_eq!(line(Body::Request { add_to: Some(4) }), "");
         assert_eq!(line(Body::Note), "");
+    }
+
+    #[test]
+    fn every_header_state_has_its_runbook_words() {
+        for (state, words) in [
+            (HeaderState::LoginEnded, "login expired"),
+            (HeaderState::Unreachable, "kernel unreachable, retrying"),
+            (
+                HeaderState::Unreadable,
+                "kernel answer unreadable, retrying",
+            ),
+            (
+                HeaderState::NoIdentity,
+                "cannot get a plane identity, retrying",
+            ),
+            (
+                HeaderState::Clock,
+                "the system clock reads before 1970; set the clock",
+            ),
+            (HeaderState::Removed, "removed"),
+            (HeaderState::Contained, "on hold (contained)"),
+            (HeaderState::Withdrawn, "you can no longer task this agent"),
+            (HeaderState::Connecting, "connecting"),
+            (HeaderState::Connected, "connected"),
+        ] {
+            assert_eq!(header_state(state), words, "{state:?}");
+        }
     }
 }

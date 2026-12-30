@@ -1394,7 +1394,7 @@ why = "#153: the termios glue for maknae login's hidden prompt — tcgetattr/tcs
 
 [[t3]]
 path = "bins/maknae/src/screen/mod.rs"
-why = "#630: the screen's module root: module declarations, two plain data types, the Commands trait, a descriptor dup and the pseudo-terminal test support; no decision of its own. The screen logic is in its other modules."
+why = "#630: the screen's module root: module declarations, plain data types, the Commands trait, a descriptor dup and the pseudo-terminal test support; no decision of its own. The screen logic is in its other modules."
 
 [[t3]]
 path = "bins/maknae/src/screen/tui/mod.rs"

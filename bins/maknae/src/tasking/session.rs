@@ -1,5 +1,5 @@
 use super::text::{self, Words};
-use crate::screen::HeaderLine;
+use crate::screen::{HeaderLine, HeaderState, Summary};
 use maknae_client::{Answer, Book, Conversation, Entered, Failure, Link, Op, Standing};
 use maknae_proto::BoardUnseen;
 use zeroize::Zeroizing;
@@ -45,29 +45,45 @@ impl Session {
     }
 
     pub(crate) fn header(&self) -> HeaderLine {
-        let state = match (self.book.stopped(), self.book.link(), self.book.standing()) {
-            (true, _, _) => text::LOGIN_ENDED,
-            (_, Link::Unreachable, _) => text::UNREACHABLE,
-            (_, Link::Unreadable, _) => text::UNREADABLE,
-            (_, Link::Unauthenticated, _) => text::NO_IDENTITY,
-            (_, Link::Clock, _) => text::CLOCK,
-            (_, _, Standing::Removed) => "removed",
-            (_, _, Standing::Contained) => "on hold (contained)",
-            (_, _, Standing::Withdrawn) => "you can no longer task this agent",
-            (_, Link::Connecting, Standing::Enrolled) => text::CONNECTING,
-            (_, Link::Connected, Standing::Enrolled) => text::CONNECTED,
-        };
-        let right = match self.book.reports_waiting() {
-            0 if self.book.notices_waiting() > 0 => {
-                "a notice is waiting: scroll down to read on".into()
-            }
+        let summary = self.summary();
+        let right = match summary.reports_waiting {
+            0 if summary.notice_waiting => "a notice is waiting: scroll down to read on".into(),
             0 => String::new(),
             1 => "1 report waiting: scroll down to read on".into(),
             n => format!("{n} reports waiting: scroll down to read on"),
         };
         HeaderLine {
-            left: format!("{} · {state}", self.words.agent()),
+            left: format!(
+                "{} · {}",
+                self.words.agent(),
+                text::header_state(summary.state)
+            ),
             right,
+        }
+    }
+
+    pub(crate) fn summary(&self) -> Summary {
+        let state = match (self.book.stopped(), self.book.link(), self.book.standing()) {
+            (true, _, _) => HeaderState::LoginEnded,
+            (_, Link::Unreachable, _) => HeaderState::Unreachable,
+            (_, Link::Unreadable, _) => HeaderState::Unreadable,
+            (_, Link::Unauthenticated, _) => HeaderState::NoIdentity,
+            (_, Link::Clock, _) => HeaderState::Clock,
+            (_, _, Standing::Removed) => HeaderState::Removed,
+            (_, _, Standing::Contained) => HeaderState::Contained,
+            (_, _, Standing::Withdrawn) => HeaderState::Withdrawn,
+            (_, Link::Connecting, Standing::Enrolled) => HeaderState::Connecting,
+            (_, Link::Connected, Standing::Enrolled) => HeaderState::Connected,
+        };
+        let tasks = self.book.tasks();
+        Summary {
+            state,
+            tasks: tasks.len(),
+            held: self.book.held().len(),
+            reports_waiting: self.book.reports_waiting(),
+            notice_waiting: self.book.notices_waiting() > 0,
+            newest: tasks.into_iter().max_by_key(|task| task.number),
+            at_ms: self.now,
         }
     }
 

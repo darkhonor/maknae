@@ -18,6 +18,7 @@ pub(crate) mod tui;
 pub(crate) mod viewport;
 pub(crate) mod wrap;
 
+use maknae_client::TaskLine;
 use nix::errno::Errno;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use term::TermError;
@@ -33,6 +34,34 @@ pub(crate) fn dup(fd: BorrowedFd<'_>, err: fn(Errno) -> TermError) -> Result<Own
 pub struct HeaderLine {
     pub left: String,
     pub right: String,
+}
+
+/// The connection and the standing, as the header names them: one at a time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum HeaderState {
+    LoginEnded,
+    Unreachable,
+    Unreadable,
+    NoIdentity,
+    Clock,
+    Removed,
+    Contained,
+    Withdrawn,
+    Connecting,
+    Connected,
+}
+
+/// What the header and the task line are worded from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Summary {
+    pub state: HeaderState,
+    pub tasks: usize,
+    pub held: usize,
+    pub reports_waiting: usize,
+    pub notice_waiting: bool,
+    pub newest: Option<TaskLine>,
+    /// The clock reading the task's elapsed time is as of.
+    pub at_ms: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

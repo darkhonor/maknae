@@ -1,6 +1,6 @@
 //! The session screen drawn by Ratatui (#886): a backend that encodes into one
-//! bounded, zeroizing frame, the one measure of text, and the placing of a row
-//! of escaped text by it.
+//! bounded, zeroizing frame, the one measure of text, the placing of a row of
+//! escaped text by it, and the colour and glyph table.
 pub(crate) mod encode;
 pub(crate) mod measure;
 pub(crate) mod place;
