@@ -50,6 +50,8 @@ pub trait Commands {
 pub(crate) mod testing {
     #![allow(clippy::disallowed_methods)]
     use crate::screen::term::{write_all, ENTER, LEAVE};
+    use nix::errno::Errno;
+    use nix::fcntl::OFlag;
     use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
     use nix::sys::signal::{kill, Signal};
     use nix::sys::termios::{
@@ -526,20 +528,21 @@ pub(crate) mod testing {
         }
     }
 
-    /// Stops the pty's output and fills its queue, so a write to it blocks.
-    pub(crate) fn stopped(pty: &Pty) -> JoinHandle<()> {
+    /// Stops the pty's output and fills its queue, so a write to it blocks. The
+    /// filler never waits: macOS interleaves two writes that wait together.
+    pub(crate) fn stopped(pty: &Pty) {
         tcflow(&pty.slave, FlowArg::TCOOFF).unwrap();
-        let filler = pty.slave();
-        let filled = std::thread::spawn(move || {
-            let _ = write_all(&filler, &[b'.'; 1 << 20]);
-        });
-        std::thread::sleep(Duration::from_millis(200));
-        filled
+        let filler = nix::fcntl::open(
+            &nix::unistd::ttyname(&pty.slave).unwrap(),
+            OFlag::O_WRONLY | OFlag::O_NOCTTY | OFlag::O_NONBLOCK,
+            nix::sys::stat::Mode::empty(),
+        )
+        .unwrap();
+        assert_eq!(write_all(&filler, &[b'.'; 1 << 20]), Err(Errno::EAGAIN));
     }
 
-    pub(crate) fn resumed(pty: &Pty, filled: JoinHandle<()>) {
+    pub(crate) fn resumed(pty: &Pty) {
         tcflow(&pty.slave, FlowArg::TCOON).unwrap();
-        filled.join().unwrap();
     }
 
     pub(crate) const CHILD: &str = "MAKNAE_TEST_SCREEN_CHILD";
