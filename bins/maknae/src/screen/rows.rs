@@ -604,6 +604,21 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_inside_the_written_line_ends_the_read() {
+        use crate::tasking::book::Standing;
+        use crate::tasking::session::Session;
+        let mut conv = Conversation::new(1 << 16, 4096);
+        let mut session = Session::new("hobi", Standing::Enrolled, false);
+        session.enter(Zeroizing::new("/help".into()), 0, &mut conv);
+        let mut read = String::new();
+        shown(&conv, session.words(), conv.last().unwrap(), &mut |piece| {
+            read.push_str(piece);
+            Flow::Stop
+        });
+        assert_eq!(read, "/");
+    }
+
+    #[test]
     fn an_entry_past_the_newest_has_no_rows() {
         let mut page = Page::new(Conversation::new(1 << 16, 4096), words());
         page.store.push_note("one").unwrap();

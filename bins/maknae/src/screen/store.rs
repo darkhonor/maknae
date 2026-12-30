@@ -750,4 +750,20 @@ mod tests {
         assert_eq!(c.text_len(notice), 0);
         assert_eq!(c.first(), Some(report));
     }
+
+    #[test]
+    fn a_notice_longer_than_a_block_takes_only_what_it_is_charged() {
+        use crate::tasking::book::Failure;
+        use maknae_client::Untrusted;
+        let mut c = Conversation::new(4 * 128, 128);
+        let why = Untrusted::from("w".repeat(100).as_str());
+        c.push_notice(&Notice::ReadFailed(Failure::NotSent(why)))
+            .unwrap();
+        assert_eq!(c.block_count(), 2);
+        c.push_note(&"n".repeat(2 * 128 - 100 - NOTICE_BYTES))
+            .unwrap();
+        assert_eq!(c.block_count(), 2);
+        c.push_note("n").unwrap();
+        assert_eq!(c.block_count(), 3);
+    }
 }

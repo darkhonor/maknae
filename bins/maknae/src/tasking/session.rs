@@ -234,4 +234,12 @@ mod tests {
         let (mut session, mut conv) = session_with(TaskState::Working);
         assert!(session.tick(SPIN_MS, &mut conv));
     }
+
+    #[test]
+    fn a_tick_is_true_only_when_the_spinner_reaches_its_next_step() {
+        let (mut session, mut conv) = session_with(TaskState::Working);
+        assert!(session.tick(3 * SPIN_MS, &mut conv));
+        assert!(!session.tick(3 * SPIN_MS + SPIN_MS / 2, &mut conv));
+        assert!(session.tick(4 * SPIN_MS, &mut conv));
+    }
 }

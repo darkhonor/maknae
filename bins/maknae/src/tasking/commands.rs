@@ -61,7 +61,7 @@ fn add(args: &str, from: usize) -> Parsed {
             let rest = after.trim_start();
             (&args[..at], rest, from + args.len() - rest.len())
         }
-        None => (args, "", from + args.len()),
+        None => (args, "", from),
     };
     match number(first) {
         Some(n) if !rest.is_empty() => Parsed::Add {

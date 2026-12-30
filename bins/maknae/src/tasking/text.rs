@@ -1625,6 +1625,7 @@ mod tests {
         }];
         let lines = echo_lines(&[], &[], &unbound);
         assert_eq!(lines[0], "not bound: o/r0#5: no forge list");
+        assert_eq!(unbound_line(&unbound[0]), lines[0]);
     }
 
     #[test]
