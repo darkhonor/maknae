@@ -65,7 +65,7 @@ impl Escaper for Safe<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tasking::text::untrusted;
+    use crate::tasking::testing::untrusted;
 
     #[test]
     fn the_safe_escaper_writes_what_safe_wrote() {

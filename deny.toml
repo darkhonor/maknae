@@ -1,6 +1,8 @@
 # cargo-deny >= 0.19 required — the scope-valued `unmaintained = "all"` is rejected by 0.17.x
 [graph]
 targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"]
+# Without it an optional dependency is not checked, and a banned crate passes every entry below.
+all-features = true
 
 [advisories]
 unmaintained = "all"          # spec §5/§6: escalate archived/unmaintained deps to error, incl. transitive
@@ -27,6 +29,13 @@ deny = [
   { name = "rustls", wrappers = ["crypto-profile-awslc4", "hyper-rustls", "reqwest", "rustls-platform-verifier", "tokio-rustls"] },
   { name = "tokio-rustls", wrappers = ["maknae-vault", "hyper-rustls", "reqwest"] },
   { name = "rcgen", wrappers = ["crypto-profile-awslc4"] },
+  # A UI library stays in the front end that draws with it, core crates included (ADR-0042 decision 4).
+  { name = "ratatui", wrappers = ["maknae"] },
+  { name = "ratatui-core", wrappers = ["maknae", "ratatui", "ratatui-widgets"] },
+  { name = "ratatui-widgets", wrappers = ["ratatui"] },
+  # The screen's widths and cuts are Ratatui's only while both link one copy of each (#886).
+  { name = "unicode-width", deny-multiple-versions = true },
+  { name = "unicode-segmentation", deny-multiple-versions = true },
 ]
 
 # reqwest's own TLS features install a stock provider; rustls-no-provider leaves it to maknae-crypto's init().

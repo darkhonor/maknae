@@ -58,6 +58,8 @@ Each is converted by the change that next touches it, or filed as its own issue 
 
 ### 2. The residual — the authoritative list
 
+**Amended 2026-12-30 (#886):** the Ratatui row. In `maknae`, the amendment of the same date also narrows every row to memory still in use.
+
 **Amended 2026-10-01 (#153):** the unwrap-leg row.
 
 **Amended 2026-10-02 (#153 PR 4):** the vaultrs `kv2::read` row is removed (nothing reads KV through vaultrs); the seal private key, wrapping-token, wrapped-read and CLI user-token rows are added.
@@ -84,6 +86,7 @@ Each is converted by the change that next touches it, or filed as its own issue 
 | vaultrs `VaultClient::set_token` on the CLI's user-token plane client (`crates/maknae-vault/src/client.rs` `mint`, every `maknae` verb) | the user's Vault token as a plain `String` in vaultrs's client settings for the client's lifetime, and in the `X-Vault-Token` header of the sign request; the same residual the kernel's AppRole client token already has |
 | vaultrs `approle::login` and `VaultClient::set_token` on the AppRole plane clients (`crates/maknae-vault/src/auth.rs`, `client.rs`): `maknaed`, `maknae-agentd` (`PlaneClient::for_agent`), the Egress Daemon's plane login (`for_egress`), each rootful runner (`for_member`) and an agent's launch helper (`for_helper`) *(row added 2026-12-23, #874)* | the AppRole login reply and the client token as plain `String`s in vaultrs for the client's lifetime, each superseded token until vaultrs drops it, and the token in the `X-Vault-Token` header of every sign, renew and revoke request. Maknae's own copies (`VaultToken.client_token`, the superseded tokens) are `MaknaeSecret` |
 | tokio `copy_bidirectional` in `maknae-launch relay` (`bins/maknae-launch/src/relay.rs`), and pasta, which carries the relay's upstream connection to the host | a proxied tool's tool identity, inside the `Proxy-Authorization` header of the tool's own `CONNECT`, in tokio's per-direction copy buffer for the connection's lifetime and in pasta's socket buffers. The relay parses nothing, so it cannot tell those bytes from the rest of the stream. Both run as the subject's uid, beside the tool that already holds the identity in its environment (ADR-0036 decision 9) |
+| Ratatui's two cell buffers in `maknae` (`bins/maknae/src/screen/tui/screen.rs`) *(row added 2026-12-30, #886; no session opens this screen until [#887](https://github.com/darkhonor/maknae/issues/887))* | the text of the last frame, in plain cells, while the screen is open. `Screen` blanks both buffers on a resize and when it is dropped, and the wiping allocator clears their storage when it is freed (amendment 2026-12-30) |
 
 A new third-party path that carries secret-class bytes is added here in the change that introduces it. **Option A** of #342: accept the boundary; no new dependency, no fork.
 
@@ -207,12 +210,22 @@ The per-invocation proxy identity ([ADR-0036](ADR-0036-the-tool-model.md), amend
 
 Both copies live in the processes that already hold the identity (`maknae-proxy`, `maknaed`, the front end) and only for as long as those processes run, so the exposure is the memory readers decision 3 bounds. The identity is not sealed on either channel (ADR-0036 amendment 2026-12-01, statement 3), so TLS-level and seal-level hygiene is not part of this path. `maknaed` stores only its SHA-256; `maknae-proxy` keeps a keyed digest in memory and never the identity itself beyond the request. The value filter withholds the identity and its Basic form (base64 of `maknae:<identity>`) only where they appear exactly, as one of the forms above; a transformed echo, such as the identity uppercased, is not withheld.
 
+## Amendment 2026-12-30 — the wiping allocator in `maknae` (#886)
+
+**Decided by the maintainer.** The session's screen moves to Ratatui, which keeps the conversation on screen in cells Maknae neither owns nor can make zeroizing. Measured on Linux with 4,000 marked cells, all 4,000 were still readable in freed memory after a resize or the end of the session. The maintainer ruled against accepting that as a residual. `maknae` now declares `maknae_sys::WipeOnFree` ([ADR-0027](ADR-0027-unsafe-code-is-confined-to-maknae-sys.md) decision 15) as its global allocator, which overwrites every heap block with zeros before it is freed; with it, the same measurement found none.
+
+- **What it covers.** Every block freed through Rust's global allocator in `maknae`, `maknae agent` and `maknae enroll` included, whichever crate allocated it, and the old copy of every block that moves when it grows or shrinks. For `maknae`, decision 2's copies that ciborium, serde_json, reqwest, hyper, rustls and vaultrs free unwiped are therefore wiped when they are freed.
+- **What it does not cover.** Memory still in use, so a reader of the live process still finds what the session holds. The stack, `from_reader`'s scratch included. Memory C code allocates for itself, such as AWS-LC's key objects. A block that is leaked, or still allocated when the process exits. Pages already written to swap. The other binaries: `maknaed`, `maknae-egress` and the rest keep the system allocator, and decisions 1 to 3 stand for them as written.
+- **Decision 1 is unchanged.** A buffer Maknae owns that holds secret-class bytes still must be zeroizing from allocation and must not grow, in `maknae` too. The allocator is a second layer, not a reason to use a plain `String`.
+- **Assurance.** The wipe is tested on Linux, in an optimized build. On macOS it is compiled and not tested.
+
 ## Security control mapping (informative; per ADR-0001)
 
 | Property | Control | Status |
 |---|---|---|
 | Secret-class bytes wiped from Maknae-owned buffers on free; no growth copies | NIST SP 800-53 SC-4 (information in shared system resources) | **Partial** — met on the kernel↔deputy frame buffers (encode and read) and the provider request's Maknae-owned types (#241); the three Maknae-owned sites listed in decision 1, the `from_reader` scratch among them, do not meet it (amended 2026-11-13, #629: the count said six, which was stale after #512 removed two rows and #629 one; amended 2026-10-02, #153 PR 4: the count said eight, which was stale after #372 removed a row; the `kv_io.rs` row is removed too); the decision-2 residual is inside dependencies; Vault authentication material is out of scope and not inventoried here (its holding types zeroize; plain copies exist around them — see Context), except the wrapping token and the CLI's user-token client copy, which decision 2 lists (amended 2026-10-02, #153 PR 4) |
 | Memory readers bounded by process isolation and custody | AC-6 (least privilege — separate service uids), SC-39 (process isolation) | Implemented on packaged Linux (`_maknae`, `_maknae-egress`); built on macOS (#287, #394), pending the macOS acceptance run (#76) (2026-09-28, #76: `maknaed` ran as `_maknae` and the deputy as its own launchd job, uid not recorded; the bound itself not measured, and no issue tracks measuring it); the custody assertion is unbuilt (#242) |
+| Freed heap in the client, third-party copies included | SC-4 | **Partial** — `maknae` wipes every heap block it frees (amendment 2026-12-30, #886), tested on Linux; the stack, C allocations and memory in use are not covered, and no other binary does this |
 | Post-mortem memory (core dumps) | SC-4 | **Partial** — a process that holds a delivered credential lowers its soft core limit to 0 and, on Linux, is non-dumpable, and the agent daemon's unit sets `LimitCORE=0` (amended 2026-11-27, #751; no front end holds one yet, and the residuals are in that amendment; amended 2026-11-27, #752 PR 1: constructing any `MaknaeSecret` now does the same, so `maknaed`, `maknae-egress`, the CLI and `maknae enroll` deny core dumps from their first credential on; their units are unchanged); the units of `maknaed` and `maknae-egress` still pin nothing on either platform (no `LimitCORE=0`) |
 
 ## References

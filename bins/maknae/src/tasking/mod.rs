@@ -3,4 +3,6 @@
 #[cfg(test)]
 mod book_tests;
 pub mod session;
+#[cfg(test)]
+pub(crate) mod testing;
 pub mod text;

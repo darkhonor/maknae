@@ -15,6 +15,7 @@ rm -f "$stamp"
 cargo deny --locked check
 bash ci/gates/unsafe-confinement.sh --root "$root"
 cargo test --locked --workspace
+cargo test --locked --release -p maknae-sys --test wipe
 if [ "${MAKNAE_PRE_PUSH_MUTANTS:-0}" = 1 ]; then
   if [ -n "${MAKNAE_PRE_PUSH_MUTANTS_BASE:-}" ]; then
     base="$MAKNAE_PRE_PUSH_MUTANTS_BASE"

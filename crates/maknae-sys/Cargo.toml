@@ -1,7 +1,7 @@
 [package]
 name = "maknae-sys"
 publish.workspace = true
-description = "The one Maknae crate that may hold unsafe code: safe wrappers over OS calls (ADR-0027)"
+description = "The one Maknae crate that may hold unsafe code: safe wrappers over OS calls and the wiping allocator (ADR-0027)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

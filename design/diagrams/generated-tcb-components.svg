@@ -93,7 +93,7 @@
   <text x="591" y="707" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-sys</text>
   <rect x="54" y="720" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
   <text x="63" y="733" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-vault</text>
-  <text x="56" y="763" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">reachable from BOTH planes — in the TCB of neither. Only maknae-io, maknae-confine may depend on maknae-sys directly</text>
+  <text x="56" y="763" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">reachable from BOTH planes — in the TCB of neither. Only maknae-io, maknae-confine, maknae may depend on maknae-sys directly</text>
   <text x="56" y="779" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">(SYS_CONSUMER_ALLOW, «gate:unsafe-confinement»)</text>
   <rect x="40" y="810" width="728" height="152" rx="16" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="0.75" stroke-dasharray="5 4"/>
   <text x="56" y="834" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#2C2C2A">Untrusted plane · UNTRUSTED_BINS</text>
@@ -124,5 +124,5 @@
   <text x="56" y="1081" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">in neither TRUSTED_ROOTS nor UNTRUSTED_BINS, so no P2 gate checks what these binaries reach; P1 still refuses them a direct</text>
   <text x="56" y="1097" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">privileged dependency. Linked as libraries: maknae-confine «linux» by maknae-tool-run; maknae-launch «linux» by</text>
   <text x="56" y="1113" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">maknae-tool-run</text>
-  <text x="24" y="1168" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">generated from ci/gates/lib.sh + cargo metadata · inputs at 906944cc · 2026-12-30</text><text x="784" y="1168" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
+  <text x="24" y="1168" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">generated from ci/gates/lib.sh + cargo metadata · inputs at d292cbb1 · 2026-12-30</text><text x="784" y="1168" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
 </svg>

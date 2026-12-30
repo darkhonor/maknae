@@ -92,7 +92,7 @@ pub const STOP_ALL_UNKNOWN: &str =
     "stopping all of your work was refused or its outcome is unknown";
 
 /// Hands a line on in its pieces, so no buffer holds it.
-struct Out<'a>(&'a mut dyn FnMut(&str));
+pub(super) struct Out<'a>(&'a mut dyn FnMut(&str));
 
 impl std::fmt::Write for Out<'_> {
     fn write_str(&mut self, piece: &str) -> std::fmt::Result {
@@ -212,7 +212,7 @@ impl Out<'_> {
         }
     }
 
-    fn outcome_unknown(&mut self, sent: Sent) {
+    pub(super) fn outcome_unknown(&mut self, sent: Sent) {
         match sent {
             Sent::Submit => self.put("your request was refused or its outcome is unknown; it was not sent again, and the kernel is asked what it holds"),
             Sent::Add(n) => {
@@ -353,7 +353,7 @@ impl Out<'_> {
 }
 
 /// The pieces `write` hands on, as one line.
-fn collect(write: impl FnOnce(&mut Out<'_>)) -> String {
+pub(super) fn collect(write: impl FnOnce(&mut Out<'_>)) -> String {
     let mut line = String::new();
     write(&mut Out(&mut |piece| line.push_str(piece)));
     line
@@ -522,11 +522,6 @@ impl Words {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn outcome_unknown_line(sent: Sent) -> String {
-    collect(|out| out.outcome_unknown(sent))
-}
-
 /// What a stop of all the person's own work did.
 pub fn stopped_all_lines(all: &maknae_proto::StoppedAllView) -> [String; 2] {
     [
@@ -549,22 +544,11 @@ pub fn not_taken(n: usize) -> String {
     }
 }
 
-/// `m:ss`, or `h:mm:ss` from an hour.
-#[cfg(test)]
-pub fn elapsed(secs: u64) -> String {
-    collect(|out| out.elapsed(secs))
-}
-
 /// `s` with every character a terminal would act on made visible.
 pub fn safe(s: &str) -> String {
     let mut out = String::new();
     Safe(&mut |piece| out.push_str(piece)).raw(s);
     out
-}
-
-#[cfg(test)]
-pub(crate) fn untrusted(text: &str) -> Untrusted {
-    Untrusted::new(zeroize::Zeroizing::new(text.into()))
 }
 
 /// `s` on one line: a line break or carriage return becomes a space, then [`safe`].
@@ -876,8 +860,14 @@ pub fn menu(prefix: &str) -> Vec<MenuItem> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::{outcome_unknown_line, untrusted};
     use super::*;
     use maknae_proto::Binding;
+
+    /// `m:ss`, or `h:mm:ss` from an hour.
+    fn elapsed(secs: u64) -> String {
+        collect(|out| out.elapsed(secs))
+    }
 
     fn notice_line(notice: &Notice) -> String {
         let mut line = String::new();

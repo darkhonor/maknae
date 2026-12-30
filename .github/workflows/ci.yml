@@ -205,6 +205,8 @@ jobs:
       - name: Install toolchain (pinned)
         run: rustup show
       - run: cargo test --locked -p maknae-confine --test confine
+      - name: The allocator wipes what it frees in an optimized build
+        run: cargo test --locked --release -p maknae-sys --test wipe
 
   build-and-gate:
     needs: [changes, fmt, clippy, deny, gate, test, doctests, confine]

@@ -1,4 +1,5 @@
 use super::session::{Session, SPIN_MS};
+use super::testing::{outcome_unknown_line, untrusted};
 use super::text;
 use crate::screen::rows::{shown, Page};
 use maknae_client::{
@@ -347,7 +348,7 @@ fn an_add_carries_the_tasks_bindings_and_echoes_what_it_bound() {
     let none = maknae_proto::ReachSummary::try_from((0, Some(1))).unwrap();
     added.reach = vec![none, none];
     let unbound = Unbound {
-        subject: maknae_client::Subject::Host(text::untrusted("evil.example")),
+        subject: maknae_client::Subject::Host(untrusted("evil.example")),
         reason: maknae_client::Reason::UnknownServer,
     };
     run.answer(Ok(Answer::Added(added, vec![unbound])));
@@ -466,7 +467,7 @@ fn a_refused_acknowledgement_shows_the_reports_again() {
     run.now = COLLECT_IDLE_MS;
     assert!(matches!(run.op(), Op::Collect { after: Some(a) } if a.seq() == 4));
     run.answer(Err(REFUSED));
-    assert_eq!(run.last_text(), text::outcome_unknown_line(Sent::Collect));
+    assert_eq!(run.last_text(), outcome_unknown_line(Sent::Collect));
     run.now += COLLECT_IDLE_MS;
     assert!(matches!(run.op(), Op::Collect { after: None }));
     run.answer(reports(vec![report(7, 4, "done", None)]));
@@ -489,7 +490,7 @@ fn a_refused_submit_says_refused_or_unknown_rereads_and_never_resubmits() {
     run.enter("tidy my downloads");
     assert!(matches!(run.op(), Op::Submit { .. }));
     run.answer(Err(REFUSED));
-    assert_eq!(run.last_text(), text::outcome_unknown_line(Sent::Submit));
+    assert_eq!(run.last_text(), outcome_unknown_line(Sent::Submit));
     assert!(run.book.status().is_empty(), "no task is invented");
     match run.op() {
         Op::Poll { after: None } => {}
@@ -520,7 +521,7 @@ fn a_lost_connection_after_submit_rereads_and_never_resubmits() {
     run.enter("second");
     assert!(matches!(run.op(), Op::Submit { .. }));
     run.answer(Err(Failure::Unreachable { maybe_sent: true }));
-    assert_eq!(run.last_text(), text::outcome_unknown_line(Sent::Submit));
+    assert_eq!(run.last_text(), outcome_unknown_line(Sent::Submit));
     match run.op() {
         Op::Poll { after: Some(a) } => assert_eq!(a.seq(), 0),
         other => panic!("expected a re-read, got {other:?}"),
@@ -1136,7 +1137,7 @@ fn a_notice_that_does_not_fit_waits_and_is_said_later() {
     );
     run.draw_all();
     run.wait(100);
-    assert_eq!(run.last_text(), text::outcome_unknown_line(Sent::Stop(1)));
+    assert_eq!(run.last_text(), outcome_unknown_line(Sent::Stop(1)));
     assert_eq!(run.book.header().right, "");
 }
 
@@ -1674,7 +1675,7 @@ fn an_unreadable_answer_to_a_submit_is_of_unknown_outcome() {
     run.enter("one");
     assert!(matches!(run.op(), Op::Submit { .. }));
     run.answer(Err(Failure::Unreadable));
-    assert_eq!(run.last_text(), text::outcome_unknown_line(Sent::Submit));
+    assert_eq!(run.last_text(), outcome_unknown_line(Sent::Submit));
     assert_eq!(run.book.not_taken(), 1);
     assert!(matches!(run.op(), Op::Poll { after: None }));
 }
@@ -1684,7 +1685,7 @@ fn a_refused_add_says_its_outcome_is_unknown() {
     let mut run = Run::new(Standing::Enrolled);
     run.submit("one", 1, 1);
     refused(&mut run, "/add 1 the logs too");
-    assert_eq!(run.last_text(), text::outcome_unknown_line(Sent::Add(1)));
+    assert_eq!(run.last_text(), outcome_unknown_line(Sent::Add(1)));
     assert_eq!(run.book.not_taken(), 1);
 }
 
@@ -1712,7 +1713,7 @@ fn a_collect_refused_twice_says_so_once() {
         assert!(matches!(run.op(), Op::Collect { .. }));
         run.answer(Err(REFUSED));
     }
-    assert_eq!(run.texts(), [text::outcome_unknown_line(Sent::Collect)]);
+    assert_eq!(run.texts(), [outcome_unknown_line(Sent::Collect)]);
 }
 
 #[test]
@@ -1886,7 +1887,7 @@ fn a_submission_echoes_what_the_kernel_sealed_not_what_was_sent() {
         let mut queued = view(1, 1, TaskState::Queued);
         queued.bindings = vec![sealed("github.com", "o/r", Some(12))];
         let unbound = vec![Unbound {
-            subject: Subject::Host(text::untrusted("evil.example")),
+            subject: Subject::Host(untrusted("evil.example")),
             reason: Reason::UnknownServer,
         }];
         run.answer(Ok(Answer::Submitted(queued, unbound)));

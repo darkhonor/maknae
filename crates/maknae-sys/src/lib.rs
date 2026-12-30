@@ -9,6 +9,8 @@ mod reply;
 
 mod term;
 
+mod wipe;
+
 #[cfg(target_os = "linux")]
 pub mod confine;
 
@@ -30,6 +32,7 @@ mod spawn;
 pub use flags::is_append_only;
 pub use mem::{lock_bytes, unlock_range};
 pub use term::window_size;
+pub use wipe::WipeOnFree;
 
 #[cfg(target_os = "macos")]
 pub use macos::full_path;
