@@ -986,6 +986,42 @@ mod tests {
     }
 
     #[test]
+    fn the_posture_marker_and_the_issuer_copies_are_readable_by_their_one_group() {
+        let got: Vec<_> = first_start_rows(maknae_vault::SealPubHome::RedHat, false)
+            .into_iter()
+            .filter(|r| {
+                matches!(
+                    r.content,
+                    ContentKind::Posture
+                        | ContentKind::EgressIntCaCopy
+                        | ContentKind::ProxyIntCaCopy
+                )
+            })
+            .map(|r| (r.path.display().to_string(), r.owner, r.mode))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "/etc/maknae/egress/maknae-int-ca.crt".to_string(),
+                    Owner::RootMaknaeEgressGroup,
+                    0o640
+                ),
+                (
+                    "/etc/maknae/proxy/maknae-int-ca.crt".to_string(),
+                    Owner::RootMaknaeProxyGroup,
+                    0o640
+                ),
+                (
+                    "/etc/maknae/private/posture.yaml".to_string(),
+                    Owner::RootMaknaeGroup,
+                    0o640
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn the_proxys_rows_are_its_directory_and_its_plane_facts() {
         let proxy = |p: &str, mode, content| {
             row(PathBuf::from(p), Owner::RootMaknaeProxyGroup, mode, content)

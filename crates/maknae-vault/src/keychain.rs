@@ -422,6 +422,27 @@ pub(crate) mod tests {
         ));
     }
 
+    /// #76: a symlinked pointer directory is refused, dangling or not.
+    #[test]
+    fn a_symlinked_pointer_directory_is_refused() {
+        let real = tempfile::tempdir().unwrap();
+        std::fs::write(pointer_in(&real), "").unwrap();
+        let holder = tempfile::tempdir().unwrap();
+        for target in [real.path().to_path_buf(), holder.path().join("gone")] {
+            let link = holder.path().join("private");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(
+                matches!(
+                    observe_pointer(&link, KeychainPlane::Graph),
+                    Err(VaultError::KeychainPointer(_))
+                ),
+                "{}",
+                target.display()
+            );
+            std::fs::remove_file(&link).unwrap();
+        }
+    }
+
     /// #76: only a missing pointer reads as absent.
     #[test]
     fn an_absent_pointer_is_none() {

@@ -5247,6 +5247,29 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
     }
 
     #[test]
+    fn a_sealed_key_of_another_owner_is_refused_and_not_read_as_absent() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("maknae-sealed-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("k.cred");
+        let owner = nix::unistd::geteuid().as_raw();
+        let present = |owner| sealed_key_present(&p, owner, "the key", "enroll", None);
+        let absent = present(owner).unwrap();
+        std::fs::write(&p, b"ciphertext").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let own = present(owner).unwrap();
+        let foreign = present(owner.wrapping_add(1));
+        let _ = std::fs::remove_dir_all(&d);
+
+        assert!(!absent && own);
+        assert!(foreign.is_err());
+    }
+
+    #[test]
     fn real_passwd_answers_with_the_accounts_own_entry() {
         let uid = nix::unistd::geteuid();
         let me = nix::unistd::User::from_uid(uid)
