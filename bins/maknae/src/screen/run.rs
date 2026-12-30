@@ -1,5 +1,5 @@
 use super::term::{Readable, Session, TermError, Writer, Written, LEAVE_WAIT};
-use crate::screen::blocks::{Conversation, EntryKind};
+use crate::screen::store::{Conversation, EntryKind};
 use crate::screen::editor::{EditOutcome, Editor};
 use crate::screen::frame::{compose, frame_capacity, ScreenState, TerminalSize, Viewport};
 use crate::screen::keys::{Decoder, Key};

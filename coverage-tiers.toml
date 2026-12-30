@@ -574,7 +574,7 @@ files = [
   # #630: the session screen's pure core. A key read as Enter submits a half-typed task; a store that drops an unseen report loses it after the kernel was told it was delivered; a composer that writes report text raw lets it move the cursor over the banner.
   "bins/maknae/src/screen/keys.rs",
   "bins/maknae/src/screen/editor.rs",
-  "bins/maknae/src/screen/blocks.rs",
+  "bins/maknae/src/screen/store.rs",
   "bins/maknae/src/screen/wrap.rs",
   "bins/maknae/src/screen/frame.rs",
   "bins/maknae/src/screen/escape.rs",

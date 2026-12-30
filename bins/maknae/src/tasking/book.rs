@@ -1,6 +1,6 @@
 use super::commands::{parse, Parsed};
 use super::text::{self, Unknown};
-use crate::screen::blocks::{Conversation, EntryId, EntryKind};
+use crate::screen::store::{Conversation, EntryId, EntryKind};
 use crate::screen::escape::display_safe_len;
 use crate::screen::HeaderLine;
 use maknae_client::Unbound;

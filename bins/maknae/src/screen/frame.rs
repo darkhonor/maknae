@@ -1,4 +1,4 @@
-use super::blocks::{Conversation, EntryId};
+use super::store::{Conversation, EntryId};
 use super::editor::Editor;
 use super::keys::Key;
 use super::wrap::{rows_for, RowSpan};
@@ -721,7 +721,7 @@ fn too_small(
 
 #[cfg(test)]
 mod tests {
-    use super::super::blocks::EntryKind;
+    use super::super::store::EntryKind;
     use super::super::editor::EditOutcome;
     use super::*;
     use maknae_proto::BannerColor;
@@ -1285,7 +1285,7 @@ mod tests {
         assert!(f.conv.dropped_earlier());
         f.scroll(Scroll::Top);
         let (t, drawn) = f.term(30, 80);
-        assert_eq!(t.row(1), crate::screen::blocks::EARLIER_OUTPUT_DROPPED);
+        assert_eq!(t.row(1), crate::screen::store::EARLIER_OUTPUT_DROPPED);
         assert_eq!(t.row(2), "0".repeat(64));
         assert_eq!(drawn.seen.first().map(|r| r.start().get()), Some(2));
     }
@@ -1695,7 +1695,7 @@ mod tests {
         assert_eq!(
             &t.rows()[1..5],
             [
-                crate::screen::blocks::EARLIER_OUTPUT_DROPPED.to_string(),
+                crate::screen::store::EARLIER_OUTPUT_DROPPED.to_string(),
                 "b".repeat(40),
                 "b".repeat(24),
                 "c".repeat(40)

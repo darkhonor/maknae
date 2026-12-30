@@ -2,7 +2,7 @@
 //! conversation's block store, display-width wrapping and the frame composer. The
 //! terminal driver over it: raw mode and the full-screen modes, signals, the run loop,
 //! and the plain-line reader and writer for a session without a terminal.
-pub(crate) mod blocks;
+pub(crate) mod store;
 pub(crate) mod editor;
 pub(crate) mod escape;
 pub(crate) mod frame;

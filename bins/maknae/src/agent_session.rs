@@ -2,7 +2,7 @@
 //! full-screen session over `screen::run`, and the plain-line session, wired
 //! to the kernel's tasker verbs. What the session decides is
 //! `crate::tasking::book::Book`'s.
-use crate::screen::blocks::{Conversation, EntryId, EntryKind};
+use crate::screen::store::{Conversation, EntryId, EntryKind};
 use crate::screen::plain::{Line, Lines};
 use crate::screen::run::{Caller, Driver, Ending, Exit, Pace, Step};
 use crate::screen::term::{both_terminals, Session, TermError};
