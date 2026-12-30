@@ -7,7 +7,3 @@ resource "vault_policy" "egress" {
   EOT
 }
 
-moved {
-  from = vault_policy.member["maknae-egress"]
-  to   = vault_policy.egress
-}
