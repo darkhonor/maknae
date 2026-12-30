@@ -1970,34 +1970,119 @@ async fn graph_key_present(_custody: &Path) -> Result<bool, EnrollError> {
 
 #[cfg(not(target_os = "macos"))]
 async fn graph_key_present(custody: &Path) -> Result<bool, EnrollError> {
-    sealed_key_present(custody, 0, "the kernel graph key", "enroll")
+    sealed_key_present(custody, 0, "the kernel graph key", "enroll", None)
 }
 
+/// What a refusal of a sealing key whose only fault is its mode tells the operator to run.
+#[cfg(not(target_os = "macos"))]
+pub(crate) const ROTATE_SEAL_KEY: &str = "rerun with --rotate-seal-key to replace the pair, then store again every credential sealed to the old key";
+
 /// Absent only when nothing is at `path`: a credential that fails its custody check is `what`
-/// present but unusable, which `who` refuses to replace.
+/// present but unusable, which `who` refuses to replace. `remedy` is named when only its mode
+/// is wrong.
 pub(crate) fn sealed_key_present(
     path: &Path,
     owner: u32,
     what: &str,
     who: &str,
+    remedy: Option<&str>,
 ) -> Result<bool, EnrollError> {
+    let read = |mode_mask| {
+        let target = maknae_io::TargetRequired {
+            owner: Some(owner),
+            mode_mask,
+            nlink_exactly_one: true,
+            regular_file: true,
+            max_bytes: Some(MAX_SEALED_CRED_BYTES),
+        };
+        maknae_io::read_absolute(path, target, maknae_io::StrategyPref::Auto).map(drop)
+    };
+    Ok(read_custody(path, what, who, remedy, false, 0o077, read)?.is_some())
+}
+
+/// Reads `what` at `path` with `strict` as its mode mask, and `None` when absent. A file that
+/// fails only its mode is read when `replace` is set, and is otherwise refused naming `remedy`;
+/// any other failure is refused.
+pub(crate) fn read_custody<T>(
+    path: &Path,
+    what: &str,
+    who: &str,
+    remedy: Option<&str>,
+    replace: bool,
+    strict: u32,
+    read: impl Fn(Option<u32>) -> Result<T, maknae_io::IoError>,
+) -> Result<Option<T>, EnrollError> {
+    let e = match read(Some(strict)) {
+        Ok(v) => return Ok(Some(v)),
+        Err(maknae_io::IoError::Io {
+            kind: maknae_io::IoKind::NotFound,
+            ..
+        }) => return Ok(None),
+        Err(e) => e,
+    };
+    let refused = |remedy: Option<&str>| {
+        EnrollError::Io {
+        path: path.to_path_buf(),
+        source: match remedy {
+            Some(r) => format!(
+                "{e}; {what} is present but unusable, and {who} does not replace it unless asked: {r}"
+            ),
+            None => format!("{e}; {what} is present but unusable, and {who} does not replace it"),
+        },
+    }
+    };
+    match read(None) {
+        Ok(v) if replace => Ok(Some(v)),
+        Ok(_) => Err(refused(remedy)),
+        Err(_) => Err(refused(None)),
+    }
+}
+
+/// Removes the credential a replacement takes the place of, so the new one is never written
+/// into it; a link, or a file `owner` does not own, is refused whatever its mode.
+pub(crate) fn clear_sealed(path: &Path, owner: u32, what: &str) -> Result<(), EnrollError> {
+    let refused = |e: maknae_io::IoError| EnrollError::Io {
+        path: path.to_path_buf(),
+        source: format!("{e}; {what} is not replaced"),
+    };
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(EnrollError::Io {
+            path: path.to_path_buf(),
+            source: "not a file path".to_string(),
+        });
+    };
+    let required = maknae_io::AnchorRequired {
+        owner: Some(owner),
+        mode_mask: Some(0o022),
+    };
+    let not_found = |e: &maknae_io::IoError| {
+        matches!(
+            e,
+            maknae_io::IoError::Io {
+                kind: maknae_io::IoKind::NotFound,
+                ..
+            }
+        )
+    };
+    let anchor = match maknae_io::open_anchor(dir, required, maknae_io::StrategyPref::Auto) {
+        Ok(a) => a,
+        Err(e) if not_found(&e) => return Ok(()),
+        Err(e) => return Err(refused(e)),
+    };
     let target = maknae_io::TargetRequired {
         owner: Some(owner),
-        mode_mask: Some(0o077),
+        mode_mask: None,
         nlink_exactly_one: true,
         regular_file: true,
         max_bytes: Some(MAX_SEALED_CRED_BYTES),
     };
-    match maknae_io::read_absolute(path, target, maknae_io::StrategyPref::Auto) {
-        Ok(_) => Ok(true),
-        Err(maknae_io::IoError::Io {
-            kind: maknae_io::IoKind::NotFound,
-            ..
-        }) => Ok(false),
-        Err(e) => Err(EnrollError::Io {
-            path: path.to_path_buf(),
-            source: format!("{e}; {what} is present but unusable, and {who} does not replace it"),
-        }),
+    match anchor.read(Path::new(name), None, target) {
+        Ok(_) => anchor
+            .remove(Path::new(name), None)
+            .map(drop)
+            .map_err(refused),
+        Err(e) if not_found(&e) => Ok(()),
+        Err(e) => Err(refused(e)),
     }
 }
 

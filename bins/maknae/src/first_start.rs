@@ -235,6 +235,8 @@ fn keychain_loadable(key: &SealedKey) -> bool {
         .is_some_and(|plane| trusted_binary(plane) == MAKNAE_BINARY)
 }
 
+const EGRESS_ROTATE_SEAL_KEY: &str = "run `sudo maknae enroll --rotate-seal-key` to replace the pair, then store again every credential sealed to the old key";
+
 /// Who makes `key`, and so who would replace it: an agent's identity keys are enroll's.
 fn maker(key: &SealedKey) -> &'static str {
     match key {
@@ -268,6 +270,7 @@ impl KeyStore for HostStore<'_> {
                 layout.owner,
                 &key.cred_name(),
                 maker(&key),
+                (key == SealedKey::EgressSeal).then_some(EGRESS_ROTATE_SEAL_KEY),
             ),
             #[cfg(target_os = "macos")]
             HostStore::Keychain { .. } => match &key {
@@ -288,8 +291,9 @@ impl KeyStore for HostStore<'_> {
         match self {
             HostStore::Creds(layout) => {
                 let row = layout.rooted(&key.credential_row());
-                // systemd-creds encrypt writes the credential either way.
-                let _ = write;
+                if write == KeyWrite::Replace {
+                    crate::enroll::clear_sealed(&row.path, layout.owner, &key.cred_name())?;
+                }
                 crate::enroll::seal_linux(pkcs8, &row.path, &key.cred_name(), false).await?;
                 artifact_write::apply_ownership_and_mode(&row, layout.resolver)
             }
@@ -324,6 +328,7 @@ impl KeyStore for HostStore<'_> {
                     layout.owner,
                     &key.cred_name(),
                     "maknae",
+                    None,
                 )? {
                     return Err(EnrollError::Io {
                         path,
@@ -1478,6 +1483,107 @@ pub(crate) mod tests {
     }
 
     /// Every file under the prefix: its bytes, inode and modification time.
+    fn sealed_file(l: &Layout<'_>, key: &SealedKey, mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = l.at(&key.credential_path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"ciphertext").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn only_the_egress_sealing_key_refused_for_its_mode_names_the_flag_that_replaces_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = Prefix::new("seal-mode");
+        let l = layout(&p, false);
+        let store = HostStore::Creds(&l);
+        let egress = sealed_file(&l, &SealedKey::EgressSeal, 0o640);
+        let root = sealed_file(&l, &ROOT, 0o640);
+        let e = store
+            .holds(SealedKey::EgressSeal)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(&egress.display().to_string()), "{e}");
+        assert!(e.contains("first start does not replace it"), "{e}");
+        assert!(e.contains("`sudo maknae enroll --rotate-seal-key`"), "{e}");
+        assert!(
+            e.contains("store again every credential sealed to the old key"),
+            "{e}"
+        );
+        let e = store.holds(ROOT).await.unwrap_err().to_string();
+        assert!(e.contains(&root.display().to_string()), "{e}");
+        assert!(!e.contains("--rotate-seal-key"), "{e}");
+
+        std::fs::set_permissions(&egress, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(store.holds(SealedKey::EgressSeal).await.unwrap());
+        let link = egress.with_extension("link");
+        std::fs::hard_link(&egress, &link).unwrap();
+        let e = store
+            .holds(SealedKey::EgressSeal)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("first start does not replace it"), "{e}");
+        assert!(!e.contains("--rotate-seal-key"), "{e}");
+    }
+
+    #[test]
+    fn a_replaced_credential_is_removed_first_and_a_link_is_refused_whatever_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = Prefix::new("clear-sealed");
+        let l = layout(&p, false);
+        let owner = l.owner;
+        let path = sealed_file(&l, &SealedKey::EgressSeal, 0o640);
+        crate::enroll::clear_sealed(&path, owner, "the key").unwrap();
+        assert!(!path.exists());
+        crate::enroll::clear_sealed(&path, owner, "the key").unwrap();
+
+        let elsewhere = p.0.join("elsewhere");
+        std::fs::write(&elsewhere, b"someone else's").unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o600)).unwrap();
+        for hard in [true, false] {
+            if hard {
+                std::fs::hard_link(&elsewhere, &path).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+            }
+            let e = crate::enroll::clear_sealed(&path, owner, "the key")
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(&path.display().to_string()), "hard {hard}: {e}");
+            assert!(e.contains("the key is not replaced"), "hard {hard}: {e}");
+            assert!(std::fs::symlink_metadata(&path).is_ok(), "hard {hard}");
+            assert_eq!(std::fs::read(&elsewhere).unwrap(), b"someone else's");
+            std::fs::remove_file(&path).unwrap();
+        }
+        let e = crate::enroll::clear_sealed(&path, owner + 1, "the key").unwrap_err();
+        assert!(e.to_string().contains("the key is not replaced"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn the_host_store_replaces_nothing_through_a_link() {
+        let p = Prefix::new("replace-link");
+        let l = layout(&p, false);
+        let path = l.at(&SealedKey::EgressSeal.credential_path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let elsewhere = p.0.join("elsewhere");
+        std::fs::write(&elsewhere, b"someone else's").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        let e = HostStore::Creds(&l)
+            .store(SealedKey::EgressSeal, b"new key", KeyWrite::Replace)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("is not replaced"), "{e}");
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"someone else's");
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
     pub(crate) fn snapshot(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, u64, i64, i64)> {
         let mut out = BTreeMap::new();
         let mut dirs = vec![root.to_path_buf()];

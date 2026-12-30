@@ -86,7 +86,16 @@ impl SealPair<'_> {
             maknae_io::read_absolute(&path, target, StrategyPref::Auto).map(drop)
         };
         let what = super::agent_unit::seal_key_cred_name(agent);
-        Ok(read_custody(&path, &what, rotate, 0o077, read)?.is_some())
+        Ok(super::read_custody(
+            &path,
+            &what,
+            "enroll",
+            Some(super::ROTATE_SEAL_KEY),
+            rotate,
+            0o077,
+            read,
+        )?
+        .is_some())
     }
 
     /// `Ok(false)` when it is absent or holds no key.
@@ -110,7 +119,16 @@ impl SealPair<'_> {
             }
         };
         let path = self.pub_path(agent);
-        Ok(read_custody(&path, "the agent's seal.pub", rotate, 0o027, read)?.unwrap_or(false))
+        Ok(super::read_custody(
+            &path,
+            "the agent's seal.pub",
+            "enroll",
+            Some(super::ROTATE_SEAL_KEY),
+            rotate,
+            0o027,
+            read,
+        )?
+        .unwrap_or(false))
     }
 
     fn retract_pub(&self, agent: &AgentId) -> Result<(), EnrollError> {
@@ -124,13 +142,17 @@ impl SealPair<'_> {
         }
     }
 
-    fn publish_pub(&self, agent: &AgentId, pem: &str) -> Result<(), EnrollError> {
-        let anchor = self.egress_anchor()?.ok_or_else(|| {
+    fn egress_present(&self) -> Result<maknae_io::Anchor, EnrollError> {
+        self.egress_anchor()?.ok_or_else(|| {
             EnrollError::HostNotEnrolled(format!(
                 "{} does not exist; run maknae enroll first",
                 self.egress.display()
             ))
-        })?;
+        })
+    }
+
+    fn publish_pub(&self, agent: &AgentId, pem: &str) -> Result<(), EnrollError> {
+        let anchor = self.egress_present()?;
         let dir = row(agent, ContentKind::Dir);
         artifact_write::ensure_dir(
             &Artifact {
@@ -169,36 +191,6 @@ impl SealPair<'_> {
             Err(e) if is_not_found(&e) => Ok(()),
             Err(e) => Err(io_error(&self.custody_path(agent), e)),
         }
-    }
-}
-
-/// Reads `what` at `path` with `strict` as its mode mask, and `None` when absent. A file that
-/// fails only its mode is read under `rotate`, which replaces it, and refused otherwise with
-/// the flag that does; any other failure is refused.
-fn read_custody<T>(
-    path: &Path,
-    what: &str,
-    rotate: bool,
-    strict: u32,
-    read: impl Fn(Option<u32>) -> Result<T, maknae_io::IoError>,
-) -> Result<Option<T>, EnrollError> {
-    let e = match read(Some(strict)) {
-        Ok(v) => return Ok(Some(v)),
-        Err(e) if is_not_found(&e) => return Ok(None),
-        Err(e) => e,
-    };
-    let refused = |remedy: &str| EnrollError::Io {
-        path: path.to_path_buf(),
-        source: format!(
-            "{e}; {what} is present but unusable, and enroll does not replace it{remedy}"
-        ),
-    };
-    match read(None) {
-        Ok(v) if rotate => Ok(Some(v)),
-        Ok(_) => Err(refused(
-            " unless asked: rerun with --rotate-seal-key to replace the pair, then store again every credential sealed to the old key",
-        )),
-        Err(_) => Err(refused("")),
     }
 }
 
@@ -271,12 +263,14 @@ fn seal_key_action(custody_present: bool, pub_present: bool, rotate: bool) -> Se
 }
 
 /// What [`place`] would do, reading only: a half that fails its custody check is refused,
-/// unless `rotate` replaces one that fails only its mode.
+/// unless `rotate` replaces one that fails only its mode, and so is a host with no Egress
+/// directory to publish in.
 pub(crate) fn check(
     pair: &SealPair<'_>,
     agent: &AgentId,
     rotate: bool,
 ) -> Result<SealKeyAction, EnrollError> {
+    pair.egress_present()?;
     Ok(seal_key_action(
         pair.custody_present(agent, rotate)?,
         pair.pub_present(agent, rotate)?,
@@ -588,6 +582,24 @@ mod tests {
                 assert_eq!(custody.stored.borrow().len(), 1, "{why} rotate={rotate}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_host_with_no_egress_directory_is_refused_by_the_check_and_writes_nothing() {
+        let h = host("no-egress");
+        let p = SealPair {
+            egress: h.egress.join("absent"),
+            ..pair(&h)
+        };
+        let custody = FileCustody::default();
+        for rotate in [false, true] {
+            let e = check(&p, &hobi(), rotate).unwrap_err().to_string();
+            assert!(e.contains(&p.egress.display().to_string()), "{e}");
+            assert!(e.contains("run maknae enroll first"), "{e}");
+            place(&p, &custody, &hobi(), rotate).await.unwrap_err();
+        }
+        assert!(custody.stored.borrow().is_empty());
+        assert_eq!(std::fs::read_dir(&h.private).unwrap().count(), 0);
     }
 
     #[tokio::test]

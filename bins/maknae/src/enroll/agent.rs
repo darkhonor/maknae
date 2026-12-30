@@ -509,8 +509,9 @@ pub(crate) trait AgentOps: AgentVaultOps {
         agent: &AgentId,
         account: &agent_access::Account,
     ) -> Result<(), EnrollError>;
-    /// Reads only: refuses each key the placing steps would refuse, before Vault is changed.
-    async fn check_keys(&self, agent: &AgentId, rotate_seal_key: bool) -> Result<(), EnrollError>;
+    /// Reads only: refuses each key and host file the later steps would refuse, before Vault is
+    /// changed.
+    async fn check_host(&self, agent: &AgentId, rotate_seal_key: bool) -> Result<(), EnrollError>;
     async fn place_seal_key(&self, agent: &AgentId, rotate: bool) -> Result<(), EnrollError>;
     async fn place_identity(&self, agent: &AgentId) -> Result<(), EnrollError>;
     fn gather_fence(
@@ -640,7 +641,7 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
         ..prior_state
     };
     let fence = ops.gather_fence(&plan.agent, &plan.account, plan.uid, &host.vault_addr)?;
-    ops.check_keys(&plan.agent, plan.rotate_seal_key).await?;
+    ops.check_host(&plan.agent, plan.rotate_seal_key).await?;
     let slot = AgentSlot {
         ops,
         plan,
@@ -1167,7 +1168,8 @@ impl AgentOps for RealAgentOps {
         .await
     }
 
-    async fn check_keys(&self, agent: &AgentId, rotate_seal_key: bool) -> Result<(), EnrollError> {
+    async fn check_host(&self, agent: &AgentId, rotate_seal_key: bool) -> Result<(), EnrollError> {
+        check_units()?;
         check_seal_key(&self.resolver, agent, rotate_seal_key)?;
         check_identity_keys(&self.identity_store(), &self.keys, agent).await
     }
@@ -1405,27 +1407,55 @@ fn start_instance(
     account: &agent_unit::ServiceAccount,
     fence: &agent_fence::Fence,
 ) -> Result<(), EnrollError> {
-    let tunables = agent_apparmor::open_tunables(Path::new(agent_apparmor::TUNABLES_DIR))?;
+    let inputs = unit_inputs()?;
     start_instance_in(
         r,
         agent,
         account,
         fence,
         UnitHost {
-            units: &open_dir(agent_unit::UNIT_DIR, 0o022)?,
+            units: &inputs.units,
             units_owner: 0,
-            helper: agent_unit::helper_unit(
-                agent_unit::launch_installed(maknae_io::presence(Path::new(
-                    agent_unit::LAUNCH_TEMPLATE,
-                ))),
-                super::read_runtime_mode(&crate::login::launch_path())?,
-            ),
-            tunables: tunables.as_ref(),
+            helper: inputs.helper,
+            tunables: inputs.tunables.as_ref(),
             write: &mut |dir, file, text| {
                 write_unit_drop_in(Path::new(agent_unit::UNIT_DIR), dir, file, text)
             },
         },
     )
+}
+
+#[cfg(not(target_os = "macos"))]
+struct UnitInputs {
+    tunables: Option<maknae_io::Anchor>,
+    units: maknae_io::Anchor,
+    helper: agent_unit::HelperUnit,
+}
+
+/// What starting an instance reads from the host, read again by [`check_units`] before Vault
+/// changes.
+#[cfg(not(target_os = "macos"))]
+fn unit_inputs() -> Result<UnitInputs, EnrollError> {
+    Ok(UnitInputs {
+        tunables: agent_apparmor::open_tunables(Path::new(agent_apparmor::TUNABLES_DIR))?,
+        units: open_dir(agent_unit::UNIT_DIR, 0o022)?,
+        helper: agent_unit::helper_unit(
+            agent_unit::launch_installed(maknae_io::presence(Path::new(
+                agent_unit::LAUNCH_TEMPLATE,
+            ))),
+            super::read_runtime_mode(&crate::login::launch_path())?,
+        ),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn check_units() -> Result<(), EnrollError> {
+    unit_inputs().map(drop)
+}
+
+#[cfg(target_os = "macos")]
+fn check_units() -> Result<(), EnrollError> {
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1692,6 +1722,27 @@ pub(crate) fn present_own_files(
                 .any(|e| e.name == *f && e.kind == maknae_io::Kind::File)
         })
         .collect())
+}
+
+/// A first enroll cut before `agent.yaml` was written is finished by enrolling again; a refresh
+/// grants access to a file that is not there.
+pub(crate) fn refreshable(
+    agents: &maknae_io::Anchor,
+    agent: &AgentId,
+    record: Option<&AgentRecord>,
+) -> Result<(), EnrollError> {
+    if present_own_files(agents, agent)?.contains(&maknae_config::AGENT_CLIENT_FILE) {
+        return Ok(());
+    }
+    let id = agent.as_str();
+    let (account, cidrs) = record
+        .map(|r| (r.account.clone(), r.bind_cidrs.clone()))
+        .unwrap_or_default();
+    let cidrs: String = cidrs.iter().map(|c| format!(" --bind-cidr {c}")).collect();
+    Err(EnrollError::State(format!(
+        "agent {id} has no {AGENTS_DIR}/{id}/{}: its enrollment did not finish, and a refresh cannot finish it. Enroll it again: `sudo maknae enroll agent {id} --account {account}{cidrs} --rotate`, with the --provider, --model, --key-subpath, --key-field and --context-tokens it was enrolled with",
+        maknae_config::AGENT_CLIENT_FILE
+    )))
 }
 
 pub(crate) fn persona_present(
@@ -2141,6 +2192,7 @@ async fn run_refresh_access(
     })?;
     let (record, others) = read_records(&agents, agent)?;
     let enrolled = enrolled_account(agent, record.as_ref())?;
+    refreshable(&agents, agent, record.as_ref())?;
     let host = read_host()?;
     let (admitted, service) = match check_account(&enrolled.name, agent, &host, &others) {
         Ok(s) => (Ok(s.uid), Some(s)),
@@ -2162,6 +2214,7 @@ async fn run_refresh_access(
         #[cfg(target_os = "macos")]
         team,
     );
+    check_units()?;
     check_seal_key(&resolver, agent, rotate_seal_key)?;
     check_identity_keys(&store, &keys, agent).await?;
     let private = open_dir(PRIVATE_DIR, 0o027)?;
@@ -2593,11 +2646,11 @@ pub(crate) mod tests {
             self.check("seal_key")
         }
 
-        async fn check_keys(&self, agent: &AgentId, rotate: bool) -> Result<(), EnrollError> {
+        async fn check_host(&self, agent: &AgentId, rotate: bool) -> Result<(), EnrollError> {
             self.log
                 .borrow_mut()
-                .push(format!("check_keys {} {rotate}", agent.as_str()));
-            self.check("check_keys")
+                .push(format!("check_host {} {rotate}", agent.as_str()));
+            self.check("check_host")
         }
 
         async fn place_identity(&self, agent: &AgentId) -> Result<(), EnrollError> {
@@ -2851,7 +2904,7 @@ pub(crate) mod tests {
                 "read_role_id",
                 "entity maknae-agent-hobi",
                 "fence",
-                "check_keys hobi false",
+                "check_host hobi false",
                 "mint:maknae-agent-approle:agent-hobi:10.0.0.5/32",
                 "state",
                 "seal",
@@ -2989,7 +3042,7 @@ pub(crate) mod tests {
                 "read_role_id",
                 "entity maknae-agent-hobi",
                 "fence",
-                "check_keys hobi false",
+                "check_host hobi false",
                 "mint:maknae-agent-approle:agent-hobi:10.0.0.5/32",
                 "state",
                 "seal",
@@ -3231,7 +3284,7 @@ pub(crate) mod tests {
                 "read_role_id",
                 "entity maknae-agent-hobi",
                 "fence",
-                "check_keys hobi false",
+                "check_host hobi false",
                 "mint:maknae-agent-approle:agent-hobi:10.0.0.5/32",
                 "state",
                 "destroy:acc-new",
@@ -3276,7 +3329,7 @@ pub(crate) mod tests {
                 "read_role_id",
                 "entity maknae-agent-hobi",
                 "fence",
-                "check_keys hobi false",
+                "check_host hobi false",
                 "mint:maknae-agent-approle:agent-hobi:10.0.0.5/32",
                 "state",
                 "seal",
@@ -3417,9 +3470,9 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_key_changes_nothing_in_vault_or_on_disk() {
+    async fn a_refused_host_check_changes_nothing_in_vault_or_on_disk() {
         for (rotate_seal_key, held) in [(false, &[][..]), (true, &["a"][..])] {
-            let fake = Fake::failing(&["check_keys"]);
+            let fake = Fake::failing(&["check_host"]);
             let p = AgentPlan {
                 rotate_seal_key,
                 ..plan(!held.is_empty())
@@ -3430,7 +3483,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                matches!(&e, EnrollError::State(m) if m == "check_keys failed"),
+                matches!(&e, EnrollError::State(m) if m == "check_host failed"),
                 "{e:?}"
             );
             assert_eq!(
@@ -3439,7 +3492,7 @@ pub(crate) mod tests {
                     "read_role_id",
                     "entity maknae-agent-hobi",
                     "fence",
-                    &format!("check_keys hobi {rotate_seal_key}"),
+                    &format!("check_host hobi {rotate_seal_key}"),
                 ])
             );
             assert!(fake.states().is_empty());
@@ -5036,6 +5089,7 @@ pub(crate) mod tests {
         let body = &body[..body.find("\n}\n").unwrap()];
         let gather = body.find("refresh_fence(").unwrap();
         for later in [
+            "check_units(",
             "check_seal_key(",
             "check_identity_keys(",
             "keep_fence_uid(",
@@ -5050,6 +5104,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_real_host_check_reads_what_the_start_reads() {
+        let src = include_str!("agent.rs");
+        let ops = &src[src.find("impl AgentOps for RealAgentOps {").unwrap()..];
+        let body = &ops[ops.find("async fn check_host(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        for check in ["check_units()?", "check_seal_key(", "check_identity_keys("] {
+            assert_eq!(body.matches(check).count(), 1, "{check}: {body}");
+        }
+        let units = &src[src
+            .find("fn check_units() -> Result<(), EnrollError> {")
+            .unwrap()..];
+        assert!(units.starts_with(
+            "fn check_units() -> Result<(), EnrollError> {\n    unit_inputs().map(drop)\n}"
+        ));
+        let start = &src[src.find("fn start_instance(").unwrap()..];
+        let start = &start[..start.find("\n}\n").unwrap()];
+        assert_eq!(start.matches("unit_inputs()?").count(), 1, "{start}");
+    }
+
+    #[test]
     fn refresh_access_checks_every_key_before_it_writes_and_places_both_before_the_restart() {
         let src = include_str!("agent.rs");
         let body = &src[src.find("async fn run_refresh_access(").unwrap()..];
@@ -5058,7 +5132,12 @@ pub(crate) mod tests {
             assert_eq!(body.matches(call).count(), 1, "{call}");
             body.find(call).unwrap()
         };
-        for check in ["check_seal_key(", "check_identity_keys("] {
+        for check in [
+            "refreshable(",
+            "check_units(",
+            "check_seal_key(",
+            "check_identity_keys(",
+        ] {
             assert!(at(check) < at("keep_fence_uid("), "{check}");
         }
         assert!(at("place_seal_key(") < at("place_identity_keys("));
@@ -5472,6 +5551,32 @@ pub(crate) mod tests {
             .collect();
         names.sort();
         assert_eq!(names, [maknae_config::ENROLLMENT_FILE]);
+    }
+
+    #[test]
+    fn a_refresh_of_an_enrollment_cut_before_agent_yaml_names_enroll_again_not_a_refresh() {
+        let (d, agents) = scratch_anchor("refreshable");
+        std::fs::create_dir(d.join("hobi")).unwrap();
+        let r = record();
+        write_0640(
+            &d.join("hobi").join(maknae_config::ENROLLMENT_FILE),
+            &r.to_yaml(),
+        );
+        let e = refreshable(&agents, &hobi_id(), Some(&r))
+            .unwrap_err()
+            .to_string();
+        for want in [
+            "/etc/maknae/agents/hobi/agent.yaml",
+            "`sudo maknae enroll agent hobi --account hobi-svc --bind-cidr 10.0.0.5/32 --rotate`",
+        ] {
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        assert!(!e.contains("--refresh-access"), "{e}");
+        write_0640(
+            &d.join("hobi").join(maknae_config::AGENT_CLIENT_FILE),
+            "agent_id: hobi\n",
+        );
+        refreshable(&agents, &hobi_id(), Some(&r)).unwrap();
     }
 
     #[test]
