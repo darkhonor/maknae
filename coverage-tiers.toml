@@ -580,6 +580,8 @@ files = [
   "bins/maknae/src/screen/escape.rs",
   # #885: the client core. A buffer that grows leaves an unwiped copy of the conversation.
   "crates/maknae-client/src/fixed.rs",
+  # #885: the type that carries hostile text. A second way to read it, or a Debug that prints it, writes an agent's escape sequences or a person's prompt unescaped.
+  "crates/maknae-client/src/text.rs",
   # #630: the agent session's task book. A bare /stop that reaches a reported task stops the wrong one; an acknowledgement sent before its report is drawn removes a report nobody saw; a close read from report text lets an agent forge "stopped".
   "bins/maknae/src/tasking/book.rs",
   "bins/maknae/src/tasking/commands.rs",
@@ -1027,7 +1029,11 @@ why = "module declarations only; the loop logic is transcript.rs (T1) and the ot
 
 [[t3]]
 path = "crates/maknae-client/src/lib.rs"
-why = "#885: the no_std attribute, module declarations and re-exports only; the logic is fixed.rs (T1)"
+why = "#885: the no_std attribute, module declarations and re-exports only; the logic is fixed.rs and text.rs (T1)"
+
+[[t3]]
+path = "crates/maknae-client/src/unbound.rs"
+why = "#885: the unbound candidate types, pure declarations; the conversion that fills them is bins/maknae/src/agent_session.rs"
 
 [[t3]]
 path = "crates/maknae-loop/src/lib.rs"

@@ -1,4 +1,4 @@
-use maknae_client::{FixedText, Full};
+use maknae_client::{Escaper, FixedText, Flow, Full};
 use zeroize::Zeroizing;
 
 /// The longest piece one character can become on screen: `\u{` and `}`
@@ -49,9 +49,36 @@ pub fn display_safe(s: &str, out: &mut FixedText) -> Result<(), Full> {
     Ok(())
 }
 
+/// Hands each character of a read on as [`display_piece`] writes it, and keeps none.
+pub(crate) struct Safe<'a>(pub &'a mut dyn FnMut(&str));
+
+impl Escaper for Safe<'_> {
+    fn raw(&mut self, piece: &str) -> Flow {
+        let mut buf = Zeroizing::new([0; DISPLAY_PIECE_MAX]);
+        for c in piece.chars() {
+            (self.0)(display_piece(c, &mut buf));
+        }
+        Flow::More
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tasking::text::untrusted;
+
+    #[test]
+    fn the_safe_escaper_writes_what_safe_wrote() {
+        let mut out = String::new();
+        let mut push = |piece: &str| out.push_str(piece);
+        let mut safe = Safe(&mut push);
+        untrusted("안녕 \x1b[2J\r\t\u{7f}\u{202e}\u{200b}").read(&mut safe);
+        assert_eq!(safe.raw("\u{9b}\u{e0041}é\nend"), Flow::More);
+        assert_eq!(
+            out,
+            "안녕 \\u{001b}[2J\\u{000d}\\u{0009}\\u{007f}\\u{202e}\\u{200b}\\u{009b}\\u{e0041}é\nend"
+        );
+    }
 
     #[test]
     fn display_safe_escapes_controls_and_bidi_and_keeps_korean() {

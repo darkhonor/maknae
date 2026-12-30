@@ -1,3 +1,4 @@
+use crate::agent_session::unbound;
 use crate::tasking::text::unbound_line;
 use maknae_agent::hints::{choose, hostname, Forge, RemoteUrl, Remotes};
 use maknae_agent::plane::OpenScope;
@@ -54,7 +55,12 @@ pub(crate) fn build(
         });
     }
     let chosen = choose(&[&Remotes(remotes)], "", Some(&forges), None, None);
-    notes.extend(chosen.unbound.iter().map(unbound_line));
+    notes.extend(
+        chosen
+            .unbound
+            .into_iter()
+            .map(|u| unbound_line(&unbound(u))),
+    );
     let scope = OpenScope {
         sensitive,
         bindings: chosen.bindings,

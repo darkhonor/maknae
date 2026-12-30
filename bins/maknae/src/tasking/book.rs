@@ -3,7 +3,7 @@ use super::text::{self, Unknown};
 use crate::screen::blocks::{Conversation, EntryId, EntryKind};
 use crate::screen::escape::display_safe_len;
 use crate::screen::HeaderLine;
-use maknae_agent::hints::Unbound;
+use maknae_client::Unbound;
 use maknae_proto::{
     AgentStanding, Binding, SecretText, TaskCursor, TaskPage, TaskRef, TaskReportPage,
     TaskReportView, TaskState, TaskView,
@@ -1590,9 +1590,9 @@ mod tests {
         added.bindings.push(bound("o/s"));
         let none = maknae_proto::ReachSummary::try_from((0, Some(1))).unwrap();
         added.reach = vec![none, none];
-        let unbound = maknae_agent::hints::Unbound {
-            subject: maknae_agent::hints::Subject::Host("evil.example".into()),
-            reason: maknae_agent::hints::Reason::UnknownServer,
+        let unbound = Unbound {
+            subject: maknae_client::Subject::Host(text::untrusted("evil.example")),
+            reason: maknae_client::Reason::UnknownServer,
         };
         run.answer(Ok(Answer::Added(added, vec![unbound])));
         let texts = run.texts();
@@ -3177,7 +3177,7 @@ mod tests {
 
     #[test]
     fn a_submission_echoes_what_the_kernel_sealed_not_what_was_sent() {
-        use maknae_agent::hints::{Reason, Subject};
+        use maknae_client::{Reason, Subject};
         for announce in [false, true] {
             let mut run = Run::with(Standing::Enrolled, announce, vec![], vec![]);
             run.enter("review https://github.com/o/r/pull/12 and https://github.com/o/r/pull/13");
@@ -3185,7 +3185,7 @@ mod tests {
             let mut queued = view(1, 1, TaskState::Queued);
             queued.bindings = vec![sealed("github.com", "o/r", Some(12))];
             let unbound = vec![Unbound {
-                subject: Subject::Host("evil.example".into()),
+                subject: Subject::Host(text::untrusted("evil.example")),
                 reason: Reason::UnknownServer,
             }];
             run.answer(Ok(Answer::Submitted(queued, unbound)));

@@ -12,6 +12,7 @@ use crate::tasking::book::{joined, Alloc, Answer, Book, Entered, Failure, Op, St
 use crate::tasking::text;
 use maknae_agent::hints::{choose, token_servers, ChooseBound, Forge, Links, RemoteUrl, Remotes};
 use maknae_agent::plane::{leaf_step, LeafStep};
+use maknae_client::Untrusted;
 use maknae_config::AgentId;
 use maknae_loop::tasker::{AgentRoster, TaskerClient, TaskerError};
 use maknae_loop::workdir::Unreadable;
@@ -263,7 +264,9 @@ impl<T: Tasker, L: Leaf, S: TokenSupply> Kernel<T, L, S> {
                 let tokens = self.tokens(&chosen.bindings, now).await?;
                 t.submit(a, text, chosen.bindings, tokens)
                     .await
-                    .map(|view| Answer::Submitted(view, chosen.unbound))
+                    .map(|view| {
+                        Answer::Submitted(view, chosen.unbound.into_iter().map(unbound).collect())
+                    })
             }
             Op::Add { task, text, bound } => {
                 let mut chosen = choose(
@@ -282,7 +285,7 @@ impl<T: Tasker, L: Leaf, S: TokenSupply> Kernel<T, L, S> {
                     .await
                     .map(|view| {
                         if echo {
-                            Answer::Added(view, chosen.unbound)
+                            Answer::Added(view, chosen.unbound.into_iter().map(unbound).collect())
                         } else {
                             Answer::View(view)
                         }
@@ -321,6 +324,35 @@ fn failure(e: TaskerError) -> Failure {
         TaskerError::Refused { outcome_unknown } => Failure::Refused { outcome_unknown },
         TaskerError::Unreachable { after_write, .. } => Failure::Unreachable { after_write },
         TaskerError::Protocol(why) => Failure::Protocol(why),
+    }
+}
+
+pub(crate) fn unbound(u: maknae_agent::hints::Unbound) -> maknae_client::Unbound {
+    use maknae_agent::hints::{Reason as Why, Subject as Chosen};
+    use maknae_client::{Reason, Repo, Subject};
+    let untrusted = |text: String| Untrusted::new(Zeroizing::new(text));
+    maknae_client::Unbound {
+        subject: match u.subject {
+            Chosen::Host(host) => Subject::Host(untrusted(host)),
+            Chosen::Written(w) => Subject::Written(untrusted(w.as_str().to_owned())),
+            Chosen::Ref(g) => Subject::Ref(Repo {
+                server: untrusted(g.server),
+                base: untrusted(g.base),
+                change: g.change,
+            }),
+            Chosen::More(k) => Subject::More(u32::try_from(k).unwrap_or(u32::MAX)),
+        },
+        reason: match u.reason {
+            Why::UnknownServer => Reason::UnknownServer,
+            Why::NotHttps => Reason::NotHttps,
+            Why::AmbiguousShorthand => Reason::AmbiguousShorthand,
+            Why::AmbiguousForge => Reason::AmbiguousForge,
+            Why::OverTheBound => Reason::OverTheBound,
+            Why::NotInParent => Reason::NotInParent,
+            Why::NoForgeList => Reason::NoForgeList,
+            Why::AmbiguousGitlabPath => Reason::AmbiguousGitlabPath,
+            Why::NotListed => Reason::NotListed,
+        },
     }
 }
 
@@ -1376,6 +1408,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_unbound_subject_and_reason_converts_to_its_namesake() {
+        use crate::tasking::text::untrusted;
+        use maknae_agent::hints as chosen;
+        use maknae_client::{Reason, Repo, Subject};
+        let repo = |change| {
+            (
+                chosen::Subject::Ref(maknae_proto::GitRef {
+                    server: "github.com".into(),
+                    base: "o/r".into(),
+                    change,
+                }),
+                Subject::Ref(Repo {
+                    server: untrusted("github.com"),
+                    base: untrusted("o/r"),
+                    change,
+                }),
+            )
+        };
+        let mut subjects = vec![
+            (
+                chosen::Subject::Host("evil.example".into()),
+                Subject::Host(untrusted("evil.example")),
+            ),
+            (
+                chosen::Subject::Written("o/r#5".into()),
+                Subject::Written(untrusted("o/r#5")),
+            ),
+            repo(Some(9)),
+            repo(None),
+            (chosen::Subject::More(9960), Subject::More(9960)),
+        ];
+        if let Ok(over) = usize::try_from(u64::from(u32::MAX) + 1) {
+            subjects.push((chosen::Subject::More(over), Subject::More(u32::MAX)));
+        }
+        let reasons = [
+            (chosen::Reason::UnknownServer, Reason::UnknownServer),
+            (chosen::Reason::NotHttps, Reason::NotHttps),
+            (
+                chosen::Reason::AmbiguousShorthand,
+                Reason::AmbiguousShorthand,
+            ),
+            (chosen::Reason::AmbiguousForge, Reason::AmbiguousForge),
+            (chosen::Reason::OverTheBound, Reason::OverTheBound),
+            (chosen::Reason::NotInParent, Reason::NotInParent),
+            (chosen::Reason::NoForgeList, Reason::NoForgeList),
+            (
+                chosen::Reason::AmbiguousGitlabPath,
+                Reason::AmbiguousGitlabPath,
+            ),
+            (chosen::Reason::NotListed, Reason::NotListed),
+        ];
+        for (from, to) in &subjects {
+            for (why, named) in reasons {
+                let got = unbound(chosen::Unbound {
+                    subject: from.clone(),
+                    reason: why,
+                });
+                let want = maknae_client::Unbound {
+                    subject: to.clone(),
+                    reason: named,
+                };
+                assert_eq!(got, want);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn perform_submits_the_hinted_bindings_and_returns_the_unbound() {
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
@@ -1403,10 +1502,7 @@ mod tests {
             ]]
         );
         assert_eq!(unbound.len(), 1, "{unbound:?}");
-        assert_eq!(
-            unbound[0].reason,
-            maknae_agent::hints::Reason::UnknownServer
-        );
+        assert_eq!(unbound[0].reason, maknae_client::Reason::UnknownServer);
     }
 
     fn forge(host: &str, provider: maknae_config::ForgeProvider) -> Forge {

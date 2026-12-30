@@ -1,7 +1,8 @@
 use crate::screen::escape::display_piece;
+use crate::screen::escape::Safe;
 use crate::screen::escape::DISPLAY_PIECE_MAX;
 use crate::screen::MenuItem;
-use maknae_agent::hints::{Reason, Subject, Unbound};
+use maknae_client::{Escaper, Reason, Subject, Unbound, Untrusted};
 use maknae_proto::{
     Addressee, AgentEntry, AgentStanding, Attachment, Author, Binding, BoardDefect, BoardEntry,
     BoardHold, BoardReport, BoardSettings, BoardUnseen, EmptyReason, ForgeOp, ForgeOps, Media,
@@ -165,10 +166,18 @@ pub fn elapsed(secs: u64) -> String {
 
 /// `s` with every character a terminal would act on made visible.
 pub fn safe(s: &str) -> String {
-    let mut buf = [0; DISPLAY_PIECE_MAX];
-    s.chars()
-        .map(|c| display_piece(c, &mut buf).to_owned())
-        .collect()
+    let mut out = String::new();
+    Safe(&mut |piece| out.push_str(piece)).raw(s);
+    out
+}
+
+fn push_safe(line: &mut String, text: &Untrusted) {
+    text.read(&mut Safe(&mut |piece| line.push_str(piece)));
+}
+
+#[cfg(test)]
+pub(crate) fn untrusted(text: &str) -> Untrusted {
+    Untrusted::new(zeroize::Zeroizing::new(text.into()))
 }
 
 /// `s` on one line: a line break or carriage return becomes a space, then [`safe`].
@@ -449,15 +458,15 @@ pub const LIST_INCOMPLETE_REFUSAL: &str =
 
 pub fn binding_name(binding: &Binding) -> String {
     let Binding::Git(g) = binding;
-    ref_name(&g.server, &g.base, g.change)
+    let mut name = safe(&format!("{}/{}", g.server, g.base));
+    push_change(&mut name, g.change);
+    name
 }
 
-fn ref_name(server: &str, base: &str, change: Option<u64>) -> String {
-    let mut name = safe(&format!("{server}/{base}"));
+fn push_change(name: &mut String, change: Option<u64>) {
     if let Some(n) = change {
         name.push_str(&format!(" change {n}"));
     }
-    name
 }
 
 fn unbound_reason(reason: Reason) -> String {
@@ -482,13 +491,20 @@ fn unbound_reason(reason: Reason) -> String {
 }
 
 pub fn unbound_line(u: &Unbound) -> String {
-    let subject = match &u.subject {
-        Subject::Host(s) => safe(s),
-        Subject::Written(w) => safe(w.as_str()),
-        Subject::Ref(g) => ref_name(&g.server, &g.base, g.change),
-        Subject::More(k) => format!("{k} more candidates"),
-    };
-    format!("not bound: {subject}: {}", unbound_reason(u.reason))
+    let mut line = String::from("not bound: ");
+    match &u.subject {
+        Subject::Host(s) | Subject::Written(s) => push_safe(&mut line, s),
+        Subject::Ref(g) => {
+            push_safe(&mut line, &g.server);
+            line.push('/');
+            push_safe(&mut line, &g.base);
+            push_change(&mut line, g.change);
+        }
+        Subject::More(k) => line.push_str(&format!("{k} more candidates")),
+    }
+    line.push_str(": ");
+    line.push_str(&unbound_reason(u.reason));
+    line
 }
 
 fn op_word(op: ForgeOp) -> &'static str {
@@ -1190,9 +1206,9 @@ mod tests {
 
     #[test]
     fn echo_lines_name_each_sealed_binding_and_each_unbound_reason() {
-        let git = |base: &str, change| maknae_proto::GitRef {
-            server: "github.com".into(),
-            base: base.into(),
+        let git = |base: &str, change| maknae_client::Repo {
+            server: untrusted("github.com"),
+            base: untrusted(base),
             change,
         };
         let not = |subject, reason| Unbound { subject, reason };
@@ -1203,18 +1219,30 @@ mod tests {
             ],
             &[],
             &[
-                not(Subject::Host("evil.example".into()), Reason::UnknownServer),
-                not(Subject::Host("github.com".into()), Reason::NotHttps),
-                not(Subject::Written("o/r#5".into()), Reason::AmbiguousShorthand),
-                not(Subject::Host("ghe.example".into()), Reason::AmbiguousForge),
+                not(
+                    Subject::Host(untrusted("evil.example")),
+                    Reason::UnknownServer,
+                ),
+                not(Subject::Host(untrusted("github.com")), Reason::NotHttps),
+                not(
+                    Subject::Written(untrusted("o/r#5")),
+                    Reason::AmbiguousShorthand,
+                ),
+                not(
+                    Subject::Host(untrusted("ghe.example")),
+                    Reason::AmbiguousForge,
+                ),
                 not(Subject::Ref(git("o/r", Some(9))), Reason::OverTheBound),
                 not(Subject::Ref(git("o/s", None)), Reason::NotInParent),
-                not(Subject::Host("github.com".into()), Reason::NoForgeList),
+                not(Subject::Host(untrusted("github.com")), Reason::NoForgeList),
                 not(
-                    Subject::Host("gitlab.lab.local:8443".into()),
+                    Subject::Host(untrusted("gitlab.lab.local:8443")),
                     Reason::AmbiguousGitlabPath,
                 ),
-                not(Subject::Host("a\u{1b}[2Jb".into()), Reason::UnknownServer),
+                not(
+                    Subject::Host(untrusted("a\u{1b}[2Jb")),
+                    Reason::UnknownServer,
+                ),
                 not(Subject::More(9960), Reason::NotListed),
             ],
         );
@@ -1245,7 +1273,7 @@ mod tests {
     #[test]
     fn an_unbound_written_candidate_is_named_with_its_reason() {
         let unbound = [Unbound {
-            subject: Subject::Written("o/r0#5".into()),
+            subject: Subject::Written(untrusted("o/r0#5")),
             reason: Reason::NoForgeList,
         }];
         let lines = echo_lines(&[], &[], &unbound);
