@@ -4436,10 +4436,6 @@ mod tests {
         CfgDir(p)
     }
 
-    // A realistic combined vault + transport CLI config loads under the ONE registry
-    // and both sections parse — the P1-B gap: the old CLI loaded `transport`-only, then
-    // re-loaded `vault`-only inside `from_config_dir`, so each rejected the other's
-    // section with UnknownSection.
     #[cfg(unix)]
     #[test]
     fn combined_vault_transport_cli_config_loads() {

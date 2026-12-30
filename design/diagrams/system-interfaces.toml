@@ -305,7 +305,7 @@ n = "I14"
 from = "proxy"
 to = "site"
 status = "built"
-mechanism = "TCP, opened only after maknaed answers a `net.connect` request with `Admit`, when proxy.yaml names no `upstream`; the proxy resolves the host itself, checks the address against the screen rule maknaed returned, and connects to the address it checked. The proxy holds no site credential and no policy; its own AppRole credential is for its plane leaf (I23). With an `upstream`, the site is reached through it instead (I18)."
+mechanism = "TCP, opened only after maknaed answers a `net.connect` request with `Admit`, when proxy.yaml names no `upstream`; the proxy resolves the host itself, checks the address against the screen rule maknaed returned, and connects to the address it checked. The proxy holds no site credential and no policy; its plane leaf comes from maknaed's issue socket (I23). With an `upstream`, the site is reached through it instead (I18)."
 identity = "none presented by the proxy; the admitted site and port come from maknaed's decision"
 evidence = "bins/maknae-proxy/src/policy.rs:116 · bins/maknae-proxy/src/screen.rs:18 · crates/maknae-proto/src/proxy_frame.rs:23"
 
@@ -333,10 +333,60 @@ n = "I17"
 from = "agentd"
 to = "vault"
 status = "built"
-route = { leave = 0.75, via = 240, arrive = 0.2, label_up = 30 }
+route = { leave = 0.9, via = 240, arrive = 0.2, label_up = 30 }
 mechanism = "HTTPS; AppRole login under the agent's own role and mount, then, each turn, a response-wrapped KV read of its own provider key at `<agent_prefix>/<id>/<subpath>`, whose wrapping token it seals to the Egress Daemon (ADR-0028). SELinux allows the connect to maknae_vault_port_t for maknae_agentd_t."
 identity = "the agent's AppRole RoleID from agent.yaml plus its SecretID"
 evidence = "crates/maknae-vault/src/client.rs:511 · crates/maknae-vault/src/client.rs:645 · bins/maknae-agentd/src/plane_impl.rs:33 · bins/maknae-agentd/src/plane_impl.rs:125 · crates/maknae-loop/src/keys.rs:154 · crates/maknae-loop/src/keys.rs:216 · packaging/common/maknae.te:367"
+
+[[iface]]
+n = "I23"
+from = "egress"
+to = "daemon"
+status = "built"
+route = { leave = 0.25, via = 48, arrive = 0.35, label_up = -50 }
+mechanism = "AF_UNIX stream at /run/maknae-issue/issue.sock (macOS /usr/local/var/run/maknae-issue/issue.sock), bound by maknaed, where a component asks for its plane leaf. TLS 1.3 under the Cnsa2 profile: maknaed presents its own leaf and the component presents none. Before the handshake maknaed admits only root, the Egress Daemon's and the proxy's accounts and an enrolled agent's uid, one connection per uid at a time. The component sends its identity name, a certificate request and its identity key's ML-DSA-87 signature over the request, bound to this connection's TLS exporter. maknaed checks the signature against the key registered for that name, and the peer's uid and, where SELinux reports one, its domain; the internal issuer then signs a leaf for the request's key, 1 h for an agent or a helper and 72 h for the others, and maknaed records cert.issue. The Egress Daemon asks here for its plane/egress leaf."
+identity = "the component's identity key, proved on this connection against the public key registered for its name in /etc/maknae/identity; the peer uid and, with SELinux, the domain that name must run as"
+evidence = "crates/maknae-kernel/src/issue_socket.rs · crates/maknae-kernel/src/issuer.rs · crates/maknae-vault/src/issue.rs · crates/maknae-config/src/transport.rs:43"
+
+[[iface]]
+n = "I23"
+from = "proxy"
+to = "daemon"
+status = "built"
+route = { leave = 0.8, via = 48, arrive = 0.35, label_up = 435 }
+mechanism = "maknae-proxy asks the same issue socket, described in the first I23 row, for its plane/proxy leaf."
+identity = "the component's identity key, proved on this connection against the public key registered for its name in /etc/maknae/identity; the peer uid and, with SELinux, the domain that name must run as"
+evidence = "crates/maknae-kernel/src/issue_socket.rs · bins/maknae-proxy/src/control.rs"
+
+[[iface]]
+n = "I23"
+from = "agentd"
+to = "daemon"
+status = "built"
+route = { leave = 0.15, via = 48, arrive = 0.35, label_up = 313 }
+mechanism = "Each Agent Daemon asks the same issue socket, described in the first I23 row, for its agent's leaf."
+identity = "the component's identity key, proved on this connection against the public key registered for its name in /etc/maknae/identity; the peer uid and, with SELinux, the domain that name must run as"
+evidence = "crates/maknae-kernel/src/issue_socket.rs · bins/maknae-agentd/src/main.rs"
+
+[[iface]]
+n = "I23"
+from = "launch"
+to = "daemon"
+status = "built"
+route = { leave = 0.45, via = -184, arrive = 0.35, label_up = 235 }
+mechanism = "An agent's launch helper asks the same issue socket, described in the first I23 row, for its plane/helper leaf."
+identity = "the component's identity key, proved on this connection against the public key registered for its name in /etc/maknae/identity; the peer uid and, with SELinux, the domain that name must run as"
+evidence = "crates/maknae-kernel/src/issue_socket.rs · bins/maknae-launch/src/ordered.rs"
+
+[[iface]]
+n = "I23"
+from = "toolrun"
+to = "daemon"
+status = "built"
+route = { leave = 0.6, via = -416, arrive = 0.35, label_up = 334 }
+mechanism = "Each rootful runner asks the same issue socket, described in the first I23 row, for its plane/runner leaf."
+identity = "the component's identity key, proved on this connection against the public key registered for its name in /etc/maknae/identity; the peer uid and, with SELinux, the domain that name must run as"
+evidence = "crates/maknae-kernel/src/issue_socket.rs · bins/maknae-launch/src/ordered.rs · bins/maknae-tool-run/src/run.rs"
 
 # --- host platform controls -----------------------------------------------
 # Not peer systems. These enforce on Maknae's processes and accounts rather
@@ -367,7 +417,7 @@ n = "I19"
 from = "daemon"
 to = "launch"
 status = "built"
-mechanism = "Linux only, rootless mode. The kernel orders an agent's launch from the agent's helper, the systemd unit maknae-launch@<uid> running as the agent's uid in maknae_launch_t, over the control plane's mutual TLS on the order socket its unit passes it, and attaches the launch's relay on the relay socket beside it. The helper admits only the kernel's leaf at maknaed's uid (and maknaed_t wherever SELinux is present), takes an order only for its own uid, and starts nothing the kernel did not sign. It returns the launch's outcome on the order connection, and logs in to Vault with its agent's AppRole for its plane/helper leaf. A standing session on the order socket sends it what is stopped for its agent, and it answers what it received and applied (#875)."
+mechanism = "Linux only, rootless mode. The kernel orders an agent's launch from the agent's helper, the systemd unit maknae-launch@<uid> running as the agent's uid in maknae_launch_t, over the control plane's mutual TLS on the order socket its unit passes it, and attaches the launch's relay on the relay socket beside it. The helper admits only the kernel's leaf at maknaed's uid (and maknaed_t wherever SELinux is present), takes an order only for its own uid, and starts nothing the kernel did not sign. It returns the launch's outcome on the order connection, and asks maknaed's issue socket for its plane/helper leaf (I23). A standing session on the order socket sends it what is stopped for its agent, and it answers what it received and applied (#875)."
 identity = "the kernel's plane leaf, maknaed's uid and SELinux domain; the kernel's signature on the obligation"
 evidence = "crates/maknae-kernel/src/launch_order.rs · crates/maknae-launch-gate/src/lib.rs · bins/maknae-launch/src/ordered.rs · packaging/launch/maknae_launch.fc · packaging/launch/maknae_launch.te"
 
@@ -377,7 +427,7 @@ from = "daemon"
 to = "toolrun"
 status = "built"
 route = { leave = 0.5, via = 28, arrive = 0.25, label_up = 8 }
-mechanism = "Rootful mode only (`runtime.mode: rootful` in /etc/maknae-launch/launch.yaml, for a host without user namespaces). The kernel orders each launch over the control plane's mutual TLS on the runner's socket-activated order socket, and attaches the launch's relay on its relay socket. The runner admits only the kernel's leaf at maknaed's uid (and maknaed_t wherever SELinux is present), refuses a root, service or out-of-group subject, checks the kernel's signature for the subject uid, and starts the container as that uid. It returns the launch's outcome on the order connection, and logs in to Vault with its own AppRole for its plane/runner leaf. A standing session on the order socket sends it what is stopped, and it answers what it received and applied (#875)."
+mechanism = "Rootful mode only (`runtime.mode: rootful` in /etc/maknae-launch/launch.yaml, for a host without user namespaces). The kernel orders each launch over the control plane's mutual TLS on the runner's socket-activated order socket, and attaches the launch's relay on its relay socket. The runner admits only the kernel's leaf at maknaed's uid (and maknaed_t wherever SELinux is present), refuses a root, service or out-of-group subject, checks the kernel's signature for the subject uid, and starts the container as that uid. It returns the launch's outcome on the order connection, and asks maknaed's issue socket for its plane/runner leaf (I23). A standing session on the order socket sends it what is stopped, and it answers what it received and applied (#875)."
 identity = "the kernel's plane leaf, maknaed's uid and SELinux domain; the kernel's signature on the obligation"
 evidence = "packaging/launch/maknae-tool-run.socket · packaging/launch/maknae-tool-run-agent.socket · crates/maknae-kernel/src/launch_order.rs · crates/maknae-launch-gate/src/ordered.rs · bins/maknae-tool-run/src/admit.rs"
 

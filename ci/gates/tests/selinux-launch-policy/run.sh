@@ -395,7 +395,7 @@ done <<'PATHS'
 /etc/maknae/proxy.yaml maknae_proxy_config_t
 /etc/maknae/private/maknae-proxy-identity-key.cred maknae_secret_t
 /etc/maknae/private/maknae-internal-issuer-key.cred maknae_secret_t
-/etc/maknae/private/maknaed-approle-id maknae_private_t
+/etc/maknae/private/posture.yaml maknae_private_t
 /run/maknae/component.sock maknae_component_sock_t
 /run/maknae-agent/component.sock maknae_runtime_t
 /run/maknae-issue maknae_issue_run_t

@@ -30,7 +30,7 @@ This is the reasoning of AGENTS.md's core principle 7, modular by contract where
 1. **The session's behaviour lives in one client core with no user interface in it.**
    - **Actions go in:** what the person or the front end did, such as submit, add, stop, drop, leave, or "this report was seen".
    - **State comes out as data:** connection, tasks, entries, notices, and requests not yet sent or answered. Where the state has a meaning, such as a task's state or why a task closed, it is a typed value, and the front end chooses how it looks.
-   - **The kernel connection is a stream of operations and answers.** The core hands out the next operation, such as "submit this text" or "collect after this cursor", and is given its answer later, as `Book::next_op` and `Book::done` work today. It performs no I/O. What turns an operation into a kernel verb (`Tasker`, the plane leaf, the forge tokens and the choice of bindings) stays behind that line, in today's local client, until a second program needs it.
+   - **The kernel connection is a stream of operations and answers.** The core hands out the next operation, such as "submit this text" or "collect after this cursor", and is given its answer later, as `Book::next_op` and `Book::done` work today. It performs no I/O. What turns an operation into a kernel verb (`Tasker`, the plane leaf, the forge tokens and the choice of bindings) stays behind that line, in today's local client, until a second program needs it. *(Corrected 2026-12-31, [ADR-0043](ADR-0043-maknaes-own-certificate-authority.md): the local client holds no plane leaf. It checks the kernel's leaf against the internal issuer and presents none.)*
    - **The core's API names no row, column, colour, key, escape sequence or UI library type.**
    - *Failure it prevents:* a second front end re-implementing the acknowledgement and unknown-outcome rules, and getting one wrong.
 
@@ -64,7 +64,7 @@ This is the reasoning of AGENTS.md's core principle 7, modular by contract where
    - A front end that formats the text, such as Markdown, escapes **after** parsing. A parser that decodes character references can turn harmless source text into a live control character.
    - *Failure it prevents:* escaping for one medium being taken as safe in another. Text escaped for a terminal is not safe in HTML.
 
-6. **Credentials never enter the core's state.** Vault tokens, plane keys and forge tokens stay with the connection's implementation. The state may say that a login expired; it never carries the login.
+6. **Credentials never enter the core's state.** Vault tokens, plane keys and forge tokens stay with the connection's implementation. *(Corrected 2026-12-31, [ADR-0043](ADR-0043-maknaes-own-certificate-authority.md): the local client holds no plane key; its credentials are the person's Vault token and forge tokens.)* The state may say that a login expired; it never carries the login.
 
 7. **No local front end serves its interface on a network port.** A local front end links the core and reaches `maknaed` over the client socket, where the kernel attests the person's uid (ADR-0006 decision 4). An HTTP listener on loopback would put its own uid in place of the person's, and would be reachable by every account on the host and by web pages in the person's browser. A remote front end goes through the gateway ([#117](https://github.com/darkhonor/maknae/issues/117)), never through a listener of its own.
 
