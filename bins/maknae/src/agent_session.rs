@@ -9,12 +9,12 @@ use crate::screen::store::{Conversation, EntryId, EntryKind};
 use crate::screen::term::{both_terminals, Session, TermError};
 use crate::screen::{Commands, HeaderLine, MenuItem};
 use crate::stderr::errln;
-use crate::tasking::book::{alloc_of, Alloc, Answer, Entered, Failure, Op, Standing};
+use crate::tasking::book::{Answer, Entered, Failure, Op, Standing};
 use crate::tasking::session;
 use crate::tasking::text;
 use maknae_agent::hints::{choose, token_servers, ChooseBound, Forge, Links, RemoteUrl, Remotes};
 use maknae_agent::plane::{leaf_step, LeafStep};
-use maknae_client::{Flow, Untrusted};
+use maknae_client::{alloc_of, Alloc, Flow, Untrusted};
 use maknae_config::AgentId;
 use maknae_loop::tasker::{AgentRoster, TaskerClient, TaskerError};
 use maknae_loop::workdir::Unreadable;
@@ -2490,7 +2490,7 @@ mod tests {
             .push(EntryKind::Report, &"report text ✓ ".repeat(20))
             .unwrap();
         let (entry, at) = entry_text(&conv, id);
-        assert_eq!(crate::tasking::book::alloc_of(&entry, entry.capacity()), at);
+        assert_eq!(maknae_client::alloc_of(&entry, entry.capacity()), at);
         assert_eq!(entry.as_str(), "report text ✓ ".repeat(20));
     }
 

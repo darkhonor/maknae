@@ -86,6 +86,30 @@ impl FixedText {
     }
 }
 
+/// Where a buffer was allocated, to prove it never moved or grew.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Alloc {
+    pub ptr: usize,
+    pub cap: usize,
+}
+
+pub fn alloc_of(s: &str, cap: usize) -> Alloc {
+    Alloc {
+        ptr: s.as_ptr() as usize,
+        cap,
+    }
+}
+
+/// `parts` in one zeroizing buffer allocated at `len` bytes, and where it was allocated.
+pub fn joined(len: usize, parts: &[&str]) -> (Zeroizing<String>, Alloc) {
+    let mut out = Zeroizing::new(String::with_capacity(len));
+    let at = alloc_of(&out, out.capacity());
+    for part in parts {
+        out.push_str(part);
+    }
+    (out, at)
+}
+
 impl core::fmt::Debug for FixedText {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "FixedText(<{} of {} bytes>)", self.len(), self.cap)
@@ -138,6 +162,15 @@ mod tests {
         let d = format!("{t:?}");
         assert!(!d.contains("sentinel"), "{d}");
         assert!(d.contains("13"), "{d}");
+    }
+
+    #[test]
+    fn joined_parts_fill_one_allocation_made_at_the_given_length() {
+        let (out, at) = joined(9, &["ab", "\n", "한x"]);
+        assert_eq!(out.as_str(), "ab\n한x");
+        assert_eq!(at, alloc_of(&out, out.capacity()));
+        assert_eq!(at.cap, 9);
+        assert_eq!(at.ptr, out.as_ptr() as usize);
     }
 
     #[test]

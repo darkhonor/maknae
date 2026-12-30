@@ -2,7 +2,7 @@ use super::commands::{parse, Parsed};
 use super::text::{self, Unknown};
 use crate::screen::store::{Conversation, EntryId, EntryKind};
 use crate::screen::HeaderLine;
-use maknae_client::Unbound;
+use maknae_client::{joined, Alloc, Unbound};
 use maknae_proto::{
     AgentStanding, Binding, SecretText, TaskCursor, TaskPage, TaskRef, TaskReportPage,
     TaskReportView, TaskState, TaskView,
@@ -1216,30 +1216,6 @@ impl Book {
     }
 }
 
-/// Where a buffer was allocated, to prove it never moved or grew.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Alloc {
-    pub ptr: usize,
-    pub cap: usize,
-}
-
-pub fn alloc_of(s: &str, cap: usize) -> Alloc {
-    Alloc {
-        ptr: s.as_ptr() as usize,
-        cap,
-    }
-}
-
-/// `parts` in one zeroizing buffer allocated at `len` bytes, and where it was allocated.
-pub fn joined(len: usize, parts: &[&str]) -> (Zeroizing<String>, Alloc) {
-    let mut out = Zeroizing::new(String::with_capacity(len));
-    let at = alloc_of(&out, out.capacity());
-    for part in parts {
-        out.push_str(part);
-    }
-    (out, at)
-}
-
 fn add_copy(add: &str) -> (Zeroizing<String>, Alloc) {
     joined(add.len(), &[add])
 }
@@ -1264,6 +1240,7 @@ fn read_failure(e: &Failure) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maknae_client::alloc_of;
     use maknae_proto::{TaskClose, TaskId};
 
     fn task(n: u8) -> TaskRef {
