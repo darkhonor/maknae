@@ -760,6 +760,7 @@ mod tests {
             &running_stop(),
             async {
                 tokio::time::sleep(Duration::from_secs(5)).await;
+                assert_eq!(leaf.running.load(Ordering::SeqCst), 2);
                 Ok(())
             },
         )
