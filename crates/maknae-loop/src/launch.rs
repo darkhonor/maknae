@@ -1383,6 +1383,10 @@ mod tests {
         ) -> Result<maknae_vault::WrappedSecret, maknae_vault::VaultError> {
             panic!("the Agent Daemon read a person's forge login")
         }
+
+        fn live(&self) -> bool {
+            true
+        }
     }
 
     #[tokio::test]

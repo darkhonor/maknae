@@ -7,6 +7,11 @@ pub trait OwnCredentials: Send {
         &mut self,
         server: &str,
     ) -> impl Future<Output = Result<MaknaeSecret, OwnCredentialError>> + Send;
+
+    /// Whether the Vault login these credentials are read as is held and unexpired.
+    fn live(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

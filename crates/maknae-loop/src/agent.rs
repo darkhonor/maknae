@@ -272,6 +272,11 @@ impl<K: KeySupply + OwnCredentials, R: PersonaRead, D: Dial> Plane for AgentPlan
 
 impl<K: KeySupply + OwnCredentials, R: PersonaRead, D: Dial> TaskPlane for AgentPlane<K, R, D> {
     async fn claim(&mut self) -> Result<ClaimAnswer, String> {
+        if !self.plane.keys().live() {
+            return Err(
+                "the agent holds no live Vault login; no task is claimed until it does".into(),
+            );
+        }
         let tasks = self.plane.tasks();
         let (answer, stamp) = tasks.claim_stamped().await?;
         if self.catalog.should_fetch(stamp) {
@@ -1110,6 +1115,95 @@ mod tests {
                 content_length: 12,
                 mode: maknae_proto::WriteMode::CreateExclusive,
             }
+        );
+    }
+
+    struct Login(AtomicBool);
+
+    impl crate::keys::WrappedRead for Login {
+        async fn read_wrapped(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<maknae_vault::WrappedSecret, maknae_vault::VaultError> {
+            Err(maknae_vault::VaultError::Auth("sentinel-929-read".into()))
+        }
+
+        fn live(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn no_claim_reaches_the_kernel_without_a_live_vault_login_and_a_held_tasks_heartbeat_does(
+    ) {
+        use crate::plane::fake::{refused, FakeKernel};
+        use maknae_proto::Verb;
+        maknae_crypto::init().unwrap();
+        let login = Arc::new(Login(AtomicBool::new(false)));
+        let keys = crate::keys::AgentKeys::new(
+            Arc::clone(&login),
+            maknae_config::AgentProvider {
+                provider: "openai".into(),
+                model: "m".into(),
+                key_subpath: "openai/main".into(),
+                key_field: "api_key".into(),
+                context_tokens: 128_000,
+                output_tokens: None,
+            },
+            "maknae-kv".into(),
+            "maknae/agents".into(),
+            hobi(),
+            maknae_seal::SealPrivateKey::generate()
+                .unwrap()
+                .public_key()
+                .clone(),
+        );
+        let lp = LoopPlane::with_dial(
+            FakeKernel::answering(vec![refused(); 2]),
+            maknae_config::TransportConfig::default(),
+            None,
+            4096,
+            keys,
+        );
+        let ca = TestCa::new(PlaneKey::MlDsa87);
+        let mut plane = AgentPlane::new(
+            lp,
+            TaskTrust {
+                trust: ca.trust(),
+                trust_domain: TRUST_DOMAIN.into(),
+                agent: hobi(),
+            },
+            PartitionPersona(PathBuf::from("/home/hobi")),
+            Box::new(|_| {}),
+        );
+        let held = plane.claim().await.unwrap_err();
+        assert!(held.contains("Vault login"), "{held}");
+        let _ = plane.heartbeat(3).await;
+        login.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = plane.claim().await;
+        let sent: Vec<_> = plane
+            .plane
+            .link_for_test()
+            .finish()
+            .await
+            .requests
+            .into_iter()
+            .map(|r| r.verb)
+            .collect();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [
+                    Verb::TaskClaim {
+                        seen_follow_ups: Some(3)
+                    },
+                    Verb::TaskClaim {
+                        seen_follow_ups: None
+                    }
+                ]
+            ),
+            "{sent:?}"
         );
     }
 

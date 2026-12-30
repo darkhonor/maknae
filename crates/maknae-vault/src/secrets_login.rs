@@ -338,6 +338,11 @@ impl SecretsLogin {
         Ok(())
     }
 
+    /// Whether this login holds a token that has not expired.
+    pub fn live(&self) -> bool {
+        self.token.live()
+    }
+
     /// A response-wrapped KV read as this login. The token is copied under the client
     /// lock, which is released before the read.
     pub async fn read_wrapped_as_self(
@@ -631,6 +636,16 @@ mod tests {
             rt.block_on(login.log_in()),
             Err(VaultError::Auth(_))
         ));
+    }
+
+    #[test]
+    fn a_login_is_live_while_it_holds_a_token_that_has_not_expired() {
+        let (_dir, login) = dead_login();
+        assert!(!login.live());
+        login.token.leased(3600);
+        assert!(login.live());
+        login.token.revoked();
+        assert!(!login.live());
     }
 
     #[test]

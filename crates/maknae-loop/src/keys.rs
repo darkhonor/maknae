@@ -201,6 +201,8 @@ pub trait WrappedRead: Send + Sync {
         kv_mount: &str,
         secret_path: &str,
     ) -> impl Future<Output = Result<WrappedSecret, VaultError>> + Send;
+
+    fn live(&self) -> bool;
 }
 
 impl WrappedRead for SecretsLogin {
@@ -210,6 +212,10 @@ impl WrappedRead for SecretsLogin {
         secret_path: &str,
     ) -> impl Future<Output = Result<WrappedSecret, VaultError>> + Send {
         self.read_wrapped_as_self(kv_mount, secret_path, USER_KEY_WRAP_TTL)
+    }
+
+    fn live(&self) -> bool {
+        SecretsLogin::live(self)
     }
 }
 
@@ -273,6 +279,10 @@ impl<R: WrappedRead> crate::own_credentials::OwnCredentials for AgentKeys<R> {
         crate::own_credentials::NoOwnCredentials
             .forge_token(server)
             .await
+    }
+
+    fn live(&self) -> bool {
+        self.reader.live()
     }
 }
 
@@ -616,6 +626,10 @@ mod tests {
                 .unwrap()
                 .push((kv_mount.into(), secret_path.into()));
             Ok(wrapped(self.token, secret_path))
+        }
+
+        fn live(&self) -> bool {
+            true
         }
     }
 

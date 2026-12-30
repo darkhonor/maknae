@@ -1073,6 +1073,10 @@ impl WrappedRead for Vault {
             })
         }
     }
+
+    fn live(&self) -> bool {
+        true
+    }
 }
 
 /// The production persona checks over the test's home; no `/etc` persona.

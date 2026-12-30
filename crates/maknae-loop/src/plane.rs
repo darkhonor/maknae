@@ -523,6 +523,10 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> LoopPlane<K, D, L> {
         .await
     }
 
+    pub(crate) fn keys(&self) -> &K {
+        &self.keys
+    }
+
     #[cfg(test)]
     pub(crate) fn link_for_test(&self) -> &D {
         &self.link.dial
@@ -1465,6 +1469,54 @@ mod tests {
             got.starts_with("reading the agent's provider key failed: "),
             "{got}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_agents_keys_are_live_only_once_its_vault_login_holds_a_token() {
+        maknae_crypto::init().unwrap();
+        let vault = maknae_vault::stub_vault::StubVault::start(|_, path| {
+            if path.ends_with("/login") {
+                (
+                    200,
+                    r#"{"request_id":"r","lease_id":"","renewable":false,"lease_duration":0,"data":null,"wrap_info":null,"warnings":null,"auth":{"client_token":"hvs.sentinel-929","accessor":"a","policies":[],"token_policies":[],"metadata":null,"lease_duration":3600,"renewable":true,"entity_id":"","token_type":"service","orphan":true}}"#
+                        .into(),
+                )
+            } else {
+                (500, r#"{"errors":["sentinel-929-other"]}"#.into())
+            }
+        });
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("tls")).unwrap();
+        std::fs::write(dir.path().join("tls/vault-ca.crt"), &vault.ca_pem).unwrap();
+        let login = maknae_vault::AgentLogin {
+            config_dir: dir.path().to_path_buf(),
+            addr: vault.addr.clone(),
+            approle_mount: "agents-approle".into(),
+            role_id: "agent-role".into(),
+        };
+        let secret = maknae_io::MaknaeSecret::new(zeroize::Zeroizing::new("s".into())).unwrap();
+        let login = Arc::new(maknae_vault::SecretsLogin::for_agent(&login, secret).unwrap());
+        let keys = AgentKeys::new(
+            Arc::clone(&login),
+            maknae_config::AgentProvider {
+                provider: "openai".into(),
+                model: "m".into(),
+                key_subpath: "openai/main".into(),
+                key_field: "api_key".into(),
+                context_tokens: 128_000,
+                output_tokens: None,
+            },
+            "maknae-kv".into(),
+            "maknae/agents".into(),
+            AgentId::parse("hobi").unwrap(),
+            maknae_seal::SealPrivateKey::generate()
+                .unwrap()
+                .public_key()
+                .clone(),
+        );
+        assert!(!OwnCredentials::live(&keys));
+        login.log_in().await.unwrap();
+        assert!(OwnCredentials::live(&keys));
     }
 
     #[test]
