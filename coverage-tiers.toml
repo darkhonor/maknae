@@ -577,6 +577,7 @@ files = [
   "bins/maknae/src/screen/rows.rs",
   "bins/maknae/src/screen/wrap.rs",
   "bins/maknae/src/screen/frame.rs",
+  "bins/maknae/src/screen/viewport.rs",
   "bins/maknae/src/screen/escape.rs",
   # #886: the Ratatui backend and the row it places. A frame that grows leaves an unwiped copy of the screen; a symbol written raw moves the cursor; a row reported whole that is not all on screen hides text from the person who reads it.
   "bins/maknae/src/screen/tui/encode.rs",

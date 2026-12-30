@@ -1,8 +1,9 @@
 use super::term::{Readable, Session, TermError, TerminalSize, Writer, Written, LEAVE_WAIT};
 use crate::screen::editor::{EditOutcome, Editor};
-use crate::screen::frame::{compose, frame_capacity, ScreenState, Viewport};
+use crate::screen::frame::{compose, frame_capacity, ScreenState};
 use crate::screen::keys::{Decoder, Key};
 use crate::screen::rows::Page;
+use crate::screen::viewport::Viewport;
 use crate::screen::Commands;
 use maknae_client::Conversation;
 use maknae_proto::BannerSpec;

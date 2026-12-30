@@ -1,8 +1,8 @@
 use super::editor::Editor;
-use super::keys::Key;
 use super::rows::{Page, Row};
 use super::term::TerminalSize;
 use super::tui::{CELL_BYTES, MAX_COLS, MAX_ROWS};
+use super::viewport::{Pos, Viewport};
 use super::wrap::{rows_for, RowSpan};
 use super::{HeaderLine, MenuItem};
 use crate::screen::escape::{display_piece, DISPLAY_PIECE_MAX};
@@ -62,169 +62,6 @@ fn clamped(size: TerminalSize) -> (usize, usize) {
         usize::from(size.rows.min(MAX_ROWS)),
         usize::from(size.cols.min(MAX_COLS)),
     )
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Pos {
-    item: EntryId,
-    row: u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Scroll {
-    Up(u32),
-    Down(u32),
-    PageUp,
-    PageDown,
-    Top,
-    Bottom,
-}
-
-/// Where the conversation region looks: following the newest row, or held at a
-/// row while new output arrives below it.
-#[derive(Debug, Default)]
-pub struct Viewport {
-    anchor: Option<Pos>,
-    width: u16,
-    height: u16,
-}
-
-impl Viewport {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[cfg(test)]
-    pub fn following(&self) -> bool {
-        self.anchor.is_none()
-    }
-
-    /// Scrolls for the conversation keys of §7; false for any other key.
-    pub fn key(&mut self, conv: &mut Page, key: &Key) -> bool {
-        let by = match key {
-            Key::Up => Scroll::Up(1),
-            Key::Down => Scroll::Down(1),
-            Key::PageUp => Scroll::PageUp,
-            Key::PageDown => Scroll::PageDown,
-            Key::Home => Scroll::Top,
-            Key::End => Scroll::Bottom,
-            _ => return false,
-        };
-        self.scroll(conv, by);
-        true
-    }
-
-    /// Scrolls by rows of the last composed frame's conversation region.
-    pub fn scroll(&mut self, conv: &mut Page, by: Scroll) {
-        let (width, height) = (self.width, u32::from(self.height));
-        match by {
-            Scroll::Bottom => self.anchor = None,
-            Scroll::Top => {
-                self.anchor = conv.first_item().map(|item| Pos { item, row: 0 });
-            }
-            _ if height == 0 => return,
-            Scroll::Up(n) => self.anchor = self.top(conv).map(|top| up(conv, width, top, n)),
-            Scroll::PageUp => {
-                self.anchor = self.top(conv).map(|top| up(conv, width, top, height));
-            }
-            Scroll::Down(n) => self.anchor = self.top(conv).map(|top| down(conv, width, top, n)),
-            Scroll::PageDown => {
-                self.anchor = self.top(conv).map(|top| down(conv, width, top, height));
-            }
-        }
-        if let Some(anchor) = self.anchor {
-            if !overflows(conv, width, anchor, height) {
-                self.anchor = None;
-            }
-        }
-    }
-
-    /// The first row on screen: the held row, still valid, or the one that
-    /// shows the newest row last.
-    fn top(&mut self, conv: &mut Page) -> Option<Pos> {
-        let (width, height) = (self.width, u32::from(self.height));
-        if let Some(anchor) = self.anchor {
-            let anchor = if conv.has_item(anchor.item) {
-                let rows = conv.item_rows(anchor.item, width);
-                Pos {
-                    item: anchor.item,
-                    row: anchor.row.min(rows.saturating_sub(1)),
-                }
-            } else {
-                Pos {
-                    item: conv.first_item()?,
-                    row: 0,
-                }
-            };
-            if overflows(conv, width, anchor, height) {
-                self.anchor = Some(anchor);
-                return Some(anchor);
-            }
-            self.anchor = None;
-        }
-        let last = conv.last_item()?;
-        let bottom = Pos {
-            item: last,
-            row: conv.item_rows(last, width).saturating_sub(1),
-        };
-        Some(up(conv, width, bottom, height.saturating_sub(1)))
-    }
-}
-
-fn up(conv: &mut Page, width: u16, mut pos: Pos, mut n: u32) -> Pos {
-    loop {
-        if n <= pos.row {
-            pos.row -= n;
-            return pos;
-        }
-        n -= pos.row + 1;
-        match conv.prev_item(pos.item) {
-            Some(prev) => {
-                pos = Pos {
-                    item: prev,
-                    row: conv.item_rows(prev, width).saturating_sub(1),
-                };
-            }
-            None => {
-                pos.row = 0;
-                return pos;
-            }
-        }
-    }
-}
-
-fn down(conv: &mut Page, width: u16, mut pos: Pos, mut n: u32) -> Pos {
-    loop {
-        let rows = conv.item_rows(pos.item, width);
-        if pos.row + n < rows {
-            pos.row += n;
-            return pos;
-        }
-        n -= rows - pos.row;
-        match conv.next_item(pos.item) {
-            Some(next) => pos = Pos { item: next, row: 0 },
-            None => {
-                pos.row = rows.saturating_sub(1);
-                return pos;
-            }
-        }
-    }
-}
-
-/// Whether more than `height` rows run from `pos` to the end.
-fn overflows(conv: &mut Page, width: u16, pos: Pos, height: u32) -> bool {
-    let mut count = conv.item_rows(pos.item, width).saturating_sub(pos.row);
-    let mut item = pos.item;
-    while count <= height {
-        match conv.next_item(item) {
-            Some(next) => {
-                count += conv.item_rows(next, width);
-                item = next;
-            }
-            None => return false,
-        }
-    }
-    true
 }
 
 pub struct ScreenState<'a> {
@@ -554,8 +391,9 @@ fn layout(
     let conversation_rows = rows - fixed - menu_rows - input_rows;
 
     let width = u16::try_from(cols).unwrap_or(u16::MAX);
-    state.viewport.width = width;
-    state.viewport.height = u16::try_from(conversation_rows).unwrap_or(u16::MAX);
+    state
+        .viewport
+        .fit(width, u16::try_from(conversation_rows).unwrap_or(u16::MAX));
     let mut visible: Vec<(EntryId, u32, Row)> = Vec::new();
     if let Some(mut pos) = state.viewport.top(state.conversation) {
         let mut fetched = Vec::new();
@@ -734,6 +572,8 @@ fn too_small(
 #[cfg(test)]
 mod tests {
     use super::super::editor::EditOutcome;
+    use super::super::keys::Key;
+    use super::super::viewport::Scroll;
     use super::*;
     use crate::screen::testing::{emulate, Term};
     use crate::tasking::text::Words;
@@ -1020,49 +860,6 @@ mod tests {
         f.conv
             .mark_seen(*drawn.seen[0].start(), *drawn.seen[0].end());
         assert_eq!(f.conv.store.is_seen(id), Some(true));
-    }
-
-    #[test]
-    fn scrolling_down_to_the_end_resumes_following() {
-        let mut f = lines(30);
-        f.term(12, 40);
-        f.scroll(Scroll::Up(2));
-        f.scroll(Scroll::Down(1));
-        assert!(!f.viewport.following());
-        f.scroll(Scroll::Down(1));
-        assert!(f.viewport.following());
-        f.scroll(Scroll::Down(1));
-        assert!(f.viewport.following());
-        f.scroll(Scroll::Top);
-        assert!(!f.viewport.following());
-        f.scroll(Scroll::Up(4));
-        let (t, _) = f.term(12, 40);
-        assert_eq!(t.row(2), "line 0");
-        let mut short = lines(2);
-        short.term(12, 40);
-        short.scroll(Scroll::Up(1));
-        short.scroll(Scroll::Top);
-        assert!(short.viewport.following());
-    }
-
-    #[test]
-    fn the_scroll_keys_map_to_scrolls_and_others_are_left_alone() {
-        let mut f = lines(60);
-        f.term(12, 40);
-        for key in [Key::Up, Key::PageUp, Key::Home, Key::PageDown, Key::Down] {
-            assert!(f.viewport.key(&mut f.conv, &key), "{key:?}");
-        }
-        assert!(!f.viewport.key(&mut f.conv, &Key::Left));
-        assert!(!f.viewport.key(&mut f.conv, &Key::Char('k')));
-        assert!(!f.viewport.following());
-        let (t, _) = f.term(12, 40);
-        assert_eq!(t.row(2), "line 9");
-        assert!(f.viewport.key(&mut f.conv, &Key::End));
-        assert!(f.viewport.following());
-        f.viewport.key(&mut f.conv, &Key::Home);
-        f.viewport.key(&mut f.conv, &Key::PageDown);
-        let (t, _) = f.term(12, 40);
-        assert_eq!(t.row(2), "line 8");
     }
 
     #[test]
@@ -1556,91 +1353,6 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_before_any_frame_keeps_following() {
-        let mut f = lines(30);
-        for by in [
-            Scroll::Up(1),
-            Scroll::PageUp,
-            Scroll::Down(1),
-            Scroll::PageDown,
-        ] {
-            f.scroll(by);
-            assert!(f.viewport.following(), "{by:?}");
-        }
-        f.scroll(Scroll::Top);
-        assert!(!f.viewport.following());
-    }
-
-    #[test]
-    fn a_held_row_whose_entry_was_dropped_moves_to_the_oldest_row_left() {
-        let mut f = Fixture::new(None);
-        f.header = HeaderLine::default();
-        f.conv = Page::new(Conversation::new(64 * 3, 64), Words::new("hobi"));
-        let ids: Vec<EntryId> = ["a", "b", "c"]
-            .iter()
-            .map(|t| f.conv.store.push_note(&t.repeat(64)).unwrap())
-            .collect();
-        f.conv.mark_seen(ids[0], ids[2]);
-        f.term(6, 40);
-        f.scroll(Scroll::Top);
-        let (t, _) = f.term(6, 40);
-        assert_eq!(t.row(1), "a".repeat(40));
-        f.conv.store.push_note(&"d".repeat(64)).unwrap();
-        assert!(!f.conv.has_item(ids[0]));
-        let (t, _) = f.term(6, 40);
-        assert!(!f.viewport.following());
-        assert_eq!(
-            &t.rows()[1..5],
-            [
-                crate::screen::rows::EARLIER_OUTPUT_DROPPED.to_string(),
-                "b".repeat(40),
-                "b".repeat(24),
-                "c".repeat(40)
-            ]
-        );
-    }
-
-    #[test]
-    fn a_held_view_that_a_taller_window_shows_to_the_end_follows_again() {
-        let mut f = lines(30);
-        f.term(12, 40);
-        f.scroll(Scroll::Up(2));
-        f.term(12, 40);
-        assert!(!f.viewport.following());
-        f.term(14, 40);
-        assert!(f.viewport.following());
-        f.conv.store.push_note("fresh").unwrap();
-        let (t, drawn) = f.term(14, 40);
-        assert_eq!(t.row(11), "fresh");
-        assert_eq!(drawn.new_below, 0);
-    }
-
-    #[test]
-    fn scrolling_down_from_inside_an_entry_crosses_into_the_next() {
-        let mut f = Fixture::new(None);
-        f.header = HeaderLine::default();
-        for i in 0..10 {
-            f.conv
-                .store
-                .push_note(&format!("a{i}\nb{i}\nc{i}"))
-                .unwrap();
-        }
-        f.term(12, 40);
-        f.scroll(Scroll::Up(10));
-        let (t, _) = f.term(12, 40);
-        assert_eq!(t.row(1), "b3");
-        for _ in 0..2 {
-            f.conv.store.push_note("x\ny\nz").unwrap();
-        }
-        let (t, drawn) = f.term(12, 40);
-        assert_eq!(t.row(1), "b3");
-        assert_eq!(drawn.new_below, 2);
-        f.scroll(Scroll::Down(4));
-        let (t, _) = f.term(12, 40);
-        assert_eq!(t.row(1), "c4");
-    }
-
-    #[test]
     fn a_row_with_no_cell_does_not_join_the_previous_entry_run() {
         let mut f = Fixture::new(None);
         f.header = HeaderLine::default();
@@ -1825,25 +1537,5 @@ mod tests {
     fn a_mark_with_no_cell_before_it_is_skipped() {
         assert_eq!(written(5, 8, "\u{301}a\u{301}"), "a\u{301}");
         assert_eq!(written(5, 8, "\u{301}\u{301}"), "");
-    }
-
-    #[test]
-    fn a_held_row_in_a_conversation_now_empty_draws_no_conversation() {
-        let mut f = lines(30);
-        f.term(12, 40);
-        f.scroll(Scroll::Up(2));
-        f.term(12, 40);
-        assert!(!f.viewport.following());
-        f.conv = Page::new(Conversation::new(1 << 20, 4096), Words::new("hobi"));
-        let (t, drawn) = f.term(12, 40);
-        assert!(!drawn.too_small);
-        assert!(drawn.seen.is_empty());
-        assert!(drawn.rows.is_empty());
-        assert!(
-            t.rows()[2..9].iter().all(String::is_empty),
-            "{:?}",
-            t.rows()
-        );
-        assert!(!f.viewport.following());
     }
 }

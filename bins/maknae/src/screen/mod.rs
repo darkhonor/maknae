@@ -15,6 +15,7 @@ pub(crate) mod term;
     expect(dead_code, reason = "#887: the session moves onto this")
 )]
 pub(crate) mod tui;
+pub(crate) mod viewport;
 pub(crate) mod wrap;
 
 use nix::errno::Errno;
