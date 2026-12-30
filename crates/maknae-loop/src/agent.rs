@@ -273,9 +273,7 @@ impl<K: KeySupply + OwnCredentials, R: PersonaRead, D: Dial> Plane for AgentPlan
 impl<K: KeySupply + OwnCredentials, R: PersonaRead, D: Dial> TaskPlane for AgentPlane<K, R, D> {
     async fn claim(&mut self) -> Result<ClaimAnswer, String> {
         if !self.plane.keys().live() {
-            return Err(
-                "the agent holds no live Vault login; no task is claimed until it does".into(),
-            );
+            return Ok(ClaimAnswer::Idle);
         }
         let tasks = self.plane.tasks();
         let (answer, stamp) = tasks.claim_stamped().await?;
@@ -1177,8 +1175,7 @@ mod tests {
             PartitionPersona(PathBuf::from("/home/hobi")),
             Box::new(|_| {}),
         );
-        let held = plane.claim().await.unwrap_err();
-        assert!(held.contains("Vault login"), "{held}");
+        assert_eq!(plane.claim().await, Ok(ClaimAnswer::Idle));
         let _ = plane.heartbeat(3).await;
         login.0.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = plane.claim().await;
@@ -1202,6 +1199,128 @@ mod tests {
                         seen_follow_ups: None
                     }
                 ]
+            ),
+            "{sent:?}"
+        );
+    }
+
+    #[derive(Clone)]
+    struct Ticks {
+        now: Arc<std::sync::Mutex<std::time::Duration>>,
+        slept: Arc<std::sync::Mutex<Vec<std::time::Duration>>>,
+        end: Arc<std::sync::Mutex<Option<maknae_agent::task_driver::ShutdownHandle>>>,
+    }
+
+    impl maknae_agent::task_driver::Clock for Ticks {
+        fn now(&self) -> std::time::Duration {
+            *self.now.lock().unwrap()
+        }
+        fn sleep(
+            &mut self,
+            d: std::time::Duration,
+        ) -> impl std::future::Future<Output = ()> + Send {
+            let mut now = self.now.lock().unwrap();
+            *now += d;
+            self.slept.lock().unwrap().push(d);
+            if *now > 2 * maknae_agent::task_driver::CLAIM_LEASE {
+                if let Some(end) = self.end.lock().unwrap().as_ref() {
+                    end.shut_down();
+                }
+            }
+            std::future::ready(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_driver_without_a_live_vault_login_polls_and_never_goes_quiet() {
+        use crate::plane::fake::FakeKernel;
+        use maknae_agent::task_driver::{
+            DriverConfig, PersonaMode, TaskDriver, POLL_EVERY, UNDECODABLE_WAIT,
+        };
+        use maknae_proto::{Payload, RespResult};
+        maknae_crypto::init().unwrap();
+        let keys = crate::keys::AgentKeys::new(
+            Arc::new(Login(AtomicBool::new(false))),
+            maknae_config::AgentProvider {
+                provider: "openai".into(),
+                model: "m".into(),
+                key_subpath: "openai/main".into(),
+                key_field: "api_key".into(),
+                context_tokens: 128_000,
+                output_tokens: None,
+            },
+            "maknae-kv".into(),
+            "maknae/agents".into(),
+            hobi(),
+            maknae_seal::SealPrivateKey::generate()
+                .unwrap()
+                .public_key()
+                .clone(),
+        );
+        let kernel = FakeKernel::answering(vec![RespResult::Ok(Payload::TaskIdle)]);
+        let seen = kernel.seen();
+        let lp = LoopPlane::with_dial(
+            kernel,
+            maknae_config::TransportConfig::default(),
+            None,
+            4096,
+            keys,
+        );
+        let ca = TestCa::new(PlaneKey::MlDsa87);
+        let plane = AgentPlane::new(
+            lp,
+            TaskTrust {
+                trust: ca.trust(),
+                trust_domain: TRUST_DOMAIN.into(),
+                agent: hobi(),
+            },
+            PartitionPersona(PathBuf::from("/home/hobi")),
+            Box::new(|_| {}),
+        );
+        let ticks = Ticks {
+            now: Arc::default(),
+            slept: Arc::default(),
+            end: Arc::default(),
+        };
+        let mut driver = TaskDriver::new(
+            plane,
+            ticks.clone(),
+            DriverConfig {
+                home: "/home/hobi".into(),
+                persona: PersonaMode::Own,
+                budget: maknae_agent::drive::Budget {
+                    max_steps: 8,
+                    max_tool_calls_per_step: 2,
+                },
+                context: maknae_agent::budget::ContextBudget::new(128_000, None).unwrap(),
+            },
+        );
+        driver.stops_handle().replace(maknae_proto::desired::State {
+            epoch: 7,
+            generation: 1,
+            stopped: vec![],
+        });
+        *ticks.end.lock().unwrap() = Some(driver.shutdown_handle());
+        tokio::time::timeout(std::time::Duration::from_secs(10), driver.run())
+            .await
+            .unwrap();
+        let slept = ticks.slept.lock().unwrap().clone();
+        assert!(!slept.contains(&UNDECODABLE_WAIT), "{slept:?}");
+        assert!(slept.iter().all(|d| *d == POLL_EVERY), "{slept:?}");
+        assert!(*ticks.now.lock().unwrap() > 2 * maknae_agent::task_driver::CLAIM_LEASE);
+        let sent: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .map(|r| r.verb.clone())
+            .collect();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [maknae_proto::Verb::TaskClaim {
+                    seen_follow_ups: Some(0)
+                }]
             ),
             "{sent:?}"
         );

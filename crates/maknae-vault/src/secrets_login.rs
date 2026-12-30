@@ -242,6 +242,12 @@ impl TokenSlot {
         }
     }
 
+    fn usable(&self) -> bool {
+        self.get()
+            .as_ref()
+            .is_some_and(|held| held.until.is_none_or(|u| std::time::Instant::now() < u))
+    }
+
     fn revoked(&self) {
         *self.get() = None;
     }
@@ -332,9 +338,10 @@ impl SecretsLogin {
         Ok(())
     }
 
-    /// Whether this login holds a token that has not expired.
+    /// Whether this login holds a token whose tracked expiry lies ahead. A renewal
+    /// awaiting its answer, or one answered 5xx, does not extend it.
     pub fn live(&self) -> bool {
-        self.token.live()
+        self.token.usable()
     }
 
     /// A response-wrapped KV read as this login. The token is copied under the client
@@ -1311,10 +1318,13 @@ mod tests {
         let (_vault, _dir, login) = stub_member_renewing(200, 3600, &[], (500, 0));
         let rt = current_thread(false);
         rt.block_on(login.log_in_again()).unwrap();
+        assert!(login.live());
         age_out(&login);
         assert!(rt.block_on(login.renew_token_once()).is_err());
         assert!(login.token.live());
+        assert!(!login.live());
         rt.block_on(login.log_in_again()).unwrap();
+        assert!(login.live());
         assert!(!rt.block_on(login.revoke_superseded()));
         assert_eq!(login.superseded.tokens().len(), 1);
         assert!(login.superseded.unrevoked().is_some());

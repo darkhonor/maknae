@@ -293,31 +293,6 @@ const CORE_FIELDS: &[Field] = &[
     Field::Leaf("handling", Decision::Omit),
 ];
 
-/// The `vault` section's table. `maknae-vault` depends on this crate, so its `VaultConfig` holds
-/// the pattern over its fields and points here.
-pub const VAULT_FIELDS: &[Field] = &[
-    // Where vault is, never a credential.
-    Field::Leaf("addr", Decision::Disclose),
-    // The supported fallback spelling of core.deployment_id.
-    Field::Leaf("deployment_id", Decision::Disclose),
-    // The user authentication block: a method type and a mount name, never a credential.
-    Field::Nested("user_auth", Decision::Disclose, USER_AUTH_FIELDS),
-    // The KV mount user keys live in; a mount name, never a credential, and already
-    // world-readable in egress-bounds.yaml.
-    Field::Leaf("kv_mount", Decision::Disclose),
-    // Where each user's keys sit below the mount; a layout prefix, never a credential, and
-    // already world-readable in egress-bounds.yaml.
-    Field::Leaf("user_prefix", Decision::Disclose),
-];
-
-/// The `vault.user_auth` block's table, for `maknae-vault`'s `UserAuthConfig`.
-pub const USER_AUTH_FIELDS: &[Field] = &[
-    // The user authentication method; only userpass is accepted.
-    Field::Leaf("type", Decision::Disclose),
-    // Mount name, never a credential.
-    Field::Leaf("mount", Decision::Disclose),
-];
-
 /// Every path [`SURFACE`] gives `want`, as `<section>.<dotted path>`.
 fn decided(want: Decision) -> Vec<String> {
     fn walk(prefix: &str, fields: &[Field], want: Decision, out: &mut Vec<String>) {

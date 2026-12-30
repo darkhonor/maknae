@@ -143,7 +143,7 @@ pub use deployment::{
 pub use disclose::{Decision, Disclose, Field};
 pub use document::{
     baseline_change_lines, effective_view, Document, Override, ResolvedSettings, SectionSpec,
-    Source, ABSENT, MASK, NOT_SET, SUPPRESSED_CHANGED, USER_AUTH_FIELDS, VAULT_FIELDS,
+    Source, ABSENT, MASK, NOT_SET, SUPPRESSED_CHANGED,
 };
 pub use egress_cfg::{
     egress_from_section, task_reach_reply_ms, EgressConfig, CALL_TIMEOUT_MS_MAX,
@@ -267,13 +267,10 @@ pub const DAEMON_SECTIONS: [&str; 11] = [
 /// knows by name; anything else in the map is invisible to it, so a transposed
 /// key silently leaves its field at the DEFAULT and the daemon boots clean. The
 /// ignored key silently substitutes the DEFAULT for what the operator wrote.
-/// An earlier version of this doc called that asymmetric — "can only relax,
-/// never tighten" — and that is FALSE: `max_connections` defaults to 64 against
-/// a ceiling of 4096, so a typo'd raise lands STRICTER, and a typo'd
-/// `insecure_plaintext_secret_path` removes an opt-in weakening. What is
-/// constant is not the direction but that the operator's stated intent is
-/// discarded without a word, which is why this refuses rather than warns,
-/// matching `authz.yaml`, whose grammar has always been closed.
+/// The default can be stricter or looser than what was meant (`max_connections`
+/// defaults to 64 against a ceiling of 4096); either way the operator's stated
+/// intent is discarded without a word, which is why this refuses rather than
+/// warns, matching `authz.yaml`, whose grammar has always been closed.
 ///
 /// `section` is the DOTTED path to the level being checked (`audit`,
 /// `core.handling`), so a nested typo is locatable in the message.

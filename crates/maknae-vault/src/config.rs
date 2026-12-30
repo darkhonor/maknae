@@ -1,14 +1,13 @@
-//! Vault client configuration, loaded via `maknae-config`. `maknae_config::Value`
-//! is a bare enum (no accessors), so we pattern-match. `deployment_id` is
-//! charset-guarded to match the PKI role's own guard (a glob/slash would corrupt
-//! the plane URI-SAN or be rejected by Vault). All pure/fixture-testable (T1).
+//! The CLI's Vault configuration, loaded via `maknae-config`: the address, the
+//! deployment id, the user authentication block and the user key layout.
+//! `deployment_id` is charset-guarded because it is the trust domain a plane URI SAN
+//! names. All pure and fixture-testable (T1).
 use crate::VaultError;
-use maknae_config::{Disclose, Document, Field, Value, USER_AUTH_FIELDS, VAULT_FIELDS};
+use maknae_config::{Document, Value};
 
-/// The config section this client reads (the Terraform `vault` block: addr + mounts).
-/// Exposed so each process registers it in the SAME `load_config` call as every OTHER
-/// section it uses (the CLI: `core`+`vault`+`transport`) instead of re-loading under a
-/// per-call registry that would reject the other sections with `UnknownSection`.
+/// The CLI file's `vault` section. Exposed so each reader registers it in the same
+/// `load_config` call as the other sections it reads (`core`, `transport`), since a
+/// per-call registry would refuse those as `UnknownSection`.
 pub const VAULT_SECTION: &str = "vault";
 
 pub const DEFAULT_USERPASS_MOUNT: &str = "maknae-userpass";
@@ -179,42 +178,10 @@ pub struct VaultConfig {
     pub user_prefix: Option<String>,
 }
 
-impl Disclose for VaultConfig {
-    // The decisions are maknae_config::VAULT_FIELDS, beside the `core` rows.
-    const FIELDS: &'static [Field] = {
-        if let Some(Self {
-            addr,
-            deployment_id,
-            user_auth,
-            kv_mount,
-            user_prefix,
-        }) = None::<&Self>
-        {
-            let _: &&String = &addr;
-            let _: &&String = &deployment_id;
-            let _: &&UserAuthConfig = &user_auth;
-            let _: &&Option<String> = &kv_mount;
-            let _: &&Option<String> = &user_prefix;
-        }
-        VAULT_FIELDS
-    };
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserAuthConfig {
     pub r#type: String,
     pub mount: String,
-}
-
-impl Disclose for UserAuthConfig {
-    // The decisions are maknae_config::USER_AUTH_FIELDS, nested in VAULT_FIELDS.
-    const FIELDS: &'static [Field] = {
-        if let Some(Self { r#type, mount }) = None::<&Self> {
-            let _: &&String = &r#type;
-            let _: &&String = &mount;
-        }
-        USER_AUTH_FIELDS
-    };
 }
 
 impl UserAuthConfig {

@@ -24,9 +24,8 @@ pub enum VaultError {
     /// `vault.addr` is not a valid `https://` URL (a non-TLS addr would disclose
     /// credentials; the CA cert cannot protect a plaintext connection).
     InvalidAddr(String),
-    /// A Vault MOUNT name in `maknae.yaml` (`vault.approle_mount`,
-    /// `vault.pki_int_mount`) failed the shape check (#240b). Its own variant:
-    /// the message names the key, never `vault.addr`.
+    /// A Vault mount name failed the shape check (#240b). Its own variant: the
+    /// message names the key, never `vault.addr`.
     InvalidMount(String),
     /// A file could not be read.
     Io {
