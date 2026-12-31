@@ -298,6 +298,9 @@ files = [
   # A leaf Vault signed; a wrong arm accepts one for another key or name, a CA, a usage beyond the
   # leaf's, or one that outlives what was asked.
   "crates/maknae-vault/src/pki_sign.rs",
+  # Each side's issuing CA, for maknaed and first start; a wrong arm reads another side's file,
+  # checks its owner from below the root, or takes one CA for both sides.
+  "crates/maknae-vault/src/issuing.rs",
   "crates/maknae-seal/src/aad.rs",
   "crates/maknae-seal/src/seal.rs",
   "crates/maknae-seal/src/error.rs",
