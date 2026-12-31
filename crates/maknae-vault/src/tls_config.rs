@@ -1,8 +1,7 @@
 //! The `tls` section of `maknae.yaml`: each side's certificate authority, crypto profile and
 //! refusal of 256-bit curves.
 
-use crate::api_shape::{token_is_acceptable, url_path_is_safe};
-use crate::config::validate_vault_url;
+use crate::api_shape::{token_is_acceptable, url_path_is_safe, url_refusal};
 use maknae_config::{mount_path_is_acceptable, Value, APPROLE_AUTH_TYPE, TLS_SECTION};
 use maknae_crypto::{External, ExternalProfile, Internal, InternalProfile};
 use std::fmt::Display;
@@ -227,6 +226,14 @@ impl<'a> Table<'a> {
         self.vault_path(key, self.required_text(key)?)
     }
 
+    fn segment(&self, key: &str) -> Result<String, String> {
+        let text = self.required_vault_path(key)?;
+        if text.contains('/') {
+            return Err(self.refuse(key, "must be one path segment"));
+        }
+        Ok(text)
+    }
+
     fn dns_name(&self, key: &str) -> Result<String, String> {
         let text = self.required_text(key)?;
         if !is_dns_name(text) {
@@ -292,8 +299,7 @@ fn is_dns_name(text: &str) -> bool {
 
 fn vault_ca(table: &Table<'_>, config_dir: &Path) -> Result<VaultCaConfig, String> {
     let url = table.required_text("url")?;
-    validate_vault_url(url).map_err(|e| table.refuse("url", e))?;
-    no_query_or_fragment(url).map_err(|why| table.refuse("url", why))?;
+    vault_url(url).map_err(|why| table.refuse("url", why))?;
     let ca_file = table.required("ca_file", table.file_under("ca_file", config_dir)?)?;
     let namespace = table
         .text("namespace")?
@@ -313,7 +319,7 @@ fn vault_ca(table: &Table<'_>, config_dir: &Path) -> Result<VaultCaConfig, Strin
             role_id: role_id.to_string(),
         },
         pki_mount: table.required_vault_path("pki_mount")?,
-        pki_role: table.required_vault_path("pki_role")?,
+        pki_role: table.segment("pki_role")?,
     })
 }
 
@@ -327,6 +333,14 @@ fn https_url(text: &str) -> Result<String, String> {
     }
     no_query_or_fragment(text)?;
     Ok(text.to_string())
+}
+
+fn vault_url(text: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(text).map_err(|e| format!("not a URL: {e}"))?;
+    match url_refusal(&parsed, text) {
+        Some(part) => Err(format!("must not carry {part}")),
+        None => Ok(()),
+    }
 }
 
 fn no_query_or_fragment(text: &str) -> Result<(), String> {
@@ -891,6 +905,46 @@ tls:
     }
 
     #[test]
+    fn a_vault_url_with_a_path_is_refused_by_name() {
+        for side in SIDES {
+            for bad in [
+                "https://v.example:8200/SENTINEL",
+                "https://v.example:8200/v1/",
+                "https://v.example:8200/.",
+                "https://v.example:8200/%2e%2e",
+                "https://v.example:8200//",
+            ] {
+                refused(side, "vault.url", text(bad), "path");
+                let why = refusal(&edited(&[(&format!("{side}.vault.url"), Some(text(bad)))]));
+                assert!(!why.contains("SENTINEL"), "{why}");
+            }
+            for ok in ["https://v.example:8200", "https://v.example:8200/"] {
+                accepted(side, "vault.url", text(ok));
+            }
+            accepted(
+                side,
+                "cert_manager.url",
+                text("https://k8s.example/clusters/c-1"),
+            );
+        }
+    }
+
+    #[test]
+    fn a_pki_role_of_more_than_one_path_segment_is_refused_by_name() {
+        for side in SIDES {
+            refused(
+                side,
+                "vault.pki_role",
+                text("maknae/plane"),
+                "one path segment",
+            );
+            accepted(side, "vault.pki_mount", text("site/maknae-pki-int"));
+            accepted(side, "vault.auth.mount", text("site/approle"));
+            accepted(side, "vault.namespace", text("team/maknae"));
+        }
+    }
+
+    #[test]
     fn a_url_with_a_query_or_fragment_is_refused_by_name() {
         for side in SIDES {
             for block in ["vault", "cert_manager"] {
@@ -1042,7 +1096,12 @@ tls:
                     refused(side, key, text(bad), want);
                 }
                 refused(side, key, text(&"a".repeat(257)), "256");
-                accepted(side, key, text("team/A_b-1.c"));
+                let segments = if key == "vault.pki_role" {
+                    "A_b-1.c"
+                } else {
+                    "team/A_b-1.c"
+                };
+                accepted(side, key, text(segments));
                 accepted(side, key, text(&"a".repeat(256)));
             }
         }
