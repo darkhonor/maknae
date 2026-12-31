@@ -583,6 +583,18 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_cut_to_the_most_whole_characters_that_fit_with_the_ellipsis() {
+        let a = |n: usize| "a".repeat(n);
+        assert_eq!(cut(&a(NAME_COLS_MAX)), a(NAME_COLS_MAX));
+        assert_eq!(
+            cut(&a(NAME_COLS_MAX + 1)),
+            format!("{}…", a(NAME_COLS_MAX - 1))
+        );
+        let wide = "지".repeat(10);
+        assert_eq!(cut(&wide), format!("{}…", "지".repeat(8)));
+    }
+
+    #[test]
     fn beside_a_long_name_every_word_of_a_busy_agent_fits_the_list() {
         let long = "a".repeat(32);
         let mut jin = entry("jin", AgentStanding::Enrolled, 12);

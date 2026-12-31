@@ -1022,6 +1022,8 @@ mod tests {
         collected: Vec<(String, Option<TaskCursor>, Option<TaskRef>)>,
         /// Each submit's agent and text.
         given: Vec<(String, String)>,
+        /// Agents the list names from the next read on.
+        joined: Vec<AgentEntry>,
     }
 
     #[derive(Clone)]
@@ -1123,6 +1125,7 @@ mod tests {
         async fn agents(&self) -> Result<AgentRoster, TaskerError> {
             let s = self.call("agents");
             let mut roster = self.roster.clone();
+            roster.entries.extend(s.joined.iter().cloned());
             for entry in &mut roster.entries {
                 let waiting = s.reports.iter().filter(|r| r.agent == entry.agent).count();
                 entry.waiting = u32::try_from(waiting).unwrap();
@@ -3063,6 +3066,49 @@ mod tests {
             fake.state.lock().unwrap().given,
             [("jin".into(), "x".into()), ("hobi".into(), "y".into())]
         );
+        pty.type_keys(b"/bye\r");
+        assert_eq!(ended(&mut pty, &done), (End::Left, Left::default()));
+    }
+
+    #[test]
+    fn a_slash_opens_the_menu_of_the_sessions_commands() {
+        let _one = crate::screen::testing::one_session();
+        let fake = enrolled(&["hobi"]);
+        let (mut pty, done) = full_screen(&fake, NoLogins::lasting());
+        assert!(pty.shows("connected"), "never connected");
+        pty.type_keys(b"/");
+        assert!(pty.shows("read the reports that are waiting"), "no menu");
+        pty.type_keys(b"bye\r");
+        assert_eq!(ended(&mut pty, &done), (End::Left, Left::default()));
+    }
+
+    #[test]
+    fn an_agent_enrolled_after_the_session_opened_is_named_on_its_requests() {
+        let _one = crate::screen::testing::one_session();
+        let fake = enrolled(&["hobi"]);
+        let (mut pty, done) = full_screen(&fake, NoLogins::lasting());
+        assert!(pty.shows("connected"), "never connected");
+        fake.set(|s| {
+            s.joined.push(AgentEntry {
+                agent: "jin".into(),
+                standing: AgentStanding::Enrolled,
+                waiting: 0,
+                board: false,
+            });
+        });
+        pty.type_keys(b"/agents\r");
+        assert!(pty.shows("jin"), "jin never joined the list");
+        pty.type_keys(b"@jin sentinel-887-joined\r");
+        assert!(pty.shows("#1 submitted"), "no echo");
+        assert_eq!(
+            fake.state.lock().unwrap().given,
+            [("jin".into(), "sentinel-887-joined".into())]
+        );
+        let rows = pty.model.term.rows();
+        let named = rows
+            .iter()
+            .any(|r| r.contains(" you ") && r.contains("→ jin"));
+        assert!(named, "the request does not name jin: {rows:#?}");
         pty.type_keys(b"/bye\r");
         assert_eq!(ended(&mut pty, &done), (End::Left, Left::default()));
     }
