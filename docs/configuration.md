@@ -1772,12 +1772,12 @@ An absent section, an absent side and an absent key take the defaults: Maknae's 
 | `refuse_256_bit_curves` | no, default `true` inside and `false` outside | `true` or `false`. `true` refuses P-256, X25519 and Ed25519. |
 | `ca` | no, default `maknae` | `maknae`, `vault` or `cert_manager`. `cert_manager` is checked like the others and stops `maknaed` at start as not supported yet. |
 | `issuing_ca_file` | with `vault` or `cert_manager` | The certificate of the CA that signs this side's certificates. On the internal side it is the only anchor the control plane trusts; nothing trusts a root above it. |
-| `vault.url` | yes, in a `vault` block | An `https` URL without userinfo, a query or a fragment. |
+| `vault.url` | yes, in a `vault` block | An `https` URL of the server alone: no userinfo, path, query or fragment. |
 | `vault.ca_file` | yes, in a `vault` block | The CA certificate that checks the Vault server at `url`. |
 | `vault.namespace` | no | A Vault Enterprise namespace. |
 | `vault.auth.type` | yes, in a `vault` block | `approle`. |
 | `vault.auth.mount`, `vault.auth.role_id` | yes, in a `vault` block | The AppRole mount, and `maknaed`'s RoleID, which is not secret: 1 to 1024 characters of `[A-Za-z0-9._-]`. |
-| `vault.pki_mount`, `vault.pki_role` | yes, in a `vault` block | `maknaed` signs at `<pki_mount>/sign/<pki_role>`. **The role must set `key_usage = ["DigitalSignature"]`.** Vault's default role allows more key usages, and `maknaed` refuses a certificate that carries them. [`deploy/vault-ca`](../deploy/vault-ca/README.md) is a Terraform example. |
+| `vault.pki_mount`, `vault.pki_role` | yes, in a `vault` block | `maknaed` signs at `<pki_mount>/sign/<pki_role>`; `pki_role` is one path segment. **The role must set `key_usage = ["DigitalSignature"]`.** Vault's default role allows more key usages, and `maknaed` refuses a certificate that carries them. **A role made by hand must also set `not_before_duration = "60s"`.** `maknaed` accepts a certificate whose end is up to 60 seconds after the one it asked for, to allow for Vault's clock, but it refuses one that is not yet valid. Vault's default backdates the start by only 30 seconds, so a Vault clock 31 to 60 seconds ahead would give certificates that `maknaed` refuses. [`deploy/vault-ca`](../deploy/vault-ca/README.md) is a Terraform example. |
 | `cert_manager.url` | yes, in a `cert_manager` block | An `https` URL without userinfo, a query or a fragment. |
 | `cert_manager.ca_file` | yes, in a `cert_manager` block | The CA certificate that checks the server at `url`. |
 | `cert_manager.namespace` | yes, in a `cert_manager` block | A DNS name. |

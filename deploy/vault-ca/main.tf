@@ -3,6 +3,9 @@ locals {
   # maknaed's longest certificate lifetime
   leaf_ttl_seconds = 259200
 
+  # maknaed accepts a leaf ending up to 60 s late, so its start is backdated as far
+  leaf_backdate = "60s"
+
   # 30 days: what an issuing CA lives at least, and what the root lives beyond it
   min_issuing_ca_ttl_seconds = 2592000
   min_root_headroom_seconds  = 2592000
@@ -178,8 +181,9 @@ resource "vault_pki_secret_backend_role" "plane" {
   ext_key_usage         = []
   ext_key_usage_oids    = []
 
-  ttl     = local.leaf_ttl_seconds
-  max_ttl = local.leaf_ttl_seconds
+  ttl                 = local.leaf_ttl_seconds
+  max_ttl             = local.leaf_ttl_seconds
+  not_before_duration = local.leaf_backdate
 }
 
 resource "vault_pki_secret_backend_role" "client" {
@@ -214,8 +218,9 @@ resource "vault_pki_secret_backend_role" "client" {
   ext_key_usage         = []
   ext_key_usage_oids    = []
 
-  ttl     = local.leaf_ttl_seconds
-  max_ttl = local.leaf_ttl_seconds
+  ttl                 = local.leaf_ttl_seconds
+  max_ttl             = local.leaf_ttl_seconds
+  not_before_duration = local.leaf_backdate
 }
 
 # ---- maknaed's login ----------------------------------------------------------

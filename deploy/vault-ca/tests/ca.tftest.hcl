@@ -357,6 +357,10 @@ run "the_roles_sign_an_ml_dsa_87_leaf_for_both_ends_of_a_connection" {
     condition     = alltrue([for r in [vault_pki_secret_backend_role.plane, vault_pki_secret_backend_role.client] : r.max_ttl == "259200" && r.ttl == "259200"])
     error_message = "a leaf lives 72 h at most"
   }
+  assert {
+    condition     = alltrue([for r in [vault_pki_secret_backend_role.plane, vault_pki_secret_backend_role.client] : r.not_before_duration == "60s"])
+    error_message = "a leaf starts 60 s before Vault signs it, so a Vault clock up to 60 s ahead still gives a leaf valid now"
+  }
 }
 
 run "the_tls_block_names_what_maknae_reads" {
