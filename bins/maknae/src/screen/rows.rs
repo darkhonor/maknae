@@ -187,7 +187,7 @@ fn wrap_rows(
     }
 }
 
-/// Rows `rows` of what `chars` reads from a checkpoint `from` at row `row`, into `out`.
+/// Rows `rows` of what `chars` reads from a checkpoint `from` at row `row`, into the empty `out`.
 fn rows_in(
     width: u16,
     from: Mark,
@@ -200,10 +200,10 @@ fn rows_in(
         if rows.contains(&k) {
             out.push(r);
         }
-        if k + 1 < rows.end {
-            Flow::More
-        } else {
+        if out.len() == rows.len() {
             Flow::Stop
+        } else {
+            Flow::More
         }
     });
 }
