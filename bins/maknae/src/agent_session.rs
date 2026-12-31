@@ -130,10 +130,7 @@ impl Tasker for TaskerClient {
         after: Option<TaskCursor>,
         task: Option<TaskRef>,
     ) -> Result<TaskReportPage, TaskerError> {
-        match task {
-            Some(task) => TaskerClient::collect_one(self, agent, &task, after).await,
-            None => TaskerClient::collect(self, agent, after).await,
-        }
+        self.collect_from(agent, after, task).await
     }
     fn board_unseen(&self) -> Option<BoardUnseen> {
         self.take_board_unseen()
