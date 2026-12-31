@@ -257,6 +257,33 @@ impl TestCa {
             .to_vec()
     }
 
+    /// A leaf for `uri` over the raw ML-DSA-87 public key `public_key`, as the site's Vault role
+    /// signs one: no subject, a digital signature key usage, both purposes, and the given
+    /// validity in Unix seconds.
+    pub fn vault_leaf_for_key(
+        &self,
+        public_key: &[u8],
+        uri: &str,
+        (not_before, not_after): (u64, u64),
+    ) -> Vec<u8> {
+        let epoch = rcgen::date_time_ymd(1970, 1, 1);
+        let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
+        p.distinguished_name = rcgen::DistinguishedName::new();
+        p.subject_alt_names = vec![rcgen::SanType::URI(uri.try_into().unwrap())];
+        p.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        p.extended_key_usages = vec![
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        p.not_before = epoch + std::time::Duration::from_secs(not_before);
+        p.not_after = epoch + std::time::Duration::from_secs(not_after);
+        let issuer = rcgen::Issuer::from_params(&self.params, &*self.kp);
+        p.signed_by(&RawKey(public_key), &issuer)
+            .unwrap()
+            .der()
+            .to_vec()
+    }
+
     /// The kernel's issue socket at `socket`, presenting `kernel` to dials anchored on this CA.
     /// It gives `answers` in order and then repeats the last; an issued leaf names the request's
     /// subject and key.

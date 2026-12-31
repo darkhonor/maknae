@@ -74,6 +74,13 @@ pub fn load_owned_certificate(path: &Path, owner: u32, from: &Path) -> Result<Ve
     cert_der_from_pem(&bytes)
 }
 
+/// The raw subject public key a DER certificate holds.
+pub fn certificate_public_key(der: &[u8]) -> Result<Vec<u8>, VaultError> {
+    crate::verify::whole_certificate(der)
+        .map(|cert| cert.public_key().subject_public_key.data.to_vec())
+        .ok_or(VaultError::Pem("not one X.509 certificate"))
+}
+
 /// `<tls>/maknae-int-ca.crt`, once the pin and every directory and link from `from` down to it
 /// belong to `owner` and none of them is writable by group or others.
 pub fn load_owned_ca_pin_in(tls: &Path, owner: u32, from: &Path) -> Result<CaBundle, VaultError> {
@@ -283,6 +290,34 @@ mod tests {
         assert!(matches!(
             load_owned_ca_pin_in(&tls, me, &d.0),
             Err(VaultError::UntrustedCaPin { .. })
+        ));
+    }
+
+    #[test]
+    fn two_certificates_over_one_key_have_one_public_key_and_another_key_differs() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let other = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let certificate = |name: &str, key: &rcgen::KeyPair| {
+            let params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+            params.self_signed(key).unwrap().der().to_vec()
+        };
+        let (a, b) = (certificate("a.test", &key), certificate("b.test", &key));
+        assert_ne!(a, b);
+        assert_eq!(
+            certificate_public_key(&a).unwrap(),
+            key.public_key_raw().to_vec()
+        );
+        assert_eq!(
+            certificate_public_key(&a).unwrap(),
+            certificate_public_key(&b).unwrap()
+        );
+        assert_ne!(
+            certificate_public_key(&a).unwrap(),
+            certificate_public_key(&certificate("a.test", &other)).unwrap()
+        );
+        assert!(matches!(
+            certificate_public_key(&a[..a.len() - 1]),
+            Err(VaultError::Pem(_))
         ));
     }
 }

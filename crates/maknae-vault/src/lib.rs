@@ -79,8 +79,8 @@ pub use api_request::{vault_host_port, VaultHost};
 pub use api_shape::{WrapMismatch, MAX_TOKEN_BYTES, MAX_VAULT_BODY_BYTES};
 pub use auth::{AppRoleAuth, AuthMethod, VaultToken};
 pub use ca::{
-    certificate_der_from_pem, certificate_pem, load_owned_ca_pin_in, load_owned_certificate,
-    CaBundle, CLIENT_CA_FILE, INT_CA_FILE, OWN_ISSUER_FILE, ROOT_CA_FILE,
+    certificate_der_from_pem, certificate_pem, certificate_public_key, load_owned_ca_pin_in,
+    load_owned_certificate, CaBundle, CLIENT_CA_FILE, INT_CA_FILE, OWN_ISSUER_FILE, ROOT_CA_FILE,
 };
 pub use client::{PlaneClient, PlaneIdentity};
 pub use config::{
