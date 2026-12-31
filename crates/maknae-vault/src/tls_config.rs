@@ -293,6 +293,7 @@ fn is_dns_name(text: &str) -> bool {
 fn vault_ca(table: &Table<'_>, config_dir: &Path) -> Result<VaultCaConfig, String> {
     let url = table.required_text("url")?;
     validate_vault_url(url).map_err(|e| table.refuse("url", e))?;
+    no_query_or_fragment(url).map_err(|why| table.refuse("url", why))?;
     let ca_file = table.required("ca_file", table.file_under("ca_file", config_dir)?)?;
     let namespace = table
         .text("namespace")?
@@ -324,7 +325,19 @@ fn https_url(text: &str) -> Result<String, String> {
     if text.contains('@') {
         return Err("must not carry userinfo".to_string());
     }
+    no_query_or_fragment(text)?;
     Ok(text.to_string())
+}
+
+fn no_query_or_fragment(text: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(text).map_err(|e| format!("not a URL: {e}"))?;
+    if parsed.query().is_some() {
+        return Err("must not carry a query".to_string());
+    }
+    if parsed.fragment().is_some() {
+        return Err("must not carry a fragment".to_string());
+    }
+    Ok(())
 }
 
 fn cert_manager(table: &Table<'_>) -> Result<CertManagerConfig, String> {
@@ -873,6 +886,27 @@ tls:
                     assert!(!why.contains("SENTINEL"), "{why}");
                 }
                 accepted(side, &key, text("https://[2001:db8::1]:8200"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_url_with_a_query_or_fragment_is_refused_by_name() {
+        for side in SIDES {
+            for block in ["vault", "cert_manager"] {
+                let key = format!("{block}.url");
+                for (bad, want) in [
+                    ("https://v.example:8200/?SENTINEL=1", "query"),
+                    ("https://v.example:8200?SENTINEL", "query"),
+                    ("https://v.example:8200/?", "query"),
+                    ("https://v.example:8200/#SENTINEL", "fragment"),
+                    ("https://v.example:8200#", "fragment"),
+                ] {
+                    refused(side, &key, text(bad), want);
+                    let why = refusal(&edited(&[(&format!("{side}.{key}"), Some(text(bad)))]));
+                    assert!(!why.contains("SENTINEL"), "{why}");
+                }
+                accepted(side, &key, text("https://v.example:8200/"));
             }
         }
     }
