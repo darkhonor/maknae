@@ -73,7 +73,6 @@ use crate::blocking_guard::{
 use crate::boot_gate::authz_boot_gate;
 use crate::conversation::answer::{EffectFailure, StepFailure};
 use crate::conversation::store::{ConversationStore, StoreError as ConversationError};
-use crate::groupres::maknae_gid;
 use crate::handler::{
     build_authz_request, build_whoami, discharge_plan, dispatch_verb, lexical_pregate, may_respond,
     peer_san, verb_to_action, ChannelClass, ChannelPlane, Dispatch, Drain, Exempt, ServeOutcome,
@@ -14092,6 +14091,48 @@ struct SettingsCopy {
     fell_back: Option<String>,
 }
 
+/// The gids that own the listeners `deployment.mode` binds.
+struct ListenerGroups {
+    maknae: nix::unistd::Gid,
+    agents: Option<nix::unistd::Gid>,
+}
+
+/// [`ListenerGroups`], once each listener's directory takes a socket; `None` when the mode binds
+/// none.
+fn listener_groups(
+    deployment: &maknae_config::Deployment,
+    transport: &maknae_config::TransportConfig,
+    env: &dyn crate::baseline_check::Env,
+) -> Result<Option<ListenerGroups>, String> {
+    use crate::baseline_check::ListenerGroup;
+    if !crate::deployment::client_listener_wanted(deployment.mode) {
+        return Ok(None);
+    }
+    let gid = |group, what: &str| {
+        env.listener_gid(group)
+            .map(nix::unistd::Gid::from_raw)
+            .map_err(|e| format!("resolving {what}: {e}"))
+    };
+    let bindable = |path: &Path| {
+        env.listener_bindable(path)
+            .map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let maknae = gid(ListenerGroup::Maknae, "`maknae` group for the socket")?;
+    bindable(&transport.socket_path)?;
+    let agents = match crate::deployment::agent_listener_wanted(deployment.mode) {
+        false => None,
+        true => {
+            let agents = gid(
+                ListenerGroup::Agents,
+                "`maknae-agents` group for the agent socket",
+            )?;
+            bindable(&transport.agent_socket_path)?;
+            Some(agents)
+        }
+    };
+    Ok(Some(ListenerGroups { maknae, agents }))
+}
+
 /// With the configuration refused and its accepted sections running, the refusal goes to the
 /// journal and the start records that it is there.
 fn tls_refused(refusal: crate::tls_start::Refusal, fell_back: Option<&str>) -> RunError {
@@ -14729,6 +14770,8 @@ async fn boot_after_sink(
         .map_err(|e| refused(e.into()))?;
     crate::tls_start::anchor_copy_matches(&cas, config_dir, owner, &from).map_err(refused)?;
     crate::tls_start::distinct(&cas).map_err(|e| refused(e.into()))?;
+    let listeners =
+        listener_groups(&deployment, &transport, &*seams.env).map_err(RunError::Other)?;
     let custody = match (tls.internal.ca, &tls.internal.vault) {
         (maknae_vault::CaChoice::Maknae, _) => Custody::IssuerKey(
             (seams.issuer_source)(config_dir).map_err(|e| RunError::Other(e.to_string()))?,
@@ -14968,6 +15011,7 @@ async fn boot_after_sink(
         &trust_domain,
         (proxy_cfg, proxy_account),
         members,
+        listeners,
     )
     .await;
 
@@ -15014,11 +15058,16 @@ async fn serve_after_mint<B>(
         Result<maknae_config::ReaderAccount, String>,
     ),
     members: Arc<crate::desired::link::Members>,
+    listeners: Option<ListenerGroups>,
 ) -> Result<ServeOutcome, String>
 where
     B: maknae_authz_basic::Baseline,
 {
-    if !crate::deployment::client_listener_wanted(deployment.mode) {
+    let Some(ListenerGroups {
+        maknae: gid,
+        agents: agents_gid,
+    }) = listeners
+    else {
         eprintln!(
             "maknaed: deployment.mode is {}; no client listener is bound",
             deployment.mode.as_str()
@@ -15029,21 +15078,7 @@ where
         ));
         let signalled = install_shutdown_signal()?;
         return Ok(serve_unbound(signalled, supervisor, committer).await);
-    }
-    // Resolve the `maknae` gid BEFORE bind (codex round-7 P1) and fail closed if it can't:
-    // under the normal service-account setup `maknaed`'s PRIMARY group is NOT `maknae`
-    // (it's a supplementary member), so a bare bind would group-own the 0660 socket by the
-    // wrong group and block authorized `maknae`-group peers at the socket layer, before
-    // the TLS handshake or `uid_in_maknae_group` ever runs. This `?` propagates through the SAME post-mint
-    // failure path as a bind error.
-    let gid =
-        maknae_gid().map_err(|e| format!("resolving `maknae` group for the socket: {e:?}"))?;
-    let agents_gid = crate::deployment::agent_listener_wanted(deployment.mode)
-        .then(|| {
-            crate::groupres::maknae_agents_gid()
-                .map_err(|e| format!("resolving `maknae-agents` group for the agent socket: {e:?}"))
-        })
-        .transpose()?;
+    };
     let class = crate::handler::client_class(&transport);
     let identity = maknae_vault::ServerIdentity::attach(client).map_err(|e| e.to_string())?;
     let listener = PlaneListener::bind(
@@ -21780,6 +21815,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         pub(super) prepared: Result<(), String>,
         pub(super) bounds: Option<maknae_config::EgressBounds>,
         pub(super) bindable: Result<(), String>,
+        pub(super) groups: Result<u32, String>,
         /// Answers every reader name with an unprivileged account instead of asking NSS.
         pub(super) any_reader: bool,
         pub(super) counts: Arc<Counts>,
@@ -21791,6 +21827,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 prepared: Ok(()),
                 bounds: None,
                 bindable: Ok(()),
+                groups: Ok(nix::unistd::getegid().as_raw()),
                 any_reader: false,
                 counts: Arc::default(),
             }
@@ -21881,6 +21918,9 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 .binds
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.bindable.clone()
+        }
+        fn listener_gid(&self, _: crate::baseline_check::ListenerGroup) -> Result<u32, String> {
+            self.groups.clone()
         }
         fn deputy_reachable(&self, _: &Path) -> Result<(), String> {
             self.counts
@@ -22510,6 +22550,46 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         );
         assert!(stub.seen().is_empty(), "{:?}", stub.seen());
         assert!(denied_start(&d).starts_with(&said));
+    }
+
+    #[test]
+    fn a_listener_that_cannot_be_made_stops_maknaed_before_vault_is_reached() {
+        let _g = env_lock();
+        let client = |d: &Dir| d.0.join("absent").join("maknaed.sock");
+        let cases: [(&str, TestEnv, &dyn Fn(&Dir) -> String); 2] = [
+            (
+                "listen-group",
+                TestEnv {
+                    groups: Err("SENTINEL no group".into()),
+                    ..TestEnv::default()
+                },
+                &|_| "resolving `maknae` group for the socket: SENTINEL no group".into(),
+            ),
+            (
+                "listen-dir",
+                TestEnv {
+                    bindable: Err("SENTINEL cannot bind".into()),
+                    ..TestEnv::default()
+                },
+                &|d| format!("{}: SENTINEL cannot bind", client(d).display()),
+            ),
+        ];
+        for (tag, env, said) in cases {
+            let stub = maknae_vault::stub_vault::StubVault::start(|_, _| (200, "{}".into()));
+            let d = vault_fixture(tag, &stub.url, &stub.ca_pem);
+            let seams = BootSeams {
+                env: Arc::new(env),
+                ..vault_seams(production_vault)
+            };
+            let r = block_on_run_inner_with(&d.0, seams);
+            let said = said(&d);
+            assert!(
+                matches!(&r, Err(RunError::Other(m)) if *m == said),
+                "{tag}: {r:?}"
+            );
+            assert!(stub.seen().is_empty(), "{tag}: {:?}", stub.seen());
+            assert_eq!(denied_start(&d), said, "{tag}");
+        }
     }
 
     #[test]

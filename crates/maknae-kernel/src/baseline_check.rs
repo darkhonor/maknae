@@ -72,11 +72,20 @@ pub trait Env: maknae_config::ReaderLookup + Send + Sync {
     fn trail_prepared(&self, path: &Path) -> Result<(), String>;
     /// Bind a listener at `path` (absent) and remove it again.
     fn listener_bindable(&self, path: &Path) -> Result<(), String>;
+    /// The gid of the group that owns a listener.
+    fn listener_gid(&self, group: ListenerGroup) -> Result<u32, String>;
     /// Connect to the deputy's socket at `path` and close.
     fn deputy_reachable(&self, path: &Path) -> Result<(), String>;
     /// Whether `path` exists; `Err` when that cannot be determined.
     fn presence(&self, path: &Path) -> Result<bool, String>;
     fn env_var(&self, key: &str) -> Option<String>;
+}
+
+/// `maknae` owns the client listener, `maknae-agents` the agent and control listeners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerGroup {
+    Maknae,
+    Agents,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

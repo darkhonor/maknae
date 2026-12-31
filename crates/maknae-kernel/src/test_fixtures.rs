@@ -104,6 +104,9 @@ impl Env for FakeEnv {
             .push(format!("bind {}", path.display()));
         self.bindable.clone()
     }
+    fn listener_gid(&self, _: crate::baseline_check::ListenerGroup) -> Result<u32, String> {
+        Ok(970)
+    }
     fn deputy_reachable(&self, path: &Path) -> Result<(), String> {
         self.probed
             .lock()

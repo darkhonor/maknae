@@ -47,6 +47,15 @@ impl crate::baseline_check::Env for HostEnv {
         maknae_vault::probe_bindable(path).map_err(|e| e.to_string())
     }
 
+    fn listener_gid(&self, group: crate::baseline_check::ListenerGroup) -> Result<u32, String> {
+        match group {
+            crate::baseline_check::ListenerGroup::Maknae => crate::groupres::maknae_gid(),
+            crate::baseline_check::ListenerGroup::Agents => crate::groupres::maknae_agents_gid(),
+        }
+        .map(|gid| gid.as_raw())
+        .map_err(|e| format!("{e:?}"))
+    }
+
     fn deputy_reachable(&self, path: &Path) -> Result<(), String> {
         std::os::unix::net::UnixStream::connect(path)
             .map(drop)
@@ -94,6 +103,17 @@ mod tests {
         assert_eq!(
             env.service_uids(),
             maknae_vault::NssAccounts::HOST.service_uids()
+        );
+        let gid = |found: Result<nix::unistd::Gid, crate::groupres::AuthzError>| {
+            found.map(|g| g.as_raw()).map_err(|e| format!("{e:?}"))
+        };
+        assert_eq!(
+            env.listener_gid(crate::baseline_check::ListenerGroup::Maknae),
+            gid(crate::groupres::maknae_gid())
+        );
+        assert_eq!(
+            env.listener_gid(crate::baseline_check::ListenerGroup::Agents),
+            gid(crate::groupres::maknae_agents_gid())
         );
         let trail = dir.path().join("audit.jsonl");
         assert!(env
