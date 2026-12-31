@@ -12,7 +12,6 @@ use maknae_config::{
     BOARD_SECTION, DEPLOYMENT_SECTION, EGRESS_SECTION, FORGES_SECTION, PRINCIPAL_SECTION,
     PROVIDERS_SECTION, PROXY_SECTION, TRANSPORT_SECTION, WEB_SECTION,
 };
-use maknae_vault::VAULT_SECTION;
 use std::path::Path;
 
 /// The reserved, inert extension section for Maknae's own long-term-memory
@@ -114,10 +113,10 @@ impl BootConfig {
         self.document.shadowed_sections(name)
     }
 
-    /// The full loaded document — handed to `PlaneClient::from_document` so the daemon
-    /// loads its config ONCE (this boot, registering every section it uses) instead of
-    /// the plane client re-loading under a `vault`-only registry that would reject
-    /// boot's `lake`/`transport`/`audit` sections as `UnknownSection` (P1-A).
+    /// The full loaded document, so the daemon loads its config ONCE (this boot,
+    /// registering every section it uses) instead of a reader re-loading under a
+    /// one-section registry that would reject boot's other sections as `UnknownSection`
+    /// (P1-A).
     pub fn document(&self) -> &Document {
         &self.document
     }
@@ -136,8 +135,8 @@ pub fn boot(config_dir: &Path) -> Result<BootConfig, ConfigError> {
 
 /// Load the config ONCE with every section the daemon uses registered, every
 /// source and the directories that select among them held to root ownership
-/// (#490). `vault` and `principal` are optional here; their absence fails closed
-/// where they are consumed.
+/// (#490). `principal` is optional here; its absence fails closed where it is
+/// consumed.
 pub fn read_files(config_dir: &Path) -> Result<Document, ConfigError> {
     load_config_root_owned(config_dir, &boot_specs())
 }
@@ -158,14 +157,10 @@ pub fn read_files_as_owner(config_dir: &Path) -> Result<Document, ConfigError> {
     )
 }
 
-pub fn boot_specs() -> [SectionSpec; 12] {
+pub fn boot_specs() -> [SectionSpec; 11] {
     [
         SectionSpec {
             name: LAKE_SECTION.to_string(),
-            required: false,
-        },
-        SectionSpec {
-            name: VAULT_SECTION.to_string(),
             required: false,
         },
         SectionSpec {
@@ -262,8 +257,8 @@ pub(crate) fn declared(document: &Document) -> Result<Declared, ConfigError> {
             "core",
             entries,
             // DERIVED, not invented: `handling` is what `ceiling_from_core`
-            // reads; `deployment_id` is read by `maknae-vault`'s
-            // `vault_config_from_document`; `identity` and the version field are
+            // reads; `deployment_id` is read by `baseline_check::trust_domain_of`;
+            // `identity` and the version field are
             // carried verbatim for their consumers, as `docs/configuration.md`
             // §4 documents — admitted here because the section legitimately
             // holds them, not because anything in this crate reads them.
@@ -464,7 +459,7 @@ mod tests {
         put(
             &d.0,
             "maknae.yaml",
-            "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n\
+            "core:\n  deployment_id: dev-01\n\
              audit:\n  jsonl_path: /var/log/maknae/audit.jsonl\n\
              principal:\n  name: alice\n  uid: 1000\n",
             0o640,
@@ -772,52 +767,23 @@ mod tests {
         ));
     }
 
-    // A realistic combined config (core + vault + transport + audit) must boot AND
-    // carry every section — the P1-A gap: the old boot registry omitted `vault`, so a
-    // real /etc/maknae config was rejected with UnknownSection before the daemon could
-    // start. The vault block must parse out of the SAME booted document that
-    // `PlaneClient::from_document` consumes.
+    // A realistic combined config (core + transport + audit) must boot AND carry
+    // every section.
     #[cfg(unix)]
     #[test]
-    fn combined_core_vault_transport_audit_boots() {
+    fn combined_core_transport_audit_boots() {
         let d = new_dir("combined");
         put(
             &d.0,
             "maknae.yaml",
             "core:\n  deployment_id: dev-01\n  identity:\n    name: t\n\
-             vault:\n  addr: https://v.example:8200\n\
              transport:\n  socket_path: /run/maknae/maknaed.sock\n\
              audit:\n  jsonl_path: /var/log/maknae/audit.jsonl\ndeployment:\n  mode: linux-host\n",
             0o640,
         );
         let cfg = owned(&d.0).expect("combined config boots");
-        assert!(cfg.section("vault").is_some());
         assert!(cfg.section("transport").is_some());
         assert!(cfg.section("audit").is_some());
-        // The booted document backs the plane client: prove the vault section parses
-        // out of it (the coherence the daemon relies on to reach mint()).
-        let vc = maknae_vault::vault_config_from_document(cfg.document())
-            .expect("vault parses from the booted document");
-        assert_eq!(vc.addr, "https://v.example:8200");
-        assert_eq!(vc.deployment_id, "dev-01");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_bad_root_vault_user_auth_refuses_the_vault_config_maknaed_starts_from() {
-        let d = new_dir("bad_user_auth");
-        put(
-            &d.0,
-            "maknae.yaml",
-            "core:\n  deployment_id: dev-01\n  identity:\n    name: t\n\
-             vault:\n  addr: https://v.example:8200\n  user_auth:\n    type: ldap\ndeployment:\n  mode: linux-host\n",
-            0o640,
-        );
-        let cfg = owned(&d.0).expect("the document loads; the vault parse is what refuses");
-        assert!(matches!(
-            maknae_vault::vault_config_from_document(cfg.document()),
-            Err(maknae_vault::VaultError::UnknownUserAuth(t)) if t == "ldap"
-        ));
     }
 
     // A genuinely-unknown section still fails closed EVEN alongside the now-accepted
@@ -830,7 +796,6 @@ mod tests {
             &d.0,
             "maknae.yaml",
             "core:\n  deployment_id: dev-01\n\
-             vault:\n  addr: https://v.example:8200\n\
              transport:\n  socket_path: /run/maknae/maknaed.sock\n\
              mystery:\n  a: 1\n",
             0o640,
@@ -839,6 +804,55 @@ mod tests {
             owned(&d.0),
             Err(maknae_config::ConfigError::UnknownSection { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_file_with_a_vault_section_is_refused_as_unknown() {
+        let d = new_dir("vault-unknown");
+        put(
+            &d.0,
+            "maknae.yaml",
+            &format!(
+                "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n{}",
+                crate::test_fixtures::DEPLOYMENT_YAML
+            ),
+            0o640,
+        );
+        match read_files_as_owner(&d.0) {
+            Err(ConfigError::UnknownSection { section, .. }) => assert_eq!(section, "vault"),
+            other => panic!("expected UnknownSection(vault), got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_config_view_shows_no_vault_setting() {
+        let d = new_dir("view-no-vault");
+        put(
+            &d.0,
+            "maknae.yaml",
+            &format!(
+                "core:\n  deployment_id: dev-01\naudit:\n  jsonl_path: /var/log/maknae/audit.jsonl\n\
+                 principal:\n  name: op\n  uid: 1000\n{}{}",
+                crate::test_fixtures::DEPLOYMENT_YAML,
+                crate::test_fixtures::PROXY_YAML
+            ),
+            0o640,
+        );
+        let v = crate::baseline_check::validate(
+            read_files_as_owner(&d.0).expect("loads"),
+            crate::baseline_check::Mode::Boot,
+            &d.0,
+            &crate::test_fixtures::FakeEnv::default(),
+        )
+        .expect("validates");
+        let view = crate::live::config_view_of(&v);
+        assert!(
+            view.contains_key("core") && view.contains_key("audit"),
+            "{view:?}"
+        );
+        assert!(!view.contains_key("vault"), "{view:?}");
     }
 
     #[cfg(unix)]
@@ -1178,38 +1192,6 @@ mod tests {
             ),
             "{:?}",
             read_files_as_owner(&d.0)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_shadowed_root_vault_block_naming_the_user_key_layout_reaches_the_root_vault_gate() {
-        let d = new_dir("vault-shadow");
-        put(
-            &d.0,
-            "maknae.yaml",
-            "core: {}\nvault:\n  addr: https://vault.example:8200\n  kv_mount: maknae-kv\ndeployment:\n  mode: linux-host\n",
-            0o640,
-        );
-        let cd = d.0.join("config.d");
-        std::fs::create_dir(&cd).unwrap();
-        std::fs::set_permissions(&cd, std::fs::Permissions::from_mode(0o750)).unwrap();
-        put(
-            &cd,
-            "10-vault.yaml",
-            "vault:\n  addr: https://vault.example:8200\n",
-            0o640,
-        );
-        let boot = owned(&d.0).unwrap();
-        assert_eq!(
-            crate::boot_gate::root_vault_boot_gate(boot.section(VAULT_SECTION)),
-            Ok(())
-        );
-        assert_eq!(
-            boot.shadowed_sections(VAULT_SECTION)
-                .map(|v| crate::boot_gate::root_vault_boot_gate(Some(v)))
-                .collect::<Vec<_>>(),
-            [Err(crate::boot_gate::RootVaultKeyRefused("kv_mount"))]
         );
     }
 }

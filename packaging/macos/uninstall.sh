@@ -5,9 +5,10 @@
 # RETAINS /var/log/maknae, /etc/maknae and the kernel graph store
 # (/usr/local/var/db/maknae/state). The audit trail is not the installer's to
 # destroy — an uninstall that erases it erases the evidence of everything that ran.
-# The enrollment is NOT reusable: the plane System-keychain items and the published
-# seal.pub are deleted, so a reinstall needs `sudo maknae enroll`; so is every
-# agent's job and SecretID item, so each agent needs `sudo maknae enroll agent`. The graph key's
+# The enrollment is NOT reusable: the plane System-keychain items, the host's CA keys,
+# the published CA certificates and seal.pub are deleted, so a reinstall makes a new CA and
+# needs `sudo maknae enroll`; so is every agent's job and SecretID item, so each agent
+# needs `sudo maknae enroll agent`. The graph key's
 # item (io.maknae.maknaed.graph) is RETAINED with the store: without it the store
 # cannot be decrypted, and enroll never replaces an existing graph key.
 set -euo pipefail
@@ -37,6 +38,9 @@ AGENT_LABELS="$(agent_labels /Library/LaunchDaemons)" || {
     exit 1
 }
 
+launchctl bootout system/io.maknae.first-start 2>/dev/null || :
+rm -f /Library/LaunchDaemons/io.maknae.first-start.plist
+
 # Agents first: each revokes its login through a live kernel and Vault.
 for LABEL in $AGENT_LABELS io.maknae.policy-sync io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-proxy; do
     rc="$(print_rc "$LABEL")"
@@ -48,7 +52,7 @@ for LABEL in $AGENT_LABELS io.maknae.policy-sync io.maknae.maknaed io.maknae.mak
     esac
     launchctl bootout "system/${LABEL}" || :
     polls=10
-    case "$LABEL" in io.maknae.maknae-agentd.*) polls=382 ;; esac
+    case "$LABEL" in io.maknae.maknae-agentd.*) polls=282 ;; esac
     for _ in $(seq "$polls"); do
         sleep 0.5
         rc="$(print_rc "$LABEL")"
@@ -73,7 +77,8 @@ rm -rf /usr/local/var/run/maknae /usr/local/var/log/maknae /usr/local/share/makn
 rm -rf /usr/local/var/run/maknae-egress /usr/local/var/log/maknae-egress
 rm -rf /usr/local/var/run/maknae-proxy /usr/local/var/run/maknae-proxy-control /usr/local/var/log/maknae-proxy
 rm -rf /usr/local/var/run/maknae-agent /usr/local/var/log/maknae-agent
-rm -f /Library/Logs/maknae-policy-sync.log
+rm -rf /usr/local/var/run/maknae-issue
+rm -f /Library/Logs/maknae-policy-sync.log /Library/Logs/maknae-first-start.log
 rm -rf /usr/local/lib/maknae
 
 # Before the accounts go: the ACEs name _maknae-egress and _maknae-proxy and must still resolve.
@@ -93,7 +98,7 @@ if [ -e /etc/maknae ]; then
 fi
 
 kc_left=""
-for s in io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-egress.secret-id io.maknae.maknae-proxy.secret-id; do
+for s in io.maknae.maknae-egress io.maknae.maknae-egress.identity-key io.maknae.maknae-proxy.identity-key io.maknae.maknaed.issuer io.maknae.maknae.root-ca-key io.maknae.maknae.client-issuer-key; do
     rc=0
     security delete-generic-password -a secret-id -s "$s" /Library/Keychains/System.keychain >/dev/null 2>&1 || rc=$?
     [ "$rc" -ne 44 ] || [ -f /Library/Keychains/System.keychain ] || rc="44, no System keychain file"
@@ -104,23 +109,25 @@ for s in io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-egress.secre
     esac
 done
 
-# One item per agent, all under one service; each delete removes the first match.
+# One item per agent under each service; each delete removes the first match.
 delete_agent_items() {
     local rc=0
     for _ in $(seq 1000); do
         rc=0
-        security delete-generic-password -s io.maknae.maknae-agentd "$1" >/dev/null 2>&1 || rc=$?
+        security delete-generic-password -s "$1" "$2" >/dev/null 2>&1 || rc=$?
         [ "$rc" -eq 0 ] || break
     done
-    [ "$rc" -eq 44 ] && [ -f "$1" ]
+    [ "$rc" -eq 44 ] && [ -f "$2" ]
 }
-delete_agent_items /Library/Keychains/System.keychain || kc_left="$kc_left io.maknae.maknae-agentd"
+for s in io.maknae.maknae-agentd io.maknae.maknae-agentd.identity-key; do
+    delete_agent_items "$s" /Library/Keychains/System.keychain || kc_left="$kc_left $s"
+done
 
-SEAL_PUB_DIR="/Library/Application Support/Maknae/pki"
-rm -f "$SEAL_PUB_DIR/seal.pub" 2>/dev/null || :
-rmdir "$SEAL_PUB_DIR" "${SEAL_PUB_DIR%/pki}" 2>/dev/null || :
-seal_left=false
-[ ! -e "$SEAL_PUB_DIR/seal.pub" ] || seal_left=true
+PKI_DIR="/Library/Application Support/Maknae/pki"
+rm -f "$PKI_DIR/seal.pub" "$PKI_DIR/maknae-root-ca.crt" "$PKI_DIR/maknae-int-ca.crt" "$PKI_DIR/maknae-client-ca.crt" 2>/dev/null || :
+rmdir "$PKI_DIR" "${PKI_DIR%/pki}" 2>/dev/null || :
+pki_left=false
+[ ! -e "$PKI_DIR" ] || pki_left=true
 
 # --- accounts: only the ones WE created ------------------------------------
 # TWO conditions, not one. An id match alone is NOT proof the account is ours:
@@ -196,14 +203,15 @@ if [ -d /var/log/maknae ] && [ ! -L /var/log/maknae ]; then
     fi
 fi
 
+echo "DELETED: the host's CA keys and the published CA certificates; a reinstall makes a new CA, and every enrollment must be redone."
 echo "RETAINED: /var/log/maknae and /etc/maknae; remove by hand for a full teardown."
 echo "NOT REVOKED: each SecretID enroll minted stays valid in Vault until destroyed there; destroy the accessors recorded in /etc/maknae/private/*enroll-state.yaml (vault write auth/<mount>/role/<role>/secret-id-accessor/destroy secret_id_accessor=<accessor>)."
 echo "RETAINED: the kernel graph state, conversation store, task store and board store at /usr/local/var/db/maknae/state and the graph key, System-keychain item io.maknae.maknaed.graph; remove both by hand for a full teardown."
 [ "$ace_left" = false ] || echo "FAILED: /etc/maknae still carries, or could not be read back for, the deputy's ACE or an orphaned user:<UUID> ACE" >&2
 [ -z "$kc_left" ] || echo "FAILED: System-keychain item(s) remain:$kc_left" >&2
-[ "$seal_left" = false ] || echo "FAILED: $SEAL_PUB_DIR/seal.pub remains" >&2
+[ "$pki_left" = false ] || echo "FAILED: $PKI_DIR remains" >&2
 [ "$audit_left" = false ] || echo "FAILED: /var/log/maknae could not be held as root 0700 with no ACL; append-only not cleared" >&2
-if [ -n "$kc_left" ] || [ "$ace_left" != false ] || [ "$seal_left" != false ] || [ "$audit_left" != false ]; then
+if [ -n "$kc_left" ] || [ "$ace_left" != false ] || [ "$pki_left" != false ] || [ "$audit_left" != false ]; then
     exit 1
 fi
 echo "Removed."

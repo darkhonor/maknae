@@ -43,7 +43,6 @@ pub(crate) enum VaultOp {
     TransitSign,
     WrappedWrite,
     DeleteMetadata,
-    CrlRead,
 }
 
 impl VaultOp {
@@ -58,7 +57,6 @@ impl VaultOp {
             VaultOp::TransitSign => "Transit sign",
             VaultOp::WrappedWrite => "wrapped KV write",
             VaultOp::DeleteMetadata => "KV metadata delete",
-            VaultOp::CrlRead => "CRL read",
         }
     }
 }

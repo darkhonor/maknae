@@ -1,7 +1,7 @@
 //! The kernel-signed `tool.launch` obligation (#771): the helper launches only what the kernel
 //! signed, so a front end cannot forge or edit a launch.
 use crate::task_sig::{signature_over, verify_signed, TaskSignatureError};
-use crate::{PlaneIdentity, TrustBundle, VaultError};
+use crate::{ControlTrust, PlaneIdentity, VaultError};
 use maknae_proto::launch::launch_signing_bytes;
 use maknae_proto::WireObligation;
 use std::time::Duration;
@@ -30,7 +30,7 @@ pub fn sign_launch(
 }
 
 pub fn verify_launch(
-    trust: &TrustBundle,
+    trust: &ControlTrust,
     trust_domain: &str,
     ob: &WireObligation,
     now: Duration,
@@ -59,6 +59,7 @@ mod tests {
     use super::*;
     use crate::agent_enroll::AgentId;
     use crate::test_pki::{TestCa, TRUST_DOMAIN};
+    use crate::Plane;
     use maknae_crypto::plane_key::PlaneKey;
     use maknae_proto::WireAttr;
     use std::collections::BTreeMap;
@@ -163,6 +164,18 @@ mod tests {
     }
 
     #[test]
+    fn a_root_read_back_from_its_pem_signs_what_the_original_trusts() {
+        let ca = TestCa::new(KEY);
+        let back = TestCa::root_from_pem(ca.pem(), &ca.key_pem()).unwrap();
+        assert_eq!(back.der(), ca.der());
+        let signed = sign_launch(&back.kernel(KEY, None), launch()).unwrap();
+        assert_eq!(verify(&ca, &signed), Ok(()));
+        let other = TestCa::new(KEY);
+        let refused = TestCa::root_from_pem(ca.pem(), &other.key_pem()).err();
+        assert_eq!(refused.as_deref(), Some("the key is not the certificate's"));
+    }
+
+    #[test]
     fn every_param_of_a_signed_launch_is_covered_by_its_signature() {
         let ca = TestCa::new(KEY);
         let identity = ca.kernel(KEY, None);
@@ -238,7 +251,8 @@ mod tests {
     fn a_launch_signed_by_a_non_kernel_leaf_is_not_kernel() {
         let ca = TestCa::new(KEY);
         let agent = AgentId::parse("suga").unwrap();
-        for leaf in [ca.agent(&agent, KEY), ca.cli(KEY)] {
+        let egress = ca.leaf(&Plane::Egress.uri_san(TRUST_DOMAIN), KEY, None);
+        for leaf in [ca.agent(&agent, KEY), egress] {
             let signed = sign_launch(&leaf, launch()).unwrap();
             assert_eq!(verify(&ca, &signed), Err(LaunchSignatureError::NotKernel));
         }
@@ -248,12 +262,32 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_signed_by_the_kernels_leaf_verifies_anchored_on_the_issuer() {
+        let root = TestCa::new(KEY);
+        let int = root.intermediate("int", KEY.rcgen_algorithm());
+        let signed = sign_launch(&int.kernel(KEY, None), launch()).unwrap();
+        assert_eq!(verify(&int, &signed), Ok(()));
+        let mut leaf_alone = signed;
+        leaf_alone.signature.as_mut().unwrap().chain.clear();
+        assert_eq!(verify(&int, &leaf_alone), Ok(()));
+    }
+
+    #[test]
+    fn a_launch_signed_by_a_leaf_of_another_issuer_does_not_verify() {
+        let root = TestCa::new(KEY);
+        let int = root.intermediate("int", KEY.rcgen_algorithm());
+        let other = root.intermediate("other", KEY.rcgen_algorithm());
+        let signed = sign_launch(&other.kernel(KEY, None), launch()).unwrap();
+        assert_eq!(verify(&other, &signed), Ok(()));
+        assert_eq!(verify(&int, &signed), Err(LaunchSignatureError::NotKernel));
+    }
+
+    #[test]
     fn a_launch_obligation_signed_by_a_listed_leaf_does_not_verify() {
         let root = TestCa::new(KEY);
         let int = root.intermediate("int", KEY.rcgen_algorithm());
         let crl = crate::Crl::none();
-        let trust =
-            TrustBundle::from_pins(&[&root.pin_over(&int)], std::sync::Arc::clone(&crl)).unwrap();
+        let trust = ControlTrust::from_pin(&int.pin(), std::sync::Arc::clone(&crl)).unwrap();
         let (listed, unlisted) = (int.kernel(KEY, None), int.kernel(KEY, None));
         let check = |identity: &PlaneIdentity| {
             let signed = sign_launch(identity, launch()).unwrap();

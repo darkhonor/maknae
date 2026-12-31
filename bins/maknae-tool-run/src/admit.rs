@@ -5,7 +5,7 @@ use maknae_crypto::CryptoError;
 use maknae_io::placement::PlacementError;
 use maknae_io::{AnchorRequired, StrategyPref};
 use maknae_launch_gate::{Clock, Gate, GateError};
-use maknae_vault::TrustBundle;
+use maknae_vault::ControlTrust;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -244,14 +244,14 @@ pub enum OpenError {
 /// One gate per uid under `root`, at `<root>/<uid>/gate`, opened on first use and kept.
 pub struct Gates {
     root: PathBuf,
-    trust: Arc<TrustBundle>,
+    trust: Arc<ControlTrust>,
     trust_domain: String,
     clock: Clock,
     open: Mutex<BTreeMap<u32, Arc<Gate>>>,
 }
 
 impl Gates {
-    pub fn new(root: &Path, trust: Arc<TrustBundle>, trust_domain: &str, clock: Clock) -> Self {
+    pub fn new(root: &Path, trust: Arc<ControlTrust>, trust_domain: &str, clock: Clock) -> Self {
         Self {
             root: root.to_path_buf(),
             trust,

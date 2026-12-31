@@ -143,7 +143,7 @@ pub use deployment::{
 pub use disclose::{Decision, Disclose, Field};
 pub use document::{
     baseline_change_lines, effective_view, Document, Override, ResolvedSettings, SectionSpec,
-    Source, ABSENT, MASK, NOT_SET, SUPPRESSED_CHANGED, USER_AUTH_FIELDS, VAULT_FIELDS,
+    Source, ABSENT, MASK, NOT_SET, SUPPRESSED_CHANGED,
 };
 pub use egress_cfg::{
     egress_from_section, task_reach_reply_ms, EgressConfig, CALL_TIMEOUT_MS_MAX,
@@ -228,10 +228,12 @@ pub use transport::{
     content_write_bound, control_socket_path, transport_from_section, TransportConfig,
     ADMIN_REPLY_MARGIN_MS, ADMISSION_AUDIT_TIMEOUT_MS, AGENT_LIST_REPLY_STAGES,
     BASELINE_ACCEPT_REPLY_STAGES, BLOCKING_STAGE_TIMEOUT_MS, BOARD_UNSEEN_REPLY_STAGES,
-    CONTAINMENT_REPLY_STAGES, CONTROL_SOCKET_NAME, GROUP_LOOKUP_TIMEOUT_MS, HELD_LOOP_STAGES,
-    HELD_REPLY_STAGES, HELD_TASK_STAGES, HOME_RESOLVE_TIMEOUT_MS, MACOS_AGENT_SOCKET_PATH,
-    MACOS_DAEMON_SOCKET_PATH, NOTICE_ACKNOWLEDGE_REPLY_STAGES, PROMPT_MAX_BYTES_FLOOR,
-    PROMPT_MAX_CEILING, STOP_ALL_REPLY_STAGES, TRANSPORT_SECTION, TRANSPORT_TIMEOUT_MS_MAX,
+    CERT_REVOKE_REPLY_STAGES, CONTAINMENT_REPLY_STAGES, CONTROL_SOCKET_NAME,
+    GROUP_LOOKUP_TIMEOUT_MS, HELD_LOOP_STAGES, HELD_REPLY_STAGES, HELD_TASK_STAGES,
+    HOME_RESOLVE_TIMEOUT_MS, ISSUE_SOCKET, ISSUE_SOCKET_PATH, MACOS_AGENT_SOCKET_PATH,
+    MACOS_DAEMON_SOCKET_PATH, MACOS_ISSUE_SOCKET_PATH, NOTICE_ACKNOWLEDGE_REPLY_STAGES,
+    PROMPT_MAX_BYTES_FLOOR, PROMPT_MAX_CEILING, STOP_ALL_REPLY_STAGES, TRANSPORT_SECTION,
+    TRANSPORT_TIMEOUT_MS_MAX,
 };
 pub use user_providers::{
     user_providers_from_document, UserProviderEntry, UserProviders, USER_PROVIDERS_FILE,
@@ -245,9 +247,8 @@ pub use value::{canonical_json, Value};
 use builder::Builder;
 
 /// The sections `maknaed` reads from `maknae.yaml` and `config.d`.
-pub const DAEMON_SECTIONS: [&str; 12] = [
+pub const DAEMON_SECTIONS: [&str; 11] = [
     "lake",
-    "vault",
     "transport",
     "audit",
     "principal",
@@ -266,13 +267,10 @@ pub const DAEMON_SECTIONS: [&str; 12] = [
 /// knows by name; anything else in the map is invisible to it, so a transposed
 /// key silently leaves its field at the DEFAULT and the daemon boots clean. The
 /// ignored key silently substitutes the DEFAULT for what the operator wrote.
-/// An earlier version of this doc called that asymmetric — "can only relax,
-/// never tighten" — and that is FALSE: `max_connections` defaults to 64 against
-/// a ceiling of 4096, so a typo'd raise lands STRICTER, and a typo'd
-/// `insecure_plaintext_secret_path` removes an opt-in weakening. What is
-/// constant is not the direction but that the operator's stated intent is
-/// discarded without a word, which is why this refuses rather than warns,
-/// matching `authz.yaml`, whose grammar has always been closed.
+/// The default can be stricter or looser than what was meant (`max_connections`
+/// defaults to 64 against a ceiling of 4096); either way the operator's stated
+/// intent is discarded without a word, which is why this refuses rather than
+/// warns, matching `authz.yaml`, whose grammar has always been closed.
 ///
 /// `section` is the DOTTED path to the level being checked (`audit`,
 /// `core.handling`), so a nested typo is locatable in the message.
@@ -414,7 +412,7 @@ mod tests {
     fn daemon_sections_name_web() {
         assert!(DAEMON_SECTIONS.contains(&"web"));
         assert_eq!(WEB_SECTION, "web");
-        assert_eq!(DAEMON_SECTIONS.len(), 12);
+        assert_eq!(DAEMON_SECTIONS.len(), 11);
     }
 
     #[cfg(unix)]

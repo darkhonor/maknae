@@ -46,8 +46,7 @@ impl LoginRefusal {
 /// AppRole auth over a standing raw SecretID (ADR-0018).
 pub struct AppRoleAuth {
     pub role_id: String,
-    /// The on-disk artifact: a standing, plaintext SecretID (owner-only file
-    /// permissions enforced by the reader — see `client::read_secret_credential`).
+    /// The standing SecretID enroll sealed for this login.
     pub secret_id: MaknaeSecret,
     pub approle_mount: String,
 }

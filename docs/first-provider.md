@@ -12,8 +12,7 @@ The single-user path passed on Rocky 10.2 and on macOS 26.6.2 with a Developer I
 - **Or a Mac on Apple Silicon** with the **Developer ID-signed** Maknae `.pkg` installed (`sudo installer -pkg Maknae-<version>-arm64.pkg -target /`). The release workflow's package is ad-hoc signed. The repository documents no signed-build procedure, and no signed release exists yet; [packaging/macos/README.md](../packaging/macos/README.md#building-a-signed-package) *Building a signed package* states what such a build requires.
   - **What enroll checks.** Enroll refuses unless `maknae`, `maknaed` and `maknae-egress` are root-installed and signed with Developer ID by one team, with Hardened Runtime and no entitlements (ADR-0018 decision 6).
   - **The development-build refusals.** A `maknae` built with `cargo` and run from your own `target/` directory is refused first, at the root-install check: enroll prints `Enrollment preflight check failed`, then `Enrollment failed: <path> could be replaced by a non-root user (…); the keychain item would trust whatever sits there`. An installed ad-hoc package passes that check and is refused at the Developer ID check, on `maknae` itself: enroll prints `Enrollment preflight check failed`, then `Enrollment failed: /usr/local/bin/maknae is not a Developer ID release build of this team (no team identifier); the keychain item would trust it (ADR-0018 decision 6)`.
-  - **`--insecure-plaintext-secret`** is refused on macOS.
-- **A Vault holding Maknae's objects** (the PKI mounts and roles, the `maknaed` AppRole, the userpass mount, the KV v2 mount, the `maknae-user` policy, and a userpass user and entity per person; `deploy/vault-pki` is one way to create them), and an administrator Vault token that may run enroll and set user passwords. The defaults this walkthrough uses are `deploy/vault-pki`'s: the userpass mount `maknae-userpass`, the KV v2 mount `maknae-kv`, and each user's keys under `maknae/users/<username>/`. If your Vault uses other names, use yours everywhere below.
+- **A Vault holding Maknae's objects** (the userpass mount, the KV v2 mount, the `maknae-user` policy, and a userpass user and entity per person; `deploy/vault-pki` is one way to create them), and an administrator Vault token that may set user passwords. Vault issues no certificate: the host's own certificate authority, made by `maknae first-start` when the package is installed or the host boots, signs every component's ([runbook Chapter 1](runbook.md#chapter-1--the-hosts-certificate-authority-maknae-first-start)). The defaults this walkthrough uses are `deploy/vault-pki`'s: the userpass mount `maknae-userpass`, the KV v2 mount `maknae-kv`, and each user's keys under `maknae/users/<username>/`. If your Vault uses other names, use yours everywhere below.
 - **The `vault` CLI** on the host, for the administrator's step 1 and each user's step U2.
 - **An API key** for an OpenAI-compatible endpoint. Each user stores their own.
 
@@ -62,26 +61,25 @@ sudo maknae enroll \
   --vault-ca /path/to/vault-ca.pem
 ```
 
-Enroll prompts for your administrator Vault token (`--token-file <path>` reads it from a file instead). Runbook Chapter 4, step 3, explains every flag. On Linux, run enroll from a direct login whose `id -Z` shows `unconfined_u`, not from `sudo su` out of a confined account. On macOS, the flags are the same.
+Enroll needs no Vault token unless the Egress Daemon mints GitHub App tokens. Runbook Chapter 4, step 3, explains every flag. On Linux, run enroll from a direct login whose `id -Z` shows `unconfined_u`, not from `sudo su` out of a confined account. On macOS, the flags are the same.
 
-Four flags name the Vault layout, and each **must equal** what your Vault holds:
+Three flags name the Vault layout, and each **must equal** what your Vault holds:
 
 | Enroll flag | Default | Your Vault (`deploy/vault-pki` input) |
 |---|---|---|
 | `--userpass-mount` | `maknae-userpass` | the userpass mount (`userpass_mount`) |
 | `--kv-mount` | `maknae-kv` | the KV v2 mount (`kv_mount_path`) |
 | `--user-prefix` | `maknae/users` | the prefix of the users' key paths (`user_prefix`) |
-| `--plane-key` | `ml-dsa-87` | the key type of the PKI roles (`plane_key_algorithm`; `ml-dsa-87` only; needs Vault 2.2.0+) |
 
-Enroll writes `--kv-mount` and `--user-prefix` into `/etc/maknae/egress-bounds.yaml` (`root:root 0644`), all four into the `vault` block of your own `~/.maknae/maknae.yaml`, and `--userpass-mount` and `--plane-key` into the root `maknae.yaml`. You do not write `egress-bounds.yaml` by hand, except to add the optional `call_timeout_ms` for a slow self-hosted model (`docs/configuration.md` §6.1.3); the next enroll drops it again (#525).
+Enroll writes `--kv-mount` and `--user-prefix` into `/etc/maknae/egress-bounds.yaml` (`root:root 0644`), and all three into the `vault` block of your own `~/.maknae/maknae.yaml`. You do not write `egress-bounds.yaml` by hand, except to add the optional `call_timeout_ms` for a slow self-hosted model (`docs/configuration.md` §6.1.3); the next enroll drops it again (#525).
 
-Enroll also generates the Egress Daemon's sealing key pair and publishes the public key, `seal.pub`, where every user's CLI reads it: `/etc/pki/maknae/seal.pub` on the Red Hat family, `/etc/ssl/maknae/seal.pub` on the Debian family, and `/Library/Application Support/Maknae/pki/seal.pub` on macOS. On the first enroll it prints:
+First start generated the Egress Daemon's sealing key pair and published the public key, `seal.pub`, where every user's CLI reads it: `/etc/pki/maknae/seal.pub` on the Red Hat family, `/etc/ssl/maknae/seal.pub` on the Debian family, and `/Library/Application Support/Maknae/pki/seal.pub` on macOS. Enroll keeps the pair. With `--rotate-seal-key` it replaces it and prints:
 
 > Generated the Egress Daemon's sealing key and published its public key at {path}. An Egress Daemon that is already running still holds the previous key: restart it with \`sudo {restart}\`
 
-where `{restart}` is `systemctl try-restart maknae-egress.service` on Linux and `launchctl kickstart -k system/io.maknae.maknae-egress` on macOS. On a re-enroll it keeps the pair and prints `Kept the Egress Daemon's sealing key and its published public key; pass --rotate-seal-key to replace them`.
+where `{restart}` is `systemctl try-restart maknae-egress.service` on Linux and `launchctl kickstart -k system/io.maknae.maknae-egress` on macOS.
 
-It closes with `` Log out and back in (or run `newgrp maknae`), then run `maknae login` before using the CLI ``. Do that: the CLI's socket is reachable only by the `maknae` group, and every CLI verb needs a stored login (step 5).
+It closes with `` Log out and back in (or run `newgrp maknae`), then run `maknae login` before using the CLI ``. Do that: the CLI's socket is reachable only by the `maknae` group, and a turn needs a stored login to read your key (step 5).
 
 ### 3. Authorize the provider
 
@@ -119,7 +117,7 @@ sudo chmod 0640 /etc/maknae/config.d/10-provider.yaml
 
 ### 4. Allow the prompt
 
-Nothing may reach a model until policy says so. The packaged `authz.yaml` already has a `roles:` key granting `admin` its seven administrative terms, and both `admin` and `user` the five conversation terms, `session.task`, `tool.catalog`, `board.post`, `board.read`, `board.manage` and `tool.invoke`, and a second `roles:` key refuses the whole file, so edit it in place (`sudoedit /etc/maknae/authz.yaml`): add a `destinations:` key. The end of the file then reads:
+Nothing may reach a model until policy says so. The packaged `authz.yaml` already has a `roles:` key granting `admin` its eight administrative terms, and both `admin` and `user` the five conversation terms, `session.task`, `tool.catalog`, `board.post`, `board.read`, `board.manage` and `tool.invoke`, and a second `roles:` key refuses the whole file, so edit it in place (`sudoedit /etc/maknae/authz.yaml`): add a `destinations:` key. The end of the file then reads:
 
 ```yaml
 roles:
@@ -143,6 +141,7 @@ roles:
       - "tool.invoke"
       - "admin.notice.list"
       - "admin.notice.acknowledge"
+      - "admin.cert.revoke"
   user:
     allow:
       - "session.prompt"
@@ -192,7 +191,7 @@ Enroll writes `~/.maknae` only for the account that ran it. Each further local u
 
    The user then logs out and in, in a real login session. On Linux, `maknae login` keeps the token through `systemd-creds --user`, which reads `XDG_RUNTIME_DIR`; `sudo -iu` or `su -` may not set it, or may carry the administrator's. On macOS, the token lives in the user's default keychain, which a graphical login creates.
 
-2. **Build the user's `~/.maknae` by copying yours.** Nothing in your enroll-written `maknae.yaml` is specific to you: it holds `core.deployment_id`, the `vault` block and, on macOS, `transport.socket_path`. The CLI needs all three: without `deployment_id` it refuses to load, and a macOS file without `transport` points at the wrong socket. Copy it and the three CA files byte for byte, with the owners and modes enroll uses (`0700` directories, `0600` files). Run this as the administrator; `sudo` reads your `0700` directory:
+2. **Build the user's `~/.maknae` by copying yours.** Nothing in your enroll-written `maknae.yaml` is specific to you: it holds `core.deployment_id`, the `vault` block and, on macOS, `transport.socket_path`. The CLI needs all three: without `deployment_id` it refuses to load, and a macOS file without `transport` points at the wrong socket. Copy it and the Vault CA byte for byte, with the owners and modes enroll uses (`0700` directories, `0600` files). Run this as the administrator; `sudo` reads your `0700` directory:
 
    ```bash
    NEW=<user>
@@ -201,9 +200,7 @@ Enroll writes `~/.maknae` only for the account that ran it. Each further local u
    sudo install -d -m 0700 -o "$NEW" -g "$NEW_GROUP" "$NEW_HOME/.maknae"
    sudo install -d -m 0700 -o "$NEW" -g "$NEW_GROUP" "$NEW_HOME/.maknae/tls"
    sudo install -m 0600 -o "$NEW" -g "$NEW_GROUP" "$HOME/.maknae/maknae.yaml" "$NEW_HOME/.maknae/maknae.yaml"
-   for f in vault-ca.crt maknae-root-ca.crt maknae-int-ca.crt; do
-     sudo install -m 0600 -o "$NEW" -g "$NEW_GROUP" "$HOME/.maknae/tls/$f" "$NEW_HOME/.maknae/tls/$f"
-   done
+   sudo install -m 0600 -o "$NEW" -g "$NEW_GROUP" "$HOME/.maknae/tls/vault-ca.crt" "$NEW_HOME/.maknae/tls/vault-ca.crt"
    ```
 
    Create each directory with `install -d` as shown. Do not use `install -D` to create the parents: it makes them `root`-owned and `0755`.
@@ -248,6 +245,7 @@ Enroll writes `~/.maknae` only for the account that ran it. Each further local u
          - "tool.invoke"
          - "admin.notice.list"
          - "admin.notice.acknowledge"
+         - "admin.cert.revoke"
      user:
        allow:
          - "session.prompt"
@@ -326,7 +324,7 @@ maknae ping          # pong
 ```
 
 - **Why the loop checks first.** `launchctl print` exits 0 for a loaded job and 113 for an unknown one; the package's own uninstall and install scripts rely on that convention, and it was not re-measured for this page. A second `bootstrap` of a loaded job errors: that is known launchctl behaviour, not measured here. `kickstart -k` restarts a loaded job; on a host where `maknaed` has started before, accept the provider list as above.
-- **`pong`.** `maknae ping` reads the Vault token `maknae login` stored, then reaches the daemon's socket; the daemon identifies you by your uid, not by a certificate.
+- **`pong`.** `maknae ping` needs no Vault token: it reaches the daemon's socket, and the daemon identifies you by your uid, not by a certificate.
 - **The posture record.** The boot's posture record reads `code_bound`:
   ```bash
   sudo jq -c 'select(.action=="posture") | .outcome.posture' /var/log/maknae/audit.jsonl | tail -n 1
@@ -610,7 +608,7 @@ A connection that fails without any answer from the provider is not in this tabl
 | `maknae: stopped: the conversation has reached the platform's frame bound` | your own `transport.prompt_max_bytes` in `~/.maknae` is smaller than your window needs; or, with none set, the conversation's framing outgrew the margin in `context_tokens × 6` bytes (very many small turns: the meter counts text, not framing) | remove the setting, and the loop derives its cap from `context_tokens`; otherwise start a new conversation |
 | `journalctl -u maknae-egress` (on macOS, `maknae-egress.err`) shows file or prompt text after `provider answered …` | some servers quote the rejected request in their error body | expected: the journal can hold up to 4 KiB of conversation content; limit who reads it (`docs/configuration.md` §6.2). On macOS the `.err` file holds the same content, and nothing rotates it |
 
-**Rotating the seal key.** Run the full enroll again with `--rotate-seal-key`; it needs your administrator Vault token, as in step 2:
+**Rotating the seal key.** Run the full enroll again with `--rotate-seal-key`; as in step 2, it needs no Vault token unless the Egress Daemon mints GitHub App tokens:
 
 ```bash
 sudo maknae enroll \
@@ -620,7 +618,7 @@ sudo maknae enroll \
   --rotate-seal-key
 ```
 
-Then restart the Egress Daemon with the command enroll prints; until then every turn is refused with `OpenFailed(Seal)`. A re-enroll also rotates `maknaed`'s own Vault SecretID, rewrites the root `maknae.yaml` (set any raised `transport.prompt_max_bytes` again) and rewrites the `vault` block of your own `~/.maknae/maknae.yaml`. It does not touch `providers.yaml` or any other user's files.
+Then restart the Egress Daemon with the command enroll prints; until then every turn is refused with `OpenFailed(Seal)`. A re-enroll also rewrites the root `maknae.yaml` (set any raised `transport.prompt_max_bytes` again) and rewrites the `vault` block of your own `~/.maknae/maknae.yaml`. It does not touch `providers.yaml` or any other user's files.
 
 ## On macOS
 
@@ -650,5 +648,5 @@ The CLI's rows. `maknae login` keeps your Vault token in your default keychain, 
 - **Another user cannot read your key.** Vault's policy limits each login to its own `<user_prefix>/<username>/`, and the kernel derives the key path from the uid that connected, never from a file.
 - **Every action is decided before it happens and recorded.** That covers each prompt, read and write, and it holds for refusals too.
 - **The protected paths hold.** Every path in `/etc/maknae/sensitive.yaml`, such as `~/.ssh`, `~/.aws`, `/etc/shadow` and `/proc/*/environ`, is refused to every file verb whatever `authz.yaml` grants, and nothing from it reaches the model, which is told only that the path is protected by policy.
-- **On macOS the daemon's Vault SecretID and the deputy's sealing key are System-keychain items that only their own signed binaries can read.** The signed daemon read its item on a real install (measured); the deputy's read is inferred from the successful provider turns. They are bound to code identity under a root-held key, not to hardware. An administrator can approve a read in a console session (measured), and root can copy the keychain and its key and decrypt them off the host (inferred). See ADR-0018 decision 6.
+- **On macOS the daemon's internal issuer key and the deputy's sealing key are System-keychain items that only their own signed binaries can read.** The deputy's read is inferred from the successful provider turns; the daemon's read of its issuer item has not been measured on a real install. They are bound to code identity under a root-held key, not to hardware. An administrator can approve a read in a console session (measured), and root can copy the keychain and its key and decrypt them off the host (inferred). See ADR-0018 decision 6.
 - **What you did not ask for does not leave.** Only the conversation leaves the host, including file contents the agent was allowed to read.

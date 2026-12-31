@@ -345,10 +345,86 @@ pub trait ContainmentOps: Send + Sync {
     ) -> BoxFuture<'a, Result<maknae_proto::Payload, ContainAnswer>>;
 }
 
-/// Every admin verb that reaches the reload turn.
-pub trait AdminOps: BaselineOps + ContainmentOps {}
+/// How an admin's `admin.cert.revoke` ended: `until` is the latest the certificate ends, as
+/// held, and each other field says why a step did not complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokeAnswer {
+    pub until: u64,
+    /// The save was not confirmed; the serial is held and listed regardless.
+    pub unsaved: Option<String>,
+    /// No list naming the serial is installed.
+    pub unlisted: Option<String>,
+    /// The serial was the kernel's own leaf, and no new one could be made.
+    pub unrenewed: Option<String>,
+    /// Its `cert.revoke` record is not on the trail yet; it stays queued for the next settle.
+    pub unrecorded: Option<String>,
+}
 
-impl<T: BaselineOps + ContainmentOps + ?Sized> AdminOps for T {}
+impl RevokeAnswer {
+    /// The stored end when every step completed, else the request's deny reason and the
+    /// admin's reply.
+    fn shortfall_or_until(&self) -> Result<u64, (String, String)> {
+        self.shortfall().map_or(Ok(self.until), Err)
+    }
+
+    fn shortfall(&self) -> Option<(String, String)> {
+        let mut why = Vec::new();
+        if let Some(w) = &self.unsaved {
+            why.push(format!("its save is not confirmed: {w}"));
+        }
+        if let Some(w) = &self.unlisted {
+            why.push(format!("no list naming it is installed: {w}"));
+        }
+        if let Some(w) = &self.unrenewed {
+            why.push(format!(
+                "it was the kernel's own leaf, and no new one could be made: {w}"
+            ));
+        }
+        if let Some(w) = &self.unrecorded {
+            why.push(format!("its record is not on the trail yet: {w}"));
+        }
+        if why.is_empty() {
+            return None;
+        }
+        let mut reply = match (&self.unsaved, &self.unlisted) {
+            (Some(_), None) => "the serial is listed now, but its save is not confirmed",
+            (None, Some(_)) => {
+                "the revocation is saved, but this command could not install a list naming the serial"
+            }
+            (Some(_), Some(_)) => {
+                "the revocation's save is not confirmed, and this command could not install a list naming the serial"
+            }
+            (None, None) => "the revocation is in force",
+        }
+        .to_string();
+        if self.unrecorded.is_some() {
+            reply.push_str("; its record is not on the trail yet");
+        }
+        if self.unrenewed.is_some() {
+            reply.push_str(
+                "; it was the kernel's own leaf and no new one could be made, so components refuse the kernel until it has one",
+            );
+        }
+        Some((
+            format!(
+                "the serial is revoked until {}; {}",
+                self.until,
+                why.join("; ")
+            ),
+            reply,
+        ))
+    }
+}
+
+/// An admin's `admin.cert.revoke`, its serial already in its one form and within its bounds.
+pub trait CertOps: Send + Sync {
+    fn revoke<'a>(&'a self, serial: &'a [u8], by: u32) -> BoxFuture<'a, RevokeAnswer>;
+}
+
+/// Every admin verb that reaches the reload turn.
+pub trait AdminOps: BaselineOps + ContainmentOps + CertOps {}
+
+impl<T: BaselineOps + ContainmentOps + CertOps + ?Sized> AdminOps for T {}
 
 /// Refused kernel containments since the daemon started.
 #[derive(Debug, Default)]
@@ -548,7 +624,7 @@ const COMPONENT: &str = "kernel";
 /// audit storage can never serialize the accept / fast-close path (a held-permit DoS).
 /// Small and bounded: if it fills, the loop drops the record (the connection is STILL
 /// refused — the raw socket is already closed) rather than block, and counts the drop.
-const ATCAP_AUDIT_QUEUE_DEPTH: usize = 256;
+pub(crate) const ATCAP_AUDIT_QUEUE_DEPTH: usize = 256;
 
 /// Bound on awaiting the at-capacity audit drain task during shutdown (codex round-10
 /// P1). `ATCAP_AUDIT_QUEUE_DEPTH` bounds how many records can be QUEUED, but not how
@@ -556,7 +632,7 @@ const ATCAP_AUDIT_QUEUE_DEPTH: usize = 256;
 /// mount) can block `emit`/`sync_data` inside the drain task indefinitely, so an
 /// unbounded `.await` on it would hang shutdown forever — preventing graceful
 /// termination and blocking the supervisor-failure restart path from ever reaching
-/// `client.shutdown()` (token revoke) and process exit. On elapse the drain task is
+/// process exit. On elapse the drain task is
 /// aborted so shutdown can proceed; the normal (fast) case still drains fully.
 const AUDIT_DRAIN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -651,12 +727,9 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const DIAG_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Bound on reaping the credential supervisor after it is aborted at the end of
-/// the accept loop (#240, review round 3). Detached, the supervisor could be
-/// holding the plane client's lock across a Vault call — `renew_token_once`,
-/// `rotate_leaf` — while `client.shutdown()` waits for that lock before its
-/// `revoke-self`: a further 30 s the walked stop chain did not carry, and a
-/// rotation finishing after retirement could re-install a leaf. Aborting drops
-/// any held guard; the reap is bounded like every other drain here.
+/// the accept loop (#240, review round 3). Detached, a rotation finishing after
+/// retirement could re-install a leaf. Aborting drops any held guard; the reap is
+/// bounded like every other drain here.
 const SUPERVISOR_ABORT_REAP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Bound on reaping the handlers `drain_handlers_bounded` aborts on elapse. A
@@ -844,7 +917,7 @@ pub(crate) fn make_record(
 
 /// A stable, non-leaky label for each surfaced peer-authentication rejection (Boundary A: the
 /// transport reports the reason; the daemon audits it).
-fn reject_reason_str(reason: &RejectReason) -> &'static str {
+pub(crate) fn reject_reason_str(reason: &RejectReason) -> &'static str {
     match reason {
         RejectReason::Handshake => "tls handshake failed",
         RejectReason::HandshakeTimeout => "handshake timeout",
@@ -2755,10 +2828,14 @@ async fn serve_connection<S, E, P>(
         | Dispatch::ReleaseRequested
         | Dispatch::HeldRequested
         | Dispatch::NoticeListRequested
-        | Dispatch::NoticeAcknowledgeRequested => {
+        | Dispatch::NoticeAcknowledgeRequested
+        | Dispatch::CertRevokeRequested => {
             let object = match &request.verb {
                 Verb::AdminNoticeAcknowledge { id } => {
                     Some(crate::task_verbs::notice_object(&agents.desired, *id))
+                }
+                Verb::AdminCertRevoke { serial } => {
+                    maknae_proto::cert_serial(&serial.0).map(lower_hex)
                 }
                 _ => None,
             };
@@ -3286,6 +3363,58 @@ async fn serve_connection<S, E, P>(
                         }
                     }
                     Payload::NoticeAcknowledged(maknae_proto::NoticeAcknowledged { id: *id, was })
+                }
+                Dispatch::CertRevokeRequested => 'revoked: {
+                    let Verb::AdminCertRevoke { serial } = &request.verb else {
+                        unreachable!("dispatch keyed on the verb")
+                    };
+                    let (why, posture, code, reply) = match maknae_proto::cert_serial(&serial.0) {
+                        Some(serial) => match ops.revoke(serial, peer_uid).await.shortfall_or_until() {
+                            Ok(until) => {
+                                break 'revoked Payload::CertRevoked(maknae_proto::CertRevoked {
+                                    until,
+                                });
+                            }
+                            Err((why, reply)) => {
+                                (why, "unavailable", ProtoErrCode::Internal, reply)
+                            }
+                        },
+                        None => (
+                            format!(
+                                "the serial is {} bytes without its leading zero bytes, not 1 to {}",
+                                serial.0.iter().skip_while(|b| **b == 0).count(),
+                                maknae_proto::CERT_SERIAL_MAX_BYTES
+                            ),
+                            "unauthorized",
+                            ProtoErrCode::BadRequest,
+                            "a serial is 1 to 20 bytes".to_string(),
+                        ),
+                    };
+                    let corrected = emit_request_outcome(
+                        &emit,
+                        &host,
+                        &socket,
+                        peer_uid,
+                        peer_uri.as_deref(),
+                        peer_user.as_deref(),
+                        decided_role,
+                        decided_rule.as_ref(),
+                        session_id,
+                        seq.next(),
+                        verb_to_action(&request.verb),
+                        object.as_deref(),
+                        None,
+                        "deny",
+                        &why,
+                        posture,
+                        &au3_1,
+                    )
+                    .await;
+                    if may_respond(corrected) {
+                        write_error_bounded(&mut stream, &cfg, class, code, &reply).await;
+                    }
+                    close_bounded(&mut stream).await;
+                    return;
                 }
                 Dispatch::NoBehaviour
                 | Dispatch::ToolInvokeRequested
@@ -8044,14 +8173,36 @@ async fn audit_cert_half_reject<E: AuditEmit>(emit: &E, rec: &AuditRecord, uid: 
 
 /// Hand a connection-refusal record to the bounded background drain; a full
 /// queue counts it for the drain's aggregate record (#265 A6).
-fn offload_refusal(
+pub(crate) fn offload_refusal(
     tx: &mpsc::Sender<AuditRecord>,
     rec: AuditRecord,
     dropped: &std::sync::atomic::AtomicU64,
 ) {
-    if let Err(err) = tx.try_send(rec) {
+    if tx.try_send(rec).is_err() {
         dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        eprintln!("maknaed: connection-refusal audit offload dropped a record: {err}");
+    }
+}
+
+/// Closes the refusal queue and waits for `drain` to write what it holds, within
+/// `AUDIT_DRAIN_SHUTDOWN_TIMEOUT`; says what was lost.
+pub(crate) async fn finish_refusal_drain(
+    tx: mpsc::Sender<AuditRecord>,
+    drain: &mut tokio::task::JoinHandle<()>,
+    dropped: &std::sync::atomic::AtomicU64,
+) {
+    drop(tx);
+    if await_drain_with_timeout(drain, AUDIT_DRAIN_SHUTDOWN_TIMEOUT).await == DrainOutcome::Aborted
+    {
+        eprintln!(
+            "maknaed: audit drain did not complete within {}s during shutdown; aborting drain to allow exit — some queued audit records may be lost",
+            AUDIT_DRAIN_SHUTDOWN_TIMEOUT.as_secs()
+        );
+    }
+    let unrecorded = dropped.load(std::sync::atomic::Ordering::Relaxed);
+    if unrecorded > 0 {
+        eprintln!(
+            "maknaed: {unrecorded} dropped connection-refusal record(s) were not counted on the trail before exit"
+        );
     }
 }
 
@@ -8066,7 +8217,7 @@ async fn stop_supervisor(supervisor: &mut tokio::task::JoinHandle<maknae_vault::
         }
         Err(_elapsed) => {
             eprintln!(
-                "maknaed: credential supervisor did not stop within {}s of abort; the plane token revoke may wait on its lock (bounded)",
+                "maknaed: credential supervisor did not stop within {}s of abort; continuing the stop",
                 SUPERVISOR_ABORT_REAP_TIMEOUT.as_secs()
             );
         }
@@ -8099,7 +8250,7 @@ fn committer_exit_reason(joined: Result<(), tokio::task::JoinError>) -> String {
     }
 }
 
-async fn drain_refusal_audit<E: AuditEmit + Send + Sync + 'static>(
+pub(crate) async fn drain_refusal_audit<E: AuditEmit + Send + Sync + 'static>(
     mut rx: mpsc::Receiver<AuditRecord>,
     emit: Arc<E>,
     dropped: Arc<std::sync::atomic::AtomicU64>,
@@ -8562,8 +8713,8 @@ where
         ),
     }
 
-    // #240: the credential supervisor is stopped HERE, before the drains and the
-    // caller's `client.shutdown()` (see `SUPERVISOR_ABORT_REAP_TIMEOUT`). Not on
+    // #240: the credential supervisor is stopped HERE, before the drains (see
+    // `SUPERVISOR_ABORT_REAP_TIMEOUT`). Not on
     // the path where it already exited — that handle has been polled to
     // completion and must not be polled again.
     if !matches!(outcome, ServeOutcome::SupervisorExited(_)) {
@@ -8592,23 +8743,8 @@ where
     // and the task aborted on elapse. This single drain point is reached by BOTH
     // outcomes that can end the loop above (`GracefulShutdown` and
     // `SupervisorExited` share it), so bounding it here bounds both shutdown paths:
-    // neither can hang here, and both still reach the caller's `client.shutdown()`
-    // (token revoke) and process exit.
-    drop(atcap_audit_tx);
-    if await_drain_with_timeout(&mut atcap_audit_task, AUDIT_DRAIN_SHUTDOWN_TIMEOUT).await
-        == DrainOutcome::Aborted
-    {
-        eprintln!(
-            "maknaed: audit drain did not complete within {}s during shutdown; aborting drain to allow exit — some queued audit records may be lost",
-            AUDIT_DRAIN_SHUTDOWN_TIMEOUT.as_secs()
-        );
-    }
-    let unrecorded = atcap_audit_dropped.load(std::sync::atomic::Ordering::Relaxed);
-    if unrecorded > 0 {
-        eprintln!(
-            "maknaed: {unrecorded} dropped connection-refusal record(s) were not counted on the trail before exit"
-        );
-    }
+    // neither can hang here, and both still reach process exit.
+    finish_refusal_drain(atcap_audit_tx, &mut atcap_audit_task, &atcap_audit_dropped).await;
 
     outcome
 }
@@ -8692,6 +8828,8 @@ pub fn run(config_dir: &Path) -> ExitCode {
     };
     let seams = BootSeams {
         graph_key: production_graph_key,
+        issuer_source: production_issuer_source,
+        issuer_owner: production_issuer_owner,
         state_dir_open: StateDir::open,
         files: crate::boot::read_files,
         env: Arc::new(crate::host_env::HostEnv {
@@ -9778,138 +9916,451 @@ struct Reloader<B: maknae_authz_basic::Baseline, E> {
     liveness: Arc<crate::liveness::Liveness>,
 }
 
-/// Where the kernel reads the CA's revocation list, and the leaf it vouches for one with.
-pub(crate) trait CrlSource: Send + Sync {
-    fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, maknae_vault::VaultError>>;
-    fn kernel(&self) -> Option<maknae_vault::PlaneIdentity>;
-}
-
-impl CrlSource for maknae_vault::PlaneClient {
-    fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, maknae_vault::VaultError>> {
-        Box::pin(self.fetch_crl())
-    }
-
-    fn kernel(&self) -> Option<maknae_vault::PlaneIdentity> {
-        self.current_identity()
-    }
-}
-
-/// The kernel's copy of the CA's revocation list, which every trust it builds checks leaves
-/// against: fetched at boot, at each reload and after each rotation of the kernel's leaf.
+/// The kernel's revocation list, which every trust it builds checks leaves against: signed by
+/// its issuer over the serials the control layer keeps, at boot and after each revocation.
 pub(crate) struct Revocation {
     pub(crate) crl: Arc<maknae_vault::Crl>,
-    source: Arc<dyn CrlSource>,
-    pin: maknae_vault::CaBundle,
-    trust_domain: String,
-    wanted: tokio::sync::Notify,
+    pub(crate) issuer: Arc<crate::issuer::KernelIssuer>,
+    desired: Arc<crate::desired::Desired>,
+    presented: Arc<dyn Presenting>,
+    pub(crate) registry: Arc<dyn crate::issue_socket::Registry>,
+    /// Admits the saves the issue socket waits for.
+    saving: Arc<tokio::sync::Mutex<BlockingBreaker>>,
+    publishing: std::sync::Mutex<()>,
+    /// The `cert.revoke` records not yet written, oldest first.
+    unrecorded: std::sync::Mutex<Vec<Unrecorded>>,
+    next_record: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    parked: std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    #[cfg(test)]
+    refusing: std::sync::atomic::AtomicBool,
+}
+
+/// A `cert.revoke` record not yet written. One `claimed` is being written, or its revocation is
+/// still under way; its claim's drop hands it to the next writer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Unrecorded {
+    id: u64,
+    name: Option<String>,
+    reason: String,
+    claimed: bool,
+}
+
+/// One writer's hold on an [`Unrecorded`]; dropped unwritten, the record is left for the next.
+struct Claim<'a> {
+    revocation: &'a Revocation,
+    id: u64,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if let Some(u) = self
+            .revocation
+            .unrecorded()
+            .iter_mut()
+            .find(|u| u.id == self.id)
+        {
+            u.claimed = false;
+        }
+    }
+}
+
+/// The leaf the kernel presents: its serial, `None` while it holds none, and a new one in its
+/// place.
+pub(crate) trait Presenting: Send + Sync {
+    fn serial(&self) -> Option<Vec<u8>>;
+    fn renew(&self) -> BoxFuture<'_, Result<(), String>>;
+}
+
+impl Presenting for maknae_vault::PlaneClient {
+    fn serial(&self) -> Option<Vec<u8>> {
+        self.leaf_serial()
+    }
+
+    fn renew(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move { self.rotate_leaf().await.map_err(|e| e.to_string()) })
+    }
 }
 
 impl Revocation {
     pub(crate) fn new(
         crl: Arc<maknae_vault::Crl>,
-        source: Arc<dyn CrlSource>,
-        pin: &maknae_vault::CaBundle,
-        trust_domain: &str,
+        issuer: Arc<crate::issuer::KernelIssuer>,
+        desired: Arc<crate::desired::Desired>,
+        presented: Arc<dyn Presenting>,
+        registry: Arc<dyn crate::issue_socket::Registry>,
     ) -> Arc<Self> {
         Arc::new(Self {
             crl,
-            source,
-            pin: maknae_vault::CaBundle {
-                root_der: pin.root_der.clone(),
-                int_der: pin.int_der.clone(),
-            },
-            trust_domain: trust_domain.to_string(),
-            wanted: tokio::sync::Notify::new(),
+            issuer,
+            desired,
+            presented,
+            registry,
+            saving: Arc::default(),
+            publishing: std::sync::Mutex::new(()),
+            unrecorded: std::sync::Mutex::default(),
+            next_record: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            parked: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            refusing: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
-    async fn fetch(&self) -> Result<(), maknae_vault::VaultError> {
-        let der = self.source.fetch().await?;
-        let kernel = self.source.kernel().ok_or_else(|| {
-            maknae_vault::VaultError::Handshake("no minted identity to vouch with".into())
-        })?;
-        let vouched = maknae_vault::vouch(&der, &self.pin, &kernel, &self.trust_domain)?;
-        let held = self.crl.der();
-        self.crl.install(&der)?;
-        if held.as_deref() != Some(&der[..]) {
+    /// Revokes every held leaf of an agent or helper `view` does not enroll, or whose identity
+    /// key was replaced since the leaf was asked for, and publishes the list when any was. Run
+    /// after the snapshot that unenrolls is installed: a leaf signed for that agent after its
+    /// leaves are revoked is refused by the issue socket's re-check.
+    pub(crate) fn revoke_departed(&self, view: &dyn crate::enrollment::EnrollmentView) {
+        let mut gone = Vec::new();
+        for name in self.issuer.names() {
+            let agent = match maknae_vault::PlaneSubject::from_identity_name(&name) {
+                Some(
+                    maknae_vault::PlaneSubject::Agent(id) | maknae_vault::PlaneSubject::Helper(id),
+                ) => id,
+                Some(maknae_vault::PlaneSubject::Fixed(_)) | None => continue,
+            };
+            if view.agent_uid(&agent).is_none() {
+                let why = format!("by unenroll of agent {}", agent.as_str());
+                gone.extend(self.withdraw(&name, &why, |_| true));
+            } else {
+                gone.extend(self.withdraw_replaced(&name));
+            }
+        }
+        self.list_withdrawn(gone);
+    }
+
+    /// Revokes every leaf held for `agent` or its helper that a key other than the one
+    /// registered now asked for, and publishes the list when any was. True when any was.
+    pub(crate) fn revoke_replaced(&self, agent: &maknae_config::AgentId) -> bool {
+        let names = [
+            maknae_vault::PlaneSubject::Agent(agent.clone()),
+            maknae_vault::PlaneSubject::Helper(agent.clone()),
+        ];
+        let gone: Vec<_> = names
+            .iter()
+            .flat_map(|subject| self.withdraw_replaced(&subject.identity_name()))
+            .collect();
+        let any = !gone.is_empty();
+        self.list_withdrawn(gone);
+        any
+    }
+
+    fn withdraw_replaced(&self, name: &str) -> Vec<(String, String)> {
+        use crate::issue_socket::Registered;
+        match self.registry.registered(name) {
+            Registered::Key(key) => {
+                let registered = maknae_crypto::sha256(&key);
+                self.withdraw(name, "its identity key was replaced", |leaf| {
+                    leaf.identity.is_some_and(|asked| asked != registered)
+                })
+            }
+            Registered::Absent => self.withdraw(name, "its identity key was removed", |_| true),
+            Registered::Unreadable => Vec::new(),
+        }
+    }
+
+    /// Stores the leaves of `name` that `which` picks as revoked, then holds them no longer, so
+    /// a commit between the two still names each; and what the record says of each one this call
+    /// took out.
+    fn withdraw(
+        &self,
+        name: &str,
+        why: &str,
+        which: impl Fn(&crate::issuer::Held) -> bool,
+    ) -> Vec<(String, String)> {
+        let withdrawn = self
+            .issuer
+            .picked(name, which)
+            .into_iter()
+            .filter_map(|held| {
+                let reason = format!(
+                    "revoked: serial {}, until {}; {why}",
+                    lower_hex(&held.serial),
+                    held.not_after,
+                );
+                self.desired.revoke(
+                    held.serial.clone(),
+                    held.not_after,
+                    crate::desired::Initiator::Kernel,
+                );
+                self.issuer
+                    .discard(name, &held.serial)
+                    .then(|| (name.to_string(), reason))
+            });
+        withdrawn.collect()
+    }
+
+    fn list_withdrawn(&self, gone: Vec<(String, String)>) {
+        if gone.is_empty() {
+            return;
+        }
+        self.desired.leaves_changed();
+        if let Err(e) = self.publish(unix_now()) {
             journal(format!(
-                "maknaed: crl: a new revocation list is installed: {} entries",
-                self.crl.entries().unwrap_or(0)
+                "maknaed: crl: a removed agent's leaves are revoked but the list was not published: {e}"
             ));
         }
-        match vouched {
-            maknae_vault::Vouched::Clear => {}
-            maknae_vault::Vouched::KernelLeafListed => journal(
-                "maknaed: crl: the revocation list names the kernel's own leaf; it is installed \
-                 and sent, and members and agents refuse the kernel until a restart or the leaf's \
-                 next rotation mints a new one"
-                    .into(),
-            ),
+        for (name, reason) in gone {
+            self.queue(Some(name), reason, false);
         }
+    }
+
+    /// Stores the leaves held in the graph, within `bound`.
+    pub(crate) async fn save_leaves(&self, bound: Duration) -> Result<(), String> {
+        self.desired.leaves_changed();
+        let desired = Arc::clone(&self.desired);
+        let save = move || desired.save();
+        match admit_blocking(&self.saving, bound, "leaf save", save).await {
+            Ok(saved) => saved.map_err(|e| e.to_string()),
+            Err(Offload::Open) => Err("the save's circuit breaker is open".into()),
+            Err(Offload::AtCapacity) => Err("the save's worker budget is exhausted".into()),
+            Err(Offload::Join) => Err("the save failed (join)".into()),
+            Err(Offload::TimedOut) => Err("the save timed out".into()),
+        }
+    }
+
+    /// Tries once each `cert.revoke` record queued and not being written when it is called; one
+    /// cut short or not appended stays for the next call.
+    pub(crate) async fn record_revocations<E: AuditEmit>(
+        &self,
+        sink: &E,
+        ctx: &BootCtx<'_>,
+        bound: Duration,
+    ) {
+        let ids: Vec<u64> = self.unrecorded().iter().map(|u| u.id).collect();
+        for id in ids {
+            if let Some(claim) = self.claim(id) {
+                let _ = self.write(claim, sink, ctx, bound).await;
+            }
+        }
+    }
+
+    /// Stores `serial` as revoked by the admin `by` until its leaf's end when the kernel holds
+    /// it, else the longest a leaf lives, saves it, publishes the list whether or not the save
+    /// is confirmed, makes the kernel a new leaf when the listed serial is its own, and records
+    /// what happened. A record its handler did not write is left on the queue in its last
+    /// wording.
+    pub(crate) async fn revoke_by_admin<E: AuditEmit>(
+        &self,
+        serial: &[u8],
+        by: u32,
+        sink: &E,
+        ctx: &BootCtx<'_>,
+        bound: Duration,
+    ) -> RevokeAnswer {
+        let now = unix_now();
+        let (name, ends) = match self.issuer.held_as(serial) {
+            Some((name, ends)) => (Some(name), ends),
+            None => (None, now.saturating_add(crate::issuer::LIST_LIFETIME)),
+        };
+        self.desired
+            .revoke(serial.to_vec(), ends, crate::desired::Initiator::Person);
+        let revoked = |until: u64| {
+            format!(
+                "revoked: serial {}, until {until}; by admin uid {by}",
+                lower_hex(serial)
+            )
+        };
+        let id = self.queue(
+            name,
+            format!(
+                "{}; its save and its listing are not confirmed",
+                revoked(ends)
+            ),
+            true,
+        );
+        let claim = Claim {
+            revocation: self,
+            id,
+        };
+        let desired = Arc::clone(&self.desired);
+        let unsaved =
+            match crate::blocking_guard::within_blocking(bound, move || desired.save()).await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(why) => Some(why),
+            };
+        let until = self
+            .desired
+            .revoked()
+            .into_iter()
+            .find(|(listed, _)| listed == serial)
+            .map_or(ends, |(_, revoked)| revoked.until);
+        let unlisted = self.publish(now).err().map(|e| e.to_string());
+        let mut reason = revoked(until);
+        if let Some(why) = &unsaved {
+            reason.push_str(&format!("; its save is not confirmed: {why}"));
+        }
+        match &unlisted {
+            Some(why) => reason.push_str(&format!("; no list naming it is installed: {why}")),
+            None => reason.push_str("; it is listed"),
+        }
+        let own = self
+            .presented
+            .serial()
+            .is_some_and(|presented| presented == serial);
+        if own {
+            reason.push_str("; it was the kernel's own leaf");
+        }
+        self.reword(id, &reason);
+        let renewed = if own {
+            let renewed = self.presented.renew().await;
+            match &renewed {
+                Ok(()) => reason.push_str(", and the kernel made itself a new one"),
+                Err(why) => reason.push_str(&format!(", and no new one could be made: {why}")),
+            }
+            self.reword(id, &reason);
+            Some(renewed)
+        } else {
+            None
+        };
+        let unrecorded = self.write(claim, sink, ctx, bound).await.err();
+        RevokeAnswer {
+            until,
+            unsaved,
+            unlisted,
+            unrenewed: renewed.and_then(Result::err),
+            unrecorded,
+        }
+    }
+
+    fn queue(&self, name: Option<String>, reason: String, claimed: bool) -> u64 {
+        let id = self
+            .next_record
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.unrecorded().push(Unrecorded {
+            id,
+            name,
+            reason,
+            claimed,
+        });
+        id
+    }
+
+    fn reword(&self, id: u64, reason: &str) {
+        if let Some(u) = self.unrecorded().iter_mut().find(|u| u.id == id) {
+            reason.clone_into(&mut u.reason);
+        }
+    }
+
+    fn claim(&self, id: u64) -> Option<Claim<'_>> {
+        let mut unrecorded = self.unrecorded();
+        let entry = unrecorded.iter_mut().find(|u| u.id == id && !u.claimed)?;
+        entry.claimed = true;
+        Some(Claim {
+            revocation: self,
+            id,
+        })
+    }
+
+    /// The records not yet written, and how many of them a request still holds.
+    fn unwritten(&self) -> (usize, usize) {
+        let unrecorded = self.unrecorded();
+        (
+            unrecorded.len(),
+            unrecorded.iter().filter(|u| u.claimed).count(),
+        )
+    }
+
+    /// Appends the claimed record and takes it off the queue; one whose append fails stays
+    /// queued, its claim released.
+    async fn write<E: AuditEmit>(
+        &self,
+        claim: Claim<'_>,
+        sink: &E,
+        ctx: &BootCtx<'_>,
+        bound: Duration,
+    ) -> Result<(), String> {
+        let Some(u) = self.unrecorded().iter().find(|u| u.id == claim.id).cloned() else {
+            return Ok(());
+        };
+        let mut rec = BootCtx {
+            event: "cert",
+            ..*ctx
+        }
+        .record(
+            crate::issuer::REVOKE_ACTION,
+            "permit",
+            &u.reason,
+            "authorized",
+            None,
+        );
+        rec.object = u.name;
+        if let Err(e) = sink.emit_within(&rec, bound).await {
+            eprintln!(
+                "maknaed: AUDIT WRITE FAILED on a cert.revoke record, kept for the next try ({}): {e}",
+                u.reason
+            );
+            return Err(e.to_string());
+        }
+        self.unrecorded().retain(|queued| queued.id != claim.id);
         Ok(())
     }
 
-    /// A boot with no list to fetch starts without one, says so, and returns the wait before
-    /// the fetch is tried again.
-    async fn at_boot(&self) -> Option<Duration> {
-        let e = self.fetch().await.err()?;
+    // Changed only by whole pushes and retains, and the claim and wording of one entry.
+    fn unrecorded(&self) -> std::sync::MutexGuard<'_, Vec<Unrecorded>> {
+        self.unrecorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The next publish signals `entered` once its list is signed, then waits for `release`.
+    #[cfg(test)]
+    pub(crate) fn park_before_install(
+        &self,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self.parked.lock().unwrap() = Some((entered, release));
+    }
+
+    /// Signs and installs a list of every stored revocation, at `now`; one publish at a time,
+    /// so a list read earlier is never installed over one read later.
+    pub(crate) fn publish(&self, now: u64) -> Result<(), maknae_crypto::ca::CaError> {
+        // Guards no data: a panic mid-publish leaves the last installed list in place.
+        let _one = self
+            .publishing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let revoked: Vec<(Vec<u8>, u64)> = self
+            .desired
+            .revoked()
+            .into_iter()
+            .map(|(serial, revoked)| (serial, revoked.at))
+            .collect();
+        let der = self.issuer.list(&revoked, now)?;
+        #[cfg(test)]
+        if let Some((entered, release)) = self.parked.lock().unwrap().take() {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+        #[cfg(test)]
+        if self.refusing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(maknae_crypto::ca::CaError::Encode(
+                "the test refuses the list".into(),
+            ));
+        }
+        self.crl
+            .install(&der)
+            .map_err(|e| maknae_crypto::ca::CaError::Encode(e.to_string()))?;
         journal(format!(
-            "maknaed: crl: no revocation list at boot ({e}); starting without one"
+            "maknaed: crl: a new revocation list is installed: {} entries",
+            revoked.len()
         ));
-        Some(crate::desired::retry_after(None))
-    }
-
-    /// Asks for a fetch; asks made while one runs are answered by one more.
-    fn want(&self) {
-        self.wanted.notify_one();
-    }
-
-    /// One fetch, `asked` or after `waited` if it retries one that failed; the wait before
-    /// the next try. A fetch that fails, or a list that is not vouched for or does not install,
-    /// keeps the list held; an asked one says why and keeps the wait.
-    async fn refetch(&self, waited: Option<Duration>, asked: bool) -> Option<Duration> {
-        let held = self.crl.der().is_some();
-        match (self.fetch().await, waited) {
-            (Ok(()), None) => None,
-            (Ok(()), Some(_)) => {
-                if held {
-                    journal("maknaed: crl: the revocation list was fetched again".into());
-                }
-                None
-            }
-            (Err(e), waited) if asked => {
-                journal(format!(
-                    "maknaed: crl: the revocation list was not fetched ({e}); the list held \
-                     stays, and the fetch is retried"
-                ));
-                Some(waited.unwrap_or_else(|| crate::desired::retry_after(None)))
-            }
-            (Err(_), waited) => Some(crate::desired::retry_after(waited)),
+        if self
+            .presented
+            .serial()
+            .is_some_and(|serial| self.crl.lists(&serial))
+        {
+            journal(
+                "maknaed: crl: the revocation list names the kernel's own leaf; it is installed \
+                 and sent, and members and agents refuse the kernel until it presents a new leaf"
+                    .into(),
+            );
         }
+        Ok(())
     }
-
-    /// Fetches once for each ask, and after `retry` while the last fetch failed.
-    async fn follow(self: Arc<Self>, mut retry: Option<Duration>) {
-        loop {
-            let asked = match retry {
-                None => {
-                    self.wanted.notified().await;
-                    true
-                }
-                Some(wait) => tokio::select! {
-                    () = self.wanted.notified() => true,
-                    () = tokio::time::sleep(wait) => false,
-                },
-            };
-            retry = self.refetch(retry, asked).await;
-        }
-    }
-}
-
-/// What the credential supervisor calls after it rotates the kernel's leaf.
-fn on_rotation(revocation: &Arc<Revocation>) -> impl Fn() + Send + 'static {
-    let revocation = Arc::clone(revocation);
-    move || revocation.want()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9950,7 +10401,6 @@ where
     E: AuditEmit + Send + Sync + 'static,
 {
     async fn run(self: &Arc<Self>) -> Result<crate::reload::Applied, crate::reload::Refusal> {
-        self.revocation.want();
         let reloaded = self.reload_in_turn().await;
         self.settle_tasks().await;
         reloaded
@@ -10077,6 +10527,7 @@ where
                 .collect(),
         );
         self.links.follow();
+        self.revocation.revoke_departed(&view);
     }
 
     /// Records and performs the closes `install_and_reconcile` marked, in a session of its
@@ -10105,6 +10556,9 @@ where
             false,
         )
         .await;
+        self.revocation
+            .record_revocations(self.sink.as_ref(), &ctx, self.append_bound)
+            .await;
     }
 
     /// A live edit; `released` is set to the uid a release acted on, resolved in the turn.
@@ -11630,6 +12084,30 @@ fn held_agent(agent: &str) -> Result<HeldWho, ContainAnswer> {
 const HELD_TASK_WRITE_BOUND: Duration =
     Duration::from_millis(maknae_config::BLOCKING_STAGE_TIMEOUT_MS);
 
+impl<B, E> CertOps for Reloader<B, E>
+where
+    B: maknae_authz_basic::Baseline,
+    E: AuditEmit + Send + Sync + 'static,
+{
+    fn revoke<'a>(&'a self, serial: &'a [u8], by: u32) -> BoxFuture<'a, RevokeAnswer> {
+        Box::pin(async move {
+            let seq = Seq::new();
+            let ctx = BootCtx {
+                event: "cert",
+                host: &self.host,
+                socket: &self.socket,
+                euid: self.euid,
+                session_id: self.session_ids.next_session(),
+                seq: &seq,
+                au3_1: &self.au3_1,
+            };
+            self.revocation
+                .revoke_by_admin(serial, by, self.sink.as_ref(), &ctx, self.append_bound)
+                .await
+        })
+    }
+}
+
 impl<B, E> BaselineOps for Reloader<B, E>
 where
     B: maknae_authz_basic::Baseline,
@@ -12249,6 +12727,8 @@ type PolicyLoader =
 /// tests pass their own.
 struct BootSeams {
     graph_key: GraphKeyReader,
+    issuer_source: fn(&Path) -> Result<maknae_vault::IssuerKeySource, maknae_vault::VaultError>,
+    issuer_owner: fn(&Path) -> (u32, PathBuf),
     state_dir_open: fn(&Path, u32) -> Result<StateDir, StoreError>,
     files: FileReader,
     env: Arc<dyn crate::baseline_check::Env>,
@@ -13215,6 +13695,18 @@ fn production_graph_key(
     maknae_vault::read_graph_key(creds.as_deref(), config_dir)
 }
 
+fn production_issuer_source(
+    config_dir: &Path,
+) -> Result<maknae_vault::IssuerKeySource, maknae_vault::VaultError> {
+    let creds = maknae_vault::credentials_directory_env()?;
+    maknae_vault::resolve_issuer_key_source(creds.as_deref().map(Path::new), config_dir)
+}
+
+/// The issuer's certificate is root's, from `/` down.
+fn production_issuer_owner(_config_dir: &Path) -> (u32, PathBuf) {
+    (0, PathBuf::from("/"))
+}
+
 async fn run_inner(
     config_dir: &Path,
     state_dir: &Path,
@@ -13303,7 +13795,7 @@ async fn run_inner(
             let sections = file_sections.as_ref();
             let trail = prior_trail.as_deref();
             return Err(refuse_start(
-                refused, cause, None, sections, trail, create, config_dir, seams, &ids,
+                refused, cause, None, sections, trail, create, config_dir, &ids,
             )
             .await);
         }
@@ -13329,7 +13821,6 @@ async fn run_inner(
                 trail,
                 create,
                 config_dir,
-                seams,
                 &ids,
             )
             .await);
@@ -13350,7 +13841,6 @@ async fn run_inner(
                 prior_trail.as_deref(),
                 create,
                 config_dir,
-                seams,
                 &ids,
             )
             .await);
@@ -13523,7 +14013,6 @@ async fn refuse_start(
     trail: Option<&Path>,
     create: bool,
     config_dir: &Path,
-    seams: &BootSeams,
     ids: &BootIds<'_>,
 ) -> RunError {
     let document = matches!(refused, Invalid::Document(_));
@@ -13577,27 +14066,6 @@ async fn refuse_start(
             )
             .await
         }
-        Invalid::Vault { principal, .. } => match crate::boot_gate::authz_policy_source_with(
-            config_dir,
-            Some(principal),
-            seams.policy_load,
-        ) {
-            Err(e) => {
-                return refuse_authz_boot(
-                    &sink,
-                    host,
-                    &socket,
-                    euid,
-                    session,
-                    seq,
-                    au3_1,
-                    e.to_string(),
-                    None,
-                )
-                .await
-            }
-            Ok(_) => cause,
-        },
         Invalid::Environment(_) | Invalid::Document(_) => cause,
     };
     let refused = Err(RunError::Other(
@@ -13749,6 +14217,7 @@ async fn boot_after_sink(
         audit,
         principal,
         deployment,
+        trust_domain,
         ..
     } = validated;
     if let Some(line) = account_source_diag(&deployment, || {
@@ -14039,54 +14508,17 @@ async fn boot_after_sink(
     let containment_status = Arc::clone(&booted.status.containment);
     let kernel_graph = Arc::new(Some(booted.status));
 
-    // Plane credential: resolve + read this plane's SecretID source (spec §5.1),
-    // authenticate, then mint a memory-only leaf below; the credential supervisor then
-    // runs concurrently (renewal + leaf rotation; rotation cadence is checked once per
-    // renewal cycle — Task-6 review note).
-    let client = Arc::new(
-        maknae_vault::PlaneClient::from_document(
-            boot.document(),
-            config_dir,
-            maknae_vault::Plane::Kernel,
-        )
-        .map_err(|e| RunError::Other(e.to_string()))?,
-    );
-    let trust_domain = maknae_vault::vault_config_from_document(boot.document())
-        .map_err(|e| RunError::Other(e.to_string()))?
-        .deployment_id;
-    let ca = maknae_vault::load_ca_pin(config_dir).map_err(|e| RunError::Other(e.to_string()))?;
-    let trust = maknae_vault::TrustBundle::from_pins(&[&ca], Arc::clone(&crl))
-        .map_err(|e| RunError::Other(e.to_string()))?;
-    let revocation = Revocation::new(
-        crl,
-        Arc::clone(&client) as Arc<dyn CrlSource>,
-        &ca,
-        &trust_domain,
-    );
+    let issuer_source =
+        (seams.issuer_source)(config_dir).map_err(|e| RunError::Other(e.to_string()))?;
 
-    // --- BOOT POSTURE RECORD (spec §5.2/§5.3): stated BEFORE mint, right after the
-    // plane client resolved which SecretID source it actually used. An append
-    // failure refuses boot (#265 C2).
-    //
-    // `expected_target` is `<config_dir>/private/maknaed-secret-id.{cred,keychain}`;
-    // `posture::determine` requires the marker's `target` to match it (spec §5.2).
-    let secret_source_kind = client.secret_source();
-    let expected_target = match secret_source_kind {
-        maknae_vault::CredentialSourceKind::CredentialsDirectory => {
-            maknae_vault::daemon_sealed_credential(config_dir)
-        }
-        maknae_vault::CredentialSourceKind::Keychain => {
-            maknae_vault::daemon_keychain_pointer(config_dir)
-        }
-        // Unused by `determine` for the plaintext branch (it ignores both the
-        // marker and the target unconditionally) — an empty path is fine.
-        maknae_vault::CredentialSourceKind::PlaintextPath => PathBuf::new(),
-    };
+    // The boot posture record states the issuer key's custody before the key is read; an
+    // append failure refuses boot (#265 C2).
+    let custody = crate::posture::CredentialSource::from(&issuer_source);
     let marker = read_posture_marker(config_dir);
     let posture = crate::posture::determine(
-        secret_source_kind.into(),
+        custody,
         marker.as_ref(),
-        &expected_target.to_string_lossy(),
+        &crate::posture::expected_target(&issuer_source, config_dir).to_string_lossy(),
     );
     let posture_rec = make_record(
         "boot",
@@ -14101,7 +14533,10 @@ async fn boot_after_sink(
         "posture",
         None,
         "permit",
-        &crate::posture::boot_reason(client.plane_key().as_str()),
+        &crate::posture::boot_reason(
+            maknae_crypto::plane_key::PlaneKey::MlDsa87.as_str(),
+            custody,
+        ),
         posture.as_str(),
         &audit_cfg.au3_1,
     );
@@ -14118,28 +14553,63 @@ async fn boot_after_sink(
         );
     }
 
+    let (owner, from) = (seams.issuer_owner)(config_dir);
+    let issuer = crate::issuer::KernelIssuer::open(
+        &issuer_source,
+        config_dir,
+        owner,
+        &from,
+        &trust_domain,
+        desired.leaves(),
+    )
+    .map_err(RunError::Other)?;
+    let ca = maknae_vault::CaBundle {
+        int_der: issuer.certificate_der().to_vec(),
+    };
+    let trust = maknae_vault::ControlTrust::from_pin(&ca, Arc::clone(&crl))
+        .map_err(|e| RunError::Other(e.to_string()))?;
+    let leaves = crate::issuer::KernelLeaves::new(
+        Arc::clone(&issuer),
+        crate::issuer::IssueTrail {
+            emit: Arc::clone(sink),
+            host: host.to_string(),
+            socket: socket.to_string(),
+            euid,
+            au3_1: audit_cfg.au3_1.clone(),
+            session_ids: Arc::clone(session_ids),
+            append_bound: AUDIT_APPEND_TIMEOUT,
+        },
+    );
+    let client = Arc::new(
+        maknae_vault::PlaneClient::with_source(
+            maknae_vault::PlaneSubject::Fixed(maknae_vault::Plane::Kernel),
+            &trust_domain,
+            Arc::new(leaves),
+        )
+        .map_err(|e| RunError::Other(e.to_string()))?,
+    );
     client
         .mint()
         .await
         .map_err(|e| RunError::Other(e.to_string()))?;
-    let crl_retry = revocation.at_boot().await;
+    let presenting = Arc::clone(&client);
+    let registry: Arc<dyn crate::issue_socket::Registry> =
+        Arc::new(crate::issue_socket::FileRegistry::host(config_dir));
+    let revocation = Revocation::new(crl, issuer, Arc::clone(&desired), presenting, registry);
+    revocation.revoke_departed(&*view);
+    revocation
+        .record_revocations(sink.as_ref(), &graph_ctx, AUDIT_APPEND_TIMEOUT)
+        .await;
+    revocation
+        .publish(unix_now())
+        .map_err(|e| RunError::Other(format!("the revocation list: {e}")))?;
     // Retained (not `let _`, codex round-5 P1): the serve loop selects on this handle
-    // alongside the accept path and shutdown, so a supervisor exit (renewal/rotation
-    // retry window exhausted → `RenewalExpired`, or a panic/cancellation) stops the
-    // daemon instead of leaving the accept loop running as a zombie against a listener
-    // whose cert slot the supervisor already cleared.
-    let supervisor = client.spawn_supervisor_then(on_rotation(&revocation));
-    // #240 (review round 4): the abort that MUST precede `client.shutdown()`
-    // lives here, on the one path every exit takes — the accept loop's own
-    // abort-and-reap covers the graceful path and the ordering; this covers
-    // the post-mint `?` exits (gid, bind, signal install) that never reach it.
+    // alongside the accept path and shutdown, so a supervisor exit (rotation retry window
+    // exhausted, or a panic/cancellation) stops the daemon instead of leaving the accept
+    // loop running against a listener whose cert slot the supervisor already cleared.
+    let supervisor = client.spawn_supervisor();
     let supervisor_abort = supervisor.abort_handle();
 
-    // Once `mint()` succeeds the privileged kernel-plane Vault token is LIVE until
-    // lease expiry — so EVERY post-mint startup step (bind, and anything before the
-    // serve loop) must revoke it on failure, or the token leaks. Capture the whole
-    // post-mint outcome, revoke UNCONDITIONALLY, THEN propagate. (A pre-mint failure
-    // above skips revoke — there is nothing minted to revoke. Mirrors `cli.rs::execute`.)
     // Asked of the PDP ONCE, at boot -- not per request. The backend set is
     // fixed for the life of the process (static TCB, ADR-0002: no hot-swap),
     // so a per-request call could only ever return the same string, while
@@ -14212,8 +14682,6 @@ async fn boot_after_sink(
         revocation: Arc::clone(&revocation),
         liveness: Default::default(),
     };
-    let _fetching =
-        maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&revocation).follow(crl_retry));
     let outcome = serve_after_mint(
         &client,
         &trust,
@@ -14239,29 +14707,18 @@ async fn boot_after_sink(
     )
     .await;
 
-    // Retire the plane credential (revoke token, clear leaf) on the way out — on the
-    // graceful-shutdown path AND on any post-mint startup failure (e.g. bind).
-    // The supervisor is aborted first, on EVERY path (idempotent on the
-    // graceful one): detached, it could hold the client lock across a Vault
-    // call while `shutdown()` waits, or re-install a leaf after retirement.
     supervisor_abort.abort();
-    if let Err(e) = client.shutdown().await {
-        eprintln!("maknae-vault: {e}");
-    }
     outcome.map_err(RunError::Other)
 }
 
 /// The post-mint startup + serve: bind the group-gated plane listener, then run the
 /// accept loop until shutdown OR the credential supervisor exits. Split out so
-/// [`run_inner`] can revoke the minted Vault token on EVERY return path (a
-/// bind/startup failure here, a graceful shutdown, or a supervisor exit) before
-/// propagating — a `?` return from this function still runs the caller's
-/// unconditional `client.shutdown().await`. Returns the [`ServeOutcome`] the accept
-/// loop stopped on so [`run`] can map it to the process `ExitCode`.
+/// [`run_inner`] aborts the supervisor on EVERY return path. Returns the [`ServeOutcome`]
+/// the accept loop stopped on so [`run`] can map it to the process `ExitCode`.
 #[allow(clippy::too_many_arguments)]
 async fn serve_after_mint<B>(
     client: &Arc<maknae_vault::PlaneClient>,
-    trust: &Arc<maknae_vault::TrustBundle>,
+    trust: &Arc<maknae_vault::ControlTrust>,
     ca: &maknae_vault::CaBundle,
     sink: &Arc<maknae_audit_append::AuditSink>,
     transport: maknae_config::TransportConfig,
@@ -14314,8 +14771,7 @@ where
     // (it's a supplementary member), so a bare bind would group-own the 0660 socket by the
     // wrong group and block authorized `maknae`-group peers at the socket layer, before
     // the TLS handshake or `uid_in_maknae_group` ever runs. This `?` propagates through the SAME post-mint
-    // failure path as a bind error (see this fn's doc comment): the caller's unconditional
-    // `client.shutdown().await` revokes the minted token before returning `ExitCode::FAILURE`.
+    // failure path as a bind error.
     let gid =
         maknae_gid().map_err(|e| format!("resolving `maknae` group for the socket: {e:?}"))?;
     let agents_gid = crate::deployment::agent_listener_wanted(deployment.mode)
@@ -14331,7 +14787,7 @@ where
         Arc::clone(&identity),
         Arc::clone(trust),
         &class.peer_auth,
-        Some(gid),
+        maknae_vault::SocketAccess::Group(Some(gid)),
     )
     .map_err(|e| e.to_string())?;
     let agent_listener = match agents_gid {
@@ -14344,26 +14800,18 @@ where
                 Arc::clone(&identity),
                 Arc::clone(trust),
                 &agent_class.peer_auth,
-                Some(agents_gid),
+                maknae_vault::SocketAccess::Group(Some(agents_gid)),
             )
             .map_err(|e| e.to_string())?;
-            let control_trust =
-                maknae_vault::ControlTrust::from_pin(ca, Arc::clone(&reloader.revocation.crl))
-                    .map_err(|e| e.to_string())?;
             let control_class = crate::handler::control_class(socket, trust_domain);
-            let control = match &control_class.peer_auth {
-                PeerAuth::PlaneLeaf { accept } => PlaneListener::bind_control(
-                    &control_class.socket,
-                    Arc::clone(&identity),
-                    control_trust,
-                    accept.clone(),
-                    Some(agents_gid),
-                )
-                .map_err(|e| e.to_string())?,
-                PeerAuth::Certless => {
-                    return Err("the control class must authenticate a plane leaf".into())
-                }
-            };
+            let control = PlaneListener::bind(
+                &control_class.socket,
+                Arc::clone(&identity),
+                Arc::clone(trust),
+                &control_class.peer_auth,
+                maknae_vault::SocketAccess::Group(Some(agents_gid)),
+            )
+            .map_err(|e| e.to_string())?;
             Some(((agent, agent_class), (control, control_class)))
         }
     };
@@ -14447,6 +14895,14 @@ where
         .proxy_served
         .store(proxy.is_some(), std::sync::atomic::Ordering::SeqCst);
     reloader.links.follow();
+    let issuing = serve_issue_socket(
+        Path::new(maknae_config::ISSUE_SOCKET),
+        (&identity, trust),
+        &reloader,
+        (sink, &wctx, &session_ids),
+        &transport,
+        &members,
+    );
     let component = serve_component_socket(
         std::path::Path::new(maknae_proto::component::COMPONENT_SOCKET),
         gid,
@@ -14537,6 +14993,12 @@ where
     if let Some(component) = component {
         component.abort();
     }
+    if let Some((mut issuing, stop)) = issuing {
+        stop.notify_one();
+        if (&mut issuing).await.is_err() {
+            eprintln!("maknaed: the issue socket's serve task ended abnormally at stop");
+        }
+    }
     let stop_seq = Seq::new();
     let stop_ctx = BootCtx {
         event: "task",
@@ -14551,8 +15013,102 @@ where
         reloader.stop(&reloads),
         stop_task_sweep(&mut sweeper, &sweep_stop, sink.as_ref(), &stop_ctx),
     );
+    finish_revocation_records(&reloader.revocation, sink.as_ref(), &stop_ctx).await;
     let drained = *drain.borrow();
     Ok(crate::handler::after_drain(outcome, drained))
+}
+
+/// Tries the `cert.revoke` records still queued at stop, for at most
+/// `AUDIT_DRAIN_SHUTDOWN_TIMEOUT`, and says how many are left.
+async fn finish_revocation_records<E: AuditEmit>(
+    revocation: &Revocation,
+    sink: &E,
+    ctx: &BootCtx<'_>,
+) {
+    let _ = tokio::time::timeout(
+        AUDIT_DRAIN_SHUTDOWN_TIMEOUT,
+        revocation.record_revocations(sink, ctx, AUDIT_DRAIN_SHUTDOWN_TIMEOUT),
+    )
+    .await;
+    if let Some(line) = unwritten_line(revocation.unwritten()) {
+        eprintln!("{line}");
+    }
+}
+
+fn unwritten_line((left, held): (usize, usize)) -> Option<String> {
+    (left > 0).then(|| {
+        format!(
+            "maknaed: {left} cert.revoke record(s) were not written at stop, {held} of them still held by a request"
+        )
+    })
+}
+
+/// The issue socket's serve task and its stop, or `None` with the reason journaled when it is not
+/// bound.
+fn serve_issue_socket<B: maknae_authz_basic::Baseline, E>(
+    path: &Path,
+    (identity, trust): (
+        &Arc<maknae_vault::ServerIdentity>,
+        &Arc<maknae_vault::ControlTrust>,
+    ),
+    reloader: &Reloader<B, E>,
+    (sink, wctx, session_ids): (
+        &Arc<maknae_audit_append::AuditSink>,
+        &WhereCtx,
+        &Arc<SessionIds>,
+    ),
+    transport: &maknae_config::TransportConfig,
+    members: &crate::desired::link::Members,
+) -> Option<(tokio::task::JoinHandle<()>, Arc<tokio::sync::Notify>)> {
+    let listener = match PlaneListener::bind(
+        path,
+        Arc::clone(identity),
+        Arc::clone(trust),
+        &maknae_vault::PeerAuth::Certless,
+        maknae_vault::SocketAccess::AnyLocalPeer,
+    ) {
+        Ok(listener) => listener,
+        Err(e) => {
+            journal(format!(
+                "maknaed: the issue socket {} is not bound: {e}; no component can be issued a leaf",
+                path.display()
+            ));
+            return None;
+        }
+    };
+    let issuing = crate::issue_socket::Issuing {
+        revocation: Arc::clone(&reloader.revocation),
+        trail: Arc::new(crate::issuer::IssueTrail {
+            emit: Arc::clone(sink),
+            host: wctx.host.clone(),
+            socket: path.display().to_string(),
+            euid: reloader.euid,
+            au3_1: wctx.au3_1.clone(),
+            session_ids: Arc::clone(session_ids),
+            append_bound: AUDIT_APPEND_TIMEOUT,
+        }),
+        view: Arc::new(crate::enrollment::SnapshotEnrollment(Arc::clone(
+            &reloader.authorizer,
+        ))),
+        accounts: crate::issue_socket::Accounts {
+            runners: 0,
+            egress: members.egress,
+            proxy: members.proxy,
+        },
+        in_flight: Arc::default(),
+        os_peer: crate::issue_socket::os_peer_of,
+        handshake: Duration::from_millis(transport.handshake_timeout_ms),
+        io: Duration::from_millis(transport.read_timeout_ms),
+    };
+    let stop = Arc::new(tokio::sync::Notify::new());
+    Some((
+        tokio::spawn(crate::issue_socket::serve_issue(
+            listener,
+            Arc::new(issuing),
+            Arc::clone(&stop),
+        )),
+        stop,
+    ))
 }
 
 /// The component socket's serve task (#772), or `None` with the reason journaled when it is
@@ -14566,7 +15122,10 @@ fn serve_component_socket(
     if !cfg!(target_os = "linux") {
         return None;
     }
-    let listener = match maknae_vault::bind_group_gated_uds(path, Some(gid)) {
+    let listener = match maknae_vault::bind_group_gated_uds(
+        path,
+        maknae_vault::SocketAccess::Group(Some(gid)),
+    ) {
         Ok(listener) => listener,
         Err(e) => {
             journal(crate::component_socket::not_bound(path, &e.to_string()));
@@ -14613,7 +15172,10 @@ fn serve_proxy_socket<B: maknae_authz_basic::Baseline>(
         }
     };
     let gid = nix::unistd::Gid::from_raw(account.gid);
-    let listener = match maknae_vault::bind_group_gated_uds(&cfg.socket_path, Some(gid)) {
+    let listener = match maknae_vault::bind_group_gated_uds(
+        &cfg.socket_path,
+        maknae_vault::SocketAccess::Group(Some(gid)),
+    ) {
         Ok(listener) => listener,
         Err(e) => {
             journal(crate::proxy_socket::not_bound(
@@ -14976,6 +15538,20 @@ pub(crate) mod baseline_stub {
                 AcceptAnswer::Unavailable {
                     reply: "no baseline service",
                     why: "no baseline service".into(),
+                }
+            })
+        }
+    }
+
+    impl CertOps for NoBaseline {
+        fn revoke<'a>(&'a self, _: &'a [u8], _: u32) -> BoxFuture<'a, RevokeAnswer> {
+            Box::pin(async {
+                RevokeAnswer {
+                    until: 0,
+                    unsaved: Some("no revocation service".into()),
+                    unlisted: Some("no revocation service".into()),
+                    unrenewed: None,
+                    unrecorded: None,
                 }
             })
         }
@@ -17553,28 +18129,6 @@ mod tests {
         );
     }
 
-    /// A shape tripwire (#772): no unit test reaches the bind, so a revert to `bind` would pass.
-    #[test]
-    fn the_control_socket_is_bound_by_bind_control_alone() {
-        let src = include_str!("run.rs");
-        let prod = &src[..src.find("\nmod tests {").expect("a test module")];
-        let code = prod
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(code.matches("handler::control_class(").count(), 1);
-        assert_eq!(code.matches("PlaneListener::bind_control(").count(), 1);
-        let from = code.find("handler::control_class(").unwrap();
-        let rest = &code[from..];
-        let binding = &rest[..rest.find("Some((").expect("the listener pair")];
-        assert!(
-            binding.contains("PlaneListener::bind_control("),
-            "{binding}"
-        );
-        assert!(!binding.contains("PlaneListener::bind("), "{binding}");
-    }
-
     #[test]
     fn reject_reason_labels_are_distinct_and_nonempty() {
         let all = [
@@ -17742,7 +18296,7 @@ mod tests {
 
     /// How far above the walked shutdown chain the shipped units' stop
     /// timeouts may sit. Two-sided on purpose: a unit BELOW the chain
-    /// SIGKILLs inside the token revoke; a unit far ABOVE it means a term
+    /// SIGKILLs inside the stop; a unit far ABOVE it means a term
     /// was dropped from the chain expression while the unit kept the old
     /// sum — the failure four review rounds found in a row.
     const STOP_TIMEOUT_SLACK: Duration = Duration::from_secs(10);
@@ -17807,9 +18361,9 @@ mod tests {
     /// the shutdown chain at the deadline CEILING, term by term and in the
     /// order `accept_loop` and `run_inner` execute them — the reload wait, the stop record's
     /// append (#265), the supervisor abort-reap, the handler drain (deadline + its own bound) and the reap
-    /// of what it aborts, the audit drain, the plane client's shutdown (a
-    /// bounded lock wait, then revoke-self), the runtime teardown and the diagnostics
-    /// flush. TWO-SIDED:
+    /// of what it aborts, the audit drain, the proxy's held tickets, the issue socket's queued
+    /// refusals, the `cert.revoke` records queued at stop, the runtime teardown and the
+    /// diagnostics flush. TWO-SIDED:
     /// four rounds each found a term the expression had skipped while the
     /// unit kept the old sum, so a unit more than `STOP_TIMEOUT_SLACK` above
     /// the chain is as red as one below it.
@@ -17833,7 +18387,9 @@ mod tests {
             )
             + DRAIN_ABORT_REAP_TIMEOUT
             + AUDIT_DRAIN_SHUTDOWN_TIMEOUT
-            + maknae_vault::PLANE_SHUTDOWN_BOUND
+            + AUDIT_APPEND_TIMEOUT
+            + AUDIT_DRAIN_SHUTDOWN_TIMEOUT
+            + AUDIT_DRAIN_SHUTDOWN_TIMEOUT
             + RUNTIME_SHUTDOWN_TIMEOUT
             + DIAG_FLUSH_TIMEOUT;
         let unit = include_str!("../../../packaging/common/maknaed.service");
@@ -18007,7 +18563,6 @@ mod boot_gate_tests {
                     trail.as_deref(),
                     true,
                     &d.0,
-                    &test_seams(),
                     ids,
                 )
                 .await
@@ -18053,8 +18608,8 @@ mod boot_gate_tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     // A real, self-signed P-384 CA certificate (generated once via `openssl req
-    // -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 ...`) — `load_ca_pin` and
-    // `PlaneClient::from_document` both parse-validate whatever sits at
+    // -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 ...`) — `load_owned_ca_pin_in`
+    // parse-validates whatever sits at
     // `tls/*.crt`, so a placeholder string would fail closed before ever reaching
     // the authz gate this suite exercises.
     const SELF_SIGNED_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
@@ -18099,12 +18654,11 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     }
 
     /// Everything `run_inner` needs on disk EXCEPT `authz.yaml` (each test writes
-    /// its own, or omits it): `maknae.yaml` (core+vault+transport+audit[+principal]),
-    /// the CA trio, and the daemon's AppRole id.
+    /// its own, or omits it): `maknae.yaml` (core+transport+audit[+principal]) and the
+    /// CA pair.
     fn write_common_fixture(d: &Dir, principal_block: &str) {
         let yaml = format!(
             "core:\n  deployment_id: dev-01\n\
-             vault:\n  addr: https://v.example:8200\n  plane_key: ml-dsa-87\n\
              transport:\n  socket_path: {}\n\
              audit:\n  jsonl_path: {}\n\
              {}{}{}",
@@ -18115,14 +18669,9 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             crate::test_fixtures::PROXY_YAML,
         );
         put(&d.0, "maknae.yaml", &yaml, 0o640);
-        for f in [
-            "tls/vault-ca.crt",
-            "tls/maknae-root-ca.crt",
-            "tls/maknae-int-ca.crt",
-        ] {
+        for f in ["tls/maknae-root-ca.crt", "tls/maknae-int-ca.crt"] {
             put(&d.0, f, SELF_SIGNED_PEM, 0o640);
         }
-        put(&d.0, "maknaed-approle-id", "maknaed-role-id\n", 0o640);
         crate::test_fixtures::write_empty_sensitive(&d.0);
     }
 
@@ -18441,9 +18990,9 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     }
 
     // (c) A valid default `authz.yaml` + an enrolled principal gets PAST the
-    // authz gate: the boot posture record is emitted (client construct + source
-    // resolve succeeded), and boot only fails later, at `mint()` (no live Vault
-    // in this unit test) — a `RunError::Other`, never `RunError::Authz`.
+    // authz gate: the boot posture record is emitted, and boot only fails later, at
+    // the issuer key (the credential holds no key) — a `RunError::Other`, never
+    // `RunError::Authz`.
     //
     // **Root-gated (best-effort):** `maknae_config::load_authz` asserts
     // `authz.yaml` is owned by uid 0 (spec §4.6/§7, `maknae-config/src/authz.rs`)
@@ -18483,7 +19032,11 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         ));
         let _ = std::fs::remove_dir_all(&creds_dir);
         std::fs::create_dir_all(&creds_dir).unwrap();
-        std::fs::write(creds_dir.join("maknaed-secret-id"), "secret-value").unwrap();
+        std::fs::write(
+            creds_dir.join(maknae_vault::ISSUER_KEY_CRED_NAME),
+            "not a key",
+        )
+        .unwrap();
         std::env::set_var("CREDENTIALS_DIRECTORY", &creds_dir);
 
         let result = block_on_run_inner(&d.0);
@@ -18516,7 +19069,10 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             assert_eq!(posture_rec.outcome.posture, "unverified");
             assert_eq!(
                 posture_rec.outcome.reason,
-                crate::posture::boot_reason("ml-dsa-87")
+                crate::posture::boot_reason(
+                    "ml-dsa-87",
+                    crate::posture::CredentialSource::CredentialsDirectory
+                )
             );
             assert_eq!(posture_rec.subject.user, None);
             assert_eq!(posture_rec.source.uid, nix::unistd::geteuid().as_raw());
@@ -20982,6 +21538,8 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn test_seams() -> BootSeams {
         BootSeams {
             graph_key: test_graph_key,
+            issuer_source: production_issuer_source,
+            issuer_owner: |dir| (maknae_io::effective_uid(), dir.to_path_buf()),
             state_dir_open: StateDir::open,
             files: crate::boot::read_files_as_owner,
             env: Arc::new(TestEnv::default()),
@@ -21144,9 +21702,9 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     const PROVIDERS_BLOCK: &str = "providers:\n  - name: openai\n    endpoint: https://api.example.test/v1\n    models: [m]\n";
 
     /// The common fixture's maknae.yaml with `core_extra` under `core:`, the trail at `audit`, and `tail` appended.
-    fn write_yaml(d: &Dir, core_extra: &str, vault_addr: &str, audit: &Path, tail: &str) {
+    fn write_yaml(d: &Dir, core_extra: &str, audit: &Path, tail: &str) {
         let yaml = format!(
-            "core:\n  deployment_id: dev-01\n{core_extra}vault:\n  addr: {vault_addr}\ntransport:\n  socket_path: {}\naudit:\n  jsonl_path: {}\n{PRINCIPAL_BLOCK}{}{}{tail}",
+            "core:\n  deployment_id: dev-01\n{core_extra}transport:\n  socket_path: {}\naudit:\n  jsonl_path: {}\n{PRINCIPAL_BLOCK}{}{}{tail}",
             d.0.join("maknaed.sock").display(),
             audit.display(),
             crate::test_fixtures::DEPLOYMENT_YAML,
@@ -21169,6 +21727,282 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
 
     fn boot(d: &Dir) -> Result<ServeOutcome, RunError> {
         block_on_run_inner_with(&d.0, seams_with(TestEnv::default()))
+    }
+
+    fn issuer_in_credentials(
+        config_dir: &Path,
+    ) -> Result<maknae_vault::IssuerKeySource, maknae_vault::VaultError> {
+        maknae_vault::resolve_issuer_key_source(Some(&config_dir.join("credentials")), config_dir)
+    }
+
+    fn issuer_in_keychain(
+        config_dir: &Path,
+    ) -> Result<maknae_vault::IssuerKeySource, maknae_vault::VaultError> {
+        Ok(maknae_vault::IssuerKeySource::Keychain(
+            maknae_vault::issuer_keychain_pointer(config_dir),
+        ))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_start_with_no_credentials_directory_off_macos_is_refused_before_its_posture_record() {
+        let _g = env_lock();
+        let d = issuing_fixture("custody-absent");
+        let r = block_on_run_inner_with(
+            &d.0,
+            BootSeams {
+                issuer_source: |dir| maknae_vault::resolve_issuer_key_source(None, dir),
+                ..seams_with(TestEnv::default())
+            },
+        );
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.contains("$CREDENTIALS_DIRECTORY is unset")),
+            "{r:?}"
+        );
+        let recs = trail_of(&d, "audit.jsonl");
+        assert!(
+            !recs
+                .iter()
+                .any(|r| r.event == "boot" && r.action == "posture"),
+            "{recs:?}"
+        );
+    }
+
+    /// The common fixture with its issuer written as first start leaves
+    /// it; the socket's directory does not exist, so a start that reaches the bind ends there.
+    fn issuing_fixture(tag: &str) -> Dir {
+        let d = fixture(tag);
+        let yaml = format!(
+            "core:\n  deployment_id: dev-01\ntransport:\n  socket_path: {}\naudit:\n  jsonl_path: {}\n{PRINCIPAL_BLOCK}{}{}",
+            d.0.join("absent").join("maknaed.sock").display(),
+            d.0.join("audit.jsonl").display(),
+            crate::test_fixtures::DEPLOYMENT_YAML,
+            crate::test_fixtures::PROXY_YAML,
+        );
+        put(&d.0, "maknae.yaml", &yaml, 0o640);
+        crate::test_fixtures::write_issuer(&d.0, crate::test_fixtures::issuer_material());
+        d
+    }
+
+    fn posture_of(recs: &[AuditRecord]) -> (String, String) {
+        let r = recs
+            .iter()
+            .find(|r| r.event == "boot" && r.action == "posture")
+            .unwrap_or_else(|| panic!("no posture record in {recs:?}"));
+        (r.outcome.posture.clone(), r.outcome.reason.clone())
+    }
+
+    #[test]
+    fn a_kernel_with_no_vault_section_records_its_custody_signs_its_own_leaf_and_lists_before_serving(
+    ) {
+        let _g = env_lock();
+        let d = issuing_fixture("starts-unaided");
+        let from = journal_capture::since(0, "").1;
+        let r = block_on_run_inner_with(
+            &d.0,
+            BootSeams {
+                issuer_source: issuer_in_credentials,
+                ..seams_with(TestEnv::default())
+            },
+        );
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if !m.to_lowercase().contains("vault")),
+            "the start ends serving, at the host's groups or the bind: {r:?}"
+        );
+        assert_eq!(
+            journal_capture::on_this_thread(
+                from,
+                "maknaed: crl: a new revocation list is installed: 0 entries"
+            )
+            .len(),
+            1
+        );
+        let recs = trail_of(&d, "audit.jsonl");
+        let issued: Vec<_> = recs
+            .iter()
+            .filter(|r| r.action == crate::issuer::ISSUE_ACTION)
+            .collect();
+        assert_eq!(issued.len(), 1, "{recs:?}");
+        assert_eq!(issued[0].outcome.result, "permit");
+        assert_eq!(issued[0].object.as_deref(), Some("maknae-kernel"));
+        assert_eq!(
+            issued[0].subject.plane_uri_san.as_deref(),
+            Some("spiffe://dev-01/plane/kernel")
+        );
+        let at = |action: &str| recs.iter().position(|r| r.action == action).unwrap();
+        assert!(at("posture") < at(crate::issuer::ISSUE_ACTION));
+    }
+
+    #[test]
+    fn a_kernel_refuses_an_issuer_certificate_root_does_not_own_from_the_root_down() {
+        let _g = env_lock();
+        assert_eq!(
+            production_issuer_owner(Path::new("/etc/maknae")),
+            (0, PathBuf::from("/"))
+        );
+        let d = issuing_fixture("issuer-owner");
+        let r = block_on_run_inner_with(
+            &d.0,
+            BootSeams {
+                issuer_source: issuer_in_credentials,
+                issuer_owner: production_issuer_owner,
+                ..seams_with(TestEnv::default())
+            },
+        );
+        let pin = d.0.join("tls").join(maknae_vault::INT_CA_FILE);
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with(&format!(
+                "the internal issuer certificate: the CA pin {} cannot be trusted",
+                pin.display()
+            ))),
+            "{r:?}"
+        );
+        assert!(trail_of(&d, "audit.jsonl")
+            .iter()
+            .all(|r| r.action != crate::issuer::ISSUE_ACTION));
+    }
+
+    #[test]
+    fn a_revocation_the_admin_was_told_of_is_read_back_after_a_restart() {
+        let _g = env_lock();
+        let d = issuing_fixture("revoke-restart");
+        let seams = || BootSeams {
+            issuer_source: issuer_in_credentials,
+            ..seams_with(TestEnv::default())
+        };
+        let _ = block_on_run_inner_with(&d.0, seams());
+        let principal = maknae_config::Principal {
+            name: "op".into(),
+            uid: 1000,
+        };
+        let serial = vec![0x6d; 12];
+        let held = |d: &Dir| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let fx = super::reload_fixture::over(&d.0, principal.clone()).await;
+                fx.reloader.desired.revoked()
+            })
+        };
+        let told = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let fx = super::reload_fixture::over(&d.0, principal.clone()).await;
+            let answer = CertOps::revoke(fx.reloader.as_ref(), &serial, 0).await;
+            match answer.shortfall_or_until() {
+                Ok(until) => until,
+                Err(why) => panic!("not listed: {why:?}"),
+            }
+        });
+        let from = journal_capture::since(0, "").1;
+        let r = block_on_run_inner_with(&d.0, seams());
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if !m.contains("revocation")),
+            "the restart ends serving, at the host's groups or the bind: {r:?}"
+        );
+        assert_eq!(
+            journal_capture::on_this_thread(
+                from,
+                "maknaed: crl: a new revocation list is installed: 1 entries"
+            )
+            .len(),
+            1
+        );
+        let after = held(&d);
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert_eq!(
+            (after[0].0.as_slice(), after[0].1.until),
+            (serial.as_slice(), told)
+        );
+    }
+
+    #[test]
+    fn a_boot_revokes_the_stored_leaf_of_an_agent_unenrolled_while_the_kernel_was_down() {
+        let _g = env_lock();
+        let d = issuing_fixture("departed-at-boot");
+        let seams = || BootSeams {
+            issuer_source: issuer_in_credentials,
+            ..seams_with(TestEnv::default())
+        };
+        let _ = block_on_run_inner_with(&d.0, seams());
+        let principal = maknae_config::Principal {
+            name: "op".into(),
+            uid: 1000,
+        };
+        let serial = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let fx = super::reload_fixture::over(&d.0, principal).await;
+            let (cert, key) = crate::test_fixtures::issuer_material();
+            let leaves = fx.reloader.desired.leaves();
+            let issuer = crate::issuer::KernelIssuer::over(cert, key, "dev-01", leaves).unwrap();
+            let public = maknae_vault::identity_public_from_hex(
+                &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
+            )
+            .unwrap();
+            let jin =
+                maknae_vault::PlaneSubject::Agent(maknae_config::AgentId::parse("jin").unwrap());
+            let leaf = issuer.sign_for(&jin, Some([7; 32]), &public, unix_now());
+            let revocation = &fx.reloader.revocation;
+            revocation
+                .save_leaves(Duration::from_secs(30))
+                .await
+                .unwrap();
+            leaf.unwrap().serial
+        });
+        let from = journal_capture::since(0, "").1;
+        let _ = block_on_run_inner_with(&d.0, seams());
+        let installed = "maknaed: crl: a new revocation list is installed: 1 entries";
+        assert!(!journal_capture::on_this_thread(from, installed).is_empty());
+        let revoked: Vec<_> = trail_of(&d, "audit.jsonl")
+            .into_iter()
+            .filter(|r| r.action == crate::issuer::REVOKE_ACTION)
+            .map(|r| (r.object, r.outcome.reason))
+            .collect();
+        assert_eq!(revoked.len(), 1, "{revoked:?}");
+        assert_eq!(revoked[0].0.as_deref(), Some("maknae-agent-jin"));
+        let said = format!("revoked: serial {}, until ", lower_hex(&serial));
+        assert!(
+            revoked[0].1.starts_with(&said) && revoked[0].1.ends_with("; by unenroll of agent jin"),
+            "{revoked:?}"
+        );
+    }
+
+    #[test]
+    fn the_boot_posture_record_names_the_issuer_keys_custody() {
+        let _g = env_lock();
+        let d = issuing_fixture("custody-credential");
+        let _ = block_on_run_inner_with(
+            &d.0,
+            BootSeams {
+                issuer_source: issuer_in_credentials,
+                ..seams_with(TestEnv::default())
+            },
+        );
+        assert_eq!(
+            posture_of(&trail_of(&d, "audit.jsonl")),
+            (
+                "unverified".to_string(),
+                "internal issuer key custody recorded: systemd credential; plane key: ml-dsa-87"
+                    .to_string()
+            )
+        );
+        let d = issuing_fixture("custody-keychain");
+        let r = block_on_run_inner_with(
+            &d.0,
+            BootSeams {
+                issuer_source: issuer_in_keychain,
+                ..seams_with(TestEnv::default())
+            },
+        );
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with("the internal issuer key")),
+            "no keychain item, so no key: {r:?}"
+        );
+        let recs = trail_of(&d, "audit.jsonl");
+        assert_eq!(
+            posture_of(&recs),
+            (
+                "unverified".to_string(),
+                "internal issuer key custody recorded: keychain item; plane key: ml-dsa-87"
+                    .to_string()
+            )
+        );
+        assert!(!recs.iter().any(|r| r.action == crate::issuer::ISSUE_ACTION));
     }
 
     fn refusing_conversations(
@@ -21465,6 +22299,56 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let desired = open_control(Box::new(writer.control().0)).unwrap();
         assert!(desired.stored_cuts().is_empty());
         assert!(desired.held().is_empty());
+    }
+
+    #[test]
+    fn a_revoked_serial_is_read_back_from_the_graph_store() {
+        let _g = env_lock();
+        let d = fixture("revoked-stored");
+        let _ = boot(&d);
+        let before = crate::desired::wall_ms() / 1000;
+        let until = before + 3600;
+        let writer = |m: MergedBoot| {
+            crate::graph_writer::GraphWriter::new(
+                m.booted.dir,
+                m.booted.key,
+                Arc::new(m.booted.graph),
+                Arc::clone(&m.booted.status.revision),
+                &m.inputs.vocabulary,
+                crate::graph_writer::Trail {
+                    sink: trail_sink(&d),
+                    append_bound: AUDIT_APPEND_TIMEOUT,
+                    host: "h".into(),
+                    socket: "s".into(),
+                    euid: nix::unistd::geteuid().as_raw(),
+                    session_ids: Arc::new(SessionIds::new()),
+                    au3_1: serde_json::Value::Null,
+                },
+            )
+        };
+        let revoked = {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let first = writer(stored_at(&d));
+            let (control, committer) = first.control();
+            let committing = rt.spawn(committer);
+            let desired = open_control(Box::new(control)).unwrap();
+            desired.revoke(vec![0x3c; 16], until, crate::desired::Initiator::Person);
+            desired.save().unwrap();
+            committing.abort();
+            desired.revoked()
+        };
+        let [(serial, listed)] = &revoked[..] else {
+            panic!("{revoked:?}");
+        };
+        assert_eq!((serial, listed.until), (&vec![0x3c; 16], until));
+        assert!((before..=crate::desired::wall_ms() / 1000).contains(&listed.at));
+        assert_eq!(
+            stored_control(&d).revoked,
+            revoked.iter().cloned().collect()
+        );
+        let next = writer(stored_at(&d));
+        let desired = open_control(Box::new(next.control().0)).unwrap();
+        assert_eq!(desired.revoked(), revoked);
     }
 
     static FOUND_AT_BOOT: std::sync::OnceLock<(crate::task_store::MemTaskBlobs, String)> =
@@ -21989,22 +22873,10 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn a_ceiling_edit_survives_a_restart_unapplied_and_pending_restart() {
         let _g = env_lock();
         let d = fixture("pending");
-        write_yaml(
-            &d,
-            UNCLASSIFIED_CEILING,
-            "https://v.example:8200",
-            &d.0.join("audit.jsonl"),
-            "",
-        );
+        write_yaml(&d, UNCLASSIFIED_CEILING, &d.0.join("audit.jsonl"), "");
         let _ = boot(&d);
         let seeded = accepted(&d);
-        write_yaml(
-            &d,
-            SECRET_CEILING,
-            "https://v.example:8200",
-            &d.0.join("audit.jsonl"),
-            "",
-        );
+        write_yaml(&d, SECRET_CEILING, &d.0.join("audit.jsonl"), "");
         let mut hashes = Vec::new();
         for _ in 0..2 {
             let before = trail_of(&d, "audit.jsonl").len();
@@ -22042,15 +22914,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn the_start_after_a_ceiling_accept_runs_the_accepted_ceiling() {
         let _g = env_lock();
         let high = fixture("ceiling-accepted-src");
-        let at = |d: &Dir, core: &str| {
-            write_yaml(
-                d,
-                core,
-                "https://v.example:8200",
-                &d.0.join("audit.jsonl"),
-                "",
-            )
-        };
+        let at = |d: &Dir, core: &str| write_yaml(d, core, &d.0.join("audit.jsonl"), "");
         at(&high, SECRET_CEILING);
         let _ = boot(&high);
         let d = fixture("ceiling-accepted");
@@ -22101,13 +22965,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let d = fixture("invalid-later");
         let _ = boot(&d);
         let seeded = accepted(&d);
-        write_yaml(
-            &d,
-            "  unknown_key: 1\n",
-            "https://v.example:8200",
-            &d.0.join("audit.jsonl"),
-            "",
-        );
+        write_yaml(&d, "  unknown_key: 1\n", &d.0.join("audit.jsonl"), "");
         let before = trail_of(&d, "audit.jsonl").len();
         let (_, from) = journal_capture::since(usize::MAX, "");
         let _ = boot(&d);
@@ -22168,13 +23026,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let d = fixture("deployment-pre-115");
         let _ = boot(&d);
         without_deployment(&d);
-        write_yaml(
-            &d,
-            "  unknown_key: 1\n",
-            "https://v.example:8200",
-            &d.0.join("audit.jsonl"),
-            "",
-        );
+        write_yaml(&d, "  unknown_key: 1\n", &d.0.join("audit.jsonl"), "");
         let r = boot(&d);
         let Err(e @ RunError::Other(m)) = &r else {
             panic!("expected the start refusal, got {r:?}");
@@ -22240,48 +23092,12 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     }
 
     #[test]
-    fn vault_follows_the_file_at_start_and_is_recorded() {
-        let _g = env_lock();
-        let d = fixture("vault-follows");
-        let _ = boot(&d);
-        write_yaml(
-            &d,
-            "",
-            "https://w.example:8200",
-            &d.0.join("audit.jsonl"),
-            "",
-        );
-        let before = trail_of(&d, "audit.jsonl").len();
-        let _ = boot(&d);
-        let recs = trail_of(&d, "audit.jsonl")[before..].to_vec();
-        let follow = recs
-            .iter()
-            .position(|r| {
-                r.action == GRAPH_BASELINE_ACTION
-                    && r.outcome.reason == "vault follows maknae.yaml at start"
-            })
-            .expect("follow record");
-        let transition = recs
-            .iter()
-            .position(|r| r.action == GRAPH_TRANSITION_ACTION)
-            .expect("transition");
-        assert!(follow < transition);
-        assert!(accepted(&d).sections["vault"].contains("w.example"));
-        assert!(
-            baseline_records(&recs)
-                .iter()
-                .all(|(result, _)| result == "permit"),
-            "no pending record"
-        );
-    }
-
-    #[test]
     fn a_move_records_in_the_old_trail_first_and_links_back() {
         let _g = env_lock();
         let d = fixture("move");
         let _ = boot(&d);
         let new = prepare_trail(&d, "audit-2.jsonl");
-        write_yaml(&d, "", "https://v.example:8200", &new, "");
+        write_yaml(&d, "", &new, "");
         let old_before = trail_of(&d, "audit.jsonl").len();
         let _ = boot(&d);
         let old = trail_of(&d, "audit.jsonl");
@@ -22327,7 +23143,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             let d = fixture(&format!("move-{tag}"));
             let _ = boot(&d);
             let new = prepare_trail(&d, "audit-2.jsonl");
-            write_yaml(&d, "", "https://v.example:8200", &new, "");
+            write_yaml(&d, "", &new, "");
             let old = d.0.join("audit.jsonl");
             match tag {
                 "missing" => std::fs::remove_file(&old).unwrap(),
@@ -22380,7 +23196,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 d.0.join("audit.jsonl")
             };
             let with_readers = PathBuf::from(format!("{}\n  readers: [root]", trail.display()));
-            write_yaml(&d, "", "https://v.example:8200", &with_readers, "");
+            write_yaml(&d, "", &with_readers, "");
             let before = trail_of(&d, "audit.jsonl").len();
             let _ = boot(&d);
             let audit = audit_section(&accepted(&d));
@@ -22407,7 +23223,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let d = fixture("unprepared");
         let _ = boot(&d);
         let new = prepare_trail(&d, "audit-2.jsonl");
-        write_yaml(&d, "", "https://v.example:8200", &new, "");
+        write_yaml(&d, "", &new, "");
         let before = trail_of(&d, "audit.jsonl").len();
         let (_, from) = journal_capture::since(usize::MAX, "");
         let _ = block_on_run_inner_with(
@@ -22440,7 +23256,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let _ = boot(&d);
         let elsewhere = other.0.join("audit.jsonl");
         put(&other.0, "audit.jsonl", "", 0o640);
-        write_yaml(&d, "", "https://v.example:8200", &elsewhere, "");
+        write_yaml(&d, "", &elsewhere, "");
         let before = trail_of(&d, "audit.jsonl").len();
         let (_, from) = journal_capture::since(usize::MAX, "");
         let _ = boot(&d);
@@ -22466,7 +23282,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let d = fixture("prepared-race");
         let _ = boot(&d);
         let new = prepare_trail(&d, "audit-2.jsonl");
-        write_yaml(&d, "", "https://v.example:8200", &new, "");
+        write_yaml(&d, "", &new, "");
         let before = trail_of(&d, "audit.jsonl").len();
         let r = block_on_run_inner_with(
             &d.0,
@@ -22509,7 +23325,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             let d = fixture(&format!("scan-fails-{which}"));
             let _ = boot(&d);
             let new = prepare_trail(&d, "audit-2.jsonl");
-            write_yaml(&d, "", "https://v.example:8200", &new, "");
+            write_yaml(&d, "", &new, "");
             let before = trail_of(&d, "audit.jsonl").len();
             SCANS.store(0, SeqCst);
             FAIL_SCAN.store(nth, SeqCst);
@@ -22536,7 +23352,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
 
     fn yaml_with_offload(d: &Dir, trail: &Path) {
         let yaml = format!(
-            "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\ntransport:\n  socket_path: {}\naudit:\n  jsonl_path: {}\n  siem: https://siem.example:6514\n{PRINCIPAL_BLOCK}{}{}",
+            "core:\n  deployment_id: dev-01\ntransport:\n  socket_path: {}\naudit:\n  jsonl_path: {}\n  siem: https://siem.example:6514\n{PRINCIPAL_BLOCK}{}{}",
             d.0.join("maknaed.sock").display(),
             trail.display(),
             crate::test_fixtures::DEPLOYMENT_YAML,
@@ -22577,7 +23393,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let _ = boot(&d);
         forge_digest(&d);
         let new = prepare_trail(&d, "audit-2.jsonl");
-        write_yaml(&d, "", "https://v.example:8200", &new, "");
+        write_yaml(&d, "", &new, "");
         let before = trail_of(&d, "audit.jsonl").len();
         let r = boot(&d);
         assert!(matches!(r, Err(RunError::Graph { .. })), "{r:?}");
@@ -22666,7 +23482,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let earlier = revision_of_store(&d);
         let s2 = store_bytes(&d);
         let new = prepare_trail(&d, "audit-2.jsonl");
-        write_yaml(&d, "", "https://v.example:8200", &new, "");
+        write_yaml(&d, "", &new, "");
         let _ = boot(&d);
         assert!(revision_of_store(&d) > earlier);
         std::fs::write(state_dir(&d.0).join(STORE_FILE), &s2).unwrap();
@@ -22708,7 +23524,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let d = fixture("accepted-move");
         let _ = boot(&d);
         let (old, new) = (d.0.join("audit.jsonl"), prepare_trail(&d, "audit-2.jsonl"));
-        write_yaml(&d, "", "https://v.example:8200", &new, "");
+        write_yaml(&d, "", &new, "");
         accept_shown(&d);
         assert_eq!(accepted(&d).moved_from.as_deref(), old.to_str());
 
@@ -22750,7 +23566,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let d = fixture("accepted-restart");
         let _ = boot(&d);
         let yaml = format!(
-            "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\ntransport:\n  socket_path: {}\n  max_connections: 7\naudit:\n  jsonl_path: {}\n{PRINCIPAL_BLOCK}{}{}",
+            "core:\n  deployment_id: dev-01\ntransport:\n  socket_path: {}\n  max_connections: 7\naudit:\n  jsonl_path: {}\n{PRINCIPAL_BLOCK}{}{}",
             d.0.join("maknaed.sock").display(),
             d.0.join("audit.jsonl").display(),
             crate::test_fixtures::DEPLOYMENT_YAML,
@@ -22799,13 +23615,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let d = fixture("reseed");
         let _ = boot(&d);
         let accepted_before = accepted(&d);
-        write_yaml(
-            &d,
-            SECRET_CEILING,
-            "https://w.example:8200",
-            &d.0.join("audit.jsonl"),
-            "",
-        );
+        write_yaml(&d, SECRET_CEILING, &d.0.join("audit.jsonl"), "");
         put(&state_dir(&d.0), MARKER_FILE, "", 0o644);
         let before = trail_of(&d, "audit.jsonl").len();
         let _ = block_on_run_inner_with(&d.0, seams_with_own_marker(TestEnv::default()));
@@ -22824,7 +23634,6 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 crate::baseline::reseeded_event(&accepted_before.sha256)
             )]
         );
-        assert!(accepted(&d).sections["vault"].contains("w.example"));
         assert_eq!(
             accepted(&d).ceiling,
             "SECRET",
@@ -22838,7 +23647,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let d = fixture("reseed-move");
         let _ = boot(&d);
         let new = prepare_trail(&d, "audit-2.jsonl");
-        write_yaml(&d, "", "https://v.example:8200", &new, "");
+        write_yaml(&d, "", &new, "");
         put(&state_dir(&d.0), MARKER_FILE, "", 0o644);
         let old_before = trail_of(&d, "audit.jsonl").len();
         let _ = block_on_run_inner_with(&d.0, seams_with_own_marker(TestEnv::default()));
@@ -22856,7 +23665,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let e = fixture("reseed-unprepared");
         let _ = boot(&e);
         let sibling = e.0.join("audit-3.jsonl");
-        write_yaml(&e, "", "https://v.example:8200", &sibling, "");
+        write_yaml(&e, "", &sibling, "");
         put(&state_dir(&e.0), MARKER_FILE, "", 0o644);
         let before = trail_of(&e, "audit.jsonl").len();
         let r = block_on_run_inner_with(
@@ -23048,13 +23857,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn an_accepted_baseline_that_no_longer_validates_refuses_to_start() {
         let _g = env_lock();
         let d = fixture("drift");
-        write_yaml(
-            &d,
-            "",
-            "https://v.example:8200",
-            &d.0.join("audit.jsonl"),
-            PROVIDERS_BLOCK,
-        );
+        write_yaml(&d, "", &d.0.join("audit.jsonl"), PROVIDERS_BLOCK);
         let bounds = TestEnv {
             bounds: Some(maknae_config::EgressBounds {
                 call_timeout_ms: maknae_config::DEFAULT_CALL_TIMEOUT_MS,
@@ -23091,13 +23894,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn an_environment_refusal_at_a_first_start_is_audited() {
         let _g = env_lock();
         let d = fixture("first-env");
-        write_yaml(
-            &d,
-            "",
-            "https://v.example:8200",
-            &d.0.join("audit.jsonl"),
-            PROVIDERS_BLOCK,
-        );
+        write_yaml(&d, "", &d.0.join("audit.jsonl"), PROVIDERS_BLOCK);
         let r = boot(&d);
         let Err(e @ RunError::Other(m)) = &r else {
             panic!("expected the start refusal, got {r:?}");
@@ -23110,30 +23907,6 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             ("start", m.as_str())
         );
         assert!(!state_dir(&d.0).join(STORE_FILE).exists());
-    }
-
-    #[test]
-    fn a_vault_block_that_does_not_parse_refuses_after_the_policy_loads() {
-        let _g = env_lock();
-        let d = fixture("vault-after-policy");
-        write_yaml(
-            &d,
-            "",
-            "https://v.example:8200\n  colour: red",
-            &d.0.join("audit.jsonl"),
-            "",
-        );
-        let r = boot(&d);
-        let Err(e @ RunError::Other(m)) = &r else {
-            panic!("expected the start refusal, got {r:?}");
-        };
-        assert!(m.contains("colour"), "{m}");
-        assert_eq!(refusal_exit_code(e), 1);
-        assert_eq!(trail_of(&d, "audit.jsonl").last().unwrap().action, "start");
-        put(&d.0, "authz.yaml", "schema_version: [\n", 0o640);
-        let r = boot(&d);
-        assert!(matches!(r, Err(RunError::Authz(_))), "{r:?}");
-        assert_eq!(trail_of(&d, "audit.jsonl").last().unwrap().action, "authz");
     }
 
     fn refused_naming_sensitive_yaml(d: &Dir) -> String {
@@ -23184,13 +23957,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn a_first_start_offload_or_principal_refusal_is_audited_as_today() {
         let _g = env_lock();
         let d = fixture("first-offload");
-        write_yaml(
-            &d,
-            "",
-            "https://v.example:8200",
-            &d.0.join("audit.jsonl"),
-            "",
-        );
+        write_yaml(&d, "", &d.0.join("audit.jsonl"), "");
         let yaml = std::fs::read_to_string(d.0.join("maknae.yaml"))
             .unwrap()
             .replace("audit:\n", "audit:\n  siem: https://siem.example\n");
@@ -24436,66 +25203,10 @@ mod reload_fixture {
 
     pub(super) const AUTHZ: &str = "schema_version: 1\n";
     pub(super) const ROOT_ADMIN: &str = "schema_version: 1\nbindings:\n  admin: [\"root\"]\n";
-    const VAULT_ADDR_MARKER: &str = "vault_addr_marker: ";
-
-    /// The CA the fixture's kernel is issued by, and its kernel leaf.
-    pub(super) struct Pki {
-        pub(super) root: maknae_vault::test_pki::TestCa,
-        pub(super) int: maknae_vault::test_pki::TestCa,
-        pub(super) kernel: maknae_vault::PlaneIdentity,
-    }
-
-    pub(super) fn pki() -> &'static Pki {
-        static PKI: std::sync::OnceLock<Pki> = std::sync::OnceLock::new();
-        PKI.get_or_init(|| {
-            maknae_crypto::init().unwrap();
-            let key = maknae_crypto::plane_key::PlaneKey::MlDsa87;
-            let root = maknae_vault::test_pki::TestCa::new(key);
-            let int = root.intermediate("int", key.rcgen_algorithm());
-            let kernel = int.kernel(key, None);
-            Pki { root, int, kernel }
-        })
-    }
-
-    /// Vault's list as the fixture's kernel fetches it: each fetch takes the next answer, and
-    /// one with none queued is refused.
-    #[derive(Default)]
-    pub(super) struct Crls {
-        pub(super) answers: std::sync::Mutex<std::collections::VecDeque<Result<Vec<u8>, String>>>,
-        pub(super) fetched: std::sync::atomic::AtomicUsize,
-    }
-
-    impl CrlSource for Crls {
-        fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, maknae_vault::VaultError>> {
-            self.fetched
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let next = self.answers.lock().unwrap().pop_front();
-            let answer = next.unwrap_or_else(|| Err("sentinel-881-nothing-queued".into()));
-            Box::pin(std::future::ready(
-                answer.map_err(maknae_vault::VaultError::Handshake),
-            ))
-        }
-
-        fn kernel(&self) -> Option<maknae_vault::PlaneIdentity> {
-            Some(pki().kernel.clone())
-        }
-    }
-
-    pub(super) fn revocation(crls: &Arc<Crls>) -> Arc<Revocation> {
-        let pki = pki();
-        Revocation::new(
-            maknae_vault::Crl::none(),
-            Arc::clone(crls) as Arc<dyn CrlSource>,
-            &pki.root.pin_over(&pki.int),
-            maknae_vault::test_pki::TRUST_DOMAIN,
-        )
-    }
 
     pub(super) struct Fx {
         pub(super) dir: PathBuf,
         pub(super) reloader: Arc<Reloader<HermeticAuthorizer, ReloadSink>>,
-        pub(super) crls: Arc<Crls>,
-        _fetching: maknae_launch_gate::AbortOnDrop,
         pub(super) status: KernelGraphStatus,
         pub(super) booted_released: usize,
         pub(super) _guard: Guard,
@@ -24690,7 +25401,7 @@ mod reload_fixture {
     }
 
     /// The fixture's `maknae.yaml`: `core_extra` under `core:`, then `tail`, whose lines
-    /// named by a marker (`vault_addr_marker: `, `socket_path_marker: `, ...) set that
+    /// named by a marker (`socket_path_marker: `, `audit_path_marker: `, ...) set that
     /// value instead of being appended.
     fn yaml(dir: &Path, core_extra: &str, tail: &str) -> String {
         yaml_for(dir, core_extra, tail, &principal())
@@ -24702,14 +25413,11 @@ mod reload_fixture {
         tail: &str,
         principal: &maknae_config::Principal,
     ) -> String {
-        let mut vault_addr = "https://v.example:8200".to_string();
         let mut socket = dir.join("maknaed.sock").display().to_string();
         let mut trail = dir.join("audit.jsonl").display().to_string();
         let (mut transport, mut audit, mut rest) = (String::new(), String::new(), String::new());
         for line in tail.lines() {
-            if let Some(v) = line.strip_prefix(VAULT_ADDR_MARKER) {
-                vault_addr = v.to_string();
-            } else if let Some(v) = line.strip_prefix("transport_tail_max_connections: ") {
+            if let Some(v) = line.strip_prefix("transport_tail_max_connections: ") {
                 transport.push_str(&format!("  max_connections: {v}\n"));
             } else if let Some(v) = line.strip_prefix("socket_path_marker: ") {
                 socket = v.to_string();
@@ -24723,7 +25431,7 @@ mod reload_fixture {
             }
         }
         format!(
-            "core:\n  deployment_id: dev-01\n{core_extra}vault:\n  addr: {vault_addr}\ntransport:\n  socket_path: {socket}\n{transport}audit:\n  jsonl_path: {trail}\n{audit}principal:\n  name: {name}\n  uid: {uid}\n{deployment}{proxy}{rest}",
+            "core:\n  deployment_id: dev-01\n{core_extra}transport:\n  socket_path: {socket}\n{transport}audit:\n  jsonl_path: {trail}\n{audit}principal:\n  name: {name}\n  uid: {uid}\n{deployment}{proxy}{rest}",
             name = principal.name,
             uid = principal.uid,
             deployment = crate::test_fixtures::DEPLOYMENT_YAML,
@@ -25684,8 +26392,14 @@ mod reload_fixture {
             crate::enrollment::SnapshotEnrollment(Arc::clone(&authorizer)),
         );
         let fixed = Arc::new(crate::desired::link::Fixed(opts.dials));
-        let crls = Arc::new(Crls::default());
-        let revocation = revocation(&crls);
+        let (cert, key) = crate::test_fixtures::issuer_material();
+        let revocation = Revocation::new(
+            maknae_vault::Crl::none(),
+            crate::issuer::KernelIssuer::from_parts(cert, key, "dev-01").unwrap(),
+            Arc::clone(&desired),
+            Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
+        );
         let links = Arc::new(crate::desired::link::Links::new(
             Arc::clone(&desired),
             Arc::clone(&tasks),
@@ -25768,8 +26482,6 @@ mod reload_fixture {
         Fx {
             _guard: Guard(owned),
             _committer: committer,
-            crls,
-            _fetching: maknae_launch_gate::AbortOnDrop::spawn(revocation.follow(None)),
             dir,
             reloader,
             status,
@@ -27796,11 +28508,11 @@ mod reload_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reload_never_applies_a_baseline_change_and_records_the_set_once() {
-        let fx = Fx::with_baseline("vault-at-reload").await;
+        let fx = Fx::with_baseline("restart-at-reload").await;
         let before = fx.stored();
-        fx.write_yaml("", "vault_addr_marker: https://w.example:8200\n");
+        fx.write_yaml("", "transport_tail_max_connections: 7\n");
         bounded(fx.reloader.run()).await.unwrap();
-        assert_eq!(fx.stored(), before, "a reload does not move vault");
+        assert_eq!(fx.stored(), before, "a reload does not move transport");
         let pending: Vec<_> = fx
             .seen()
             .into_iter()
@@ -27813,7 +28525,7 @@ mod reload_tests {
         assert!(
             pending[0]
                 .reason
-                .ends_with("(apply: restart; sections: vault)"),
+                .ends_with("(apply: restart; sections: transport)"),
             "{}",
             pending[0].reason
         );
@@ -27836,7 +28548,7 @@ mod reload_tests {
     async fn a_pending_set_whose_record_failed_is_recorded_by_the_next_reload() {
         use std::sync::atomic::Ordering::SeqCst;
         let fx = Fx::with_baseline("pending-retry").await;
-        fx.write_yaml("", "vault_addr_marker: https://w.example:8200\n");
+        fx.write_yaml("", "transport_tail_max_connections: 7\n");
         fx.reloader.sink.fail_baseline.store(true, SeqCst);
         bounded(fx.reloader.run()).await.unwrap();
         let recorded = |fx: &Fx| {
@@ -27864,7 +28576,7 @@ mod reload_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_pending_record_follows_the_reload_outcome() {
         let fx = Fx::with_baseline("pending-order").await;
-        fx.write_yaml("", "vault_addr_marker: https://w.example:8200\n");
+        fx.write_yaml("", "transport_tail_max_connections: 7\n");
         bounded(fx.reloader.run()).await.unwrap();
         let actions: Vec<String> = fx.seen().into_iter().map(|s| s.action).collect();
         assert_eq!(
@@ -28030,7 +28742,7 @@ mod reload_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_file_reverted_to_the_baseline_clears_the_pending_set() {
         let fx = Fx::with_baseline("revert").await;
-        fx.write_yaml("", "vault_addr_marker: https://w.example:8200\n");
+        fx.write_yaml("", "transport_tail_max_connections: 7\n");
         bounded(fx.reloader.run()).await.unwrap();
         assert_eq!(fx.status_lines().len(), 1);
         fx.write_yaml("", "");
@@ -28045,7 +28757,7 @@ mod reload_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refused_reload_publishes_no_pending_set() {
         let fx = Fx::with_baseline("refused-publishes-nothing").await;
-        fx.write_yaml("", "vault_addr_marker: https://w.example:8200\n");
+        fx.write_yaml("", "transport_tail_max_connections: 7\n");
         fx.write_bindings("schema_version: [\n");
         assert!(bounded(fx.reloader.run()).await.is_err());
         assert!(fx.status_lines().is_empty());
@@ -33984,17 +34696,24 @@ pub(crate) mod journal_capture {
 #[cfg(unix)]
 #[cfg(test)]
 mod revocation_tests {
-    use super::reload_fixture::*;
     use super::*;
+    use crate::desired::{Desired, Initiator, MemControl};
+    use maknae_vault::test_pki::listed;
 
-    async fn bounded<T>(f: impl Future<Output = T>) -> T {
-        tokio::time::timeout(Duration::from_secs(30), f)
-            .await
-            .expect("within 30 s")
+    impl<F: Fn() -> Option<Vec<u8>> + Send + Sync> Presenting for F {
+        fn serial(&self) -> Option<Vec<u8>> {
+            self()
+        }
+
+        fn renew(&self) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Err("this presenter makes no leaf".to_string()) })
+        }
     }
 
-    fn the_issuers(serial: u8) -> Vec<u8> {
-        pki().int.crl(&[&[serial; 20]])
+    pub(super) fn issuer() -> Arc<crate::issuer::KernelIssuer> {
+        maknae_crypto::init().unwrap();
+        let (cert, key) = crate::test_fixtures::issuer_material();
+        crate::issuer::KernelIssuer::from_parts(cert, key, "dev-01").unwrap()
     }
 
     fn journaled(from: usize, needle: &str) -> Vec<String> {
@@ -34005,226 +34724,682 @@ mod revocation_tests {
         journal_capture::since(0, "").1
     }
 
-    #[tokio::test]
-    async fn a_boot_with_no_crl_to_fetch_starts_and_says_so() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
+    const OWN_LEAF: &str = "maknaed: crl: the revocation list names the kernel's own leaf";
+
+    #[test]
+    fn a_boot_installs_a_list_of_the_stored_revocations() {
+        let mem = MemControl::default();
+        let until = unix_now() + 3_600;
+        let earlier = Desired::over(&mem, 1).unwrap();
+        earlier.revoke(vec![0x0a; 16], until, Initiator::Person);
+        earlier.save().unwrap();
+        earlier.revoke(vec![0x0b; 16], until, Initiator::Kernel);
+        earlier.save().unwrap();
+        let stored = earlier.revoked();
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            issuer(),
+            Desired::over(&MemControl::with_layer(mem.layer()), 2).unwrap(),
+            Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
+        );
         let from = mark();
-        r.at_boot().await;
-        assert_eq!(r.crl.der(), None);
-        let lines = journaled(from, "sentinel-881-nothing-queued");
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(lines[0].contains("no revocation list at boot"), "{lines:?}");
-        assert!(lines[0].contains("starting without one"), "{lines:?}");
-    }
-
-    #[tokio::test]
-    async fn a_failed_fetch_keeps_the_list_and_is_journaled() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        let good = the_issuers(0x11);
-        crls.answers.lock().unwrap().extend([
-            Ok(good.clone()),
-            Err("sentinel-881-vault-down".into()),
-            Ok(pki().root.crl(&[&[0x22; 20]])),
-            Ok(b"sentinel-881-not-a-crl".to_vec()),
-        ]);
-        r.at_boot().await;
-        assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()));
-        for needle in ["sentinel-881-vault-down", "does not verify", "not a CRL"] {
-            let from = mark();
-            r.refetch(None, true).await;
-            assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()), "{needle}");
-            let lines = journaled(from, needle);
-            assert_eq!(lines.len(), 1, "{needle}: {lines:?}");
-            assert!(lines[0].contains("the list held stays"), "{lines:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_list_the_kernels_leaf_does_not_verify_through_is_neither_installed_nor_sent() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        let other =
-            maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
-        crls.answers.lock().unwrap().push_back(Ok(other.crl(&[])));
-        let changed = r.crl.changed();
-        r.refetch(None, true).await;
-        assert_eq!(r.crl.der(), None);
-        assert!(
-            !changed.has_changed().unwrap(),
-            "nothing for a session to send"
-        );
-    }
-
-    fn journaled_count(from: usize, needle: &str) -> usize {
-        journaled(from, needle).len()
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_failed_boot_fetch_is_installed_by_a_retry_with_no_new_ask() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        let good = the_issuers(0x55);
-        crls.answers.lock().unwrap().extend([
-            Err("sentinel-881-boot-down".into()),
-            Err("sentinel-881-still-down".into()),
-            Ok(good.clone()),
-        ]);
-        let from = mark();
-        let started = tokio::time::Instant::now();
-        let retry = r.at_boot().await;
-        let mut changed = r.crl.changed();
-        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow(retry));
-        bounded(changed.changed()).await.unwrap();
-        assert_eq!(started.elapsed(), Duration::from_secs(15), "5 s, then 10 s");
-        assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()));
-        assert_eq!(crls.fetched.load(std::sync::atomic::Ordering::SeqCst), 3);
-        assert_eq!(journaled_count(from, "sentinel-881-boot-down"), 1);
+        let now = unix_now();
+        r.publish(now).unwrap();
+        let der = r.crl.der().expect("a list is installed");
+        let got = listed(&der);
+        assert_eq!(got.this_update, now as i64);
         assert_eq!(
-            journaled_count(from, "sentinel-881-still-down"),
-            0,
-            "not every retry"
+            got.revoked,
+            stored
+                .iter()
+                .map(|(serial, at)| (serial.clone(), at.at as i64))
+                .collect::<Vec<_>>()
         );
+        assert!(r.crl.lists(&[0x0a; 16]) && r.crl.lists(&[0x0b; 16]));
         assert_eq!(
-            journaled_count(from, "maknaed: crl: the revocation list was fetched again"),
-            0,
-            "no list was ever held"
-        );
-        assert_eq!(
-            journaled_count(
+            journaled(
                 from,
-                "maknaed: crl: a new revocation list is installed: 1 entries"
-            ),
+                "maknaed: crl: a new revocation list is installed: 2 entries"
+            )
+            .len(),
             1
         );
+        assert!(journaled(from, OWN_LEAF).is_empty());
     }
 
-    #[tokio::test]
-    async fn a_list_naming_the_kernels_own_leaf_is_installed_and_says_what_mints_a_new_one() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        let own = maknae_vault::test_pki::identity_serial(&pki().kernel);
-        let listed = pki().int.crl(&[&own]);
-        crls.answers.lock().unwrap().push_back(Ok(listed.clone()));
+    #[test]
+    fn a_list_naming_the_leaf_the_kernel_presents_is_installed_and_says_so() {
+        let issuer = issuer();
+        let desired = Desired::in_memory(1).unwrap();
+        let key = maknae_vault::identity_public_from_hex(
+            &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
+        )
+        .unwrap();
+        let now = unix_now();
+        let kernel = maknae_vault::PlaneSubject::Fixed(maknae_vault::Plane::Kernel);
+        let presented = issuer.sign(&kernel, &key, now).unwrap();
+        let newer = issuer.sign(&kernel, &key, now + 1).unwrap();
+        let shown = presented.serial.clone();
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            Arc::clone(&issuer),
+            Arc::clone(&desired),
+            Arc::new(move || Some(shown.clone())),
+            Arc::new(crate::issue_socket::NoKeys),
+        );
+        desired.revoke(vec![0x0c; 16], now + 3_600, Initiator::Person);
         let from = mark();
-        let changed = r.crl.changed();
-        r.refetch(None, true).await;
-        assert_eq!(r.crl.der().as_deref(), Some(listed.as_slice()));
-        assert!(changed.has_changed().unwrap(), "it is sent");
-        let lines = journaled(from, "the kernel's own leaf");
-        assert_eq!(lines.len(), 1, "{lines:?}");
+        r.publish(now).unwrap();
+        assert!(journaled(from, OWN_LEAF).is_empty(), "another serial");
+        desired.revoke(newer.serial.clone(), now + 3_600, Initiator::Person);
+        let from = mark();
+        r.publish(now).unwrap();
+        assert!(r.crl.lists(&newer.serial));
         assert!(
-            lines[0].contains("until a restart or the leaf's next rotation mints a new one"),
-            "{lines:?}"
+            journaled(from, OWN_LEAF).is_empty(),
+            "a newer held leaf is not the one presented"
         );
+        desired.revoke(presented.serial.clone(), now + 3_600, Initiator::Person);
+        let from = mark();
+        r.publish(now).unwrap();
+        assert!(r.crl.lists(&presented.serial));
+        assert_eq!(
+            journaled(from, OWN_LEAF),
+            [format!(
+                "{OWN_LEAF}; it is installed and sent, and members and agents refuse the kernel \
+                 until it presents a new leaf"
+            )]
+        );
+        let none = Revocation::new(
+            maknae_vault::Crl::none(),
+            issuer,
+            desired,
+            Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
+        );
+        let from = mark();
+        none.publish(now).unwrap();
+        assert!(journaled(from, OWN_LEAF).is_empty(), "no leaf is presented");
     }
 
-    #[tokio::test]
-    async fn a_list_that_differs_from_the_one_held_is_journaled_with_its_entries() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        let one = the_issuers(0x12);
-        let two = pki().int.crl(&[&[0x12; 20], &[0x13; 20]]);
-        crls.answers
-            .lock()
-            .unwrap()
-            .extend([Ok(one.clone()), Ok(one), Ok(two)]);
-        let installed = "maknaed: crl: a new revocation list is installed: ";
-        let from = mark();
-        r.at_boot().await;
-        assert_eq!(
-            journaled(from, installed),
-            [format!("{installed}1 entries")]
-        );
-        let from = mark();
-        r.refetch(None, true).await;
-        assert_eq!(journaled_count(from, installed), 0, "the same list");
-        r.refetch(None, true).await;
-        assert_eq!(
-            journaled(from, installed),
-            [format!("{installed}2 entries")]
-        );
-        assert_eq!(journaled_count(from, "the kernel's own leaf"), 0);
-    }
-
-    #[tokio::test]
-    async fn each_failed_ask_is_journaled_and_keeps_the_wait_and_a_timer_retry_is_quiet_and_doubles_it(
+    #[test]
+    fn an_unenroll_revokes_the_held_leaves_of_each_agent_and_helper_no_longer_enrolled_and_no_other(
     ) {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        crls.answers.lock().unwrap().extend([
-            Err("sentinel-881-ask-1".into()),
-            Err("sentinel-881-ask-2".into()),
-            Err("sentinel-881-timer".into()),
-        ]);
-        let from = mark();
-        let five = Duration::from_secs(5);
-        assert_eq!(r.refetch(None, true).await, Some(five));
-        assert_eq!(r.refetch(Some(five), true).await, Some(five));
-        assert_eq!(
-            r.refetch(Some(five), false).await,
-            Some(Duration::from_secs(10))
+        use maknae_vault::{Plane, PlaneSubject};
+        let desired = Desired::in_memory(1).unwrap();
+        let issuer = issuer();
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            Arc::clone(&issuer),
+            Arc::clone(&desired),
+            Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
         );
-        for (needle, n) in [
-            ("sentinel-881-ask-1", 1),
-            ("sentinel-881-ask-2", 1),
-            ("sentinel-881-timer", 0),
-        ] {
-            assert_eq!(journaled_count(from, needle), n, "{needle}");
+        let key = maknae_vault::identity_public_from_hex(
+            &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
+        )
+        .unwrap();
+        let now = unix_now();
+        let id = |name| maknae_config::AgentId::parse(name).unwrap();
+        let sign = |subject| issuer.sign(&subject, &key, now).unwrap().serial;
+        let hobi = [
+            sign(PlaneSubject::Agent(id("hobi"))),
+            sign(PlaneSubject::Helper(id("hobi"))),
+        ];
+        let jin = [
+            sign(PlaneSubject::Agent(id("jin"))),
+            sign(PlaneSubject::Agent(id("jin"))),
+            sign(PlaneSubject::Helper(id("jin"))),
+        ];
+        let egress = sign(PlaneSubject::Fixed(Plane::Egress));
+        let view = crate::enrollment::FixedEnrollment([(id("hobi"), 2001)].into());
+        r.revoke_departed(&view);
+        for serial in &jin {
+            assert!(r.crl.lists(serial));
+        }
+        for serial in hobi.iter().chain([&egress]) {
+            assert!(!r.crl.lists(serial));
+        }
+        assert_eq!(
+            issuer.names(),
+            ["maknae-agent-hobi", "maknae-egress", "maknae-helper-hobi"]
+        );
+        let unrecorded = || -> Vec<(Option<String>, String)> {
+            r.unrecorded()
+                .iter()
+                .map(|u| (u.name.clone(), u.reason.clone()))
+                .collect()
+        };
+        let recorded = unrecorded();
+        let names: Vec<_> = recorded.iter().map(|(name, _)| name.clone()).collect();
+        assert_eq!(
+            names,
+            [
+                Some("maknae-agent-jin".to_string()),
+                Some("maknae-agent-jin".to_string()),
+                Some("maknae-helper-jin".to_string()),
+            ]
+        );
+        for ((_, reason), serial) in recorded.iter().zip(&jin) {
+            assert!(
+                reason.starts_with(&format!("revoked: serial {}, until ", lower_hex(serial)))
+                    && reason.ends_with("; by unenroll of agent jin"),
+                "{reason}"
+            );
+        }
+        r.revoke_departed(&view);
+        assert_eq!(unrecorded(), recorded, "a leaf is revoked once");
+    }
+
+    /// One answer for every name.
+    struct OneKey(crate::issue_socket::Registered);
+
+    impl crate::issue_socket::Registry for OneKey {
+        fn registered(&self, _: &str) -> crate::issue_socket::Registered {
+            self.0.clone()
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn an_ask_during_the_retry_wait_fetches_at_once() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        let good = the_issuers(0x66);
-        crls.answers
+    fn key(key: &[u8]) -> crate::issue_socket::Registered {
+        crate::issue_socket::Registered::Key(key.to_vec())
+    }
+
+    /// A kernel started over `control`, `registered` the registry's answer for every name.
+    fn started(
+        control: &crate::desired::MemControl,
+        registered: crate::issue_socket::Registered,
+    ) -> (Arc<Desired>, Arc<Revocation>) {
+        let desired = Desired::over(control, 1).unwrap();
+        let (cert, key) = crate::test_fixtures::issuer_material();
+        let issuer =
+            crate::issuer::KernelIssuer::over(cert, key, "dev-01", desired.leaves()).unwrap();
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            issuer,
+            Arc::clone(&desired),
+            Arc::new(|| None),
+            Arc::new(OneKey(registered)),
+        );
+        (desired, r)
+    }
+
+    /// `subject`'s leaf, asked for by the key `registered` and stored.
+    fn stored_leaf(
+        (desired, r): &(Arc<Desired>, Arc<Revocation>),
+        subject: maknae_vault::PlaneSubject,
+        registered: &[u8],
+    ) -> Vec<u8> {
+        let key = maknae_vault::identity_public_from_hex(
+            &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
+        )
+        .unwrap();
+        let identity = Some(maknae_crypto::sha256(registered));
+        let leaf = r.issuer.sign_for(&subject, identity, &key, unix_now());
+        desired.leaves_changed();
+        desired.save().unwrap();
+        leaf.unwrap().serial
+    }
+
+    #[test]
+    fn a_leaf_issued_before_a_restart_is_refused_after_an_unenroll_and_a_new_enrollment() {
+        use maknae_vault::PlaneSubject;
+        let control = crate::desired::MemControl::default();
+        let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+        let first = started(&control, key(b"first"));
+        let old = [
+            stored_leaf(&first, PlaneSubject::Agent(hobi.clone()), b"first"),
+            stored_leaf(&first, PlaneSubject::Helper(hobi.clone()), b"first"),
+        ];
+        let enrolled = crate::enrollment::FixedEnrollment([(hobi.clone(), 2001)].into());
+
+        let (_, r) = started(&control, key(b"first"));
+        r.revoke_departed(&enrolled);
+        assert!(old.iter().all(|serial| !r.crl.lists(serial)));
+        r.revoke_departed(&crate::enrollment::FixedEnrollment(Default::default()));
+        assert!(old.iter().all(|serial| r.crl.lists(serial)));
+        r.desired.save().unwrap();
+
+        let third = started(&control, key(b"second"));
+        let new = stored_leaf(&third, PlaneSubject::Agent(hobi), b"second");
+        third.1.revoke_departed(&enrolled);
+        third.1.publish(unix_now()).unwrap();
+        assert!(old.iter().all(|serial| third.1.crl.lists(serial)));
+        assert!(!third.1.crl.lists(&new));
+    }
+
+    #[test]
+    fn a_leaf_is_revoked_when_its_agents_identity_key_was_replaced_with_no_unenroll_seen() {
+        use maknae_vault::PlaneSubject;
+        let control = crate::desired::MemControl::default();
+        let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+        let first = started(&control, key(b"first"));
+        let old = stored_leaf(&first, PlaneSubject::Agent(hobi.clone()), b"first");
+        let (_, r) = started(&control, key(b"second"));
+        r.revoke_departed(&crate::enrollment::FixedEnrollment([(hobi, 2001)].into()));
+        assert!(r.crl.lists(&old));
+        let reasons: Vec<String> = r.unrecorded().iter().map(|u| u.reason.clone()).collect();
+        assert_eq!(reasons.len(), 1);
+        assert!(
+            reasons[0].ends_with("; its identity key was replaced"),
+            "{reasons:?}"
+        );
+        r.desired.save().unwrap();
+        assert!(control.layer().issued.is_empty());
+    }
+
+    #[test]
+    fn an_enrolled_agents_leaf_ends_with_its_removed_key_and_not_with_an_unread_registry() {
+        use crate::issue_socket::Registered;
+        let control = crate::desired::MemControl::default();
+        let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+        let first = started(&control, key(b"first"));
+        let leaf = stored_leaf(
+            &first,
+            maknae_vault::PlaneSubject::Agent(hobi.clone()),
+            b"first",
+        );
+        let enrolled = crate::enrollment::FixedEnrollment([(hobi, 2001)].into());
+        let (_, unread) = started(&control, Registered::Unreadable);
+        unread.revoke_departed(&enrolled);
+        assert!(!unread.crl.lists(&leaf));
+        let (_, removed) = started(&control, Registered::Absent);
+        removed.revoke_departed(&enrolled);
+        assert!(removed.crl.lists(&leaf));
+        assert!(removed.unrecorded()[0]
+            .reason
+            .ends_with("; its identity key was removed"));
+    }
+
+    /// Keeps every record it is given; with `stalled`, never finishes an append.
+    #[derive(Default)]
+    struct Kept {
+        recs: std::sync::Mutex<Vec<AuditRecord>>,
+        stalled: bool,
+        failing: bool,
+        tried: std::sync::atomic::AtomicUsize,
+        entered: tokio::sync::Notify,
+    }
+
+    impl AuditEmit for Kept {
+        fn emit(
+            &self,
+            rec: &AuditRecord,
+        ) -> impl Future<Output = Result<(), maknae_audit_append::AuditError>> + Send {
+            let (stalled, failing) = (self.stalled, self.failing);
+            self.tried
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !stalled && !failing {
+                self.recs.lock().unwrap().push(rec.clone());
+            }
+            self.entered.notify_one();
+            async move {
+                if stalled {
+                    std::future::pending::<()>().await;
+                }
+                if failing {
+                    return Err(maknae_audit_append::AuditError::WritePrimary(
+                        "the test refuses the append".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unenrolls_records_cut_short_are_written_by_the_next_settle() {
+        use maknae_vault::PlaneSubject;
+        use std::task::{Context, Poll, Waker};
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            issuer(),
+            Desired::in_memory(1).unwrap(),
+            Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
+        );
+        let key = maknae_vault::identity_public_from_hex(
+            &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
+        )
+        .unwrap();
+        let jin = maknae_config::AgentId::parse("jin").unwrap();
+        for subject in [PlaneSubject::Agent(jin.clone()), PlaneSubject::Helper(jin)] {
+            r.issuer.sign(&subject, &key, unix_now()).unwrap();
+        }
+        r.revoke_departed(&crate::enrollment::FixedEnrollment(Default::default()));
+        let (seq, au3) = (Seq::new(), serde_json::json!({}));
+        let ctx = BootCtx {
+            event: "task",
+            host: "h",
+            socket: "s",
+            euid: 0,
+            session_id: 1,
+            seq: &seq,
+            au3_1: &au3,
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        let stalled = Kept {
+            stalled: true,
+            ..Kept::default()
+        };
+        {
+            let settle =
+                std::pin::pin!(r.record_revocations(&stalled, &ctx, Duration::from_secs(60)));
+            assert!(settle.poll(&mut cx).is_pending());
+        }
+        let kept = Kept::default();
+        let settle = std::pin::pin!(r.record_revocations(&kept, &ctx, Duration::from_secs(60)));
+        assert_eq!(settle.poll(&mut cx), Poll::Ready(()));
+        let objects: Vec<Option<String>> = kept
+            .recs
             .lock()
             .unwrap()
-            .extend([Err("sentinel-881-boot-down".into()), Ok(good.clone())]);
-        let retry = r.at_boot().await;
-        assert_eq!(retry, Some(Duration::from_secs(5)));
-        let mut changed = r.crl.changed();
-        let started = tokio::time::Instant::now();
-        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow(retry));
-        r.want();
-        bounded(changed.changed()).await.unwrap();
-        assert_eq!(started.elapsed(), Duration::ZERO);
-        assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()));
+            .iter()
+            .map(|rec| rec.object.clone())
+            .collect();
+        assert_eq!(
+            objects,
+            [
+                Some("maknae-agent-jin".to_string()),
+                Some("maknae-helper-jin".to_string())
+            ]
+        );
+        let again = Kept::default();
+        let settle = std::pin::pin!(r.record_revocations(&again, &ctx, Duration::from_secs(60)));
+        assert_eq!(settle.poll(&mut cx), Poll::Ready(()));
+        assert!(
+            again.recs.lock().unwrap().is_empty(),
+            "each is written once"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_admin_revocations_record_cut_short_is_written_by_the_next_settle() {
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            issuer(),
+            Desired::in_memory(1).unwrap(),
+            Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
+        );
+        let (seq, au3) = (Seq::new(), serde_json::json!({}));
+        let ctx = BootCtx {
+            event: "cert",
+            host: "h",
+            socket: "s",
+            euid: 0,
+            session_id: 1,
+            seq: &seq,
+            au3_1: &au3,
+        };
+        let serial = [0x2d; 8];
+        let stalled = Kept {
+            stalled: true,
+            ..Kept::default()
+        };
+        tokio::select! {
+            _ = r.revoke_by_admin(&serial, 0, &stalled, &ctx, Duration::from_secs(60)) => {
+                unreachable!("the append never finishes")
+            }
+            () = stalled.entered.notified() => {}
+        }
+        assert!(r.crl.lists(&serial));
+        let kept = Kept::default();
+        r.record_revocations(&kept, &ctx, Duration::from_secs(60))
+            .await;
+        let written: Vec<(String, Option<String>)> = kept
+            .recs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|rec| (rec.outcome.reason.clone(), rec.object.clone()))
+            .collect();
+        let until = r.desired.revoked()[0].1.until;
+        assert_eq!(
+            written,
+            [(
+                format!(
+                    "revoked: serial {}, until {until}; by admin uid 0; it is listed",
+                    lower_hex(&serial)
+                ),
+                None
+            )]
+        );
+        let again = Kept::default();
+        r.record_revocations(&again, &ctx, Duration::from_secs(60))
+            .await;
+        assert!(again.recs.lock().unwrap().is_empty(), "written once");
+    }
+
+    #[tokio::test]
+    async fn a_failed_append_is_kept_and_written_once_by_the_next_settle() {
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            issuer(),
+            Desired::in_memory(1).unwrap(),
+            Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
+        );
+        let (seq, au3) = (Seq::new(), serde_json::json!({}));
+        let ctx = BootCtx {
+            event: "task",
+            host: "h",
+            socket: "s",
+            euid: 0,
+            session_id: 1,
+            seq: &seq,
+            au3_1: &au3,
+        };
+        r.queue(Some("maknae-agent-jin".into()), "unenrolled".into(), false);
+        let failing = Kept {
+            failing: true,
+            ..Kept::default()
+        };
+        let answer = r
+            .revoke_by_admin(&[0x2f; 8], 0, &failing, &ctx, Duration::from_secs(60))
+            .await;
+        assert_eq!(
+            answer.unrecorded.as_deref(),
+            Some(
+                maknae_audit_append::AuditError::WritePrimary("the test refuses the append".into())
+                    .to_string()
+                    .as_str()
+            )
+        );
+        r.record_revocations(&failing, &ctx, Duration::from_secs(60))
+            .await;
+        assert_eq!(
+            failing.tried.load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "the admin's own try, then each entry once in the pass"
+        );
+        let kept = Kept::default();
+        r.record_revocations(&kept, &ctx, Duration::from_secs(60))
+            .await;
+        let written: Vec<(String, Option<String>)> = kept
+            .recs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|rec| (rec.outcome.reason.clone(), rec.object.clone()))
+            .collect();
+        assert_eq!(written.len(), 2, "{written:?}");
+        assert_eq!(
+            written[0],
+            (
+                "unenrolled".to_string(),
+                Some("maknae-agent-jin".to_string())
+            )
+        );
+        assert!(written[1].0.ends_with("; it is listed"), "{written:?}");
+        let again = Kept::default();
+        r.record_revocations(&again, &ctx, Duration::from_secs(60))
+            .await;
+        assert!(again.recs.lock().unwrap().is_empty(), "written once");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_failure_after_a_fetch_that_landed_is_journaled_and_retried_from_5_s() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        let first = the_issuers(0x77);
-        let second = the_issuers(0x78);
-        crls.answers.lock().unwrap().extend([
-            Ok(first.clone()),
-            Err("sentinel-881-glitch".into()),
-            Err("sentinel-881-glitch".into()),
-            Ok(second.clone()),
-        ]);
-        assert_eq!(r.at_boot().await, None);
-        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow(None));
-        let from = mark();
-        let mut changed = r.crl.changed();
-        let started = tokio::time::Instant::now();
-        r.want();
-        bounded(changed.changed()).await.unwrap();
-        assert_eq!(started.elapsed(), Duration::from_secs(15), "5 s, then 10 s");
-        assert_eq!(r.crl.der().as_deref(), Some(second.as_slice()));
-        assert_eq!(
-            journaled_count(from, "sentinel-881-glitch"),
-            1,
-            "the first failure only"
+    async fn the_records_queued_at_stop_are_written_within_the_drain_bound() {
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            issuer(),
+            Desired::in_memory(1).unwrap(),
+            Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
         );
+        let (seq, au3) = (Seq::new(), serde_json::json!({}));
+        let ctx = BootCtx {
+            event: "task",
+            host: "h",
+            socket: "s",
+            euid: 0,
+            session_id: 1,
+            seq: &seq,
+            au3_1: &au3,
+        };
+        r.queue(None, "stalled".into(), false);
+        let stalled = Kept {
+            stalled: true,
+            ..Kept::default()
+        };
+        let began = tokio::time::Instant::now();
+        finish_revocation_records(&r, &stalled, &ctx).await;
+        assert_eq!(began.elapsed(), AUDIT_DRAIN_SHUTDOWN_TIMEOUT);
+        assert_eq!(r.unwritten(), (1, 0));
         assert_eq!(
-            journaled_count(from, "maknaed: crl: the revocation list was fetched again"),
-            1
+            unwritten_line(r.unwritten()).as_deref(),
+            Some("maknaed: 1 cert.revoke record(s) were not written at stop, 0 of them still held by a request")
         );
+        r.unrecorded().clear();
+        assert_eq!(unwritten_line(r.unwritten()), None);
+        r.queue(Some("maknae-egress".into()), "first".into(), false);
+        r.queue(None, "held".into(), true);
+        r.queue(None, "second".into(), false);
+        let kept = Kept::default();
+        finish_revocation_records(&r, &kept, &ctx).await;
+        assert_eq!(r.unwritten(), (1, 1));
+        let written: Vec<(String, Option<String>, String, String)> = kept
+            .recs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|rec| {
+                (
+                    rec.outcome.reason.clone(),
+                    rec.object.clone(),
+                    rec.event.clone(),
+                    rec.action.clone(),
+                )
+            })
+            .collect();
+        let revoke = || crate::issuer::REVOKE_ACTION.to_string();
+        assert_eq!(
+            written,
+            [
+                (
+                    "first".into(),
+                    Some("maknae-egress".into()),
+                    "cert".into(),
+                    revoke()
+                ),
+                ("second".into(), None, "cert".into(), revoke())
+            ],
+            "the event and the action, from a context whose event is task"
+        );
+    }
+
+    #[test]
+    fn a_settle_during_an_admin_revocation_leaves_its_record_to_it() {
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            issuer(),
+            Desired::in_memory(1).unwrap(),
+            Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
+        );
+        let (seq, au3) = (Seq::new(), serde_json::json!({}));
+        let ctx = BootCtx {
+            event: "cert",
+            host: "h",
+            socket: "s",
+            euid: 0,
+            session_id: 1,
+            seq: &seq,
+            au3_1: &au3,
+        };
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        r.park_before_install(entered_tx, released);
+        let block_on = |work: std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>>| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(work);
+        };
+        let serial = [0x2e; 8];
+        let (handler, settled) = (Kept::default(), Kept::default());
+        std::thread::scope(|scope| {
+            let revoking = scope.spawn(|| {
+                block_on(Box::pin(async {
+                    r.revoke_by_admin(&serial, 0, &handler, &ctx, Duration::from_secs(60))
+                        .await;
+                }));
+            });
+            entered.recv().unwrap();
+            block_on(Box::pin(r.record_revocations(
+                &settled,
+                &ctx,
+                Duration::from_secs(60),
+            )));
+            release.send(()).unwrap();
+            revoking.join().unwrap();
+        });
+        assert!(settled.recs.lock().unwrap().is_empty());
+        let reasons: Vec<String> = handler
+            .recs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|rec| rec.outcome.reason.clone())
+            .collect();
+        assert_eq!(reasons.len(), 1);
+        assert!(reasons[0].ends_with("; it is listed"), "{reasons:?}");
+    }
+
+    #[test]
+    fn a_publish_holds_its_turn_from_reading_the_serials_until_it_installs() {
+        let desired = Desired::in_memory(1).unwrap();
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            issuer(),
+            Arc::clone(&desired),
+            Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
+        );
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        r.park_before_install(entered_tx, released);
+        let now = unix_now();
+        let first = {
+            let r = Arc::clone(&r);
+            std::thread::spawn(move || r.publish(now).unwrap())
+        };
+        entered.recv().unwrap();
+        assert!(
+            matches!(
+                r.publishing.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ),
+            "a signed list is installed before another publish reads the serials"
+        );
+        let serial = vec![0x5a; 16];
+        desired.revoke(serial.clone(), now + 3_600, Initiator::Kernel);
+        release.send(()).unwrap();
+        first.join().unwrap();
+        assert!(!r.crl.lists(&serial), "the first list was read before it");
+        r.publish(now).unwrap();
+        assert!(r.crl.lists(&serial));
     }
 
     #[test]
@@ -34236,42 +35411,6 @@ mod revocation_tests {
         .map(|w| w.as_secs())
         .collect();
         assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
-    }
-
-    #[tokio::test]
-    async fn a_reload_installs_the_new_list() {
-        let fx = Fx::with_baseline("crl-reload").await;
-        let crl = Arc::clone(&fx.reloader.revocation.crl);
-        let listed = the_issuers(0x33);
-        fx.crls
-            .answers
-            .lock()
-            .unwrap()
-            .push_back(Ok(listed.clone()));
-        let mut changed = crl.changed();
-        bounded(fx.reloader.run()).await.unwrap();
-        bounded(changed.changed()).await.unwrap();
-        assert_eq!(crl.der().as_deref(), Some(listed.as_slice()));
-        assert!(crl.lists(&[0x33; 20]));
-        assert!(
-            Arc::ptr_eq(fx.reloader.links.crl(), &crl),
-            "the links send this list"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_rotation_of_the_kernels_leaf_fetches_again() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow(None));
-        let rotated = on_rotation(&r);
-        let listed = the_issuers(0x44);
-        crls.answers.lock().unwrap().push_back(Ok(listed.clone()));
-        let mut changed = r.crl.changed();
-        rotated();
-        bounded(changed.changed()).await.unwrap();
-        assert_eq!(r.crl.der().as_deref(), Some(listed.as_slice()));
-        assert_eq!(crls.fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
 
@@ -37215,7 +38354,8 @@ mod agent_listener_tests {
             Mute,
         }
 
-        /// The uid hobi was enrolled at when the member was told to stop him, once per stop.
+        /// The uid hobi was enrolled at when the member was told to stop him, once per stop;
+        /// `None` once the list names a serial in `Members::watched`.
         type Told = Arc<std::sync::Mutex<Vec<Option<u32>>>>;
 
         /// Hobi's enrolled uid in the installed snapshot.
@@ -37291,6 +38431,7 @@ mod agent_listener_tests {
         struct Members {
             fx: Fx,
             told: Vec<(Component, Told)>,
+            watched: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
         }
 
         /// Hobi enrolled with a working task, and each member linked and sent its first state.
@@ -37318,8 +38459,20 @@ mod agent_listener_tests {
             .await;
             fx.baseline().set_hosts(crate::test_fixtures::BTS_HOSTS);
             let authorizer = Arc::clone(&fx.reloader.authorizer);
+            let revocation = Arc::clone(&fx.reloader.revocation);
+            let watched: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
+            let watching = Arc::clone(&watched);
             let _ = slot.set(Arc::new(move || {
-                authorizer.baseline().snapshot().agent_uid("hobi")
+                let listed = watching
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|serial| revocation.crl.lists(serial));
+                authorizer
+                    .baseline()
+                    .snapshot()
+                    .agent_uid("hobi")
+                    .filter(|_| !listed)
             }));
             fx.write_agent("hobi", "hobi-svc", HOBI_UID, "user");
             reload(&fx).await;
@@ -37342,7 +38495,7 @@ mod agent_listener_tests {
                 all.iter().all(|c| links.desired().is_open(c))
             })
             .await;
-            (Members { fx, told }, task)
+            (Members { fx, told, watched }, task)
         }
 
         fn told(m: &[(Component, Told)], c: &Component) -> Vec<Option<u32>> {
@@ -37431,13 +38584,89 @@ mod agent_listener_tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn unenrolling_an_agent_publishes_its_stop_then_lists_its_leaf_and_its_helpers() {
+            use maknae_vault::{Plane, PlaneSubject};
+            let answers = three().map(|c| (c, Answer::Applies));
+            let (m, _task) = hobi_with("removal-listed", &answers).await;
+            let revocation = &m.fx.reloader.revocation;
+            let key = maknae_vault::identity_public_from_hex(
+                &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
+            )
+            .unwrap();
+            let now = unix_now();
+            let sign = |subject| revocation.issuer.sign(&subject, &key, now).unwrap();
+            let agent = sign(PlaneSubject::Agent(hobi()));
+            let helper = sign(PlaneSubject::Helper(hobi()));
+            let member = sign(PlaneSubject::Fixed(Plane::Egress));
+            m.watched
+                .lock()
+                .unwrap()
+                .extend([agent.serial.clone(), helper.serial.clone()]);
+            m.fx.remove_enrollment("hobi");
+            reload(&m.fx).await;
+            for c in three() {
+                assert_eq!(
+                    told(&m.told, &c).first(),
+                    Some(&Some(HOBI_UID)),
+                    "{c:?} was told to stop hobi while he was enrolled and none of his leaves listed"
+                );
+            }
+            assert!(revocation.crl.lists(&agent.serial));
+            assert!(revocation.crl.lists(&helper.serial));
+            assert!(
+                !revocation.crl.lists(&member.serial),
+                "a member's leaf stays"
+            );
+            assert_eq!(revocation.issuer.names(), ["maknae-egress"]);
+            let revokes: Vec<_> =
+                m.fx.records()
+                    .into_iter()
+                    .filter(|r| r.action == crate::issuer::REVOKE_ACTION)
+                    .map(|r| {
+                        (
+                            r.event,
+                            r.outcome.result,
+                            r.object,
+                            r.source.uid,
+                            r.outcome.reason,
+                        )
+                    })
+                    .collect();
+            let revoked = |name: &str, leaf: &maknae_crypto::ca::Signed| {
+                (
+                    "cert".to_string(),
+                    "permit".to_string(),
+                    Some(name.to_string()),
+                    m.fx.reloader.euid,
+                    format!(
+                        "revoked: serial {}, until {}; by unenroll of agent hobi",
+                        lower_hex(&leaf.serial),
+                        maknae_vault::test_pki::validity(&leaf.certificate_der).1
+                    ),
+                )
+            };
+            assert_eq!(
+                revokes,
+                [
+                    revoked("maknae-agent-hobi", &agent),
+                    revoked("maknae-helper-hobi", &helper)
+                ]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_mute_member_holds_the_removal_no_longer_than_the_bound_and_is_still_owed_the_cut(
         ) {
             let answers = [
                 (Component::Egress, Answer::Mute),
                 (Component::Proxy, Answer::Applies),
             ];
-            let (Members { fx, told: members }, task) = hobi_with("removal-mute", &answers).await;
+            let (
+                Members {
+                    fx, told: members, ..
+                },
+                task,
+            ) = hobi_with("removal-mute", &answers).await;
             fx.remove_enrollment("hobi");
             let fx = Arc::new(fx);
             let reloading = {
@@ -41031,6 +42260,68 @@ mod task_sweep_tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revocation_is_listed_and_sent_to_a_connected_member() {
+        use crate::desired::Component;
+        use maknae_proto::desired::StandingDown;
+        let (tx, mut members) = tokio::sync::mpsc::unbounded_channel();
+        let dial: Arc<dyn crate::desired::link::StandingDial> = Arc::new(Duplexes(tx));
+        let b = booting(
+            Arc::new(ManualClock::at(1_000)),
+            Arc::new(hobi_enrolled()),
+            vec![(Component::Egress, dial)],
+        );
+        let r = Revocation::new(
+            Arc::clone(b.links.crl()),
+            super::revocation_tests::issuer(),
+            Arc::clone(&b.desired),
+            Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
+        );
+        b.boot(&Trail::new(0)).await;
+        let mut egress = tokio::time::timeout(Duration::from_secs(10), members.recv())
+            .await
+            .expect("egress is dialled")
+            .unwrap();
+        async fn down<T: maknae_proto::launch_wire::Framed>(io: &mut tokio::io::DuplexStream) -> T {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                maknae_vault::framed::read_framed(io),
+            )
+            .await
+            .expect("a frame within 10 s")
+            .unwrap()
+        }
+        let opening: maknae_proto::EgressOrder = down(&mut egress).await;
+        assert_eq!(opening, maknae_proto::EgressOrder::Control);
+        assert!(matches!(
+            down::<StandingDown>(&mut egress).await,
+            StandingDown::State(_)
+        ));
+        let serial = vec![0x5e; 16];
+        b.desired.revoke(
+            serial.clone(),
+            unix_now() + 3_600,
+            crate::desired::Initiator::Person,
+        );
+        r.publish(unix_now()).unwrap();
+        let mut parts = maknae_vault::CrlParts::default();
+        let sent = loop {
+            match down::<StandingDown>(&mut egress).await {
+                StandingDown::CrlPart(p) => {
+                    if let Some(der) = parts.push(p.index, p.last, &p.bytes.0) {
+                        break der;
+                    }
+                }
+                StandingDown::State(_) | StandingDown::Beat { .. } => {}
+            }
+        };
+        assert_eq!(r.crl.der().as_deref(), Some(sent.as_slice()));
+        let held = maknae_vault::Crl::none();
+        held.install(&sent).unwrap();
+        assert!(held.lists(&serial));
+    }
+
     #[tokio::test]
     async fn a_lapse_is_still_recorded() {
         let (_blobs, clock, store) = mem(1_000);
@@ -42100,5 +43391,758 @@ mod reply_encoding_tests {
                 "the reply's bytes are unchanged"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cert_tests {
+    #![allow(clippy::disallowed_methods)]
+    use super::reload_fixture::*;
+    use super::*;
+    use maknae_vault::{
+        ChannelPeer, ControlTrust, PeerAuth, Plane, PlaneClient, PlaneConnector, PlaneListener,
+        PlaneSubject, RejectReason, SanRule, ServerIdentity,
+    };
+
+    const REVOKE_TO_ADMIN: &str =
+        "schema_version: 1\nroles:\n  admin:\n    allow:\n      - \"admin.cert.revoke\"\n";
+    const TD: &str = "dev-01";
+    const ROOT: u32 = 0;
+
+    async fn revoking(tag: &str) -> Fx {
+        fixture(tag, REVOKE_TO_ADMIN, Some(ROOT_ADMIN)).await
+    }
+
+    fn name_of(uid: u32) -> &'static str {
+        if uid == ROOT {
+            "root"
+        } else {
+            "daemon"
+        }
+    }
+
+    /// The reply to `serial` asked by `uid` through the handler, the fixture's PDP and its
+    /// reload turn, and the request records.
+    async fn ask(fx: &Fx, uid: u32, serial: &[u8]) -> (RespResult, Vec<AuditRecord>) {
+        let user = name_of(uid).to_string();
+        let verb = Verb::AdminCertRevoke {
+            serial: maknae_proto::Bytes::new(serial.to_vec().into()),
+        };
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let body = maknae_proto::encode_request(&maknae_proto::Request {
+            task: None,
+            protocol_version: PROTOCOL_VERSION,
+            verb: verb.clone(),
+        })
+        .unwrap();
+        maknae_proto::write_frame(&mut client, maknae_proto::class_of(&verb), &body)
+            .await
+            .unwrap();
+        let emit = Arc::new(crate::desired::Kept::default());
+        let authorizer = Arc::clone(&fx.reloader.authorizer);
+        let backend = Arc::new(maknae_security::guarded_backend_name(&*authorizer));
+        let agents = fx.reloader.agent_admission(
+            Arc::new(crate::task::UnverifiedSigner),
+            crate::egress_socket::no_reach("no egress socket in this test"),
+            &maknae_config::ProxyConfig {
+                socket_path: maknae_config::default_proxy_socket_path(),
+                address: None,
+                max_identities: 64,
+                max_identities_per_subject: 64,
+            },
+        );
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            handle(
+                server,
+                Some("spiffe://d/plane/cli".to_string()),
+                SessionRecord::for_test(uid, Some(user.clone())).into(),
+                FactsGate::allow_as(Some(user), None),
+                Arc::clone(&emit),
+                maknae_config::transport_from_section(None).unwrap(),
+                serde_json::json!({}),
+                authorizer,
+                Arc::new(crate::live::LiveConfig::new(ConfigView::default(), None)),
+                backend,
+                Arc::new("US".to_string()),
+                Arc::new("ml-dsa-87".to_string()),
+                Arc::new(None),
+                crate::egress::unavailable_egress(),
+                Duration::from_secs(10),
+                maknae_io::DelegatedFds::new(1),
+                Arc::clone(&fx.reloader) as Arc<dyn AdminOps>,
+                Arc::new(crate::conversation::mem_store::MemStore::default()),
+                agents,
+            ),
+        )
+        .await
+        .expect("the request is served");
+        let caps = maknae_proto::FrameCaps {
+            control: 1 << 20,
+            attempt: 1 << 20,
+            prompt: 1 << 20,
+            launch_input: 0,
+        };
+        let (_, reply) = tokio::time::timeout(
+            Duration::from_secs(10),
+            maknae_proto::read_frame_zeroizing(&mut client, &caps),
+        )
+        .await
+        .expect("a reply in time")
+        .expect("a reply");
+        let records = emit
+            .records()
+            .into_iter()
+            .filter(|r| r.event == "request")
+            .collect();
+        (
+            maknae_proto::decode_response(&reply).unwrap().result,
+            records,
+        )
+    }
+
+    fn revoked_until(result: &RespResult) -> u64 {
+        match result {
+            RespResult::Ok(Payload::CertRevoked(r)) => r.until,
+            other => panic!("not a revocation: {other:?}"),
+        }
+    }
+
+    fn refusal(result: &RespResult) -> (maknae_proto::ProtoErrCode, String) {
+        match result {
+            RespResult::Err(e) => (e.code.clone(), e.message.clone()),
+            other => panic!("not a refusal: {other:?}"),
+        }
+    }
+
+    /// Each request record's result and reason.
+    fn outcomes(records: &[AuditRecord]) -> Vec<(String, String, Option<String>)> {
+        records
+            .iter()
+            .map(|r| {
+                (
+                    r.outcome.result.clone(),
+                    r.outcome.reason.clone(),
+                    r.object.clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn cert_revokes(fx: &Fx) -> Vec<(String, Option<String>)> {
+        fx.records()
+            .into_iter()
+            .filter(|r| r.action == crate::issuer::REVOKE_ACTION)
+            .map(|r| (r.outcome.reason, r.object))
+            .collect()
+    }
+
+    fn stored(fx: &Fx, serial: &[u8]) -> Option<u64> {
+        fx.reloader
+            .desired
+            .revoked()
+            .into_iter()
+            .find(|(s, _)| s == serial)
+            .map(|(_, r)| r.until)
+    }
+
+    /// Leaves for one member, signed and held by the fixture's issuer.
+    struct Signing(Arc<crate::issuer::KernelIssuer>, PlaneSubject);
+
+    impl maknae_vault::LeafSource for Signing {
+        fn issue<'a>(
+            &'a self,
+            csr_der: &'a [u8],
+        ) -> maknae_vault::standing::BoxFuture<'a, Result<Vec<u8>, maknae_vault::VaultError>>
+        {
+            Box::pin(async move {
+                let key = maknae_crypto::ca::csr_public_key(csr_der).unwrap();
+                Ok(self
+                    .0
+                    .sign(&self.1, &key, unix_now())
+                    .unwrap()
+                    .certificate_der)
+            })
+        }
+    }
+
+    fn member(fx: &Fx, plane: Plane) -> Arc<PlaneClient> {
+        let subject = PlaneSubject::Fixed(plane);
+        let leaves = Signing(Arc::clone(&fx.reloader.revocation.issuer), subject.clone());
+        Arc::new(PlaneClient::with_source(subject, TD, Arc::new(leaves)).unwrap())
+    }
+
+    fn pin(crl: Arc<maknae_vault::Crl>) -> Arc<ControlTrust> {
+        ControlTrust::from_pin(
+            &maknae_vault::CaBundle {
+                int_der: crate::test_fixtures::issuer_material().0.to_vec(),
+            },
+            crl,
+        )
+        .unwrap()
+    }
+
+    /// One Egress dial to a kernel listener that checks the fixture's list; what the listener
+    /// made of it.
+    async fn dial(
+        listener: &PlaneListener,
+        path: &Path,
+        egress: &PlaneClient,
+    ) -> Result<ChannelPeer, RejectReason> {
+        let accept = async {
+            let (raw, creds) = listener.accept_raw().await.unwrap();
+            listener
+                .finish_handshake(raw, creds, Duration::from_secs(10))
+                .await
+                .map(|s| s.peer().clone())
+                .map_err(|r| r.reason)
+        };
+        let trust = pin(maknae_vault::Crl::none());
+        let client = PlaneConnector::connect_control(
+            path,
+            egress,
+            &trust,
+            SanRule::for_plane(Plane::Kernel, TD),
+        );
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(accept, client).0
+        })
+        .await
+        .expect("the handshake ends")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_admin_revokes_a_serial_and_the_next_handshake_with_that_leaf_is_refused() {
+        maknae_crypto::init().unwrap();
+        let fx = revoking("cert-revoke-handshake").await;
+        let (cert, key) = crate::test_fixtures::issuer_material();
+        let kernel = Arc::new(
+            PlaneClient::with_source(
+                PlaneSubject::Fixed(Plane::Kernel),
+                TD,
+                Arc::new(Signing(
+                    crate::issuer::KernelIssuer::from_parts(cert, key, TD).unwrap(),
+                    PlaneSubject::Fixed(Plane::Kernel),
+                )),
+            )
+            .unwrap(),
+        );
+        kernel.mint().await.unwrap();
+        let egress = member(&fx, Plane::Egress);
+        egress.mint().await.unwrap();
+        let serial = egress.leaf_serial().unwrap();
+        let (name, ends) = fx.reloader.revocation.issuer.held_as(&serial).unwrap();
+        assert_eq!(name, "maknae-egress");
+        assert_eq!(fx.reloader.revocation.issuer.held_as(&[0x01; 16]), None);
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("control.sock");
+        let listener = PlaneListener::bind(
+            &path,
+            ServerIdentity::attach(&kernel).unwrap(),
+            pin(Arc::clone(&fx.reloader.revocation.crl)),
+            &PeerAuth::PlaneLeaf {
+                accept: SanRule::for_plane(Plane::Egress, TD),
+            },
+            maknae_vault::SocketAccess::Group(None),
+        )
+        .unwrap();
+        assert_eq!(
+            dial(&listener, &path, &egress).await,
+            Ok(ChannelPeer::Certified {
+                san: Plane::Egress.uri_san(TD),
+                serial: serial.clone(),
+            })
+        );
+        let padded = [&[0, 0][..], &serial].concat();
+        let (answer, records) = ask(&fx, ROOT, &padded).await;
+        assert_eq!(revoked_until(&answer), ends);
+        let hex = lower_hex(&serial);
+        assert_eq!(
+            outcomes(&records),
+            [("permit".into(), "authorized".into(), Some(hex.clone()))]
+        );
+        assert_eq!(
+            cert_revokes(&fx),
+            [(
+                format!("revoked: serial {hex}, until {ends}; by admin uid 0; it is listed"),
+                Some(name)
+            )]
+        );
+        assert_eq!(stored(&fx, &serial), Some(ends));
+        assert_eq!(
+            fx.reloader.desired.revoked().len(),
+            1,
+            "one entry, in one form"
+        );
+        assert_eq!(
+            dial(&listener, &path, &egress).await,
+            Err(RejectReason::ChainOrCa)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_issue_socket_serves_the_egress_account_and_records_on_the_trail() {
+        maknae_crypto::init().unwrap();
+        let fx = revoking("issue-socket-wiring").await;
+        let me = nix::unistd::geteuid().as_raw();
+        let kernel = member(&fx, Plane::Kernel);
+        kernel.mint().await.unwrap();
+        let key = maknae_vault::IdentityKey::generate().unwrap();
+        let identity = fx.reloader.config_dir.join("identity");
+        std::fs::create_dir(&identity).unwrap();
+        std::fs::write(identity.join("maknae-egress.pub"), key.public_hex()).unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("issue.sock");
+        let wctx = WhereCtx {
+            host: "issue-host".into(),
+            socket: "s".into(),
+            au3_1: serde_json::Value::Null,
+        };
+        let members = crate::desired::link::Members::new(
+            (false, true, false),
+            LaunchSite::default(),
+            Some(me),
+            false,
+            None,
+        );
+        let (task, stop) = serve_issue_socket(
+            &path,
+            (
+                &ServerIdentity::attach(&kernel).unwrap(),
+                &pin(maknae_vault::Crl::none()),
+            ),
+            &fx.reloader,
+            (&fx.reloader.sink.inner, &wctx, &Arc::new(SessionIds::new())),
+            &maknae_config::transport_from_section(None).unwrap(),
+            &members,
+        )
+        .expect("the issue socket is bound");
+        let subject = PlaneSubject::Fixed(Plane::Egress);
+        let egress = PlaneClient::with_source(
+            subject.clone(),
+            TD,
+            Arc::new(maknae_vault::SocketIssuer::new(
+                path.clone(),
+                subject,
+                key,
+                pin(maknae_vault::Crl::none()),
+                TD,
+            )),
+        )
+        .unwrap();
+        let minted = tokio::time::timeout(Duration::from_secs(60), egress.mint())
+            .await
+            .expect("the request is answered");
+        let issued: Vec<_> = fx
+            .records()
+            .into_iter()
+            .filter(|r| r.action == crate::issuer::ISSUE_ACTION)
+            .collect();
+        assert_eq!(issued.len(), 1, "{issued:?}");
+        assert_eq!(issued[0].object.as_deref(), Some("maknae-egress"));
+        assert_eq!(issued[0].where_.socket, path.display().to_string());
+        assert_eq!(issued[0].where_.host, "issue-host");
+        if me == 0 {
+            minted.unwrap();
+            let serial = egress.leaf_serial().unwrap();
+            assert_eq!(
+                fx.reloader.revocation.issuer.held_as(&serial).map(|h| h.0),
+                Some("maknae-egress".to_string())
+            );
+            assert_eq!(issued[0].outcome.result, "permit");
+        } else {
+            assert!(minted.is_err());
+            assert_eq!(issued[0].outcome.result, "deny");
+            assert!(
+                issued[0]
+                    .outcome
+                    .reason
+                    .starts_with("refused: not-registered;"),
+                "the registry is root's, so this account reads no key: {:?}",
+                issued[0].outcome.reason
+            );
+        }
+        stop.notify_one();
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("the socket stops")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_user_without_the_grant_is_denied_and_nothing_is_listed() {
+        let fx = fixture(
+            "cert-revoke-denied",
+            "schema_version: 1\nroles:\n  admin:\n    allow:\n      - \"admin.cert.revoke\"\n  user:\n    allow:\n      - \"session.list\"\n",
+            Some("schema_version: 1\nbindings:\n  admin: [\"root\"]\n  user: [\"daemon\"]\n"),
+        )
+        .await;
+        let serial = [0x3c; 16];
+        let (answer, records) = ask(&fx, daemon_uid(), &serial).await;
+        assert_eq!(refusal(&answer).0, maknae_proto::ProtoErrCode::Unauthorized);
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| (r.outcome.result.as_str(), r.subject.role.as_deref()))
+                .collect::<Vec<_>>(),
+            [("deny", Some("user"))]
+        );
+        assert_eq!(fx.reloader.desired.revoked(), []);
+        assert!(!fx.reloader.revocation.crl.lists(&serial));
+        assert_eq!(cert_revokes(&fx), []);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_serial_the_kernel_did_not_issue_is_kept_for_the_longest_leaf_lifetime() {
+        let fx = fixture(
+            "cert-revoke-unissued",
+            REVOKE_TO_ADMIN,
+            Some("schema_version: 1\nbindings:\n  admin: [\"root\", \"daemon\"]\n"),
+        )
+        .await;
+        let serial = [0x5a; maknae_proto::CERT_SERIAL_MAX_BYTES];
+        let before = unix_now();
+        let (answer, _) = ask(&fx, daemon_uid(), &serial).await;
+        let after = unix_now();
+        let until = revoked_until(&answer);
+        assert!(
+            (before + crate::issuer::LIST_LIFETIME..=after + crate::issuer::LIST_LIFETIME)
+                .contains(&until),
+            "{before} {until} {after}"
+        );
+        assert_eq!(crate::issuer::LIST_LIFETIME, 259_200);
+        assert_eq!(stored(&fx, &serial), Some(until));
+        assert!(fx.reloader.revocation.crl.lists(&serial));
+        assert_eq!(
+            cert_revokes(&fx),
+            [(
+                format!(
+                    "revoked: serial {}, until {until}; by admin uid {}; it is listed",
+                    lower_hex(&serial),
+                    daemon_uid()
+                ),
+                None
+            )]
+        );
+        let later = [0x5b; 1];
+        let kept = unix_now() + 10 * crate::issuer::LIST_LIFETIME;
+        fx.reloader
+            .desired
+            .revoke(later.to_vec(), kept, crate::desired::Initiator::Person);
+        let (answer, _) = ask(&fx, ROOT, &later).await;
+        assert_eq!(
+            revoked_until(&answer),
+            kept,
+            "the stored end, not the one asked"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_serial_of_no_bytes_or_over_twenty_is_refused_and_nothing_is_listed() {
+        let fx = revoking("cert-revoke-bounds").await;
+        for (serial, len) in [(vec![], 0), (vec![0; 3], 0), (vec![0x11; 21], 21)] {
+            let (answer, records) = ask(&fx, ROOT, &serial).await;
+            assert_eq!(
+                refusal(&answer),
+                (
+                    maknae_proto::ProtoErrCode::BadRequest,
+                    "a serial is 1 to 20 bytes".into()
+                )
+            );
+            assert_eq!(
+                outcomes(&records),
+                [
+                    ("permit".into(), "authorized".into(), None),
+                    (
+                        "deny".into(),
+                        format!(
+                            "the serial is {len} bytes without its leading zero bytes, not 1 to 20"
+                        ),
+                        None
+                    )
+                ]
+            );
+        }
+        assert_eq!(fx.reloader.desired.revoked(), []);
+        assert_eq!(cert_revokes(&fx), []);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revoking_the_kernels_own_leaf_makes_it_a_new_one_at_once() {
+        maknae_crypto::init().unwrap();
+        let fx = revoking("cert-revoke-own").await;
+        let kernel = member(&fx, Plane::Kernel);
+        kernel.mint().await.unwrap();
+        let own = kernel.leaf_serial().unwrap();
+        let r = &fx.reloader.revocation;
+        let presenting: Arc<PlaneClient> = Arc::clone(&kernel);
+        let revocation = Revocation::new(
+            Arc::clone(&r.crl),
+            Arc::clone(&r.issuer),
+            Arc::clone(&r.desired),
+            presenting,
+            Arc::new(crate::issue_socket::NoKeys),
+        );
+        let (seq, au3) = (Seq::new(), serde_json::json!({}));
+        let ctx = BootCtx {
+            event: "cert",
+            host: "h",
+            socket: "s",
+            euid: 0,
+            session_id: 1,
+            seq: &seq,
+            au3_1: &au3,
+        };
+        let answer = revocation
+            .revoke_by_admin(
+                &own,
+                0,
+                fx.reloader.sink.as_ref(),
+                &ctx,
+                Duration::from_secs(30),
+            )
+            .await;
+        assert_eq!(answer.shortfall_or_until(), Ok(answer.until));
+        let renewed = kernel.leaf_serial().unwrap();
+        assert_ne!(renewed, own);
+        assert!(r.crl.lists(&own));
+        assert!(!r.crl.lists(&renewed));
+        let written = cert_revokes(&fx);
+        assert_eq!(written.len(), 1);
+        assert!(
+            written[0].0.ends_with(
+                "; it is listed; it was the kernel's own leaf, and the kernel made itself a new one"
+            ),
+            "{:?}",
+            written[0].0
+        );
+
+        let other = [0x31; 8];
+        revocation
+            .revoke_by_admin(
+                &other,
+                0,
+                fx.reloader.sink.as_ref(),
+                &ctx,
+                Duration::from_secs(30),
+            )
+            .await;
+        assert_eq!(
+            kernel.leaf_serial(),
+            Some(renewed),
+            "another serial leaves it be"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_leaf_that_cannot_be_renewed_is_told_so() {
+        let fx = revoking("cert-revoke-unrenewed").await;
+        let own = vec![0x42; 8];
+        let r = &fx.reloader.revocation;
+        let shown = own.clone();
+        let revocation = Revocation::new(
+            Arc::clone(&r.crl),
+            Arc::clone(&r.issuer),
+            Arc::clone(&r.desired),
+            Arc::new(move || Some(shown.clone())),
+            Arc::new(crate::issue_socket::NoKeys),
+        );
+        let (seq, au3) = (Seq::new(), serde_json::json!({}));
+        let ctx = BootCtx {
+            event: "cert",
+            host: "h",
+            socket: "s",
+            euid: 0,
+            session_id: 1,
+            seq: &seq,
+            au3_1: &au3,
+        };
+        let answer = revocation
+            .revoke_by_admin(
+                &own,
+                0,
+                fx.reloader.sink.as_ref(),
+                &ctx,
+                Duration::from_secs(30),
+            )
+            .await;
+        assert_eq!(
+            answer.unrenewed.as_deref(),
+            Some("this presenter makes no leaf")
+        );
+        let (why, reply) = answer.shortfall_or_until().unwrap_err();
+        assert_eq!(
+            why,
+            format!(
+                "the serial is revoked until {}; it was the kernel's own leaf, and no new one could be made: this presenter makes no leaf",
+                answer.until
+            )
+        );
+        assert_eq!(
+            reply,
+            "the revocation is in force; it was the kernel's own leaf and no new one could be made, so components refuse the kernel until it has one"
+        );
+        assert!(cert_revokes(&fx)[0].0.ends_with(
+            "; it was the kernel's own leaf, and no new one could be made: this presenter makes no leaf"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revocation_whose_record_fails_is_in_force_and_told_so() {
+        let fx = revoking("cert-revoke-unrecorded").await;
+        fx.refuse(crate::issuer::REVOKE_ACTION);
+        let serial = [0x7b; 8];
+        let (answer, records) = ask(&fx, ROOT, &serial).await;
+        assert_eq!(
+            refusal(&answer),
+            (
+                maknae_proto::ProtoErrCode::Internal,
+                "the revocation is in force; its record is not on the trail yet".into()
+            )
+        );
+        assert!(
+            records[1]
+                .outcome
+                .reason
+                .contains("; its record is not on the trail yet: "),
+            "{:?}",
+            records[1].outcome.reason
+        );
+        assert!(fx.reloader.revocation.crl.lists(&serial));
+        assert_eq!(cert_revokes(&fx), []);
+        *fx.reloader.sink.refuse.lock().unwrap() = None;
+        let (seq, au3) = (Seq::new(), serde_json::json!({}));
+        let ctx = BootCtx {
+            event: "task",
+            host: "h",
+            socket: "s",
+            euid: 0,
+            session_id: 1,
+            seq: &seq,
+            au3_1: &au3,
+        };
+        for _ in 0..2 {
+            fx.reloader
+                .revocation
+                .record_revocations(fx.reloader.sink.as_ref(), &ctx, Duration::from_secs(30))
+                .await;
+        }
+        let written = cert_revokes(&fx);
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert!(written[0].0.contains(&lower_hex(&serial)));
+    }
+
+    fn refusing_lists(fx: &Fx, on: bool) {
+        fx.reloader
+            .revocation
+            .refusing
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revocation_that_is_not_listed_is_told_so() {
+        let fx = revoking("cert-revoke-unlisted").await;
+        let serial = [0x77; 8];
+        refusing_lists(&fx, true);
+        let (answer, records) = ask(&fx, ROOT, &serial).await;
+        assert_eq!(
+            refusal(&answer),
+            (
+                maknae_proto::ProtoErrCode::Internal,
+                "the revocation is saved, but this command could not install a list naming the serial".into()
+            )
+        );
+        let until = stored(&fx, &serial).expect("the revocation is stored");
+        let refused = maknae_crypto::ca::CaError::Encode("the test refuses the list".into());
+        let hex = lower_hex(&serial);
+        assert_eq!(
+            outcomes(&records),
+            [
+                ("permit".into(), "authorized".into(), Some(hex.clone())),
+                (
+                    "deny".into(),
+                    format!(
+                        "the serial is revoked until {until}; no list naming it is installed: {refused}"
+                    ),
+                    Some(hex.clone())
+                )
+            ]
+        );
+        assert!(!fx.reloader.revocation.crl.lists(&serial));
+        assert_eq!(
+            cert_revokes(&fx),
+            [(
+                format!(
+                    "revoked: serial {hex}, until {until}; by admin uid 0; no list naming it is installed: {refused}"
+                ),
+                None
+            )]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revocation_whose_save_fails_is_listed_recorded_and_told_so() {
+        let fx = revoking("cert-revoke-unsaved").await;
+        fx.refuse(GRAPH_TRANSITION_ACTION);
+        let first = [0x78; 8];
+        let (answer, records) = ask(&fx, ROOT, &first).await;
+        assert_eq!(
+            refusal(&answer),
+            (
+                maknae_proto::ProtoErrCode::Internal,
+                "the serial is listed now, but its save is not confirmed".into()
+            )
+        );
+        assert_eq!(records.len(), 2);
+        let until = stored(&fx, &first).expect("the serial is held");
+        let denied = &records[1].outcome.reason;
+        assert!(
+            denied.starts_with(&format!(
+                "the serial is revoked until {until}; its save is not confirmed: "
+            )) && !denied.contains("no list"),
+            "{denied:?}"
+        );
+        assert!(fx.reloader.revocation.crl.lists(&first), "listed at once");
+        let written = cert_revokes(&fx);
+        assert_eq!(written.len(), 1);
+        assert!(
+            written[0].0.starts_with(&format!(
+                "revoked: serial {}, until {until}; by admin uid 0; its save is not confirmed: ",
+                lower_hex(&first)
+            )) && written[0].0.ends_with("; it is listed"),
+            "{:?}",
+            written[0].0
+        );
+
+        *fx.reloader.sink.refuse.lock().unwrap() = None;
+        let second = [0x79; 8];
+        let (answer, _) = ask(&fx, ROOT, &second).await;
+        revoked_until(&answer);
+        for serial in [&first, &second] {
+            assert!(fx.reloader.revocation.crl.lists(serial));
+        }
+        let written = cert_revokes(&fx);
+        assert_eq!(
+            written.len(),
+            2,
+            "each revocation has its own record: {written:?}"
+        );
+        assert!(written[1].0.contains(&lower_hex(&second)));
+
+        refusing_lists(&fx, true);
+        fx.refuse(GRAPH_TRANSITION_ACTION);
+        let third = [0x7a; 8];
+        let (answer, _) = ask(&fx, ROOT, &third).await;
+        assert_eq!(
+            refusal(&answer).1,
+            "the revocation's save is not confirmed, and this command could not install a list naming the serial"
+        );
+        let written = cert_revokes(&fx);
+        assert!(
+            written[2].0.contains("; its save is not confirmed: ")
+                && written[2].0.contains("; no list naming it is installed: "),
+            "{:?}",
+            written[2].0
+        );
     }
 }

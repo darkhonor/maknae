@@ -73,10 +73,18 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
         .map_err(|e| e.to_string())?;
     let inputs = boot::trust_inputs(&source, config_dir, maknae_config::load_agent_client)
         .map_err(|e| e.to_string())?;
-    let ca = maknae_vault::load_ca_pin(&inputs.ca_dir).map_err(|e| e.to_string())?;
+    let ca = boot::issuer_pin(
+        &source,
+        config_dir,
+        0,
+        Path::new("/"),
+        maknae_vault::read_public_issuer,
+    )
+    .map_err(|e| e.to_string())?;
     let crl = maknae_vault::Crl::none();
-    let trust = maknae_vault::TrustBundle::from_pins(&[&ca], Arc::clone(&crl))
-        .map_err(|e| e.to_string())?;
+    let trust =
+        maknae_vault::ControlTrust::from_pin(&ca, Arc::clone(&crl)).map_err(|e| e.to_string())?;
+    let control = Arc::clone(&trust);
     let tmpfs = maknae_io::is_tmpfs(&runtime_dir).map_err(|e| e.to_string())?;
     let selinux =
         boot::selinux(Path::new(maknae_io::SELINUX_ENFORCE)).map_err(|e| e.to_string())?;
@@ -161,7 +169,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
             .agent
             .as_ref()
             .ok_or("an agent's helper read no client file")?;
-        let login = maknae_vault::AgentLogin::from_client(&inputs.ca_dir, client)?;
+        let subject = maknae_vault::PlaneSubject::Helper(client.agent.clone());
         let say: maknae_launch_gate::ordered::Say =
             Arc::new(|line: &str| eprintln!("maknae-launch: {line}"));
         let held = ordered::held_store(&state_dir, &dirs.state, &say)?;
@@ -176,14 +184,11 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
             orders: Arc::new(orders),
             held,
             say,
-            ca_dir: &inputs.ca_dir,
-            trust_domain: &login.trust_domain,
+            control,
+            trust_domain: &inputs.trust_domain,
             tick: Arc::new(move || gate.tick()),
-            crl,
         };
-        return ordered::serve_from_systemd(&runtime, member, || {
-            maknae_vault::PlaneClient::for_helper(&login).map_err(|e| e.to_string())
-        });
+        return ordered::serve_from_systemd(&runtime, member, subject);
     };
     let idle = dirs.idle;
     let stops = stops.ok_or("a person's helper opened no feed for the kernel's stop state")?;

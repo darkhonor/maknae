@@ -23,6 +23,62 @@ pub(crate) fn read_plane_secret(
     )
 }
 
+/// A plane's own item, read without a pointer, only when this process runs as its account.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_plane_item(plane: KeychainPlane) -> Result<Zeroizing<String>, VaultError> {
+    let expected_uid = maknae_io::user_by_name(plane.account_name())
+        .ok()
+        .flatten()
+        .map(|u| u.uid.as_raw());
+    crate::keychain_policy::gate(nix::unistd::geteuid().as_raw(), expected_uid, plane)?;
+    read_item_from(
+        Path::new(crate::SYSTEM_KEYCHAIN),
+        &KeychainItem {
+            service: plane.service(),
+            account: crate::KEYCHAIN_ACCOUNT,
+        },
+    )
+}
+
+/// A private key a plane's item holds as lowercase hex, read as [`read_plane_item`] reads it.
+#[cfg(target_os = "macos")]
+pub fn read_plane_key(plane: KeychainPlane) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let not_hex = || {
+        VaultError::CredentialSource(format!(
+            "the {} item is not lower-case hexadecimal",
+            plane.service()
+        ))
+    };
+    let hex = read_plane_item(plane)?;
+    if !hex.len().is_multiple_of(2) {
+        return Err(not_hex());
+    }
+    crate::secret_source::decode_hex(hex.as_bytes()).map_err(|_| not_hex())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read_agent_identity(
+    id: &crate::agent_enroll::AgentId,
+    enrolled_uid: u32,
+) -> Result<Zeroizing<String>, VaultError> {
+    crate::keychain_policy::read_agent_identity_gated(
+        nix::unistd::geteuid().as_raw(),
+        enrolled_uid,
+        id,
+        |service, account| {
+            read_generic_in(
+                || {
+                    security_framework::os::macos::keychain::SecKeychain::open(Path::new(
+                        crate::SYSTEM_KEYCHAIN,
+                    ))
+                },
+                service,
+                account,
+            )
+        },
+    )
+}
+
 // The only permitted toggler of user interaction: its guard re-enables it unconditionally.
 #[cfg(target_os = "macos")]
 static KEYCHAIN_READ: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -310,7 +366,7 @@ pub(crate) mod tests {
     }
 
     fn pointer_in(dir: &tempfile::TempDir) -> PathBuf {
-        dir.path().join(KeychainPlane::Daemon.pointer_file())
+        dir.path().join(KeychainPlane::Graph.pointer_file())
     }
 
     /// #76: a symlinked pointer is refused, not followed.
@@ -322,7 +378,7 @@ pub(crate) mod tests {
         let p = pointer_in(&dir);
         std::os::unix::fs::symlink(&real, &p).unwrap();
         assert!(matches!(
-            observe_pointer(dir.path(), KeychainPlane::Daemon),
+            observe_pointer(dir.path(), KeychainPlane::Graph),
             Err(VaultError::KeychainPointer(_))
         ));
     }
@@ -334,7 +390,7 @@ pub(crate) mod tests {
         let p = pointer_in(&dir);
         std::os::unix::fs::symlink(dir.path().join("gone"), &p).unwrap();
         assert!(matches!(
-            observe_pointer(dir.path(), KeychainPlane::Daemon),
+            observe_pointer(dir.path(), KeychainPlane::Graph),
             Err(VaultError::KeychainPointer(_))
         ));
     }
@@ -346,7 +402,7 @@ pub(crate) mod tests {
         let p = pointer_in(&dir);
         std::fs::create_dir(&p).unwrap();
         assert!(matches!(
-            observe_pointer(dir.path(), KeychainPlane::Daemon),
+            observe_pointer(dir.path(), KeychainPlane::Graph),
             Err(VaultError::KeychainPointer(_))
         ));
     }
@@ -361,9 +417,30 @@ pub(crate) mod tests {
         std::fs::write(&p, "").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert!(matches!(
-            observe_pointer(dir.path(), KeychainPlane::Daemon),
+            observe_pointer(dir.path(), KeychainPlane::Graph),
             Err(VaultError::KeychainPointer(_))
         ));
+    }
+
+    /// #76: a symlinked pointer directory is refused, dangling or not.
+    #[test]
+    fn a_symlinked_pointer_directory_is_refused() {
+        let real = tempfile::tempdir().unwrap();
+        std::fs::write(pointer_in(&real), "").unwrap();
+        let holder = tempfile::tempdir().unwrap();
+        for target in [real.path().to_path_buf(), holder.path().join("gone")] {
+            let link = holder.path().join("private");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(
+                matches!(
+                    observe_pointer(&link, KeychainPlane::Graph),
+                    Err(VaultError::KeychainPointer(_))
+                ),
+                "{}",
+                target.display()
+            );
+            std::fs::remove_file(&link).unwrap();
+        }
     }
 
     /// #76: only a missing pointer reads as absent.
@@ -371,7 +448,7 @@ pub(crate) mod tests {
     fn an_absent_pointer_is_none() {
         let dir = tempfile::tempdir().unwrap();
         assert!(matches!(
-            observe_pointer(dir.path(), KeychainPlane::Daemon),
+            observe_pointer(dir.path(), KeychainPlane::Graph),
             Ok(None)
         ));
     }
@@ -383,7 +460,7 @@ pub(crate) mod tests {
         let p = pointer_in(&dir);
         std::fs::write(&p, "").unwrap();
         assert_eq!(
-            observe_pointer(dir.path(), KeychainPlane::Daemon).unwrap(),
+            observe_pointer(dir.path(), KeychainPlane::Graph).unwrap(),
             Some(p)
         );
     }
@@ -402,9 +479,9 @@ pub(crate) mod tests {
     #[test]
     fn a_test_process_is_not_the_daemon_account() {
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join(KeychainPlane::Daemon.pointer_file());
+        let p = dir.path().join(KeychainPlane::Graph.pointer_file());
         assert!(matches!(
-            read_plane_secret(&p, KeychainPlane::Daemon),
+            read_plane_secret(&p, KeychainPlane::Graph),
             Err(VaultError::WrongAccount { .. })
         ));
     }

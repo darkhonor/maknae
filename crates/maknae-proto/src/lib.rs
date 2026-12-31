@@ -11,6 +11,7 @@ mod error;
 pub mod forms;
 mod frame;
 mod host;
+pub mod issue;
 pub mod launch;
 pub mod launch_wire;
 mod mutation;

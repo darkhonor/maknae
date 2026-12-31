@@ -56,6 +56,7 @@ for b in $BINS $LAUNCH_BINS; do
     install -m 0755 "$(bin_src "$b")" "$TOP/SOURCES/$b"
 done
 install -m 0644 "$COMMON/maknaed.service"         "$TOP/SOURCES/"
+install -m 0644 "$COMMON/maknae-first-start.service" "$TOP/SOURCES/"
 install -m 0644 "$COMMON/maknae.sysusers"         "$TOP/SOURCES/"
 install -m 0644 "$COMMON/maknae.te"               "$TOP/SOURCES/"
 install -m 0644 "$COMMON/maknae.fc"               "$TOP/SOURCES/"

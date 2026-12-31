@@ -1,10 +1,7 @@
 mock_provider "vault" {}
 
 variables {
-  deployment_id     = "test"
   egress_bind_cidrs = ["10.0.0.5/32"]
-  runner_bind_cidrs = ["10.0.0.6/32"]
-  proxy_bind_cidrs  = ["10.0.0.7/32"]
 }
 
 run "no_apps_plans_no_minting" {
@@ -43,7 +40,7 @@ run "one_app" {
   }
   assert {
     condition     = vault_approle_auth_backend_role.egress.role_name == "maknae-egress" && vault_approle_auth_backend_role.egress.backend == "maknae-egress-approle" && vault_approle_auth_backend_role.egress.token_policies == toset(["maknae-egress", "maknae-egress-minting"])
-    error_message = "role maknae-egress carries its plane policy and the minting policy"
+    error_message = "role maknae-egress carries its own policy and the minting policy"
   }
   assert {
     condition     = vault_approle_auth_backend_role.egress.bind_secret_id == true && vault_approle_auth_backend_role.egress.token_type == "service" && vault_approle_auth_backend_role.egress.token_no_default_policy == true
@@ -105,40 +102,6 @@ run "policy_grants_nothing_else" {
     condition     = strcontains(vault_policy.egress_minting[0].policy, "path \"tr/sign/gh-z/sha2-256\"")
     error_message = "the policy follows transit_mount_path"
   }
-}
-
-run "enroll_policy_gains_the_egress_runner_and_proxy_paths" {
-  command = plan
-
-  assert {
-    condition     = vault_policy.maknae_enroll.policy == <<-EOT
-      path "auth/maknae-approle/role/maknaed/role-id"                    { capabilities = ["read"] }
-      path "auth/maknae-approle/role/maknaed/secret-id"                   { capabilities = ["create","update"] }
-      path "auth/maknae-approle/role/maknaed/secret-id-accessor/destroy" { capabilities = ["update"] }
-      path "maknae-pki-int/issuer/default/json"                               { capabilities = ["read"] }
-      path "auth/maknae-egress-approle/role/maknae-egress/role-id"                    { capabilities = ["read"] }
-      path "auth/maknae-egress-approle/role/maknae-egress/secret-id"                  { capabilities = ["create", "update", "list"] }
-      path "auth/maknae-egress-approle/role/maknae-egress/secret-id-accessor/destroy" { capabilities = ["update"] }
-      path "auth/maknae-runner-approle/role/maknae-tool-run-people/role-id"                    { capabilities = ["read"] }
-      path "auth/maknae-runner-approle/role/maknae-tool-run-people/secret-id"                  { capabilities = ["create", "update", "list"] }
-      path "auth/maknae-runner-approle/role/maknae-tool-run-people/secret-id-accessor/destroy" { capabilities = ["update"] }
-      path "auth/maknae-runner-approle/role/maknae-tool-run-agents/role-id"                    { capabilities = ["read"] }
-      path "auth/maknae-runner-approle/role/maknae-tool-run-agents/secret-id"                  { capabilities = ["create", "update", "list"] }
-      path "auth/maknae-runner-approle/role/maknae-tool-run-agents/secret-id-accessor/destroy" { capabilities = ["update"] }
-      path "auth/maknae-proxy-approle/role/maknae-proxy/role-id"                    { capabilities = ["read"] }
-      path "auth/maknae-proxy-approle/role/maknae-proxy/secret-id"                  { capabilities = ["create", "update", "list"] }
-      path "auth/maknae-proxy-approle/role/maknae-proxy/secret-id-accessor/destroy" { capabilities = ["update"] }
-    EOT
-    error_message = "maknae-enroll names the egress, runner and proxy role-id and SecretID paths"
-  }
-}
-
-run "egress_mount_equal_to_maknaed_mount_refused" {
-  command = plan
-  variables {
-    egress_approle_path = "maknae-approle"
-  }
-  expect_failures = [var.egress_approle_path]
 }
 
 run "egress_mount_equal_to_agent_mount_refused" {
@@ -289,5 +252,18 @@ run "names_at_the_minting_yaml_limits_accepted" {
   assert {
     condition     = vault_mount.transit[0].path == "Tr_${join("", [for i in range(61) : "x"])}"
     error_message = "a 64-byte transit mount of [A-Za-z0-9_-] is accepted"
+  }
+}
+
+run "the_enroll_policy_names_only_the_egress_role" {
+  command = plan
+
+  assert {
+    condition     = vault_policy.maknae_enroll.policy == <<-EOT
+      path "auth/maknae-egress-approle/role/maknae-egress/role-id"                    { capabilities = ["read"] }
+      path "auth/maknae-egress-approle/role/maknae-egress/secret-id"                  { capabilities = ["create", "update", "list"] }
+      path "auth/maknae-egress-approle/role/maknae-egress/secret-id-accessor/destroy" { capabilities = ["update"] }
+    EOT
+    error_message = "maknae-enroll names the egress role-id and SecretID paths, nothing else"
   }
 }

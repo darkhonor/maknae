@@ -285,32 +285,6 @@ impl<E: AuditEmit + Send + Sync + 'static> GraphWriter<E> {
     }
 }
 
-#[cfg(test)]
-impl<E> GraphWriter<E> {
-    pub(crate) fn dir_for_test(&self) -> &StateDir {
-        &self.dir
-    }
-
-    pub(crate) fn key_for_test(&self) -> &WrappingKey {
-        &self.key
-    }
-
-    /// The base the next writer reads, without a commit.
-    pub(crate) fn set_base_for_test(&self, graph: Arc<Graph>, revision: u64) {
-        *self.graph.write().unwrap_or_else(PoisonError::into_inner) = (graph, revision);
-        self.revision.store(revision, Ordering::Release);
-    }
-
-    /// Holds the next control commit after it reads its source, until `release` is notified.
-    pub(crate) fn hold_next_save(
-        &self,
-        entered: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-    ) {
-        *self.in_save.lock().unwrap_or_else(PoisonError::into_inner) = Some((entered, release));
-    }
-}
-
 /// The commits waiting on the committer; `None` once it has stopped. One lock orders an
 /// ask against the stop, so no ask outlives the committer unanswered.
 struct Asks {
@@ -346,18 +320,6 @@ pub(crate) struct GraphControl<E> {
     source: Slot,
 }
 
-#[cfg(test)]
-impl<E> GraphControl<E> {
-    pub(crate) fn waiting_for_test(&self) -> usize {
-        let waiting = self
-            .asks
-            .waiting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        waiting.as_ref().map_or(0, Vec::len)
-    }
-}
-
 impl<E: AuditEmit + Send + Sync + 'static> ControlStore for GraphControl<E> {
     fn load(&self) -> Result<Loaded, StoreError> {
         let writer = self.writer.upgrade();
@@ -388,5 +350,46 @@ impl<E: AuditEmit + Send + Sync + 'static> ControlStore for GraphControl<E> {
             .push(reply);
         self.asks.asked.notify_one();
         answer.blocking_recv().map_err(|_| gone())?
+    }
+}
+
+#[cfg(test)]
+mod for_test {
+    use super::*;
+
+    impl<E> GraphWriter<E> {
+        pub(crate) fn dir_for_test(&self) -> &StateDir {
+            &self.dir
+        }
+
+        pub(crate) fn key_for_test(&self) -> &WrappingKey {
+            &self.key
+        }
+
+        /// The base the next writer reads, without a commit.
+        pub(crate) fn set_base_for_test(&self, graph: Arc<Graph>, revision: u64) {
+            *self.graph.write().unwrap_or_else(PoisonError::into_inner) = (graph, revision);
+            self.revision.store(revision, Ordering::Release);
+        }
+
+        /// Holds the next control commit after it reads its source, until `release` is notified.
+        pub(crate) fn hold_next_save(
+            &self,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        ) {
+            *self.in_save.lock().unwrap_or_else(PoisonError::into_inner) = Some((entered, release));
+        }
+    }
+
+    impl<E> GraphControl<E> {
+        pub(crate) fn waiting_for_test(&self) -> usize {
+            let waiting = self
+                .asks
+                .waiting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            waiting.as_ref().map_or(0, Vec::len)
+        }
     }
 }

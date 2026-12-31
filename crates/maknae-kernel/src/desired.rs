@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use maknae_config::AgentId;
+use maknae_graph::control::Revoked;
 use maknae_proto::desired::{Ack, AgentResource, Applied, Resource, State, TaskRun};
 use maknae_proto::{TaskClose, TaskId};
 use maknae_vault::Audience;
@@ -58,6 +59,7 @@ pub const RECEIVED_AHEAD_MAX: u64 = 1 << 32;
 pub const ACKED_RUNS_MAX: usize = 256;
 /// Readings of the facts tried while a reload keeps replacing the view.
 const READINGS: usize = 4;
+pub(crate) const REVOKED_KEPT_SECS: u64 = maknae_proto::CERT_REVOKED_KEPT_SECS;
 const SAVE_RETRY_FIRST: Duration = maknae_proto::CONTROL_POLL_EVERY;
 const SAVE_RETRY_MAX: Duration = Duration::from_secs(300);
 
@@ -469,11 +471,22 @@ struct Inner {
     /// Since when each agent was contained, as stored, until a pass has read the facts.
     contained_stored: BTreeMap<AgentId, u64>,
     incidents: BTreeMap<u64, notice::Incident>,
+    /// Keyed by certificate serial.
+    revoked: BTreeMap<Vec<u8>, Revoked>,
 }
 
 impl Inner {
     fn changed(&mut self) {
         self.version += 1;
+    }
+
+    fn expire_revoked(&mut self, now: u64) {
+        let before = self.revoked.len();
+        self.revoked
+            .retain(|_, r| r.until.saturating_add(REVOKED_KEPT_SECS) >= now);
+        if self.revoked.len() != before {
+            self.changed();
+        }
     }
 
     fn owed_by(&self, agent: &AgentId) -> BTreeSet<Component> {
@@ -765,6 +778,7 @@ impl Inner {
 pub struct Desired {
     epoch: u64,
     state: Mutex<Inner>,
+    leaves: Arc<crate::issuer::Leaves>,
     store: Box<dyn ControlStore>,
     refreshing: Mutex<()>,
     kernel: watch::Sender<Arc<Vec<Resource>>>,
@@ -784,6 +798,14 @@ impl Desired {
     /// Loads every stored component and cut; a control layer that cannot be read refuses
     /// the open.
     pub(crate) fn open(store: Box<dyn ControlStore>, epoch: u64) -> Result<Self, StoreError> {
+        Self::open_at(store, epoch, wall_ms() / 1000)
+    }
+
+    fn open_at(
+        store: Box<dyn ControlStore>,
+        epoch: u64,
+        now_secs: u64,
+    ) -> Result<Self, StoreError> {
         let loaded = store.load()?;
         let now = Instant::now();
         let acked = loaded
@@ -821,8 +843,11 @@ impl Desired {
             acked,
             notices: loaded.notices,
             incidents: loaded.incidents,
+            revoked: loaded.revoked,
             ..Inner::default()
         };
+        inner.expire_revoked(now_secs);
+        let leaves = Arc::new(crate::issuer::Leaves::stored(loaded.issued));
         for (c, s) in &inner.stored {
             let (Component::Agent { agent, .. }, Some(since)) = (c, s.contained_since) else {
                 continue;
@@ -837,6 +862,7 @@ impl Desired {
         Ok(Desired {
             epoch,
             state: Mutex::new(inner),
+            leaves,
             store,
             refreshing: Mutex::new(()),
             kernel,
@@ -1030,6 +1056,48 @@ impl Desired {
     // poisoned guard still holds a consistent state.
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lists `serial`, whose certificate ends by `until` in unix seconds, and drops every serial
+    /// `REVOKED_KEPT_SECS` past its end. One already listed keeps its first time and the later
+    /// end. Nothing is committed here.
+    pub fn revoke(&self, serial: Vec<u8>, until: u64, by: Initiator) {
+        self.revoke_at(serial, until, by, wall_ms() / 1000);
+    }
+
+    fn revoke_at(&self, serial: Vec<u8>, until: u64, by: Initiator, now: u64) {
+        {
+            let mut inner = self.lock();
+            let listed = inner
+                .revoked
+                .entry(serial)
+                .or_insert(Revoked { at: now, until });
+            listed.until = listed.until.max(until);
+            inner.changed();
+            inner.expire_revoked(now);
+            match by {
+                Initiator::Person => inner.person = Some(inner.version),
+                Initiator::Kernel => {}
+            }
+        }
+        self.unsaved.notify_one();
+    }
+
+    /// The leaves the issuer holds, which the control layer stores.
+    pub(crate) fn leaves(&self) -> Arc<crate::issuer::Leaves> {
+        Arc::clone(&self.leaves)
+    }
+
+    /// The leaves held have changed. Nothing is committed here.
+    pub(crate) fn leaves_changed(&self) {
+        self.lock().changed();
+        self.unsaved.notify_one();
+    }
+
+    /// The revoked serials, in serial order.
+    pub fn revoked(&self) -> Vec<(Vec<u8>, Revoked)> {
+        let inner = self.lock();
+        inner.revoked.iter().map(|(s, r)| (s.clone(), *r)).collect()
     }
 
     /// The components the kernel links. One dropped owes nothing any more and keeps its
@@ -1590,8 +1658,8 @@ impl Desired {
 
 pub(crate) fn ring(tasks: &TaskStore, changes: &[Change]) {
     for change in changes {
-        if let Component::Agent { agent: a, .. } = &change.component {
-            tasks.ring(a);
+        if let Component::Agent { agent, uid } = &change.component {
+            tasks.ring(agent, *uid);
         }
     }
 }
@@ -1698,6 +1766,8 @@ impl ControlSource for Desired {
                 .collect(),
             notices: inner.notices.clone(),
             incidents: inner.incidents.clone(),
+            revoked: inner.revoked.clone(),
+            issued: self.leaves.issued(),
             revision: inner.since,
         };
         Some(Unsaved {

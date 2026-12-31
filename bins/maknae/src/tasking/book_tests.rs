@@ -897,24 +897,6 @@ fn a_successful_drop_closes_the_task_so_a_wait_ends() {
 }
 
 #[test]
-fn a_missing_plane_identity_has_its_own_header_and_sends_nothing_again() {
-    let mut run = Run::new(Standing::Enrolled);
-    run.enter("one");
-    let _ = run.op();
-    run.answer(Err(Failure::Unauthenticated));
-    assert_eq!(
-        header(&run.book),
-        "hobi · cannot get a plane identity, retrying"
-    );
-    assert_eq!(
-        run.last_text(),
-        "no plane identity could be had; your request was not sent"
-    );
-    run.now = 5_000;
-    assert!(!matches!(run.op(), Op::Submit { .. }));
-}
-
-#[test]
 fn a_task_at_cursor_0_polls_from_none() {
     let mut run = Run::new(Standing::Enrolled);
     run.submit("one", 1, 0);
@@ -1492,10 +1474,6 @@ fn a_steering_verb_that_was_never_sent_says_nothing_was_sent() {
             "the system clock reads before 1970; nothing was sent",
         ),
         (
-            Failure::Unauthenticated,
-            "no plane identity could be had; nothing was sent",
-        ),
-        (
             Failure::Unreachable { maybe_sent: false },
             "the kernel could not be reached; nothing was sent",
         ),
@@ -1594,10 +1572,6 @@ fn a_read_that_fails_says_why_and_to_try_again() {
             "the kernel's answer could not be read; try again",
         ),
         (
-            Failure::Unauthenticated,
-            "no plane identity could be had; try again",
-        ),
-        (
             Failure::Clock,
             "the system clock reads before 1970; set the clock, then try again",
         ),
@@ -1657,7 +1631,7 @@ fn the_header_and_link_name_each_connection_state() {
     let mut run = Run::new(Standing::Enrolled);
     for (failure, link) in [
         (Failure::Unreadable, text::UNREADABLE),
-        (Failure::Unauthenticated, text::NO_IDENTITY),
+        (Failure::Clock, text::CLOCK),
     ] {
         run.enter("/list");
         assert!(matches!(run.op(), Op::ListAll));

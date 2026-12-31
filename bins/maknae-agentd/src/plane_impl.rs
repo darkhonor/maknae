@@ -1,5 +1,6 @@
 //! The production [`TaskPlane`](maknae_agent::task_driver::TaskPlane): the agent's
-//! loop plane over the kernel's agent socket, under the leaf its AppRole login mints.
+//! loop plane over the kernel's agent socket, under the leaf the kernel issues it; the
+//! agent's own secrets are read under its separate Vault login.
 use maknae_agent::budget::ContextBudget;
 use maknae_agent::drive::{Budget, LoopEvent};
 use maknae_agent::task_driver::{self, DriverConfig, DriverEvent};
@@ -7,8 +8,8 @@ use maknae_config::{AgentClientConfig, AgentId, TransportConfig};
 use maknae_loop::agent::{AgentPlane, PersonaFiles, TaskTrust};
 use maknae_loop::control::ControlLink;
 use maknae_loop::keys::AgentKeys;
-use maknae_loop::plane::{ControlDial, LoopPlane, PlaneDial};
-use maknae_vault::{AgentLogin, ControlTrust, PlaneClient, TrustBundle, VaultError};
+use maknae_loop::plane::{LoopPlane, PlaneDial};
+use maknae_vault::{ControlTrust, PlaneClient, SecretsLogin, VaultError};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,10 +20,6 @@ pub const MAX_STEPS: u32 = 8;
 pub const MAX_TOOL_CALLS_PER_STEP: u32 = 4;
 
 pub type Plane = AgentPlane<AgentKeys, PersonaFiles, PlaneDial>;
-
-pub fn login(config_dir: &Path, cfg: &AgentClientConfig) -> Result<AgentLogin, String> {
-    AgentLogin::from_client(config_dir, cfg)
-}
 
 pub fn persona_mode(mode: maknae_config::PersonaMode) -> task_driver::PersonaMode {
     match mode {
@@ -65,7 +62,7 @@ pub fn describe(event: &DriverEvent) -> Option<String> {
     }
 }
 
-pub fn task_trust(cfg: &AgentClientConfig, trust: Arc<TrustBundle>) -> TaskTrust {
+pub fn task_trust(cfg: &AgentClientConfig, trust: Arc<ControlTrust>) -> TaskTrust {
     TaskTrust {
         trust,
         trust_domain: cfg.trust_domain.clone(),
@@ -75,16 +72,16 @@ pub fn task_trust(cfg: &AgentClientConfig, trust: Arc<TrustBundle>) -> TaskTrust
 
 pub struct Connected {
     pub plane: Plane,
-    pub control: ControlLink<ControlDial>,
+    pub control: ControlLink<PlaneDial>,
 }
 
 pub struct Assembly<'a> {
     pub config_dir: &'a Path,
     pub cfg: &'a AgentClientConfig,
     pub client: Arc<PlaneClient>,
-    pub trust: Arc<TrustBundle>,
-    pub control_trust: Arc<ControlTrust>,
-    /// The CA's list both trusts check against, which the kernel's control session fills.
+    pub login: Arc<SecretsLogin>,
+    pub trust: Arc<ControlTrust>,
+    /// The CA's list the trust checks against, which the kernel's control session fills.
     pub crl: Arc<maknae_vault::Crl>,
     pub seal_key: maknae_seal::SealPublicKey,
     pub home: PathBuf,
@@ -105,24 +102,33 @@ pub fn agent_transport(cfg: &AgentClientConfig) -> Result<TransportConfig, Strin
     Ok(transport)
 }
 
-pub fn connect(a: Assembly<'_>) -> Result<Connected, String> {
-    let cfg = a.cfg;
-    let transport = agent_transport(cfg)?;
-    let write_max = transport.prompt_max_bytes;
-    let keys = AgentKeys::new(
-        Arc::clone(&a.client),
+/// The agent's provider keys, read under its own Vault login.
+pub fn agent_keys(
+    cfg: &AgentClientConfig,
+    login: Arc<SecretsLogin>,
+    seal_key: maknae_seal::SealPublicKey,
+) -> AgentKeys {
+    AgentKeys::new(
+        login,
         cfg.provider.clone(),
         cfg.kv_mount.clone(),
         cfg.agent_prefix.clone(),
         cfg.agent.clone(),
-        a.seal_key,
-    );
+        seal_key,
+    )
+}
+
+pub fn connect(a: Assembly<'_>) -> Result<Connected, String> {
+    let cfg = a.cfg;
+    let transport = agent_transport(cfg)?;
+    let write_max = transport.prompt_max_bytes;
+    let keys = agent_keys(cfg, a.login, a.seal_key);
     let output_tokens = cfg.provider.output_tokens;
     let control = ControlLink::new(
-        ControlDial::new(
+        PlaneDial::new(
             maknae_config::control_socket_path(&transport.agent_socket_path),
             Arc::clone(&a.client),
-            a.control_trust,
+            Arc::clone(&a.trust),
         ),
         transport.clone(),
         Arc::clone(&a.crl),
@@ -133,6 +139,7 @@ pub fn connect(a: Assembly<'_>) -> Result<Connected, String> {
         output_tokens,
         write_max,
         keys,
+        a.client,
     )?;
     let trust = task_trust(cfg, a.trust);
     let personas = PersonaFiles {
@@ -152,50 +159,63 @@ pub fn connect(a: Assembly<'_>) -> Result<Connected, String> {
     })
 }
 
-/// The supervisor holds the client across at most one Vault request.
-pub const LEAF_STOP_WAIT: Duration = maknae_vault::PLANE_HTTP_TIMEOUT;
+/// A supervisor holds its credential across at most one request to the kernel or Vault.
+pub const LEAF_STOP_WAIT: Duration =
+    match maknae_vault::ISSUE_WITHIN.as_nanos() >= maknae_vault::PLANE_HTTP_TIMEOUT.as_nanos() {
+        true => maknae_vault::ISSUE_WITHIN,
+        false => maknae_vault::PLANE_HTTP_TIMEOUT,
+    };
 
-pub const MINT_BACKOFF_FIRST: Duration = Duration::from_secs(1);
-pub const MINT_BACKOFF_MAX: Duration = Duration::from_secs(60);
-
-pub fn next_backoff(d: Duration) -> Duration {
-    (d * 2).min(MINT_BACKOFF_MAX)
-}
-
-/// The agent's Vault login, as the daemon's lifecycle uses it.
+/// Something the daemon holds and keeps current: its plane leaf, or its Vault login.
 pub trait Credential: Send + Sync + 'static {
-    fn mint(&self) -> impl Future<Output = Result<(), String>> + Send;
-    /// Renews the token and rotates the leaf; resolves only when it gives up.
-    fn supervise(&self) -> tokio::task::JoinHandle<VaultError>;
-    fn revoke(&self) -> impl Future<Output = Result<(), String>> + Send;
+    /// What the journal calls it.
+    const WHAT: &'static str;
+    fn obtain(&self) -> impl Future<Output = Result<(), String>> + Send;
+    /// Keeps it current; resolves only when it gives up.
+    fn supervise(self: &Arc<Self>) -> tokio::task::JoinHandle<VaultError>;
+    fn release(&self) -> impl Future<Output = Result<(), String>> + Send;
 }
 
 impl Credential for PlaneClient {
-    async fn mint(&self) -> Result<(), String> {
-        PlaneClient::mint(self)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+    const WHAT: &'static str = "the plane leaf";
+    async fn obtain(&self) -> Result<(), String> {
+        self.mint().await.map(drop).map_err(|e| e.to_string())
     }
-    fn supervise(&self) -> tokio::task::JoinHandle<VaultError> {
+    fn supervise(self: &Arc<Self>) -> tokio::task::JoinHandle<VaultError> {
         self.spawn_supervisor()
     }
-    async fn revoke(&self) -> Result<(), String> {
+    async fn release(&self) -> Result<(), String> {
+        self.retire();
+        Ok(())
+    }
+}
+
+impl Credential for SecretsLogin {
+    const WHAT: &'static str = "the Vault login";
+    async fn obtain(&self) -> Result<(), String> {
+        self.log_in().await.map_err(|e| e.to_string())
+    }
+    fn supervise(self: &Arc<Self>) -> tokio::task::JoinHandle<VaultError> {
+        self.spawn_supervisor()
+    }
+    async fn release(&self) -> Result<(), String> {
         self.shutdown().await.map_err(|e| e.to_string())
     }
 }
 
-/// Mints until a leaf is held; `false` when the stop signal came first.
-pub async fn mint_until_held<C: Credential>(cred: &C, stop: &watch::Receiver<bool>) -> bool {
-    let mut wait = MINT_BACKOFF_FIRST;
+/// Obtains `cred` until it is held, waiting `LEAF_WAIT_FIRST` and doubling to
+/// `LEAF_WAIT_MAX` between attempts; `false` when `stop` came first.
+pub async fn hold<C: Credential>(cred: &C, stop: &watch::Receiver<bool>) -> bool {
+    let mut wait = maknae_vault::LEAF_WAIT_FIRST;
     loop {
         if *stop.borrow() {
             return false;
         }
-        match cred.mint().await {
+        match cred.obtain().await {
             Ok(()) => return true,
             Err(e) => eprintln!(
-                "maknae-agentd: minting the plane leaf failed ({e}); retrying in {}s",
+                "maknae-agentd: {} could not be obtained ({e}); retrying in {}s",
+                C::WHAT,
                 wait.as_secs()
             ),
         }
@@ -203,7 +223,7 @@ pub async fn mint_until_held<C: Credential>(cred: &C, stop: &watch::Receiver<boo
             () = tokio::time::sleep(wait) => {}
             () = crate::shutdown::stopped(stop.clone()) => return false,
         }
-        wait = next_backoff(wait);
+        wait = maknae_vault::next_leaf_wait(wait);
     }
 }
 
@@ -215,10 +235,13 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Keeps a current leaf: the supervisor renews the token and rotates the leaf before
-/// its `not_after`; when it gives up, the login is minted again. On `done` the
-/// supervisor is aborted and reaped before this returns.
-async fn keep_leaf<C: Credential>(cred: Arc<C>, done: watch::Receiver<bool>) {
+/// Keeps `cred` current: obtains it unless `held`, supervises it, and obtains it again
+/// whenever its supervisor gives up. On `done` the supervisor is aborted and reaped
+/// before this returns.
+async fn keep<C: Credential>(cred: Arc<C>, done: watch::Receiver<bool>, held: bool) {
+    if !held && !hold(&*cred, &done).await {
+        return;
+    }
     loop {
         let mut supervisor = AbortOnDrop(cred.supervise());
         let gave_up = tokio::select! {
@@ -230,51 +253,102 @@ async fn keep_leaf<C: Credential>(cred: Arc<C>, done: watch::Receiver<bool>) {
             }
         };
         match gave_up {
-            Ok(e) => {
-                eprintln!("maknae-agentd: the plane credential lapsed ({e}); logging in again")
-            }
-            Err(e) => {
-                eprintln!("maknae-agentd: the credential supervisor ended ({e}); logging in again")
-            }
+            Ok(e) => eprintln!(
+                "maknae-agentd: {} lapsed ({e}); obtaining it again",
+                C::WHAT
+            ),
+            Err(e) => eprintln!(
+                "maknae-agentd: the supervisor of {} ended ({e}); obtaining it again",
+                C::WHAT
+            ),
         }
-        if !mint_until_held(&*cred, &done).await {
+        if !hold(&*cred, &done).await {
             return;
         }
     }
 }
 
-/// Runs `serve` with the leaf kept current, then, whatever `serve` returned, stops
-/// and reaps the supervisor and revokes the login within `PLANE_SHUTDOWN_BOUND`.
-pub async fn run_minted<C, F>(cred: Arc<C>, serve: F) -> Result<(), String>
-where
-    C: Credential,
-    F: Future<Output = Result<(), String>>,
-{
-    let (done, rx) = watch::channel(false);
-    let mut leaf = tokio::spawn(keep_leaf(Arc::clone(&cred), rx));
-    let result = serve.await;
-    let _ = done.send(true);
-    if tokio::time::timeout(LEAF_STOP_WAIT, &mut leaf)
+async fn reap(keeper: &mut tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(LEAF_STOP_WAIT, &mut *keeper)
         .await
         .is_err()
     {
-        leaf.abort();
-        let _ = leaf.await;
+        keeper.abort();
+        let _ = keeper.await;
     }
+}
+
+/// Keeps the Vault login from the start, independently of the leaf. Once the leaf is
+/// held, keeps it and runs `serve`; nothing is served before. A stop before the start
+/// obtains nothing; one before the leaf is held ends the wait. Then, whatever `serve` returned, reaps both supervisors,
+/// retires the leaf and revokes the login within `PLANE_SHUTDOWN_BOUND`.
+pub async fn run_held<L, S, F>(
+    leaf: Arc<L>,
+    login: Arc<S>,
+    stop: &watch::Receiver<bool>,
+    serve: F,
+) -> Result<(), String>
+where
+    L: Credential,
+    S: Credential,
+    F: Future<Output = Result<(), String>>,
+{
+    if *stop.borrow() {
+        return Ok(());
+    }
+    let (done, rx) = watch::channel(false);
+    let mut secrets = tokio::spawn(keep(Arc::clone(&login), rx.clone(), false));
+    let mut leaves = None;
+    let result = match hold(&*leaf, stop).await {
+        true => {
+            leaves = Some(tokio::spawn(keep(Arc::clone(&leaf), rx, true)));
+            serve.await
+        }
+        false => Ok(()),
+    };
+    let _ = done.send(true);
+    match leaves.as_mut() {
+        Some(leaves) => {
+            tokio::join!(reap(&mut secrets), reap(leaves));
+        }
+        None => reap(&mut secrets).await,
+    }
+    let retired = leaf
+        .release()
+        .await
+        .map_err(|e| format!("retiring {} failed: {e}", L::WHAT));
     let revoked =
-        match tokio::time::timeout(maknae_vault::PLANE_SHUTDOWN_BOUND, cred.revoke()).await {
+        match tokio::time::timeout(maknae_vault::PLANE_SHUTDOWN_BOUND, login.release()).await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(format!("revoking the plane login failed: {e}")),
+            Ok(Err(e)) => Err(format!("revoking {} failed: {e}", S::WHAT)),
             Err(_elapsed) => Err(format!(
-                "revoking the plane login did not finish within {}s; the token may stay valid until its TTL",
+                "revoking {} did not finish within {}s; the token may stay valid until its TTL",
+                S::WHAT,
                 maknae_vault::PLANE_SHUTDOWN_BOUND.as_secs()
             )),
         };
-    match (result, revoked) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
-        (Err(served), Err(revoke)) => Err(format!("{served}; and {revoke}")),
+    let failures: Vec<String> = [result, retired, revoked]
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    match failures.is_empty() {
+        true => Ok(()),
+        false => Err(failures.join("; and ")),
     }
+}
+
+/// The trust anchored on the internal issuer under `config_dir`, its file `owner`'s from `from`
+/// down, and the revocation list that trust checks against.
+pub fn issuer_trust(
+    config_dir: &Path,
+    owner: u32,
+    from: &Path,
+) -> Result<(Arc<ControlTrust>, Arc<maknae_vault::Crl>), String> {
+    let ca = maknae_vault::load_owned_ca_pin_in(&config_dir.join("tls"), owner, from)
+        .map_err(|e| e.to_string())?;
+    let crl = maknae_vault::Crl::none();
+    let trust = ControlTrust::from_pin(&ca, Arc::clone(&crl)).map_err(|e| e.to_string())?;
+    Ok((trust, crl))
 }
 
 pub fn agent_id(args: &[String]) -> Result<AgentId, String> {
@@ -286,6 +360,7 @@ pub fn agent_id(args: &[String]) -> Result<AgentId, String> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_agent::task_driver::{Ending, VerifyClass};
     use maknae_crypto::plane_key::PlaneKey;
@@ -297,8 +372,6 @@ mod tests {
             vault_addr: "https://vault.example:8200".into(),
             approle_mount: "maknae-agent-approle".into(),
             role_id: "role-uuid-1".into(),
-            pki_int_mount: "maknae-pki-int".into(),
-            plane_key: "ml-dsa-87".into(),
             kv_mount: "maknae-kv".into(),
             agent_prefix: "maknae/agents".into(),
             trust_domain: "maknae.example".into(),
@@ -314,24 +387,6 @@ mod tests {
             },
             persona: maknae_config::PersonaMode::SelfAuthored,
         }
-    }
-
-    #[test]
-    fn the_login_carries_every_agent_yaml_field_and_refuses_an_unknown_key_algorithm() {
-        let login = login(Path::new("/etc/maknae"), &cfg()).unwrap();
-        assert_eq!(login.config_dir, PathBuf::from("/etc/maknae"));
-        assert_eq!(login.addr, "https://vault.example:8200");
-        assert_eq!(login.trust_domain, "maknae.example");
-        assert_eq!(login.pki_int_mount, "maknae-pki-int");
-        assert_eq!(login.plane_key, PlaneKey::MlDsa87);
-        assert_eq!(login.approle_mount, "maknae-agent-approle");
-        assert_eq!(login.role_id, "role-uuid-1");
-        assert_eq!(login.agent.as_str(), "hobi");
-        let mut bad = cfg();
-        bad.plane_key = "rsa-2048".into();
-        assert!(super::login(Path::new("/etc/maknae"), &bad)
-            .unwrap_err()
-            .contains("rsa-2048"));
     }
 
     #[test]
@@ -408,156 +463,215 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_mint_backoff_doubles_from_one_second_to_a_minute() {
-        let mut d = MINT_BACKOFF_FIRST;
-        let mut seen = vec![d.as_secs()];
-        for _ in 0..8 {
-            d = next_backoff(d);
-            seen.push(d.as_secs());
-        }
-        assert_eq!(seen, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
-    }
-
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    /// A credential that records what the lifecycle did to it. `LEAF` names which side
+    /// it stands for.
     #[derive(Default)]
-    struct FakeLogin {
-        mint_fails: bool,
-        mints: AtomicUsize,
-        revoke_hangs: bool,
-        revoke_fails: bool,
-        supervisor_running: Arc<AtomicBool>,
-        revoked_with_supervisor_running: std::sync::Mutex<Vec<bool>>,
+    struct Fake<const LEAF: bool> {
+        obtain_fails: bool,
+        obtained: AtomicUsize,
+        gives_up_once: AtomicBool,
+        release_hangs: bool,
+        release_fails: bool,
+        /// Supervisors running across every fake that shares it.
+        running: Arc<AtomicUsize>,
+        released_with_running: std::sync::Mutex<Vec<usize>>,
     }
 
-    struct Running(Arc<AtomicBool>);
+    type FakeLeaf = Fake<true>;
+    type FakeLogin = Fake<false>;
+
+    struct Running(Arc<AtomicUsize>);
     impl Drop for Running {
         fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
+            self.0.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
-    impl Credential for FakeLogin {
-        async fn mint(&self) -> Result<(), String> {
-            self.mints.fetch_add(1, Ordering::SeqCst);
-            if self.mint_fails {
-                Err("sentinel-629-vault-down".into())
-            } else {
-                Ok(())
+    impl<const LEAF: bool> Credential for Fake<LEAF> {
+        const WHAT: &'static str = match LEAF {
+            true => "the fake leaf",
+            false => "the fake login",
+        };
+        async fn obtain(&self) -> Result<(), String> {
+            self.obtained.fetch_add(1, Ordering::SeqCst);
+            match self.obtain_fails {
+                true => Err("sentinel-629-vault-down".into()),
+                false => Ok(()),
             }
         }
-        fn supervise(&self) -> tokio::task::JoinHandle<VaultError> {
-            let flag = Arc::clone(&self.supervisor_running);
-            flag.store(true, Ordering::SeqCst);
+        fn supervise(self: &Arc<Self>) -> tokio::task::JoinHandle<VaultError> {
+            let running = Arc::clone(&self.running);
+            running.fetch_add(1, Ordering::SeqCst);
+            let gives_up = self.gives_up_once.swap(false, Ordering::SeqCst);
             tokio::spawn(async move {
-                let _running = Running(flag);
-                std::future::pending::<VaultError>().await
+                let _running = Running(running);
+                if !gives_up {
+                    std::future::pending::<()>().await;
+                }
+                VaultError::RenewalExpired
             })
         }
-        async fn revoke(&self) -> Result<(), String> {
-            self.revoked_with_supervisor_running
+        async fn release(&self) -> Result<(), String> {
+            self.released_with_running
                 .lock()
                 .unwrap()
-                .push(self.supervisor_running.load(Ordering::SeqCst));
-            if self.revoke_hangs {
+                .push(self.running.load(Ordering::SeqCst));
+            if self.release_hangs {
                 std::future::pending::<()>().await;
             }
-            if self.revoke_fails {
-                return Err("sentinel-629-revoke-refused".into());
+            match self.release_fails {
+                true => Err("sentinel-629-revoke-refused".into()),
+                false => Ok(()),
             }
-            Ok(())
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn the_supervisor_is_reaped_before_the_login_is_revoked() {
-        let login = Arc::new(FakeLogin::default());
-        let ran = run_minted(Arc::clone(&login), async {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            Ok(())
+    fn sharing<const LEAF: bool>(running: &Arc<AtomicUsize>, fake: Fake<LEAF>) -> Arc<Fake<LEAF>> {
+        Arc::new(Fake {
+            running: Arc::clone(running),
+            ..fake
         })
-        .await;
-        assert_eq!(ran, Ok(()));
-        assert_eq!(
-            *login.revoked_with_supervisor_running.lock().unwrap(),
-            [false]
-        );
+    }
+
+    fn pair() -> (Arc<FakeLeaf>, Arc<FakeLogin>) {
+        let running = Arc::new(AtomicUsize::new(0));
+        (
+            sharing(&running, FakeLeaf::default()),
+            sharing(&running, FakeLogin::default()),
+        )
+    }
+
+    fn running_stop() -> watch::Receiver<bool> {
+        let (tx, rx) = crate::shutdown::stop_signal();
+        std::mem::forget(tx);
+        rx
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_failure_after_the_mint_still_reaps_and_revokes() {
-        let login = Arc::new(FakeLogin::default());
-        let ran = run_minted(Arc::clone(&login), async {
-            tokio::task::yield_now().await;
-            Err("sentinel-629-connect-failed".to_string())
-        })
+    async fn both_supervisors_are_reaped_before_the_leaf_is_retired_and_the_login_revoked() {
+        let (leaf, login) = pair();
+        let ran = run_held(
+            Arc::clone(&leaf),
+            Arc::clone(&login),
+            &running_stop(),
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(ran, Ok(()));
+        assert_eq!(*leaf.released_with_running.lock().unwrap(), [0]);
+        assert_eq!(*login.released_with_running.lock().unwrap(), [0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_after_the_leaf_is_held_still_reaps_and_revokes() {
+        let (leaf, login) = pair();
+        let ran = run_held(
+            Arc::clone(&leaf),
+            Arc::clone(&login),
+            &running_stop(),
+            async {
+                tokio::task::yield_now().await;
+                Err("sentinel-629-connect-failed".to_string())
+            },
+        )
         .await;
         assert_eq!(ran, Err("sentinel-629-connect-failed".to_string()));
-        assert_eq!(
-            *login.revoked_with_supervisor_running.lock().unwrap(),
-            [false]
-        );
+        assert_eq!(*leaf.released_with_running.lock().unwrap(), [0]);
+        assert_eq!(*login.released_with_running.lock().unwrap(), [0]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_revoke_that_hangs_ends_at_the_shutdown_bound() {
-        let login = Arc::new(FakeLogin {
-            revoke_hangs: true,
-            ..Default::default()
-        });
+        let running = Arc::new(AtomicUsize::new(0));
+        let leaf = sharing(&running, FakeLeaf::default());
+        let login = sharing(
+            &running,
+            FakeLogin {
+                release_hangs: true,
+                ..Default::default()
+            },
+        );
         let start = tokio::time::Instant::now();
-        let ran = run_minted(Arc::clone(&login), async { Ok(()) }).await;
+        let ran = run_held(leaf, Arc::clone(&login), &running_stop(), async { Ok(()) }).await;
         let err = ran.unwrap_err();
-        assert!(err.contains("did not finish"), "{err}");
+        assert!(
+            err.contains("revoking the fake login did not finish"),
+            "{err}"
+        );
         assert!(err.contains("may stay valid until its TTL"), "{err}");
         assert_eq!(start.elapsed(), maknae_vault::PLANE_SHUTDOWN_BOUND);
-        assert_eq!(
-            login.revoked_with_supervisor_running.lock().unwrap().len(),
-            1
-        );
+        assert_eq!(login.released_with_running.lock().unwrap().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_revoke_that_fails_is_a_failed_exit() {
-        let login = Arc::new(FakeLogin {
-            revoke_fails: true,
-            ..Default::default()
-        });
-        let err = run_minted(Arc::clone(&login), async { Ok(()) })
+        let running = Arc::new(AtomicUsize::new(0));
+        let login = sharing(
+            &running,
+            FakeLogin {
+                release_fails: true,
+                ..Default::default()
+            },
+        );
+        let leaf = sharing(&running, FakeLeaf::default());
+        let err = run_held(leaf, login, &running_stop(), async { Ok(()) })
             .await
             .unwrap_err();
-        assert!(err.contains("sentinel-629-revoke-refused"), "{err}");
+        assert_eq!(
+            err,
+            "revoking the fake login failed: sentinel-629-revoke-refused"
+        );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_failed_serve_and_a_failed_revoke_are_both_reported() {
-        let login = Arc::new(FakeLogin {
-            revoke_fails: true,
-            ..Default::default()
-        });
-        let err = run_minted(Arc::clone(&login), async {
-            Err("sentinel-629-serve-down".to_string())
-        })
+    async fn a_failed_serve_a_failed_retire_and_a_failed_revoke_are_all_reported() {
+        let running = Arc::new(AtomicUsize::new(0));
+        let err = run_held(
+            sharing(
+                &running,
+                FakeLeaf {
+                    release_fails: true,
+                    ..Default::default()
+                },
+            ),
+            sharing(
+                &running,
+                FakeLogin {
+                    release_fails: true,
+                    ..Default::default()
+                },
+            ),
+            &running_stop(),
+            async { Err("sentinel-629-serve-down".to_string()) },
+        )
         .await
         .unwrap_err();
-        assert!(err.contains("sentinel-629-serve-down"), "{err}");
-        assert!(err.contains("sentinel-629-revoke-refused"), "{err}");
+        assert_eq!(
+            err,
+            "sentinel-629-serve-down; and retiring the fake leaf failed: \
+             sentinel-629-revoke-refused; and revoking the fake login failed: \
+             sentinel-629-revoke-refused"
+        );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_revoke_that_completes_leaves_a_clean_exit_clean() {
-        let login = Arc::new(FakeLogin::default());
+    async fn a_release_that_completes_leaves_a_clean_exit_clean() {
+        let (leaf, login) = pair();
         assert_eq!(
-            run_minted(Arc::clone(&login), async { Ok(()) }).await,
+            run_held(leaf, login, &running_stop(), async { Ok(()) }).await,
             Ok(())
         );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_stop_signal_ends_the_mint_backoff() {
+    async fn the_stop_signal_ends_the_wait_for_a_credential() {
         let login = FakeLogin {
-            mint_fails: true,
+            obtain_fails: true,
             ..Default::default()
         };
         let (tx, rx) = crate::shutdown::stop_signal();
@@ -566,14 +680,273 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(20)).await;
             tx.send(true).unwrap();
         });
-        assert!(!mint_until_held(&login, &rx).await);
+        assert!(!hold(&login, &rx).await);
         stopper.await.unwrap();
         assert_eq!(start.elapsed(), Duration::from_secs(20));
         assert_eq!(
-            login.mints.load(Ordering::SeqCst),
+            login.obtained.load(Ordering::SeqCst),
             5,
             "1+2+4+8 s of backoff, then the stop"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_before_the_leaf_is_held_serves_nothing_and_still_revokes_the_login() {
+        let running = Arc::new(AtomicUsize::new(0));
+        let leaf = sharing(
+            &running,
+            FakeLeaf {
+                obtain_fails: true,
+                ..Default::default()
+            },
+        );
+        let login = sharing(&running, FakeLogin::default());
+        let (tx, rx) = crate::shutdown::stop_signal();
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            tx.send(true).unwrap();
+        });
+        let mut served = false;
+        let ran = run_held(Arc::clone(&leaf), Arc::clone(&login), &rx, async {
+            served = true;
+            Ok(())
+        })
+        .await;
+        stopper.await.unwrap();
+        assert_eq!(ran, Ok(()));
+        assert!(!served, "nothing is served before a leaf is held");
+        assert_eq!(login.obtained.load(Ordering::SeqCst), 1);
+        assert_eq!(*leaf.released_with_running.lock().unwrap(), [0]);
+        assert_eq!(*login.released_with_running.lock().unwrap(), [0]);
+    }
+
+    #[test]
+    fn a_supervisor_is_waited_for_across_its_longest_request() {
+        assert!(LEAF_STOP_WAIT >= maknae_vault::ISSUE_WITHIN);
+        assert!(LEAF_STOP_WAIT >= maknae_vault::PLANE_HTTP_TIMEOUT);
+        assert!(
+            LEAF_STOP_WAIT == maknae_vault::ISSUE_WITHIN
+                || LEAF_STOP_WAIT == maknae_vault::PLANE_HTTP_TIMEOUT
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_before_the_start_obtains_and_releases_nothing() {
+        let (leaf, login) = pair();
+        let (tx, rx) = crate::shutdown::stop_signal();
+        tx.send(true).unwrap();
+        let mut served = false;
+        let ran = run_held(Arc::clone(&leaf), Arc::clone(&login), &rx, async {
+            served = true;
+            Ok(())
+        })
+        .await;
+        assert_eq!(ran, Ok(()));
+        assert!(!served);
+        assert_eq!(login.obtained.load(Ordering::SeqCst), 0);
+        assert_eq!(leaf.obtained.load(Ordering::SeqCst), 0);
+        assert!(login.released_with_running.lock().unwrap().is_empty());
+        assert!(leaf.released_with_running.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_credential_whose_supervisor_gives_up_is_obtained_again() {
+        let (leaf, login) = pair();
+        leaf.gives_up_once.store(true, Ordering::SeqCst);
+        login.gives_up_once.store(true, Ordering::SeqCst);
+        let ran = run_held(
+            Arc::clone(&leaf),
+            Arc::clone(&login),
+            &running_stop(),
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                assert_eq!(leaf.running.load(Ordering::SeqCst), 2);
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(ran, Ok(()));
+        assert_eq!(leaf.obtained.load(Ordering::SeqCst), 2);
+        assert_eq!(login.obtained.load(Ordering::SeqCst), 2);
+    }
+
+    const AUTH_REPLY: &str = r#"{"request_id":"r","lease_id":"","renewable":false,"lease_duration":0,"data":null,"wrap_info":null,"warnings":null,"auth":{"client_token":"hvs.sentinel-629-agent","accessor":"a","policies":[],"token_policies":[],"metadata":null,"lease_duration":3600,"renewable":true,"entity_id":"","token_type":"service","orphan":true}}"#;
+
+    fn wrap_reply(creation_path: &str) -> String {
+        format!(
+            r#"{{"request_id":"","lease_id":"","renewable":false,"lease_duration":0,"data":null,"wrap_info":{{"token":"hvs.WRAP","accessor":"x","ttl":60,"creation_time":"2026-10-01T00:00:00Z","creation_path":"{creation_path}"}},"warnings":null,"auth":null}}"#
+        )
+    }
+
+    /// The agent's real Vault login against `vault`, trusting its CA alone.
+    fn secrets_login(
+        vault: &maknae_vault::stub_vault::StubVault,
+    ) -> (tempfile::TempDir, Arc<SecretsLogin>) {
+        maknae_crypto::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tls")).unwrap();
+        std::fs::write(dir.path().join("tls/vault-ca.crt"), &vault.ca_pem).unwrap();
+        let mut cfg = cfg();
+        cfg.vault_addr = vault.addr.clone();
+        let secret =
+            maknae_io::MaknaeSecret::new(maknae_io::Zeroizing::new("sentinel-629-sid".into()))
+                .unwrap();
+        let login = SecretsLogin::for_agent(
+            &maknae_vault::AgentLogin::from_client(dir.path(), &cfg),
+            secret,
+        )
+        .unwrap();
+        (dir, Arc::new(login))
+    }
+
+    /// The agent's real plane client, asking the issue socket at `socket`.
+    fn agent_leaf(ca: &maknae_vault::test_pki::TestCa, socket: PathBuf) -> Arc<PlaneClient> {
+        let subject = maknae_vault::PlaneSubject::Agent(AgentId::parse("hobi").unwrap());
+        let issuer = maknae_vault::SocketIssuer::new(
+            socket,
+            subject.clone(),
+            maknae_vault::IdentityKey::generate().unwrap(),
+            ca.trust(),
+            maknae_vault::test_pki::TRUST_DOMAIN,
+        );
+        Arc::new(
+            PlaneClient::with_source(
+                subject,
+                maknae_vault::test_pki::TRUST_DOMAIN,
+                Arc::new(issuer),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn signal() -> (
+        std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (std::sync::Mutex::new(tx), rx)
+    }
+
+    async fn signalled(rx: std::sync::mpsc::Receiver<()>, what: &'static str) {
+        tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(30)))
+            .await
+            .unwrap()
+            .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_agent_holds_a_leaf_while_its_secrets_login_is_down() {
+        maknae_crypto::init().unwrap();
+        let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
+        let sockets = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = sockets.path().join("issue.sock");
+        let _kernel = ca.serve_issue(
+            &socket,
+            ca.kernel(PlaneKey::MlDsa87, None),
+            vec![maknae_vault::test_pki::IssueAnswer::Issue],
+        );
+        let leaf = agent_leaf(&ca, socket);
+        let (stop_tx, stop) = crate::shutdown::stop_signal();
+        let (tried, logins) = signal();
+        let attempts = AtomicUsize::new(0);
+        let vault = maknae_vault::stub_vault::StubVault::start(move |_, path| {
+            if path.ends_with("/login") {
+                let _ = tried.lock().unwrap().send(());
+                if attempts.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let _ = stop_tx.send(true);
+                }
+                (403, r#"{"errors":["permission denied"]}"#.into())
+            } else {
+                (500, r#"{"errors":["sentinel-629-other"]}"#.into())
+            }
+        });
+        let (_dir, login) = secrets_login(&vault);
+        let mut seen = None;
+        let ran = run_held(Arc::clone(&leaf), Arc::clone(&login), &stop, async {
+            signalled(logins, "the agent tries its Vault login").await;
+            let read = login
+                .read_wrapped_as_self(
+                    "maknae-kv",
+                    "maknae/agents/hobi/openai/hobi",
+                    maknae_vault::USER_KEY_WRAP_TTL,
+                )
+                .await;
+            seen = Some((leaf.current_identity().is_some(), read));
+            Ok(())
+        })
+        .await;
+        assert_eq!(ran, Ok(()));
+        let (held, read) = seen.expect("the agent serves with its login down");
+        assert!(held, "the leaf is held while the Vault login is refused");
+        assert!(
+            matches!(
+                read,
+                Err(VaultError::InvalidSecret {
+                    what: "user token",
+                    ..
+                })
+            ),
+            "{read:?}"
+        );
+        assert!(
+            leaf.current_identity().is_none(),
+            "the leaf is retired at the end"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_agents_keys_are_read_while_the_kernel_is_down() {
+        maknae_crypto::init().unwrap();
+        let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
+        let sockets = tempfile::tempdir_in("/tmp").unwrap();
+        let leaf = agent_leaf(&ca, sockets.path().join("no-kernel.sock"));
+        let cfg = cfg();
+        let secret_path =
+            maknae_config::agent_key_path(&cfg.agent_prefix, &cfg.agent, &cfg.provider.key_subpath)
+                .unwrap();
+        let creation_path = format!("{}/data/{secret_path}", cfg.kv_mount);
+        let (answered, logged_in) = signal();
+        let wrapped = creation_path.clone();
+        let vault = maknae_vault::stub_vault::StubVault::start(move |_, path| {
+            if path.ends_with("/login") {
+                let _ = answered.lock().unwrap().send(());
+                (200, AUTH_REPLY.into())
+            } else if path == format!("/v1/{wrapped}") {
+                (200, wrap_reply(&wrapped))
+            } else if path.ends_with("/revoke-self") {
+                (204, String::new())
+            } else {
+                (500, r#"{"errors":["sentinel-629-other"]}"#.into())
+            }
+        });
+        let (_dir, login) = secrets_login(&vault);
+        let (stop_tx, stop) = crate::shutdown::stop_signal();
+        let seal = maknae_seal::SealPrivateKey::generate().unwrap();
+        let reader = Arc::clone(&login);
+        let read = async move {
+            signalled(logged_in, "the agent logs in to Vault").await;
+            use maknae_loop::keys::KeySupply;
+            let mut keys = agent_keys(&cfg, reader, seal.public_key().clone());
+            let chosen = keys.choice("sentinel-629-conversation", 0).await;
+            let _ = stop_tx.send(true);
+            chosen
+        };
+        let mut served = false;
+        let (ran, chosen) = tokio::join!(
+            run_held(Arc::clone(&leaf), Arc::clone(&login), &stop, async {
+                served = true;
+                Ok(())
+            }),
+            read
+        );
+        let chosen = chosen.expect("the provider key is read with no leaf held");
+        assert_eq!(chosen.model, "gpt-5.6");
+        assert_eq!(ran, Ok(()));
+        assert!(!served, "nothing is served without a leaf");
+        assert!(vault
+            .seen()
+            .iter()
+            .any(|(_, p)| p.ends_with("/revoke-self")));
     }
 
     #[test]
@@ -593,5 +966,26 @@ mod tests {
             .unwrap_err()
             .contains("usage"));
         assert!(agent_id(&[arg("../etc")]).is_err());
+    }
+
+    #[test]
+    fn the_issuer_is_trusted_only_when_its_owners_from_the_root_given_down() {
+        use std::os::unix::fs::PermissionsExt;
+        maknae_crypto::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tls = dir.path().join("tls");
+        std::fs::create_dir(&tls).unwrap();
+        std::fs::set_permissions(&tls, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
+        let pin = tls.join(maknae_vault::INT_CA_FILE);
+        std::fs::write(&pin, ca.pem()).unwrap();
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let me = maknae_io::effective_uid();
+        assert!(issuer_trust(dir.path(), me, dir.path()).is_ok());
+        let refused = issuer_trust(dir.path(), me + 1, dir.path()).err().unwrap();
+        assert!(
+            refused.starts_with(&format!("the CA pin {} cannot be trusted", pin.display())),
+            "{refused}"
+        );
     }
 }

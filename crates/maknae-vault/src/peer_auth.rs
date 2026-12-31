@@ -77,7 +77,6 @@ pub enum ChannelPeer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Role {
     Kernel,
-    Cli,
     Agent(AgentId),
     Helper(AgentId),
     Runner(Audience),
@@ -102,7 +101,6 @@ impl Role {
         }
         match segment {
             "kernel" => Some(Role::Kernel),
-            "cli" => Some(Role::Cli),
             "egress" => Some(Role::Egress),
             "proxy" => Some(Role::Proxy),
             "runner/people" => Some(Role::Runner(Audience::People)),
@@ -180,30 +178,30 @@ mod tests {
         rcgen::SanType::URI(u.try_into().unwrap())
     }
 
-    const CLI: &str = "spiffe://d/plane/cli";
+    const EGRESS: &str = "spiffe://d/plane/egress";
 
     fn plane_leaf() -> PeerAuth {
         PeerAuth::PlaneLeaf {
-            accept: SanRule::for_plane(Plane::Cli, "d"),
+            accept: SanRule::for_plane(Plane::Egress, "d"),
         }
     }
 
     #[test]
     fn the_identity_holds_only_when_both_parsers_name_the_accepted_san() {
-        let good = leaf(vec![uri(CLI)]);
-        let rule = SanRule::Exact(CLI.to_string());
+        let good = leaf(vec![uri(EGRESS)]);
+        let rule = SanRule::Exact(EGRESS.to_string());
         let bad_encoding = || Err(maknae_crypto::rustls::CertificateError::BadEncoding.into());
 
-        assert_eq!(identity_holds(&rule, &good, Ok(vec![CLI])), Ok(()));
+        assert_eq!(identity_holds(&rule, &good, Ok(vec![EGRESS])), Ok(()));
         let refusals = [
             identity_holds(
                 &rule,
                 &leaf(vec![uri("spiffe://d/plane/kernel")]),
-                Ok(vec![CLI]),
+                Ok(vec![EGRESS]),
             ),
             identity_holds(&rule, &good, bad_encoding()),
             identity_holds(&rule, &good, Ok(vec![])),
-            identity_holds(&rule, &good, Ok(vec![CLI, CLI])),
+            identity_holds(&rule, &good, Ok(vec![EGRESS, EGRESS])),
             identity_holds(&rule, &good, Ok(vec!["spiffe://d/plane/kernel"])),
         ];
         for refusal in refusals {
@@ -218,10 +216,10 @@ mod tests {
 
     #[test]
     fn decide_follows_the_class() {
-        let good = leaf(vec![uri(CLI)]);
-        let wrong_scheme = leaf(vec![uri("maknae://d/plane/cli")]);
+        let good = leaf(vec![uri(EGRESS)]);
+        let wrong_scheme = leaf(vec![uri("maknae://d/plane/egress")]);
         let extra = leaf(vec![
-            uri(CLI),
+            uri(EGRESS),
             rcgen::SanType::DnsName("evil.example".try_into().unwrap()),
         ]);
 
@@ -236,7 +234,7 @@ mod tests {
         );
         assert_eq!(
             decide(&plane_leaf(), Some(std::slice::from_ref(&good))),
-            Ok(certified(CLI, &good))
+            Ok(certified(EGRESS, &good))
         );
         assert!(matches!(
             decide(&plane_leaf(), Some(&[wrong_scheme])),
@@ -250,7 +248,7 @@ mod tests {
 
     #[test]
     fn decide_reads_only_the_first_certificate_and_an_empty_chain_is_no_cert() {
-        let good = leaf(vec![uri(CLI)]);
+        let good = leaf(vec![uri(EGRESS)]);
         let kernel = leaf(vec![uri("spiffe://d/plane/kernel")]);
 
         assert_eq!(
@@ -263,7 +261,7 @@ mod tests {
         );
         assert_eq!(
             decide(&plane_leaf(), Some(&[good.clone(), kernel.clone()])),
-            Ok(certified(CLI, &good))
+            Ok(certified(EGRESS, &good))
         );
         assert!(matches!(
             decide(&plane_leaf(), Some(&[kernel, good])),
@@ -291,7 +289,7 @@ mod tests {
             })
         );
         assert!(matches!(
-            decide(&rule, Some(&[leaf(vec![uri(CLI)])])),
+            decide(&rule, Some(&[leaf(vec![uri(EGRESS)])])),
             Err(PeerAuthRefusal::San(VerifyError::WrongSan { .. }))
         ));
     }
@@ -299,8 +297,8 @@ mod tests {
     #[test]
     fn a_plane_rule_names_that_plane_in_the_trust_domain() {
         assert_eq!(
-            SanRule::for_plane(Plane::Cli, "d"),
-            SanRule::Exact(CLI.to_string())
+            SanRule::for_plane(Plane::Egress, "d"),
+            SanRule::Exact(EGRESS.to_string())
         );
         assert_eq!(
             SanRule::for_plane(Plane::Kernel, "example.org"),
@@ -373,6 +371,15 @@ mod tests {
     }
 
     #[test]
+    fn a_plane_cli_name_is_no_longer_a_role() {
+        let peer = ChannelPeer::Certified {
+            san: "spiffe://d/plane/cli".into(),
+            serial: vec![],
+        };
+        assert_eq!(Role::of(&peer), None);
+    }
+
+    #[test]
     fn role_of_maps_every_channel_peer() {
         let hobi = AgentId::parse("hobi").unwrap();
         let at = SystemTime::UNIX_EPOCH;
@@ -383,7 +390,7 @@ mod tests {
         for (peer, want) in [
             (ChannelPeer::Certless, None),
             (certified("spiffe://d/plane/kernel"), Some(Role::Kernel)),
-            (certified("spiffe://d/plane/cli"), Some(Role::Cli)),
+            (certified("spiffe://d/plane/cli"), None),
             (certified("spiffe://d/plane/egress"), Some(Role::Egress)),
             (certified("spiffe://d/plane/proxy"), Some(Role::Proxy)),
             (certified("spiffe://d/plane/proxy/x"), None),

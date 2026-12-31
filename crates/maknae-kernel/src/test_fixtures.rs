@@ -136,7 +136,6 @@ const AUDIT: &str = r#"{"jsonl_path":"/var/log/maknae/audit.jsonl"}"#;
 const PRINCIPAL: &str = r#"{"name":"op","uid":1000}"#;
 pub(crate) const PROVIDERS: &str =
     r#"[{"endpoint":"https://api.example.test/v1","models":["m"],"name":"openai"}]"#;
-const VAULT: &str = r#"{"addr":"https://v:8200"}"#;
 const PROXY: &str = r#"{"max_identities":64,"max_identities_per_subject":64}"#;
 /// The `deployment` section this build's own host mode passes with.
 pub(crate) const DEPLOYMENT: &str = if cfg!(target_os = "macos") {
@@ -219,7 +218,6 @@ pub(crate) fn minimal() -> Vec<(&'static str, &'static str)> {
         ("core", r#"{"deployment_id":"d"}"#),
         ("audit", AUDIT),
         ("principal", PRINCIPAL),
-        ("vault", VAULT),
         ("deployment", DEPLOYMENT),
         ("proxy", PROXY),
     ]
@@ -711,7 +709,13 @@ impl<P: DecidesPinned> PinnedPolicy for Unpinned<'_, P> {
     }
 }
 
-/// A kernel plane client built offline over `ca`, as the daemon builds one before its first mint.
+/// A kernel plane client over `ca` whose issue socket answers nothing, never minted, beside a
+/// config dir holding the `tls/` pins.
+/// The issuer pin [`offline_client`] wrote under `dir`.
+pub(crate) fn offline_pin(dir: &Path) -> maknae_vault::CaBundle {
+    maknae_vault::load_owned_ca_pin_in(&dir.join("tls"), maknae_io::effective_uid(), dir).unwrap()
+}
+
 pub(crate) fn offline_client(
     ca: &maknae_vault::test_pki::TestCa,
 ) -> (tempfile::TempDir, std::sync::Arc<maknae_vault::PlaneClient>) {
@@ -722,32 +726,26 @@ pub(crate) fn offline_client(
     let p = dir.path();
     std::fs::create_dir_all(p.join("tls")).unwrap();
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let yaml = "core:\n  deployment_id: dev-01\nvault:\n  addr: https://127.0.0.1:1\n";
-    std::fs::write(p.join("maknae.yaml"), yaml).unwrap();
-    std::fs::set_permissions(
-        p.join("maknae.yaml"),
-        std::fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
     std::fs::write(p.join("tls/maknae-root-ca.crt"), ca.pem()).unwrap();
     let int = ca.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
     std::fs::write(p.join("tls/maknae-int-ca.crt"), int.pem()).unwrap();
-    let params = rcgen::CertificateParams::new(vec!["ca.test".to_string()]).unwrap();
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
-    let vault_ca = params.self_signed(&key).unwrap().pem();
-    std::fs::write(p.join("tls/vault-ca.crt"), vault_ca).unwrap();
-    let doc = maknae_config::load_config(
-        p,
-        &[maknae_config::SectionSpec {
-            name: "vault".to_string(),
-            required: true,
-        }],
+    std::fs::set_permissions(p.join("tls"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(
+        p.join("tls/maknae-int-ca.crt"),
+        std::fs::Permissions::from_mode(0o644),
     )
     .unwrap();
-    let token =
-        maknae_io::MaknaeSecret::vault_token(maknae_io::Zeroizing::new("hvs.sentinel-874".into()))
+    let kernel = maknae_vault::PlaneSubject::Fixed(maknae_vault::Plane::Kernel);
+    let source = maknae_vault::SocketIssuer::new(
+        "/nonexistent/issue.sock".into(),
+        kernel.clone(),
+        maknae_vault::IdentityKey::generate().unwrap(),
+        ca.trust(),
+        "dev-01",
+    );
+    let client =
+        maknae_vault::PlaneClient::with_source(kernel, "dev-01", std::sync::Arc::new(source))
             .unwrap();
-    let client = maknae_vault::PlaneClient::for_user(&doc, p, token).unwrap();
     (dir, std::sync::Arc::new(client))
 }
 
@@ -864,4 +862,66 @@ fn within_wait_on<F: std::future::Future<Output = ()> + 'static>(
             }
         }
     }
+}
+
+pub(crate) type Material = (Vec<u8>, maknae_io::Zeroizing<Vec<u8>>);
+
+fn make_issuer() -> Material {
+    use maknae_crypto::ca::{create_root, Root, Validity};
+    let now = crate::run::unix_now();
+    let root = create_root("test root", Validity::from_now(now, 315_360_000)).unwrap();
+    let root = Root::load(&root.certificate_der, &root.key_pkcs8).unwrap();
+    let issuer = root
+        .create_issuer("test issuer", Validity::from_now(now, 157_680_000))
+        .unwrap();
+    (issuer.certificate_der, issuer.key_pkcs8)
+}
+
+/// An internal issuer whose certificate ends `secs` from now.
+pub(crate) fn issuer_ending_in(secs: u64) -> Material {
+    use maknae_crypto::ca::{create_root, Root, Validity};
+    let now = crate::run::unix_now();
+    let root = create_root("test root", Validity::from_now(now, 315_360_000)).unwrap();
+    let root = Root::load(&root.certificate_der, &root.key_pkcs8).unwrap();
+    let issuer = root
+        .create_issuer("test issuer", Validity::from_now(now, secs))
+        .unwrap();
+    (issuer.certificate_der, issuer.key_pkcs8)
+}
+
+/// An internal issuer's certificate and key, made once.
+pub(crate) fn issuer_material() -> (&'static [u8], &'static [u8]) {
+    static MADE: std::sync::OnceLock<Material> = std::sync::OnceLock::new();
+    let (cert, key) = MADE.get_or_init(make_issuer);
+    (cert, key)
+}
+
+/// Another issuer, under another root.
+pub(crate) fn other_issuer_material() -> (&'static [u8], &'static [u8]) {
+    static MADE: std::sync::OnceLock<Material> = std::sync::OnceLock::new();
+    let (cert, key) = MADE.get_or_init(make_issuer);
+    (cert, key)
+}
+
+/// `config_dir/tls/maknae-int-ca.crt` and the key's credential under `config_dir/credentials`,
+/// as first start leaves them; the key's source.
+pub(crate) fn write_issuer(
+    config_dir: &Path,
+    (cert, key): (&[u8], &[u8]),
+) -> maknae_vault::IssuerKeySource {
+    use std::os::unix::fs::PermissionsExt;
+    let tls = config_dir.join("tls");
+    let creds = config_dir.join("credentials");
+    for dir in [&tls, &creds] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(
+        tls.join(maknae_vault::INT_CA_FILE),
+        maknae_vault::test_pki::certificate_pem(cert),
+    )
+    .unwrap();
+    let key_file = creds.join(maknae_vault::ISSUER_KEY_CRED_NAME);
+    std::fs::write(&key_file, key).unwrap();
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    maknae_vault::resolve_issuer_key_source(Some(&creds), config_dir).unwrap()
 }

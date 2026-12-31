@@ -1,7 +1,8 @@
 use crate::graph::{Graph, GraphBuilder};
-use crate::identity::{hex, unhex_n, Alloc, IdentityError};
+use crate::identity::{hex, unhex, unhex_bytes, unhex_n, Alloc, IdentityError};
 use crate::kernel::{
-    ACKED, BACKLOG, COMPONENT, CONTROL, CUT, INCIDENT, NOTICE, OWES, PERSON_STOP, PUBLISHES, STOP,
+    ACKED, ATTR_NAME, ATTR_SHA256, BACKLOG, COMPONENT, CONTROL, CUT, INCIDENT, ISSUED, NOTICE,
+    OWES, PERSON_STOP, PUBLISHES, REVOKED, STOP,
 };
 use crate::record::{AttrValue, Attrs, EdgeKind, NodeId, NodeRecord};
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +31,8 @@ const ATTR_SINCE: &str = "since";
 const ATTR_SESSION: &str = "session";
 const ATTR_SEQ: &str = "seq";
 const ATTR_RECORDED: &str = "recorded";
+const ATTR_UNTIL: &str = "until";
+const ATTR_AT: &str = "at";
 const SESSION_DOWN: &str = "down";
 
 /// What ended a cut run, as the graph stores it.
@@ -187,6 +190,22 @@ pub struct PersonStop {
     pub owed: BTreeSet<String>,
 }
 
+/// When a certificate serial was revoked, and the latest its certificate ends, in unix seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Revoked {
+    pub at: u64,
+    pub until: u64,
+}
+
+/// The identity name a leaf was issued to, when it ends in unix seconds, and the
+/// SHA-256 of the registered identity key that asked for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issued {
+    pub name: String,
+    pub until: u64,
+    pub identity: [u8; 32],
+}
+
 /// Components are keyed by name; every name a cut, a backlog entry or a person stop is
 /// owed by is one of them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -203,6 +222,10 @@ pub struct ControlLayer {
     pub notices: BTreeMap<u64, NoticeEntry>,
     /// Keyed by `(acting agent, who is contained)`.
     pub incidents: BTreeMap<(String, String), IncidentEntry>,
+    /// Keyed by certificate serial.
+    pub revoked: BTreeMap<Vec<u8>, Revoked>,
+    /// Keyed by certificate serial.
+    pub issued: BTreeMap<Vec<u8>, Issued>,
 }
 
 fn attrs<const N: usize>(pairs: [(&str, AttrValue); N]) -> Attrs {
@@ -359,6 +382,21 @@ pub(crate) fn build(
         let fields = with(fields, ATTR_COMPONENT, text(&incident.component));
         b = b.node(a.node(INCIDENT, entry_key(agent, contained), fields));
     }
+    for (serial, revoked) in &c.revoked {
+        let fields = attrs([
+            (ATTR_AT, AttrValue::U64(revoked.at)),
+            (ATTR_UNTIL, AttrValue::U64(revoked.until)),
+        ]);
+        b = b.node(a.node(REVOKED, hex(serial), fields));
+    }
+    for (serial, issued) in &c.issued {
+        let fields = attrs([
+            (ATTR_NAME, AttrValue::Str(issued.name.clone())),
+            (ATTR_UNTIL, AttrValue::U64(issued.until)),
+            (ATTR_SHA256, AttrValue::Str(hex(&issued.identity))),
+        ]);
+        b = b.node(a.node(ISSUED, hex(serial), fields));
+    }
     Ok(b)
 }
 
@@ -486,6 +524,8 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
                 NOTICE,
                 ACKED,
                 INCIDENT,
+                REVOKED,
+                ISSUED,
             ]
             .contains(&n.kind)
         }) {
@@ -601,6 +641,26 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
         layer
             .incidents
             .insert((agent.to_string(), contained.to_string()), incident);
+    }
+    for n in g.nodes().iter().filter(|n| n.kind == REVOKED) {
+        let serial =
+            unhex_bytes(&n.key).ok_or(ambiguous(n, "a revoked serial keyed by no serial"))?;
+        let revoked = Revoked {
+            at: u64_attr(n, ATTR_AT)?,
+            until: u64_attr(n, ATTR_UNTIL)?,
+        };
+        layer.revoked.insert(serial, revoked);
+    }
+    for n in g.nodes().iter().filter(|n| n.kind == ISSUED) {
+        let serial =
+            unhex_bytes(&n.key).ok_or(ambiguous(n, "an issued serial keyed by no serial"))?;
+        let issued = Issued {
+            name: str_attr(n, ATTR_NAME)?.to_string(),
+            until: u64_attr(n, ATTR_UNTIL)?,
+            identity: unhex(str_attr(n, ATTR_SHA256)?)
+                .ok_or(ambiguous(n, "an issued serial naming no identity key"))?,
+        };
+        layer.issued.insert(serial, issued);
     }
     Ok(layer)
 }
@@ -787,7 +847,25 @@ mod tests {
             ]
             .map(|((agent, contained), i)| ((agent.to_string(), contained.to_string()), i))
             .into(),
+            revoked: [
+                (vec![0x0a, 0xff], listed(1_760_000_000, 1_760_259_200)),
+                (vec![0x00], listed(u64::MAX - 1, u64::MAX)),
+            ]
+            .into(),
+            issued: [(vec![0x0b, 0xff], issued())].into(),
         }
+    }
+
+    fn issued() -> Issued {
+        Issued {
+            name: "maknae-agent-hobi".into(),
+            until: 1_760_003_600,
+            identity: [0x5c; 32],
+        }
+    }
+
+    fn listed(at: u64, until: u64) -> Revoked {
+        Revoked { at, until }
     }
 
     fn order(i: u64) -> Order {
@@ -923,6 +1001,122 @@ mod tests {
     }
 
     #[test]
+    fn revoked_serials_round_trip_through_the_graph() {
+        let serial: Vec<u8> = (0x70..0x80).collect();
+        let layer = ControlLayer {
+            revoked: [
+                (serial, listed(1_760_000_000, 1_760_259_200)),
+                (vec![0x00, 0x0f], listed(0, u64::MAX)),
+            ]
+            .into(),
+            ..ControlLayer::default()
+        };
+        let g = graph(&layer).unwrap();
+        let e = extract_graph(&g).unwrap();
+        assert_eq!(e.control, layer);
+        assert_eq!(graph(&e.control).unwrap(), g);
+        assert_eq!(
+            node(&g, REVOKED, "707172737475767778797a7b7c7d7e7f").attrs,
+            attrs([
+                ("at", AttrValue::U64(1_760_000_000)),
+                ("until", AttrValue::U64(1_760_259_200)),
+            ])
+        );
+        assert_eq!(
+            node(&g, REVOKED, "000f").attrs,
+            attrs([
+                ("at", AttrValue::U64(0)),
+                ("until", AttrValue::U64(u64::MAX)),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_layer_with_no_revoked_serial_is_the_canonical_empty_layer() {
+        let bare = graph(&ControlLayer::default()).unwrap();
+        assert!(bare
+            .nodes()
+            .iter()
+            .all(|n| n.kind != CONTROL && n.kind != REVOKED));
+        assert!(extract_graph(&bare).unwrap().control.revoked.is_empty());
+
+        let one = ControlLayer {
+            revoked: [(vec![1], listed(1, 2))].into(),
+            ..ControlLayer::default()
+        };
+        let g = graph(&one).unwrap();
+        assert!(g.lookup(CONTROL, CONTROL_KEY).is_some());
+        let mut emptied = extract_graph(&g).unwrap().control;
+        assert_eq!(emptied, one);
+        emptied.revoked.clear();
+        assert_eq!(graph(&emptied).unwrap(), bare);
+    }
+
+    #[test]
+    fn a_revoked_node_keyed_by_no_serial_or_holding_no_time_is_refused() {
+        let layer = ControlLayer {
+            revoked: [(vec![0xab, 0xcd], listed(3, 7))].into(),
+            ..ControlLayer::default()
+        };
+        let g = graph(&layer).unwrap();
+        for key in ["ABCD", "abc", "abcg", "ab cd"] {
+            let bad = rekeyed(&g, REVOKED, "abcd", key);
+            assert_eq!(
+                extract_graph(&bad),
+                Err(IdentityError::ControlAmbiguous {
+                    node: node(&bad, REVOKED, key).id.0,
+                    what: "a revoked serial keyed by no serial"
+                }),
+                "{key}"
+            );
+        }
+        let id = node(&g, REVOKED, "abcd").id.0;
+        for attr in ["at", "until"] {
+            for v in [None, Some(AttrValue::Str("7".into()))] {
+                assert_eq!(
+                    extract_graph(&with_attr(&g, REVOKED, "abcd", attr, v.clone())),
+                    Err(IdentityError::ControlAttr { node: id, attr }),
+                    "{attr} {v:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_issued_serial_round_trips_and_one_missing_a_field_is_refused() {
+        let layer = ControlLayer {
+            issued: [(vec![0xab, 0xcd], issued())].into(),
+            ..ControlLayer::default()
+        };
+        let g = graph(&layer).unwrap();
+        assert_eq!(extract_graph(&g).unwrap().control, layer);
+        let bad = rekeyed(&g, ISSUED, "abcd", "abc");
+        assert_eq!(
+            extract_graph(&bad),
+            Err(IdentityError::ControlAmbiguous {
+                node: node(&bad, ISSUED, "abc").id.0,
+                what: "an issued serial keyed by no serial"
+            })
+        );
+        let id = node(&g, ISSUED, "abcd").id.0;
+        for attr in ["name", "until", "sha256"] {
+            assert_eq!(
+                extract_graph(&with_attr(&g, ISSUED, "abcd", attr, None)),
+                Err(IdentityError::ControlAttr { node: id, attr }),
+                "{attr}"
+            );
+        }
+        let short = Some(AttrValue::Str("5c".into()));
+        assert_eq!(
+            extract_graph(&with_attr(&g, ISSUED, "abcd", "sha256", short)),
+            Err(IdentityError::ControlAmbiguous {
+                node: id,
+                what: "an issued serial naming no identity key"
+            })
+        );
+    }
+
+    #[test]
     fn each_trigger_is_stored_by_name_and_no_other_name_is_read() {
         assert_eq!(
             Trigger::ALL.map(Trigger::name),
@@ -960,7 +1154,9 @@ mod tests {
             PERSON_STOP,
             NOTICE,
             ACKED,
-            INCIDENT
+            INCIDENT,
+            REVOKED,
+            ISSUED
         ]
         .contains(&n.kind)));
         assert_eq!(extract_graph(&g).unwrap().control, ControlLayer::default());
@@ -1423,6 +1619,8 @@ mod tests {
             NOTICE,
             ACKED,
             INCIDENT,
+            REVOKED,
+            ISSUED,
         ];
         for kind in kinds {
             let lone = g.nodes().iter().find(|n| n.kind == kind).unwrap().id;

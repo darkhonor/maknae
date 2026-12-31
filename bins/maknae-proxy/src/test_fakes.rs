@@ -99,18 +99,17 @@ pub(crate) type Dialer = (
     Vec<u8>,
 );
 
-/// A test root and intermediate, and the proxy's and the kernel's leaves under them.
+/// A test issuer, and the proxy's and the kernel's leaves under it.
 pub(crate) struct Pki {
-    pub(crate) root: maknae_vault::test_pki::TestCa,
     pub(crate) int: maknae_vault::test_pki::TestCa,
 }
 
 impl Pki {
     pub(crate) fn new() -> Self {
         maknae_crypto::init().unwrap();
-        let root = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
-        let int = root.intermediate("maknae-int", &maknae_crypto::rcgen::PKCS_ML_DSA_87);
-        Self { root, int }
+        let int = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87)
+            .intermediate("maknae-int", &maknae_crypto::rcgen::PKCS_ML_DSA_87);
+        Self { int }
     }
 
     pub(crate) fn as_plane(&self, plane: maknae_vault::Plane) -> Dialer {
@@ -132,7 +131,7 @@ impl Pki {
         &self,
         crl: Arc<maknae_vault::Crl>,
     ) -> Arc<maknae_vault::ControlTrust> {
-        maknae_vault::ControlTrust::from_pin(&self.root.pin_over(&self.int), crl).unwrap()
+        maknae_vault::ControlTrust::from_pin(&self.int.pin(), crl).unwrap()
     }
 
     /// The proxy's control listener on a socket bound at `path`, under a proxy leaf; on the runtime.
@@ -231,54 +230,15 @@ pub(crate) fn state(
     }
 }
 
-pub(crate) fn proxy_plane() -> maknae_config::ProxyPlane {
-    maknae_config::ProxyPlane {
-        vault_addr: "https://127.0.0.1:1".into(),
-        plane: maknae_config::EgressPlane {
-            trust_domain: DOMAIN.into(),
-            pki_int_mount: "pki-int".into(),
-            plane_key: "ml-dsa-87".into(),
-            approle_mount: "maknae-proxy-approle".into(),
-        },
-    }
-}
-
-/// A proxy plane client over `pki`'s pins, with its SecretID in a credentials directory and a
-/// Vault no one answers.
-pub(crate) fn offline_client(
-    pki: &Pki,
-) -> (
-    tempfile::TempDir,
-    tempfile::TempDir,
-    Arc<maknae_vault::PlaneClient>,
-) {
-    let (dir, creds, login) = offline_login(pki);
-    let client = maknae_vault::PlaneClient::for_proxy(&login, creds.path().to_str()).unwrap();
-    (dir, creds, Arc::new(client))
-}
-
-pub(crate) fn offline_login(
-    pki: &Pki,
-) -> (
-    tempfile::TempDir,
-    tempfile::TempDir,
-    maknae_vault::EgressLogin,
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let creds = tempfile::tempdir().unwrap();
-    std::fs::write(
-        creds.path().join(maknae_vault::PROXY_SECRET_ID_CRED_NAME),
-        "secret-sentinel\n",
-    )
-    .unwrap();
-    for (name, pem) in [
-        (maknae_vault::ROOT_CA_FILE, pki.root.pem()),
-        (maknae_vault::INT_CA_FILE, pki.int.pem()),
-        (maknae_vault::EGRESS_VAULT_CA_FILE, pki.root.pem()),
-    ] {
-        std::fs::write(dir.path().join(name), pem).unwrap();
-    }
-    let login =
-        crate::control::login(dir.path(), &proxy_plane(), |_| Ok("role-sentinel".into())).unwrap();
-    (dir, creds, login)
+/// A plane client for `plane` over `pki`'s pin, whose issue socket no one answers.
+pub(crate) fn unminted(pki: &Pki, plane: maknae_vault::Plane) -> Arc<maknae_vault::PlaneClient> {
+    let subject = maknae_vault::PlaneSubject::Fixed(plane);
+    let issuer = maknae_vault::SocketIssuer::new(
+        PathBuf::from("/nonexistent/issue.sock"),
+        subject.clone(),
+        maknae_vault::IdentityKey::generate().unwrap(),
+        pki.trust(),
+        DOMAIN,
+    );
+    Arc::new(maknae_vault::PlaneClient::with_source(subject, DOMAIN, Arc::new(issuer)).unwrap())
 }

@@ -1,4 +1,6 @@
-//! The `preferred` profile resolved once, and the process default built from it (#589).
+//! The `preferred` profile resolved once, and the process default built from it (#589). Service
+//! work, between Maknae's own components and outside TLS, refuses the 256-bit curves; client work,
+//! to services outside Maknae, keeps them.
 use crate::{
     digest, fips, tls, Admitted, CryptoError, HashAlgorithm, Options, Profile, Resolved, TlsError,
 };
@@ -8,7 +10,8 @@ use std::sync::OnceLock;
 const SHA256_ADMITTED: &str =
     "preferred admits SHA-256 (preferred_admits_every_family_maknae_uses)";
 
-/// The profile every Maknae TLS configuration uses, resolved against the linked module.
+/// Client work: the profile of every connection to a service outside Maknae, resolved against
+/// the linked module. It keeps P-256, which most public certificates still use.
 pub fn policy() -> Result<&'static Resolved, CryptoError> {
     static POLICY: OnceLock<Result<Resolved, CryptoError>> = OnceLock::new();
     POLICY
@@ -17,12 +20,13 @@ pub fn policy() -> Result<&'static Resolved, CryptoError> {
         .map_err(|e| *e)
 }
 
-/// The `cnsa2` profile with strict peer-certificate matching, for the control plane (#772).
+/// Service work: the `cnsa2` profile with strict peer-certificate matching and the 256-bit
+/// curves refused, for every connection between Maknae's components (#772).
 pub fn control_policy() -> Result<&'static Resolved, CryptoError> {
     static POLICY: OnceLock<Result<Resolved, CryptoError>> = OnceLock::new();
     POLICY
         .get_or_init(|| {
-            let mut options = Options::default();
+            let mut options = without_256_bit_curves();
             options.peer_certificates_match_profile = true;
             crypto_profile_awslc4::resolve(Profile::Cnsa2, options)
         })
@@ -30,10 +34,30 @@ pub fn control_policy() -> Result<&'static Resolved, CryptoError> {
         .map_err(|e| *e)
 }
 
-/// The `preferred` profile's families outside TLS, admitted once.
+/// Service work: `preferred` less the 256-bit curves, for the certificate behind a kernel
+/// signature.
+pub fn signature_policy() -> Result<&'static Resolved, CryptoError> {
+    static POLICY: OnceLock<Result<Resolved, CryptoError>> = OnceLock::new();
+    POLICY
+        .get_or_init(|| {
+            crypto_profile_awslc4::resolve(Profile::Preferred, without_256_bit_curves())
+        })
+        .as_ref()
+        .map_err(|e| *e)
+}
+
+fn without_256_bit_curves() -> Options {
+    let mut options = Options::default();
+    options.refuse_256_bit_curves = true;
+    options
+}
+
+/// Service work: the `preferred` profile's families outside TLS less the 256-bit curves,
+/// admitted once.
 pub fn admitted() -> &'static Admitted {
     static ADMITTED: OnceLock<Admitted> = OnceLock::new();
-    ADMITTED.get_or_init(|| crypto_profile_awslc4::admit(Profile::Preferred, Options::default()))
+    ADMITTED
+        .get_or_init(|| crypto_profile_awslc4::admit(Profile::Preferred, without_256_bit_curves()))
 }
 
 /// SHA-256 of `data` under [`admitted`].
@@ -75,7 +99,9 @@ pub fn assert_fips_provider() -> Result<(), CryptoError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AeadAlgorithm, Algorithm, KdfAlgorithm, KeyAgreementAlgorithm};
+    use crate::{
+        AeadAlgorithm, Algorithm, KdfAlgorithm, KeyAgreementAlgorithm, SignatureAlgorithm,
+    };
 
     fn maknae_families(a: &Admitted) -> Result<(), CryptoError> {
         a.admit_hash(HashAlgorithm::Sha256)?;
@@ -110,6 +136,21 @@ mod tests {
     }
 
     #[test]
+    fn service_work_outside_tls_refuses_p256_which_preferred_alone_admits() {
+        let p256 = |a: &Admitted| {
+            (
+                a.admit_key_agreement(KeyAgreementAlgorithm::EcdhP256)
+                    .is_ok(),
+                a.admit_signature(SignatureAlgorithm::EcdsaP256Sha256)
+                    .is_ok(),
+            )
+        };
+        let preferred = crypto_profile_awslc4::admit(Profile::Preferred, Options::default());
+        assert_eq!(p256(&preferred), (true, true));
+        assert_eq!(p256(admitted()), (false, false));
+    }
+
+    #[test]
     fn sha256_is_fips_180_4() {
         let hex: String = sha256(b"abc").iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
@@ -139,6 +180,7 @@ mod tests {
         let r = control_policy().unwrap();
         assert_eq!(r.profile, Profile::Cnsa2);
         assert!(r.options.peer_certificates_match_profile);
+        assert!(r.options.refuse_256_bit_curves && r.tls.refuse_256_bit_curves);
         assert!(r.tls.peer_certificate_rule.is_some());
         assert_eq!(r.tls.versions, vec![crate::TlsVersion::Tls13]);
         assert_eq!(

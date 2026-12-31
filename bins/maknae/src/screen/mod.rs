@@ -30,7 +30,6 @@ pub(crate) enum HeaderState {
     LoginEnded,
     Unreachable,
     Unreadable,
-    NoIdentity,
     Clock,
     Removed,
     Contained,

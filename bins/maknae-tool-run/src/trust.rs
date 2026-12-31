@@ -10,33 +10,22 @@ pub struct HostTrust {
     pub ca_dir: PathBuf,
 }
 
-/// The trust domain is `maknaed`'s deployment id, read through the root-owned loader under the
-/// daemon's own section registry; the document also names the Vault the runner logs in to.
-pub fn host_config(etc: &Path) -> Result<(HostTrust, Document), String> {
+/// The trust domain is `maknaed`'s `core.deployment_id`, read through the root-owned loader under
+/// the daemon's own section registry.
+pub fn host_trust(etc: &Path) -> Result<HostTrust, String> {
     trusted(
         etc,
         maknae_config::load_config_root_owned(etc, &maknae_kernel::boot_specs()),
     )
 }
 
-fn trusted(
-    etc: &Path,
-    document: Result<Document, ConfigError>,
-) -> Result<(HostTrust, Document), String> {
-    let document = document.map_err(|e| unreadable(etc, e.to_string()))?;
-    let trust = trust_in(etc, &document)?;
-    Ok((trust, document))
-}
-
-fn unreadable(etc: &Path, e: String) -> String {
-    format!("the host configuration in {}: {e}", etc.display())
-}
-
-fn trust_in(etc: &Path, document: &Document) -> Result<HostTrust, String> {
-    let vault = maknae_vault::vault_config_from_document(document)
-        .map_err(|e| unreadable(etc, e.to_string()))?;
+fn trusted(etc: &Path, document: Result<Document, ConfigError>) -> Result<HostTrust, String> {
+    let unreadable = |e: String| format!("the host configuration in {}: {e}", etc.display());
+    let document = document.map_err(|e| unreadable(e.to_string()))?;
+    let trust_domain = maknae_kernel::baseline_check::trust_domain_of(&document)
+        .map_err(|e| unreadable(e.cause().to_string()))?;
     Ok(HostTrust {
-        trust_domain: vault.deployment_id,
+        trust_domain,
         ca_dir: etc.to_path_buf(),
     })
 }
@@ -47,12 +36,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn trust_of(etc: &Path, document: Result<Document, ConfigError>) -> Result<HostTrust, String> {
-        trusted(etc, document).map(|(trust, _)| trust)
-    }
-
-    const HOST: &str =
-        "core:\n  deployment_id: sentinel-845-runner\nvault:\n  addr: https://v.example:8200\n";
+    const HOST: &str = "core:\n  deployment_id: sentinel-845-runner\n";
 
     fn as_owner(dir: &Path) -> Result<Document, ConfigError> {
         maknae_config::load_config_root_owned_with_requirement(
@@ -84,7 +68,7 @@ mod tests {
         let dir = fixture(0o640);
         let etc = dir.path().canonicalize().unwrap();
         assert_eq!(
-            trust_of(&etc, as_owner(&etc)).unwrap(),
+            trusted(&etc, as_owner(&etc)).unwrap(),
             HostTrust {
                 trust_domain: "sentinel-845-runner".into(),
                 ca_dir: etc.clone(),
@@ -96,7 +80,7 @@ mod tests {
             std::fs::Permissions::from_mode(0o660),
         )
         .unwrap();
-        let writable = trust_of(&etc, as_owner(&etc)).unwrap_err();
+        let writable = trusted(&etc, as_owner(&etc)).unwrap_err();
         assert!(writable.contains("maknae.yaml"), "{writable}");
 
         if maknae_io::effective_uid() != 0 {
@@ -105,21 +89,38 @@ mod tests {
                 std::fs::Permissions::from_mode(0o640),
             )
             .unwrap();
-            let unowned = host_config(&etc).map(|(trust, _)| trust).unwrap_err();
+            let unowned = host_trust(&etc).unwrap_err();
             assert!(unowned.contains(&etc.display().to_string()), "{unowned}");
         }
     }
 
     #[test]
-    fn a_host_configuration_with_no_vault_section_is_refused() {
+    fn the_trust_domain_is_core_deployment_id_and_no_vault_section_is_needed() {
         let dir = fixture(0o640);
         let etc = dir.path().canonicalize().unwrap();
         std::fs::write(
             etc.join("maknae.yaml"),
-            "core:\n  deployment_id: sentinel-845-runner\n",
+            "core:\n  deployment_id: sentinel-845-vaultless\n",
         )
         .unwrap();
-        let refused = trust_of(&etc, as_owner(&etc)).unwrap_err();
-        assert!(refused.contains("vault"), "{refused}");
+        assert_eq!(
+            trusted(&etc, as_owner(&etc)).unwrap().trust_domain,
+            "sentinel-845-vaultless"
+        );
+        for (body, cause) in [
+            (
+                "core:\n  schema_version: 1\n",
+                "core.deployment_id is missing",
+            ),
+            ("core:\n  deployment_id: Sentinel/845\n", "Sentinel/845"),
+        ] {
+            std::fs::write(etc.join("maknae.yaml"), body).unwrap();
+            let refused = trusted(&etc, as_owner(&etc)).unwrap_err();
+            assert!(
+                refused.starts_with(&format!("the host configuration in {}: ", etc.display()))
+                    && refused.contains(cause),
+                "{refused}"
+            );
+        }
     }
 }

@@ -1,15 +1,14 @@
-//! `maknae enroll` — one-time elevated provisioning (spec §4.1-§4.6, PR-J1
-//! Task 8). Orchestrates the daemon credential mint/seal and the configuration
-//! writes in the EXACT step order spec §4.1 lays out; the individual mechanisms
-//! live in the sibling modules:
+//! `maknae enroll` — elevated provisioning of a host that first start has given its certificate
+//! authority. Writes the configuration, places the graph key and, when `minting.yaml` asks for a
+//! mint, the Egress Daemon's minting login; the individual mechanisms live in the sibling
+//! modules:
 //!
 //! - [`artifact_table`] — the pure §4.6 row manifest.
 //! - [`artifact_write`] — applies rows to disk (chown/chmod/restorecon/YAML).
-//! - [`vault_ops`] — thin calls over `maknae_vault::OperatorClient`.
 //! - [`helper`] — the hidden operator-context re-exec target (`enroll-helper`).
 //!
 //! **Privilege descent (spec §4.1, no `unsafe`):** the one step that must run AS
-//! the operator (the post-mint CLI configuration write) is re-exec'd via
+//! the operator (the CLI configuration write) is re-exec'd via
 //! `sudo -u $SUDO_USER` with `XDG_RUNTIME_DIR=/run/user/$SUDO_UID`
 //! pinned ([`run_helper`]) — never an in-process uid drop (`unsafe` is forbidden
 //! outside `maknae-sys`, ADR-0027, and `nix` cfg-gates the direct drop APIs off
@@ -31,14 +30,13 @@ pub mod artifact_write;
 mod egress_minting;
 mod helper;
 #[cfg(any(target_os = "macos", test))]
-mod keychain_write;
+pub(crate) mod keychain_write;
 mod remove_agent;
 mod secret_slot;
-pub mod vault_ops;
 
 use crate::stderr::errln;
 pub(crate) use agent_access::{Host, Platform, Ran, Run};
-use clap::{ArgGroup, Args, Subcommand};
+use clap::{Args, Subcommand};
 use maknae_io::program::{command, Program};
 use maknae_io::MaknaeSecret;
 use maknae_msgs::{detect_locale, msg, Locale, MsgId};
@@ -121,9 +119,8 @@ pub enum EnrollError {
     MissingToken,
     /// `--vault-addr` could not be parsed into a host:port to reachability-probe.
     InvalidVaultAddr,
-    /// `--approle-mount` / `--pki-int-mount` failed the mount shape check
-    /// (#240b). Its own variant: the message names the flag, never
-    /// `--vault-addr`.
+    /// A Vault mount failed the mount shape check (#240b). Its own variant: the message names
+    /// its source, never `--vault-addr`.
     InvalidVaultMount(String),
     /// `--userpass-mount`, `--kv-mount` or `--user-prefix` failed its shape check.
     InvalidVaultLayout(String),
@@ -143,9 +140,6 @@ pub enum EnrollError {
         addr: String,
         detail: String,
     },
-    /// The fetched issuer chain was empty/malformed, or omitted the root with
-    /// no `--ca-dir` root override available.
-    InvalidCaChain(String),
     /// State (enroll-state.yaml / the helper's job payload) failed to parse.
     State(String),
     #[cfg(any(target_os = "macos", test))]
@@ -175,8 +169,6 @@ pub enum EnrollError {
     NotInstalled {
         path: String,
     },
-    PlaintextOptOutOnMacos,
-    #[cfg(target_os = "macos")]
     MintingOnMacos,
     /// `egress/minting.yaml` is present but unusable.
     MintingConfig {
@@ -196,23 +188,13 @@ pub enum EnrollError {
         state: PathBuf,
         cause: Option<String>,
     },
-    /// maknaed's enrollment completed; the step enrolling the Egress Daemon and the runners did not.
+    /// The host's enrollment completed; the step enrolling the Egress Daemon's minting login did not.
     MintingFailed(Box<EnrollError>),
-    /// Rotate's PRE-MINT cleanup (spec §4.1) could not destroy every
-    /// previously-recorded accessor — FATAL: enroll aborts before minting
-    /// anything new or overwriting `enroll-state.yaml`, so the still-live old
-    /// accessors stay recorded there (not orphaned) and the operator can
-    /// retry. Round-1 review Important #1: a swallowed destroy failure here
-    /// followed by an unconditional state-file overwrite is exactly the
-    /// orphaned-accessor leak class the brief calls out.
-    RotateDestroyFailed {
-        mount: String,
-        detail: String,
-    },
+    /// The host's enrollment completed; taking back a minting login no longer configured did not.
+    MintingWithdrawFailed(Box<EnrollError>),
     /// `bindings.yaml` could not be read, planned or written.
     Bindings(String),
     Agent(maknae_vault::agent_enroll::AgentEnrollError),
-    AgentMountIsDaemons(String),
     AgentAlreadyEnrolled(String),
     AgentRekeyRefused {
         agent: String,
@@ -352,7 +334,6 @@ impl std::fmt::Display for EnrollError {
                 f,
                 "cannot label Vault's port tcp/{port} maknae_vault_port_t: {detail}; nothing was minted or changed in Vault"
             ),
-            EnrollError::InvalidCaChain(msg) => write!(f, "{msg}"),
             EnrollError::State(msg) => write!(f, "{msg}"),
             EnrollError::Clock(msg) => write!(f, "{msg}"),
             #[cfg(any(target_os = "macos", test))]
@@ -387,11 +368,6 @@ impl std::fmt::Display for EnrollError {
                 f,
                 "{path} is not installed — install the Maknae package first"
             ),
-            EnrollError::PlaintextOptOutOnMacos => write!(
-                f,
-                "--insecure-plaintext-secret does not apply on macOS: every supported Mac has the System keychain (ADR-0018 decision 6)"
-            ),
-            #[cfg(target_os = "macos")]
             EnrollError::MintingOnMacos => write!(
                 f,
                 "credential minting is Linux-only: custody of agent-<id>-seal-key is not built on macOS (ADR-0038); remove github_apps from /etc/maknae/egress/minting.yaml and do not pass --rotate-seal-key"
@@ -436,21 +412,14 @@ impl std::fmt::Display for EnrollError {
             ),
             EnrollError::MintingFailed(e) => write!(
                 f,
-                "maknaed is enrolled; enrolling the Egress Daemon, the proxy and the tool runners failed: {e}"
+                "the host is enrolled; enrolling the Egress Daemon's minting login failed: {e}"
             ),
-            EnrollError::RotateDestroyFailed { mount, detail } => write!(
+            EnrollError::MintingWithdrawFailed(e) => write!(
                 f,
-                "rotate: could not destroy every accessor from the previous enrollment on mount \
-                 {mount:?} ({detail}); enroll-state.yaml was left unmodified — resolve the Vault \
-                 error and re-run enroll"
+                "the host is enrolled; minting.yaml configures no GitHub App, and taking back the Egress Daemon's minting login failed: {e}"
             ),
             EnrollError::Bindings(m) => f.write_str(m),
             EnrollError::Agent(e) => write!(f, "{e}"),
-            EnrollError::AgentMountIsDaemons(mount) => write!(
-                f,
-                "{mount} is the Maknae daemons' own AppRole mount; enroll Agent Daemons on their own mount (the default is {})",
-                maknae_vault::agent_enroll::DEFAULT_AGENT_APPROLE_MOUNT
-            ),
             EnrollError::AgentAlreadyEnrolled(agent) => write!(
                 f,
                 "agent {agent} is already enrolled; pass --rotate to replace its SecretID"
@@ -754,38 +723,21 @@ pub fn preflight_check(
 // clap surface (Step 3)
 // ============================================================================
 
-/// `maknae enroll` — one-time elevated provisioning (spec §4.1).
+/// `maknae enroll` — elevated provisioning of a host first start has prepared.
 #[derive(Args, Debug, Clone)]
-#[command(group(ArgGroup::new("ca_source").required(true).multiple(false).args(["vault_ca", "ca_dir"])))]
 #[command(subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)]
 pub struct EnrollArgs {
-    /// The Vault TLS trust anchor (a single PEM file). Mutually exclusive
-    /// with `--ca-dir`; exactly one is required — the trust anchor cannot be
-    /// fetched over the connection it anchors.
-    #[arg(long)]
+    /// The Vault TLS trust anchor (a single PEM file): the Egress Daemon, the agents and each
+    /// person's `maknae login` trust Vault through it.
+    #[arg(long, required = true)]
     pub vault_ca: Option<PathBuf>,
-    /// A directory carrying `vault-ca.crt` (the trust anchor) and, when the
-    /// fetched issuer chain omits the root, `maknae-root-ca.crt`.
-    #[arg(long)]
-    pub ca_dir: Option<PathBuf>,
     /// The Vault server address, e.g. `https://vault.example:8200`.
     #[arg(long, required = true)]
     pub vault_addr: Option<String>,
-    /// This deployment's identifier (charset-guarded by `maknae-vault`).
+    /// This deployment's identifier, the trust domain of every leaf (charset-guarded by
+    /// `maknae-vault`).
     #[arg(long, required = true)]
     pub deployment_id: Option<String>,
-    /// The AppRole auth mount `maknaed` logs in through (persisted into the daemon config).
-    #[arg(long, default_value_t = maknae_vault::DEFAULT_APPROLE_MOUNT.to_string())]
-    pub approle_mount: String,
-    /// The AppRole auth mount the tool runners log in through (persisted into the daemon config).
-    #[arg(long, default_value_t = maknae_vault::DEFAULT_RUNNER_APPROLE_MOUNT.to_string())]
-    pub runner_approle_mount: String,
-    /// The AppRole auth mount the proxy logs in through (persisted into `proxy/plane.yaml`).
-    #[arg(long, default_value_t = egress_minting::DEFAULT_PROXY_MOUNT.to_string())]
-    pub proxy_approle_mount: String,
-    /// The intermediate PKI mount (always persisted).
-    #[arg(long, default_value_t = maknae_vault::DEFAULT_PKI_INT_MOUNT.to_string())]
-    pub pki_int_mount: String,
     /// The userpass auth mount users log in through with `maknae login`.
     #[arg(long, default_value = maknae_vault::DEFAULT_USERPASS_MOUNT)]
     pub userpass_mount: String,
@@ -795,28 +747,20 @@ pub struct EnrollArgs {
     /// The path under the KV mount that holds one folder per user.
     #[arg(long, default_value = "maknae/users")]
     pub user_prefix: String,
-    /// The plane identity key algorithm (`vault.plane_key`): ml-dsa-87 only. Must
-    /// equal the key type of the Vault PKI roles.
-    #[arg(long, default_value = "ml-dsa-87")]
-    pub plane_key: String,
-    /// Read the Vault token from this file instead of an interactive prompt.
+    /// Read the Vault token from this file instead of an interactive prompt; it is read only
+    /// when the Egress Daemon's minting login is to be placed (`minting.yaml` configures a
+    /// GitHub App) or taken back (it no longer does).
     #[arg(long)]
     pub token_file: Option<PathBuf>,
     /// Override the CLI config directory (default: `<passwd-home>/.maknae`).
     #[arg(long)]
     pub cli_dir: Option<PathBuf>,
-    /// Explicit alias for re-enroll's unconditional rotate semantics (spec
-    /// §4.1: re-enroll always rotates — this flag only signals operator
-    /// intent, it changes no behavior).
+    /// Signals the operator's intent to enroll the host again; it changes no behavior.
     #[arg(long)]
     pub rotate: bool,
     /// Replace the Egress Daemon's sealing key pair even if one is already in place.
     #[arg(long)]
     pub rotate_seal_key: bool,
-    /// Opt into the degraded plaintext daemon-secret fallback (audited,
-    /// never a silent default).
-    #[arg(long)]
-    pub insecure_plaintext_secret: bool,
     /// Print raw operation detail (Vault calls, shelled-out commands) instead
     /// of the default plain-language transcript (spec §4.2).
     #[arg(long)]
@@ -826,14 +770,15 @@ pub struct EnrollArgs {
 }
 
 impl EnrollArgs {
-    fn host_required(&self) -> Result<(&str, &str), EnrollError> {
-        match (&self.vault_addr, &self.deployment_id) {
-            (Some(addr), Some(id)) => {
+    fn host_required(&self) -> Result<(&str, &str, &Path), EnrollError> {
+        match (&self.vault_addr, &self.deployment_id, &self.vault_ca) {
+            (Some(addr), Some(id), Some(ca)) => {
                 maknae_vault::validate_deployment_id(id).map_err(EnrollError::Vault)?;
-                Ok((addr, id))
+                maknae_vault::validate_vault_addr(addr).map_err(EnrollError::Vault)?;
+                Ok((addr, id, ca))
             }
             _ => Err(EnrollError::State(
-                "host enrollment needs --vault-addr and --deployment-id".to_string(),
+                "host enrollment needs --vault-ca, --vault-addr and --deployment-id".to_string(),
             )),
         }
     }
@@ -884,17 +829,12 @@ pub struct HelperArgs {
 pub(crate) struct ProvisionJob {
     pub cli_dir: PathBuf,
     pub macos: bool,
-    pub insecure_plaintext: bool,
     pub deployment_id: String,
     pub vault_addr: String,
-    pub pki_int_mount: String,
     pub userpass_mount: String,
     pub kv_mount: String,
     pub user_prefix: String,
-    pub plane_key: String,
     pub vault_ca_pem: String,
-    pub root_ca_pem: String,
-    pub int_ca_pem: String,
 }
 
 impl ProvisionJob {
@@ -905,17 +845,12 @@ impl ProvisionJob {
                 Yaml::String(self.cli_dir.to_string_lossy().to_string()),
             ),
             ("macos", Yaml::Boolean(self.macos)),
-            ("insecure_plaintext", Yaml::Boolean(self.insecure_plaintext)),
             ("deployment_id", Yaml::String(self.deployment_id.clone())),
             ("vault_addr", Yaml::String(self.vault_addr.clone())),
-            ("pki_int_mount", Yaml::String(self.pki_int_mount.clone())),
             ("userpass_mount", Yaml::String(self.userpass_mount.clone())),
             ("kv_mount", Yaml::String(self.kv_mount.clone())),
             ("user_prefix", Yaml::String(self.user_prefix.clone())),
-            ("plane_key", Yaml::String(self.plane_key.clone())),
             ("vault_ca_pem", Yaml::String(self.vault_ca_pem.clone())),
-            ("root_ca_pem", Yaml::String(self.root_ca_pem.clone())),
-            ("int_ca_pem", Yaml::String(self.int_ca_pem.clone())),
         ]))
     }
 
@@ -947,17 +882,12 @@ impl ProvisionJob {
         Ok(ProvisionJob {
             cli_dir: PathBuf::from(get_str("cli_dir")?),
             macos: get_bool("macos")?,
-            insecure_plaintext: get_bool("insecure_plaintext")?,
             deployment_id: get_str("deployment_id")?,
             vault_addr: get_str("vault_addr")?,
-            pki_int_mount: get_str("pki_int_mount")?,
             userpass_mount: get_str("userpass_mount")?,
             kv_mount: get_str("kv_mount")?,
             user_prefix: get_str("user_prefix")?,
-            plane_key: get_str("plane_key")?,
             vault_ca_pem: get_str("vault_ca_pem")?,
-            root_ca_pem: get_str("root_ca_pem")?,
-            int_ca_pem: get_str("int_ca_pem")?,
         })
     }
 }
@@ -1005,39 +935,14 @@ const PROXY_ADDRESS: &str = "127.0.0.1:9797";
 const PROXY_MAX_IDENTITIES: i64 = 4096;
 const PROXY_MAX_IDENTITIES_PER_SUBJECT: i64 = 256;
 
-#[allow(clippy::too_many_arguments)]
 fn build_daemon_yaml(
     deployment_id: &str,
-    vault_addr: &str,
-    approle_mount: &str,
-    runner_approle_mount: &str,
-    pki_int_mount: &str,
-    userpass_mount: &str,
-    insecure_plaintext_path: Option<&Path>,
     jsonl_path: &str,
     macos: bool,
     userdb_available: bool,
     socket_path: Option<&str>,
     principal: &Operator,
-    plane_key: &str,
 ) -> String {
-    let mut vault_pairs = vec![
-        ("addr", Yaml::String(vault_addr.to_string())),
-        ("approle_mount", Yaml::String(approle_mount.to_string())),
-        (
-            "runner_approle_path",
-            Yaml::String(runner_approle_mount.to_string()),
-        ),
-        ("pki_int_mount", Yaml::String(pki_int_mount.to_string())),
-        ("user_auth", user_auth_yaml(userpass_mount)),
-        ("plane_key", Yaml::String(plane_key.to_string())),
-    ];
-    if let Some(p) = insecure_plaintext_path {
-        vault_pairs.push((
-            "insecure_plaintext_secret_path",
-            Yaml::String(p.to_string_lossy().to_string()),
-        ));
-    }
     let mut top = vec![
         (
             "core",
@@ -1046,7 +951,6 @@ fn build_daemon_yaml(
                 Yaml::String(deployment_id.to_string()),
             )]),
         ),
-        ("vault", artifact_write::yaml_map(vault_pairs)),
         (
             "audit",
             artifact_write::yaml_map(vec![("jsonl_path", Yaml::String(jsonl_path.to_string()))]),
@@ -1089,15 +993,12 @@ fn build_daemon_yaml(
     artifact_write::emit_yaml(artifact_write::yaml_map(top))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_cli_yaml(
     deployment_id: &str,
     vault_addr: &str,
-    pki_int_mount: &str,
     userpass_mount: &str,
     kv_mount: &str,
     user_prefix: &str,
-    plane_key: &str,
     macos: bool,
 ) -> String {
     let mut top = vec![
@@ -1112,11 +1013,9 @@ fn build_cli_yaml(
             "vault",
             artifact_write::yaml_map(vec![
                 ("addr", Yaml::String(vault_addr.to_string())),
-                ("pki_int_mount", Yaml::String(pki_int_mount.to_string())),
                 ("user_auth", user_auth_yaml(userpass_mount)),
                 ("kv_mount", Yaml::String(kv_mount.to_string())),
                 ("user_prefix", Yaml::String(user_prefix.to_string())),
-                ("plane_key", Yaml::String(plane_key.to_string())),
             ]),
         ),
     ];
@@ -1142,186 +1041,47 @@ fn user_auth_yaml(mount: &str) -> Yaml {
     ])
 }
 
-/// A member's plane facts (the Egress Daemon's, the proxy's), copied from the root `maknae.yaml`
-/// it may not read.
-struct EgressPlaneFacts<'a> {
-    trust_domain: &'a str,
-    pki_int_mount: &'a str,
-    plane_key: &'a str,
-    approle_mount: &'a str,
-}
-
 fn build_egress_bounds_yaml(
     vault_addr: &str,
-    plane: &EgressPlaneFacts<'_>,
+    trust_domain: &str,
     kv_mount: &str,
     user_prefix: &str,
 ) -> String {
     artifact_write::emit_yaml(artifact_write::yaml_map(vec![
-        ("vault", plane_vault_section(vault_addr, plane)),
+        ("vault", plane_vault_section(vault_addr, trust_domain)),
         ("kv_mount", Yaml::String(kv_mount.to_string())),
         ("user_prefix", Yaml::String(user_prefix.to_string())),
     ]))
 }
 
-fn plane_vault_section(vault_addr: &str, plane: &EgressPlaneFacts<'_>) -> Yaml {
+fn plane_vault_section(vault_addr: &str, trust_domain: &str) -> Yaml {
     artifact_write::yaml_map(vec![
         ("addr", Yaml::String(vault_addr.to_string())),
-        ("trust_domain", Yaml::String(plane.trust_domain.to_string())),
-        (
-            "pki_int_mount",
-            Yaml::String(plane.pki_int_mount.to_string()),
-        ),
-        ("plane_key", Yaml::String(plane.plane_key.to_string())),
-        (
-            "approle_mount",
-            Yaml::String(plane.approle_mount.to_string()),
-        ),
+        ("trust_domain", Yaml::String(trust_domain.to_string())),
     ])
 }
 
-fn build_proxy_plane_yaml(vault_addr: &str, plane: &EgressPlaneFacts<'_>) -> String {
+fn build_proxy_plane_yaml(trust_domain: &str) -> String {
     artifact_write::emit_yaml(artifact_write::yaml_map(vec![(
-        "vault",
-        plane_vault_section(vault_addr, plane),
+        "trust_domain",
+        Yaml::String(trust_domain.to_string()),
     )]))
 }
 
-/// The proxy's directory and the files enroll writes into it, with their bytes; its role id and
-/// SecretID are written once the proxy is enrolled as a member.
-fn proxy_files(
-    vault_addr: &str,
-    plane: &EgressPlaneFacts<'_>,
-    vault_ca_pem: &[u8],
-    root_ca_pem: &str,
-    int_ca_pem: &str,
-) -> (Vec<artifact_table::Artifact>, BTreeMap<PathBuf, Vec<u8>>) {
-    use artifact_table::ContentKind;
-    let mut rows = Vec::new();
-    let mut contents = BTreeMap::new();
-    for row in artifact_table::proxy_rows() {
-        let bytes = match row.content {
-            ContentKind::Dir => None,
-            ContentKind::ProxyPlane => Some(build_proxy_plane_yaml(vault_addr, plane).into_bytes()),
-            ContentKind::ProxyVaultCaCopy => Some(vault_ca_pem.to_vec()),
-            ContentKind::ProxyRootCaCopy => Some(root_ca_pem.as_bytes().to_vec()),
-            ContentKind::ProxyIntCaCopy => Some(int_ca_pem.as_bytes().to_vec()),
-            _ => continue,
-        };
-        if let Some(bytes) = bytes {
-            contents.insert(row.path.clone(), bytes);
-        }
-        rows.push(row);
-    }
-    (rows, contents)
-}
-
-fn build_enroll_state_yaml(now: u64, mount: &str, records: &[(String, String)]) -> String {
-    let accessors: Vec<Yaml> = records
+/// The proxy's directory and its plane file, with the file's bytes.
+fn proxy_files(trust_domain: &str) -> (Vec<artifact_table::Artifact>, BTreeMap<PathBuf, Vec<u8>>) {
+    let rows = artifact_table::proxy_rows();
+    let contents = rows
         .iter()
-        .map(|(role, accessor)| {
-            artifact_write::yaml_map(vec![
-                ("role", Yaml::String(role.clone())),
-                ("accessor", Yaml::String(accessor.clone())),
-            ])
+        .filter(|r| r.content == artifact_table::ContentKind::ProxyPlane)
+        .map(|r| {
+            (
+                r.path.clone(),
+                build_proxy_plane_yaml(trust_domain).into_bytes(),
+            )
         })
         .collect();
-    artifact_write::emit_yaml(artifact_write::yaml_map(vec![
-        ("approle_mount", Yaml::String(mount.to_string())),
-        ("accessors", Yaml::Array(accessors)),
-        ("enrolled_at_unix", Yaml::Integer(now as i64)),
-    ]))
-}
-
-fn posture_mechanism(macos: bool) -> &'static str {
-    if macos {
-        maknae_config::MECHANISM_KEYCHAIN
-    } else {
-        maknae_config::MECHANISM_TPM2
-    }
-}
-
-fn build_posture_yaml(now: u64, mechanism: &str, target: &str) -> String {
-    maknae_config::PostureMarker {
-        mechanism: mechanism.to_string(),
-        target: target.to_string(),
-        timestamp: now.to_string(),
-    }
-    .render()
-}
-
-/// The `approle_mount` recorded in `enroll-state.yaml` — the mount the
-/// recorded accessors were ACTUALLY minted under. Round-1 review Important
-/// #2: a rotate must destroy the previous enrollment's accessors against
-/// THIS recorded mount, never whatever `--approle-mount` the CURRENT
-/// invocation passed — an operator who changes `--approle-mount` between
-/// enrollments must not have the rotate cleanup misdirected at the new
-/// (wrong) mount, where every destroy call would 403/fail against accessors
-/// that were never minted there.
-fn parse_state_mount(text: &str) -> Result<String, EnrollError> {
-    let v = maknae_config::load_str(text)
-        .map_err(|e| EnrollError::State(format!("enroll-state.yaml: {e:?}")))?;
-    match &v {
-        maknae_config::Value::Map(entries) => entries
-            .iter()
-            .find(|(k, _)| k == "approle_mount")
-            .and_then(|(_, v)| match v {
-                maknae_config::Value::Str(s) => Some(s.clone()),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                EnrollError::State("enroll-state.yaml missing approle_mount".to_string())
-            }),
-        _ => Err(EnrollError::State(
-            "enroll-state.yaml is not a map".to_string(),
-        )),
-    }
-}
-
-fn parse_state_accessors(text: &str) -> Result<Vec<(String, String)>, EnrollError> {
-    let v = maknae_config::load_str(text)
-        .map_err(|e| EnrollError::State(format!("enroll-state.yaml: {e:?}")))?;
-    let accessors = match &v {
-        maknae_config::Value::Map(entries) => entries
-            .iter()
-            .find(|(k, _)| k == "accessors")
-            .map(|(_, v)| v),
-        _ => None,
-    }
-    .ok_or_else(|| EnrollError::State("enroll-state.yaml missing accessors".into()))?;
-    let items = match accessors {
-        maknae_config::Value::Seq(items) => items,
-        _ => return Err(EnrollError::State("accessors is not a sequence".into())),
-    };
-    let mut out = Vec::new();
-    for item in items {
-        let fields = match item {
-            maknae_config::Value::Map(fields) => fields,
-            _ => return Err(EnrollError::State("accessor entry is not a map".into())),
-        };
-        let role = fields.iter().find(|(k, _)| k == "role").and_then(|(_, v)| {
-            if let maknae_config::Value::Str(s) = v {
-                Some(s.clone())
-            } else {
-                None
-            }
-        });
-        let accessor = fields
-            .iter()
-            .find(|(k, _)| k == "accessor")
-            .and_then(|(_, v)| {
-                if let maknae_config::Value::Str(s) = v {
-                    Some(s.clone())
-                } else {
-                    None
-                }
-            });
-        match (role, accessor) {
-            (Some(r), Some(a)) => out.push((r, a)),
-            _ => return Err(EnrollError::State("malformed accessor entry".into())),
-        }
-    }
-    Ok(out)
+    (rows, contents)
 }
 
 // ============================================================================
@@ -1362,8 +1122,8 @@ fn vault_port_label_command(port: u16) -> std::process::Command {
     cmd
 }
 
-/// maknaed_t may connect only to `maknae_vault_port_t`, so the port is labeled before any Vault
-/// call.
+/// Maknae's domains reach Vault only on `maknae_vault_port_t`, so the port is labeled before any
+/// Vault call.
 fn label_vault_port(
     addr: &str,
     selinux: bool,
@@ -1381,10 +1141,21 @@ fn label_vault_port(
     let mut detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if out.status.code() == Some(3) && port == 443 {
         detail.push_str(
-            " Vault must listen on a port other than 443 (http_port_t), since maknaed may connect only to maknae_vault_port_t",
+            " Vault must listen on a port other than 443 (http_port_t), since Maknae's services may connect to Vault only on maknae_vault_port_t",
         );
     }
     Err(refused(detail))
+}
+
+/// Labels the port first, so the probe runs on the port every later Vault call uses.
+fn reach_vault(
+    addr: &str,
+    selinux: bool,
+    label: impl FnOnce(u16) -> std::io::Result<std::process::Output>,
+    reach: impl FnOnce(&str) -> Result<(), EnrollError>,
+) -> Result<(), EnrollError> {
+    label_vault_port(addr, selinux, label)?;
+    reach(addr)
 }
 
 fn check_vault_reachable(addr: &str) -> Result<(), EnrollError> {
@@ -1657,39 +1428,7 @@ fn intake_token_from(
     Ok(maknae_vault::operator_token(Zeroizing::new(raw))?)
 }
 
-// ============================================================================
-// CA path resolution (spec §4.1 inputs + step 3's root-omission fallback)
-// ============================================================================
-
-fn resolve_vault_ca_path(args: &EnrollArgs) -> PathBuf {
-    if let Some(p) = &args.vault_ca {
-        return p.clone();
-    }
-    args.ca_dir
-        .as_ref()
-        .expect("clap group requires exactly one of --vault-ca/--ca-dir")
-        .join("vault-ca.crt")
-}
-
-fn root_ca_override_path(args: &EnrollArgs) -> Option<PathBuf> {
-    args.ca_dir.as_ref().map(|d| d.join("maknae-root-ca.crt"))
-}
-
-fn insecure_plaintext_path(args: &EnrollArgs) -> Option<PathBuf> {
-    args.insecure_plaintext_secret
-        .then(|| PathBuf::from("/etc/maknae/private/maknae-secret-id"))
-}
-
 fn check_vault_layout(args: &EnrollArgs) -> Result<(), EnrollError> {
-    if maknae_crypto::plane_key::PlaneKey::parse(&args.plane_key).is_none() {
-        return Err(EnrollError::InvalidVaultLayout(format!(
-            "--plane-key `{}` is not one of {}",
-            args.plane_key,
-            maknae_crypto::plane_key::PlaneKey::ALL
-                .map(maknae_crypto::plane_key::PlaneKey::as_str)
-                .join(", ")
-        )));
-    }
     maknae_vault::UserAuth::new(maknae_vault::UserAuthMethod::Userpass, &args.userpass_mount)
         .map_err(|e| EnrollError::InvalidVaultLayout(format!("--userpass-mount: {e}")))?;
     for (flag, value) in [
@@ -1717,7 +1456,7 @@ const OS_RELEASE: &str = "/etc/os-release";
 const VENDOR_OS_RELEASE: &str = "/usr/lib/os-release";
 const MAX_OS_RELEASE_BYTES: u64 = 64 * 1024;
 
-fn read_os_release() -> Result<String, EnrollError> {
+pub(crate) fn read_os_release() -> Result<String, EnrollError> {
     read_os_release_from(Path::new(OS_RELEASE), Path::new(VENDOR_OS_RELEASE), 0)
 }
 
@@ -1753,7 +1492,7 @@ fn read_os_release_from(primary: &Path, vendor: &Path, owner: u32) -> Result<Str
         .map_err(|_| EnrollError::OsRelease("it is not UTF-8".to_string()))
 }
 
-fn seal_pub_home(
+pub(crate) fn seal_pub_home(
     macos: bool,
     os_release: impl FnOnce() -> Result<String, EnrollError>,
 ) -> Result<maknae_vault::SealPubHome, EnrollError> {
@@ -1764,21 +1503,9 @@ fn seal_pub_home(
         .ok_or(EnrollError::UnsupportedDistribution)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SealKeyAction {
-    Keep,
-    Generate,
-}
-
-fn seal_key_action(custody_present: bool, pub_present: bool, rotate: bool) -> SealKeyAction {
-    if custody_present && pub_present && !rotate {
-        SealKeyAction::Keep
-    } else {
-        SealKeyAction::Generate
-    }
-}
-
-fn seal_pub_present(path: &Path, owner: u32) -> bool {
+/// `Ok(false)` when nothing is at `path` or it holds no key; a file that fails its custody
+/// check is refused.
+pub(crate) fn seal_pub_present(path: &Path, owner: u32) -> Result<bool, EnrollError> {
     let target = maknae_io::TargetRequired {
         owner: Some(owner),
         mode_mask: Some(0o022),
@@ -1786,26 +1513,26 @@ fn seal_pub_present(path: &Path, owner: u32) -> bool {
         regular_file: true,
         max_bytes: Some(maknae_vault::MAX_SEAL_PUB_BYTES as u64),
     };
-    maknae_io::read_absolute(path, target, maknae_io::StrategyPref::Auto)
-        .ok()
-        .and_then(|out| String::from_utf8(out.value.to_vec()).ok())
-        .is_some_and(|pem| maknae_seal::SealPublicKey::from_pem(&pem).is_ok())
-}
-
-#[cfg(not(target_os = "macos"))]
-const MAX_SEALED_CRED_BYTES: u64 = 64 * 1024;
-
-#[cfg(not(target_os = "macos"))]
-fn sealed_custody_present(path: &Path, owner: u32) -> bool {
-    let target = maknae_io::TargetRequired {
-        owner: Some(owner),
-        mode_mask: Some(0o077),
-        nlink_exactly_one: true,
-        regular_file: true,
-        max_bytes: Some(MAX_SEALED_CRED_BYTES),
+    let out = match maknae_io::read_absolute(path, target, maknae_io::StrategyPref::Auto) {
+        Ok(out) => out,
+        Err(maknae_io::IoError::Io {
+            kind: maknae_io::IoKind::NotFound,
+            ..
+        }) => return Ok(false),
+        Err(e) => {
+            return Err(EnrollError::Io {
+                path: path.to_path_buf(),
+                source: format!(
+                    "{e}; the sealing key's public half fails its checks, and is not replaced"
+                ),
+            })
+        }
     };
-    maknae_io::read_absolute(path, target, maknae_io::StrategyPref::Auto).is_ok()
+    Ok(std::str::from_utf8(&out.value)
+        .is_ok_and(|pem| maknae_seal::SealPublicKey::from_pem(pem).is_ok()))
 }
+
+pub(crate) const MAX_SEALED_CRED_BYTES: u64 = 64 * 1024;
 
 fn retract_seal_pub(path: &Path, owner: u32) -> Result<(), EnrollError> {
     let io = |e: maknae_io::IoError| EnrollError::Io {
@@ -1846,6 +1573,8 @@ const GENERATE_STEPS: [GenerateStep; 3] = [
     GenerateStep::PublishPub,
 ];
 
+const ADD_STEPS: [GenerateStep; 2] = [GenerateStep::PublishPub, GenerateStep::StoreCustody];
+
 fn egress_restart_command(home: maknae_vault::SealPubHome) -> &'static str {
     match home {
         maknae_vault::SealPubHome::MacOs => "launchctl kickstart -k system/io.maknae.maknae-egress",
@@ -1861,110 +1590,71 @@ fn seal_key_generated_line(locale: Locale, home: maknae_vault::SealPubHome) -> S
         .replace("{restart}", egress_restart_command(home))
 }
 
-#[cfg(target_os = "macos")]
-async fn egress_custody_present(_custody: &Path) -> Result<bool, EnrollError> {
-    keychain_write::item_in_system_keychain(maknae_vault::KeychainPlane::Egress).await
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn egress_custody_present(custody: &Path) -> Result<bool, EnrollError> {
-    Ok(sealed_custody_present(custody, 0))
-}
-
-#[cfg(target_os = "macos")]
-async fn store_seal_key(
-    der: &[u8],
-    _custody: &artifact_table::Artifact,
-    _verbose: bool,
-    _resolver: &artifact_write::RealOwnerResolver,
-    release_team: &str,
-) -> Result<(), EnrollError> {
-    keychain_write::seal_secret_macos(
-        maknae_vault::seal_key_to_hex(der)?.expose(),
-        maknae_vault::KeychainPlane::Egress,
-        keychain_write::EGRESS_BINARY,
-        release_team,
-    )
-    .await
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn store_seal_key(
-    der: &[u8],
-    custody: &artifact_table::Artifact,
-    verbose: bool,
-    resolver: &artifact_write::RealOwnerResolver,
-) -> Result<(), EnrollError> {
-    seal_linux(
-        der,
-        &custody.path,
-        maknae_vault::EGRESS_SEAL_KEY_CRED_NAME,
-        verbose,
-    )
-    .await?;
-    artifact_write::apply_ownership_and_mode(custody, resolver)
-}
-
-async fn place_seal_key(
-    args: &EnrollArgs,
+/// Enroll replaces the sealing key only when `rotate` asks; first start makes a missing one.
+pub(crate) async fn seal_key_on_enroll(
+    store: &impl crate::first_start::KeyStore,
+    layout: &crate::first_start::Layout<'_>,
+    rotate: bool,
     locale: Locale,
-    table: &[artifact_table::Artifact],
-    home: maknae_vault::SealPubHome,
-    resolver: &artifact_write::RealOwnerResolver,
-    #[cfg(target_os = "macos")] release_team: &str,
-) -> Result<(), EnrollError> {
-    let custody = table
-        .iter()
-        .find(|a| a.content == artifact_table::ContentKind::SealedEgressSealKey)
-        .expect("artifact_table always emits exactly one SealedEgressSealKey row");
-    let pub_path = Path::new(maknae_vault::seal_pub_path(home));
-    let action = seal_key_action(
-        egress_custody_present(&custody.path).await?,
-        seal_pub_present(pub_path, 0),
-        args.rotate_seal_key,
-    );
-    if action == SealKeyAction::Generate {
-        let key = maknae_seal::SealPrivateKey::generate()?;
-        let der = key.to_pkcs8_der()?;
-        for step in GENERATE_STEPS {
-            match step {
-                GenerateStep::RetractPub => retract_seal_pub(pub_path, 0)?,
-                GenerateStep::StoreCustody => {
-                    store_seal_key(
-                        der.expose(),
-                        custody,
-                        args.verbose,
-                        resolver,
-                        #[cfg(target_os = "macos")]
-                        release_team,
-                    )
-                    .await?
-                }
-                GenerateStep::PublishPub => {
-                    let mut contents = BTreeMap::new();
-                    contents.insert(
-                        pub_path.to_path_buf(),
-                        key.public_key().to_pem().into_bytes(),
-                    );
-                    artifact_write::write_artifacts(
-                        &artifact_table::seal_pub_rows(home),
-                        &contents,
-                        resolver,
-                    )?;
-                }
-            }
-        }
-        println!("{}", seal_key_generated_line(locale, home));
-    } else {
-        println!("{}", msg(locale, MsgId::EnrollSealKeyKept));
+) -> Result<bool, EnrollError> {
+    if !rotate {
+        return Ok(false);
     }
-    #[cfg(target_os = "macos")]
-    artifact_write::write_file(
-        custody,
-        maknae_vault::pointer_document(maknae_vault::KeychainPlane::Egress).as_bytes(),
-        resolver,
-    )?;
+    let _lock = crate::first_start::lock(
+        layout,
+        "the sealing key was not replaced; run enroll again once it has finished",
+    )
+    .map_err(|e| EnrollError::State(e.to_string()))?;
+    place_seal_key(store, layout, crate::first_start::KeyWrite::Replace, locale).await?;
+    Ok(true)
+}
+
+/// Makes a new sealing key for the Egress Daemon, and publishes its public half. An added key
+/// is stored after its public half, as for every other pair; a replaced one is stored before,
+/// so a running host never seals to a key that is not in custody.
+pub(crate) async fn place_seal_key(
+    store: &impl crate::first_start::KeyStore,
+    layout: &crate::first_start::Layout<'_>,
+    write: crate::first_start::KeyWrite,
+    locale: Locale,
+) -> Result<(), EnrollError> {
+    let pub_path = layout.at(Path::new(maknae_vault::seal_pub_path(layout.home)));
+    let key = maknae_seal::SealPrivateKey::generate()?;
+    let der = key.to_pkcs8_der()?;
+    let steps: &[GenerateStep] = match write {
+        crate::first_start::KeyWrite::Add => &ADD_STEPS,
+        crate::first_start::KeyWrite::Replace => &GENERATE_STEPS,
+    };
+    for &step in steps {
+        match step {
+            GenerateStep::RetractPub => retract_seal_pub(&pub_path, layout.owner)?,
+            GenerateStep::StoreCustody => {
+                store
+                    .store(artifact_table::SealedKey::EgressSeal, der.expose(), write)
+                    .await?
+            }
+            GenerateStep::PublishPub => publish_seal_pub(layout, &key.public_key().to_pem())?,
+        }
+    }
+    println!("{}", seal_key_generated_line(locale, layout.home));
     Ok(())
+}
+
+/// Writes the sealing key's public half, and the directories it lives in.
+pub(crate) fn publish_seal_pub(
+    layout: &crate::first_start::Layout<'_>,
+    pem: &str,
+) -> Result<(), EnrollError> {
+    let rows: Vec<_> = artifact_table::seal_pub_rows(layout.home)
+        .iter()
+        .map(|r| layout.rooted(r))
+        .collect();
+    let mut contents = BTreeMap::new();
+    contents.insert(
+        layout.at(Path::new(maknae_vault::seal_pub_path(layout.home))),
+        pem.as_bytes().to_vec(),
+    );
+    artifact_write::write_artifacts(&rows, &contents, layout.resolver)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2024,25 +1714,119 @@ async fn graph_key_present(_custody: &Path) -> Result<bool, EnrollError> {
 
 #[cfg(not(target_os = "macos"))]
 async fn graph_key_present(custody: &Path) -> Result<bool, EnrollError> {
+    sealed_key_present(custody, 0, "the kernel graph key", "enroll", None)
+}
+
+/// What a refusal of a sealing key whose only fault is its mode tells the operator to run.
+#[cfg(not(target_os = "macos"))]
+pub(crate) const ROTATE_SEAL_KEY: &str = "rerun with --rotate-seal-key to replace the pair, then store again every credential sealed to the old key";
+
+/// Absent only when nothing is at `path`: a credential that fails its custody check is `what`
+/// present but unusable, which `who` refuses to replace. `remedy` is named when only its mode
+/// is wrong.
+pub(crate) fn sealed_key_present(
+    path: &Path,
+    owner: u32,
+    what: &str,
+    who: &str,
+    remedy: Option<&str>,
+) -> Result<bool, EnrollError> {
+    let read = |mode_mask| {
+        let target = maknae_io::TargetRequired {
+            owner: Some(owner),
+            mode_mask,
+            nlink_exactly_one: true,
+            regular_file: true,
+            max_bytes: Some(MAX_SEALED_CRED_BYTES),
+        };
+        maknae_io::read_absolute(path, target, maknae_io::StrategyPref::Auto).map(drop)
+    };
+    Ok(read_custody(path, what, who, remedy, false, 0o077, read)?.is_some())
+}
+
+/// Reads `what` at `path` with `strict` as its mode mask, and `None` when absent. A file that
+/// fails only its mode is read when `replace` is set, and is otherwise refused naming `remedy`;
+/// any other failure is refused.
+pub(crate) fn read_custody<T>(
+    path: &Path,
+    what: &str,
+    who: &str,
+    remedy: Option<&str>,
+    replace: bool,
+    strict: u32,
+    read: impl Fn(Option<u32>) -> Result<T, maknae_io::IoError>,
+) -> Result<Option<T>, EnrollError> {
+    let e = match read(Some(strict)) {
+        Ok(v) => return Ok(Some(v)),
+        Err(maknae_io::IoError::Io {
+            kind: maknae_io::IoKind::NotFound,
+            ..
+        }) => return Ok(None),
+        Err(e) => e,
+    };
+    let refused = |remedy: Option<&str>| {
+        EnrollError::Io {
+        path: path.to_path_buf(),
+        source: match remedy {
+            Some(r) => format!(
+                "{e}; {what} is present but unusable, and {who} does not replace it unless asked: {r}"
+            ),
+            None => format!("{e}; {what} is present but unusable, and {who} does not replace it"),
+        },
+    }
+    };
+    match read(None) {
+        Ok(v) if replace => Ok(Some(v)),
+        Ok(_) => Err(refused(remedy)),
+        Err(_) => Err(refused(None)),
+    }
+}
+
+/// Removes the credential a replacement takes the place of, so the new one is never written
+/// into it; a link, or a file `owner` does not own, is refused whatever its mode.
+pub(crate) fn clear_sealed(path: &Path, owner: u32, what: &str) -> Result<(), EnrollError> {
+    let refused = |e: maknae_io::IoError| EnrollError::Io {
+        path: path.to_path_buf(),
+        source: format!("{e}; {what} is not replaced"),
+    };
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(EnrollError::Io {
+            path: path.to_path_buf(),
+            source: "not a file path".to_string(),
+        });
+    };
+    let required = maknae_io::AnchorRequired {
+        owner: Some(owner),
+        mode_mask: Some(0o022),
+    };
+    let not_found = |e: &maknae_io::IoError| {
+        matches!(
+            e,
+            maknae_io::IoError::Io {
+                kind: maknae_io::IoKind::NotFound,
+                ..
+            }
+        )
+    };
+    let anchor = match maknae_io::open_anchor(dir, required, maknae_io::StrategyPref::Auto) {
+        Ok(a) => a,
+        Err(e) if not_found(&e) => return Ok(()),
+        Err(e) => return Err(refused(e)),
+    };
     let target = maknae_io::TargetRequired {
-        owner: Some(0),
-        mode_mask: Some(0o077),
+        owner: Some(owner),
+        mode_mask: None,
         nlink_exactly_one: true,
         regular_file: true,
         max_bytes: Some(MAX_SEALED_CRED_BYTES),
     };
-    match maknae_io::read_absolute(custody, target, maknae_io::StrategyPref::Auto) {
-        Ok(_) => Ok(true),
-        Err(maknae_io::IoError::Io {
-            kind: maknae_io::IoKind::NotFound,
-            ..
-        }) => Ok(false),
-        Err(e) => Err(EnrollError::Io {
-            path: custody.to_path_buf(),
-            source: format!(
-                "{e}; the kernel graph key is present but unusable, and enroll does not replace it"
-            ),
-        }),
+    match anchor.read(Path::new(name), None, target) {
+        Ok(_) => anchor
+            .remove(Path::new(name), None)
+            .map(drop)
+            .map_err(refused),
+        Err(e) if not_found(&e) => Ok(()),
+        Err(e) => Err(refused(e)),
     }
 }
 
@@ -2217,13 +2001,12 @@ fn seal_argv(cred_name: &str, out_str: &str) -> (Program, Vec<String>) {
     )
 }
 
-async fn seal_linux(
+pub(crate) async fn seal_linux(
     plaintext: &[u8],
     out_path: &Path,
     cred_name: &str,
     verbose: bool,
 ) -> Result<(), EnrollError> {
-    use tokio::io::AsyncWriteExt;
     let out_str = out_path
         .to_str()
         .ok_or_else(|| EnrollError::Owner("non-UTF-8 seal output path".to_string()))?;
@@ -2231,16 +2014,30 @@ async fn seal_linux(
     if verbose {
         errln!("exec: {} {}", bin.path().display(), argv.join(" "));
     }
-    let mut child = tokio::process::Command::from(command(bin))
-        .args(&argv)
+    let mut encrypt = command(bin);
+    encrypt.args(&argv);
+    seal_with(encrypt, plaintext).await?;
+    artifact_write::RELABEL.restorecon(out_path);
+    artifact_write::sync_to_disk(out_path)
+}
+
+/// Runs `encrypt` with `plaintext` on its stdin, under umask 077 so the credential it creates
+/// is never readable by group or others.
+async fn seal_with(encrypt: std::process::Command, plaintext: &[u8]) -> Result<(), EnrollError> {
+    use nix::sys::stat::{umask, Mode};
+    use tokio::io::AsyncWriteExt;
+    let mut encrypt = tokio::process::Command::from(encrypt);
+    encrypt
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| EnrollError::Command {
-            program: Program::SystemdCreds.to_string(),
-            detail: e.to_string(),
-        })?;
+        .stderr(std::process::Stdio::piped());
+    let prior = umask(Mode::from_bits_truncate(0o077));
+    let spawned = encrypt.spawn();
+    umask(prior);
+    let mut child = spawned.map_err(|e| EnrollError::Command {
+        program: Program::SystemdCreds.to_string(),
+        detail: e.to_string(),
+    })?;
     {
         let mut stdin = child.stdin.take().expect("piped stdin");
         stdin
@@ -2264,96 +2061,7 @@ async fn seal_linux(
             detail: String::from_utf8_lossy(&output.stderr).to_string(),
         });
     }
-    artifact_write::RELABEL.restorecon(out_path);
     Ok(())
-}
-
-// ============================================================================
-// Rollback / rotate (spec §4.1: "any failure after step 3 destroys the
-// just-minted accessors"; "re-enroll destroys the accessors in the existing
-// enroll-state.yaml before overwriting — unconditional rotate semantics")
-//
-// Two distinct fatality contracts (round-1 review Important #1):
-//   - `destroy_and_report` (POST-mint failure ROLLBACK): best-effort/
-//     non-fatal, as before. It runs only once enroll is ALREADY failing for
-//     some other reason (a later step errored) and the operator's token is
-//     still live for a manual cleanup; a rollback-destroy failure is reported
-//     but does not change the outcome — there's no "un-failing" the enroll.
-//   - `destroy_previous_accessors_or_abort` (rotate's PRE-mint cleanup):
-//     FATAL. It runs BEFORE anything new is minted or `enroll-state.yaml` is
-//     overwritten, so a destroy failure here — if swallowed — would leave the
-//     OLD accessors still live on Vault and recorded nowhere but stderr the
-//     moment the state file is overwritten with the NEW ones. Aborting here
-//     keeps the old accessors recorded in the still-intact state file.
-// ============================================================================
-
-async fn destroy_and_report(
-    client: &maknae_vault::OperatorClient,
-    mount: &str,
-    records: &[(String, String)],
-    locale: Locale,
-) {
-    if records.is_empty() {
-        return;
-    }
-    let failures = vault_ops::destroy_all(client, mount, records).await;
-    if failures.is_empty() {
-        errln!("{}", msg(locale, MsgId::EnrollRollbackDestroyed));
-    } else {
-        // FIX 2 (final-fix wave): this branch previously printed the SAME
-        // "destroyed" success message as the branch above, then listed
-        // failures underneath — a misleading audit line claiming success
-        // right above the evidence it didn't happen. `destroy_and_report`
-        // stays non-fatal (best-effort post-mint rollback, spec §4.1); only
-        // the message's honesty changes.
-        errln!("{}", msg(locale, MsgId::EnrollRollbackDestroyPartial));
-        for (role, accessor, e) in &failures {
-            errln!("  ! failed to destroy accessor for role {role} ({accessor}): {e}");
-        }
-    }
-}
-
-const ROTATE_CLEANUP_DONE: MsgId = MsgId::EnrollRotatePreviousDestroyed;
-
-/// Rotate's PRE-MINT cleanup (spec §4.1). Destroys `records` (the PREVIOUS
-/// enrollment's accessors, recorded in `enroll-state.yaml`) against `mount`
-/// — the caller MUST pass the mount recorded alongside those accessors
-/// (`parse_state_mount`), never the current invocation's `--approle-mount`
-/// (round-1 review Important #2). `records.is_empty()` short-circuits to
-/// `Ok(())` without any Vault call — a fresh enroll (or a state file that
-/// somehow recorded zero accessors) has nothing to destroy and nothing to
-/// abort over.
-///
-/// Unlike [`destroy_and_report`], ANY destroy failure here is FATAL
-/// (`Err(EnrollError::RotateDestroyFailed)`, round-1 review Important #1):
-/// the caller (`enroll_inner`) propagates it with `?` BEFORE minting
-/// anything new or overwriting `enroll-state.yaml`, so the old accessors
-/// stay recorded in the untouched state file rather than being silently
-/// orphaned.
-async fn destroy_previous_accessors_or_abort(
-    client: &maknae_vault::OperatorClient,
-    mount: &str,
-    records: &[(String, String)],
-    locale: Locale,
-) -> Result<(), EnrollError> {
-    let records = vault_ops::still_provisioned(records);
-    if records.is_empty() {
-        return Ok(());
-    }
-    let failures = vault_ops::destroy_all(client, mount, &records).await;
-    if failures.is_empty() {
-        errln!("{}", msg(locale, ROTATE_CLEANUP_DONE));
-        return Ok(());
-    }
-    let detail = failures
-        .iter()
-        .map(|(role, accessor, e)| format!("role {role} ({accessor}): {e}"))
-        .collect::<Vec<_>>()
-        .join("; ");
-    Err(EnrollError::RotateDestroyFailed {
-        mount: mount.to_string(),
-        detail,
-    })
 }
 
 // ============================================================================
@@ -2813,10 +2521,6 @@ fn bindings_owners() -> Result<crate::policy_sync::Owners, EnrollError> {
     ))
 }
 
-fn enroll_clock(now: Result<u64, String>) -> Result<u64, EnrollError> {
-    now.map_err(EnrollError::Clock)
-}
-
 async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, EnrollError> {
     // ---- Step 1: preflight ------------------------------------------------
     let euid = nix::unistd::geteuid().as_raw();
@@ -2824,7 +2528,21 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
     let sudo_user = std::env::var("SUDO_USER").ok();
     let operator = preflight_check(euid, sudo_uid, sudo_user.as_deref(), &RealPasswd)
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
-    enroll_clock(maknae_io::now_unix())?;
+    let (vault_addr, _, vault_ca_path) = args.host_required()?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "enrollment input reads keep their caller-selected symlink and permission semantics; maknae-io has no follow-final-symlink read contract"
+    )]
+    let read = std::fs::read(vault_ca_path);
+    let vault_ca_bytes = read.map_err(|e| EnrollError::Io {
+        path: vault_ca_path.to_path_buf(),
+        source: e.to_string(),
+    })?;
+    check_vault_ca(vault_ca_path, &vault_ca_bytes)?;
+    check_vault_layout(args)?;
+    let seal_home = seal_pub_home(cfg!(target_os = "macos"), read_os_release)
+        .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
+    check_first_start(&public_issuer_path(seal_home))?;
     let bindings_owners = bindings_owners()?;
     plan_bindings(
         Path::new(crate::policy_sync::CONFIG_DIR),
@@ -2842,165 +2560,71 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
         .unwrap_or_else(|| operator.home.join(".maknae"));
     let macos = cfg!(target_os = "macos");
 
-    let (vault_addr, _) = args.host_required()?;
-    label_vault_port(
+    reach_vault(
         vault_addr,
         maknae_policy_enforced(
             maknae_io::presence(Path::new(agent_unit::SELINUX_ENFORCE)),
             maknae_io::presence(Path::new(agent_unit::SELINUX_POLICY_PACKAGE)),
         ),
         |port| vault_port_label_command(port).output(),
+        check_vault_reachable,
     )?;
-    check_vault_reachable(vault_addr)?;
-    let seal_home = seal_pub_home(macos, read_os_release)
-        .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
-    let member_files = egress_minting::MintingFiles::host(&artifact_write::RealOwnerResolver {
-        operator_uid: operator.uid,
-        operator_gid: operator.gid,
-    })
-    .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
-    let (minting, runners) = member_plan(args, macos, &member_files)
+    let minting = minting_plan(&operator, vault_addr)
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
 
-    // Daemon-surface gate, pre-mint: Linux's TPM2 round-trip; macOS's release checks.
+    // Graph-key gate: macOS's release checks; Linux's TPM2 round-trip.
     #[cfg(target_os = "macos")]
-    let mut release_team = String::new();
-    if macos {
-        if args.insecure_plaintext_secret {
-            errln!("{}", msg(locale, MsgId::EnrollPreflightFailed));
-            return Err(EnrollError::PlaintextOptOutOnMacos);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let checked = async {
-                let me = std::env::current_exe().map_err(|e| EnrollError::Command {
-                    program: "current_exe".to_string(),
-                    detail: e.to_string(),
-                })?;
-                keychain_write::check_install_path(&me)?;
-                let team = keychain_write::own_team().await?;
-                for (bin, identifier) in egress_minting::release_binaries(&runners) {
-                    keychain_write::check_install_path(Path::new(bin))?;
-                    keychain_write::verify_release(bin, identifier, &team).await?;
-                }
-                Ok::<String, EnrollError>(team)
+    let release_team = {
+        let checked = async {
+            let me = std::env::current_exe().map_err(|e| EnrollError::Command {
+                program: "current_exe".to_string(),
+                detail: e.to_string(),
+            })?;
+            keychain_write::check_install_path(&me)?;
+            let team = keychain_write::own_team().await?;
+            let mut items = vec![maknae_vault::KeychainPlane::Graph];
+            if args.rotate_seal_key {
+                items.push(maknae_vault::KeychainPlane::Egress);
             }
-            .await;
-            match checked {
-                Ok(team) => release_team = team,
-                Err(e) => {
-                    errln!("{}", msg(locale, MsgId::EnrollPreflightFailed));
-                    return Err(e);
-                }
+            for item in items {
+                let bin = keychain_write::trusted_binary(item);
+                keychain_write::check_install_path(Path::new(bin))?;
+                keychain_write::verify_release(
+                    bin,
+                    keychain_write::signing_identifier(item),
+                    &team,
+                )
+                .await?;
+            }
+            Ok::<String, EnrollError>(team)
+        }
+        .await;
+        match checked {
+            Ok(team) => team,
+            Err(e) => {
+                errln!("{}", msg(locale, MsgId::EnrollPreflightFailed));
+                return Err(e);
             }
         }
-    } else if !detect_hrot_capability(args.verbose) {
+    };
+    if !macos && !detect_hrot_capability(args.verbose) {
         errln!("{}", msg(locale, MsgId::EnrollPreflightFailed));
         return Err(EnrollError::HrotUnavailable {
-            detail: "daemon TPM2 seal round-trip failed (systemd-creds --with-key=tpm2) \
-                     — no usable TPM2 for the daemon credential"
+            detail: "TPM2 seal round-trip failed (systemd-creds --with-key=tpm2) \
+                     — no usable TPM2 for the graph key"
                 .to_string(),
         });
     }
 
-    // ---- Step 2: token intake ---------------------------------------------
-    let token = intake_token(args, locale)?;
+    // ---- Step 2: token intake, only to place or take back a minting login ---
+    let minting = token_for(minting, || intake_token(args, locale))?
+        .map(|(plan, t)| {
+            maknae_vault::OperatorClient::new(vault_addr, vault_ca_path, t).map(|c| (plan, c))
+        })
+        .transpose()?;
 
-    // ---- Step 3: Vault operations ------------------------------------------
-    // The mount names go into Vault paths and the written configs (`approle_mount`
-    // only into the daemon config); an `auth/` prefix or a malformed path is
-    // refused HERE by name, not as a 404 on the first RoleID read (#240b self-review).
-    maknae_config::mount_path_is_acceptable(&args.approle_mount)
-        .map_err(|why| EnrollError::InvalidVaultMount(format!("--approle-mount {why}")))?;
-    maknae_config::mount_path_is_acceptable(&args.pki_int_mount)
-        .map_err(|why| EnrollError::InvalidVaultMount(format!("--pki-int-mount {why}")))?;
-    check_vault_layout(args)?;
-    let vault_ca_path = resolve_vault_ca_path(args);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "enrollment input reads keep their caller-selected symlink and permission semantics; maknae-io has no follow-final-symlink read contract"
-    )]
-    let read = std::fs::read(&vault_ca_path);
-    let vault_ca_bytes = read.map_err(|e| EnrollError::Io {
-        path: vault_ca_path.clone(),
-        source: e.to_string(),
-    })?;
-    let client = maknae_vault::OperatorClient::new(vault_addr, &vault_ca_path, token)?;
-    println!("{}", msg(locale, MsgId::EnrollVaultOpsStarted));
-
-    // Unconditional rotate: a pre-existing enroll-state.yaml is destroyed
-    // before anything new is minted, regardless of --rotate (spec §4.1).
-    // The destroy targets the MOUNT RECORDED IN THAT FILE (`parse_state_mount`)
-    // — never `args.approle_mount` — and a destroy failure is FATAL: `?`
-    // propagates it before any new mint / before the state file is
-    // overwritten (round-1 review Important #1 + #2).
-    let state_path = PathBuf::from("/etc/maknae/private/enroll-state.yaml");
-    if state_path.exists() {
-        println!("{}", msg(locale, MsgId::EnrollRotating));
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "reads enroll's own state file at its fixed path /etc/maknae/private/enroll-state.yaml, as root"
-        )]
-        let read = std::fs::read_to_string(&state_path);
-        let text = read.map_err(|e| EnrollError::Io {
-            path: state_path.clone(),
-            source: e.to_string(),
-        })?;
-        let existing_mount = parse_state_mount(&text)?;
-        let existing_accessors = parse_state_accessors(&text)?;
-        destroy_previous_accessors_or_abort(&client, &existing_mount, &existing_accessors, locale)
-            .await?;
-    }
-
-    let daemon_role_id = vault_ops::read_daemon_role_id(&client, &args.approle_mount).await?;
-
-    let daemon_secret =
-        vault_ops::mint_secret(&client, &args.approle_mount, vault_ops::DAEMON_ROLE).await?;
-    let minted: Vec<(String, String)> = vec![(
-        daemon_secret.role.to_string(),
-        daemon_secret.accessor.clone(),
-    )];
-
-    let (mut root_ca_pem, int_ca_pem) =
-        match vault_ops::fetch_and_split_ca_chain(&client, &args.pki_int_mount).await {
-            Ok(pair) => pair,
-            Err(e) => {
-                destroy_and_report(&client, &args.approle_mount, &minted, locale).await;
-                return Err(e.into());
-            }
-        };
-    if root_ca_pem.is_empty() {
-        match root_ca_override_path(args) {
-            Some(root_path) => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "enrollment input reads keep their caller-selected symlink and permission semantics; maknae-io has no follow-final-symlink read contract"
-                )]
-                let read = std::fs::read_to_string(&root_path);
-                match read {
-                    Ok(s) => root_ca_pem = s,
-                    Err(e) => {
-                        destroy_and_report(&client, &args.approle_mount, &minted, locale).await;
-                        return Err(EnrollError::Io {
-                            path: root_path,
-                            source: e.to_string(),
-                        });
-                    }
-                }
-            }
-            None => {
-                destroy_and_report(&client, &args.approle_mount, &minted, locale).await;
-                return Err(EnrollError::InvalidCaChain(
-                    "the issuer chain omitted the root CA and no --ca-dir root override was given"
-                        .to_string(),
-                ));
-            }
-        }
-    }
-
-    // ---- Steps 4-8: write, seal, group, provision, summarize --------------
-    // Every failure from here rolls back the mint (spec §4.1).
-    match finish_enrollment(
+    // ---- Steps 3-7: write, seal, group, provision, summarize -----------------
+    let summary = finish_enrollment(
         args,
         locale,
         &operator,
@@ -3009,165 +2633,135 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
         #[cfg(target_os = "macos")]
         &release_team,
         seal_home,
-        &daemon_role_id,
-        &daemon_secret.secret,
         &vault_ca_bytes,
-        &root_ca_pem,
-        &int_ca_pem,
-        &minted,
         &bindings_owners,
-        minting.mount(),
     )
-    .await
-    {
-        Ok(summary) => {
-            place_members(
-                locale,
-                &member_files,
-                &agent_access::Host,
-                |member| egress_minting::RealMintingOps {
-                    client: &client,
-                    verbose: args.verbose,
-                    member,
-                    #[cfg(target_os = "macos")]
-                    release_team: &release_team,
-                },
-                &minting,
-                &args.proxy_approle_mount,
-                &runners,
-                &args.runner_approle_mount,
-                summary,
-            )
-            .await
+    .await?;
+    let Some((step, client)) = minting else {
+        return Ok(summary);
+    };
+    println!("{}", msg(locale, MsgId::EnrollVaultOpsStarted));
+    let ops = egress_minting::RealMintingOps {
+        client: &client,
+        verbose: args.verbose,
+    };
+    match step {
+        egress_minting::MintingStep::Mint(files, mount) => {
+            place_minting(locale, &files, &agent_access::Host, &ops, &mount, summary).await
         }
-        Err(e) => {
-            destroy_and_report(&client, &args.approle_mount, &minted, locale).await;
-            Err(e)
+        egress_minting::MintingStep::Withdraw(files) => {
+            withdraw_minting(locale, &files, &agent_access::Host, &ops, summary).await
         }
     }
 }
 
-/// The members this host enrolls beyond maknaed: the Egress Daemon always, a runner per audience
-/// when `launch.yaml` sets `runtime.mode: rootful`.
-fn runner_audiences(macos: bool, mode: maknae_config::RuntimeMode) -> Vec<maknae_vault::Audience> {
-    match (macos, mode) {
-        (false, maknae_config::RuntimeMode::Rootful) => vec![
-            maknae_vault::Audience::People,
-            maknae_vault::Audience::Agents,
-        ],
-        (true, _) | (false, maknae_config::RuntimeMode::Rootless) => Vec::new(),
+/// `--vault-ca` is copied where every Vault client reads it, so a file with no certificate is
+/// refused before any copy is made.
+fn check_vault_ca(path: &Path, pem: &[u8]) -> Result<(), EnrollError> {
+    maknae_vault::certificate_der_from_pem(pem)
+        .map(drop)
+        .map_err(|e| {
+            EnrollError::State(format!(
+                "--vault-ca {}: {e}; nothing was written",
+                path.display()
+            ))
+        })
+}
+
+/// The public issuer file first start writes beside `seal.pub`.
+fn public_issuer_path(home: maknae_vault::SealPubHome) -> PathBuf {
+    maknae_vault::public_home_dir(home).join(maknae_vault::INT_CA_FILE)
+}
+
+/// Enroll writes into what first start made, so it refuses a host first start has not run on.
+fn check_first_start(issuer: &Path) -> Result<(), EnrollError> {
+    match maknae_io::presence(issuer) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(EnrollError::State(format!(
+            "{} does not exist: first start has not made this host's certificate authority; run `sudo maknae first-start`, then enroll again",
+            issuer.display()
+        ))),
+        Err(e) => Err(EnrollError::Io {
+            path: issuer.to_path_buf(),
+            source: e.to_string(),
+        }),
     }
 }
 
+/// The operator's Vault token, read only when the Egress Daemon's minting login is to be placed
+/// or taken back.
+fn token_for<P>(
+    plan: Option<P>,
+    intake: impl FnOnce() -> Result<MaknaeSecret, EnrollError>,
+) -> Result<Option<(P, MaknaeSecret)>, EnrollError> {
+    plan.map(|p| intake().map(|t| (p, t))).transpose()
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn read_runtime_mode(path: &Path) -> Result<maknae_config::RuntimeMode, EnrollError> {
     crate::login::runtime_mode_at(path).map_err(EnrollError::State)
 }
 
-fn check_member_mounts(
-    egress_mount: &str,
-    args: &EnrollArgs,
-    agent_mounts: &[String],
-) -> Result<(), EnrollError> {
-    egress_minting::check_mount(
-        "minting.yaml vault.approle_mount",
-        egress_mount,
-        &[
-            ("maknaed", &args.approle_mount),
-            ("the tool runner", &args.runner_approle_mount),
-            ("the proxy", &args.proxy_approle_mount),
-        ],
-        agent_mounts,
-    )?;
-    egress_minting::check_mount(
-        "--runner-approle-mount",
-        &args.runner_approle_mount,
-        &[
-            ("maknaed", &args.approle_mount),
-            ("the Egress Daemon", egress_mount),
-            ("the proxy", &args.proxy_approle_mount),
-        ],
-        agent_mounts,
-    )?;
-    egress_minting::check_mount(
-        "--proxy-approle-mount",
-        &args.proxy_approle_mount,
-        &[
-            ("maknaed", &args.approle_mount),
-            ("the Egress Daemon", egress_mount),
-            ("the tool runner", &args.runner_approle_mount),
-        ],
-        agent_mounts,
+fn minting_plan(
+    operator: &Operator,
+    vault_addr: &str,
+) -> Result<Option<egress_minting::MintingStep>, EnrollError> {
+    let config = egress_minting::load(&egress_minting::minting_path())?;
+    let macos = cfg!(target_os = "macos");
+    let resolver = artifact_write::RealOwnerResolver {
+        operator_uid: operator.uid,
+        operator_gid: operator.gid,
+    };
+    egress_minting::plan(
+        config.as_ref(),
+        &egress_minting::PlanInputs {
+            macos,
+            login: !macos && egress_minting::host_has_login()?,
+            vault_addr,
+            recorded_vault: &|| {
+                maknae_config::load_egress_bounds(Path::new(agent::EGRESS_BOUNDS))
+                    .map(|b| b.vault_addr)
+                    .map_err(|e| e.to_string())
+            },
+            agent_mounts: &agent::recorded_agent_mounts,
+            files: &|| egress_minting::MintingFiles::host(&resolver),
+        },
     )
 }
 
-fn member_plan(
-    args: &EnrollArgs,
-    macos: bool,
-    files: &egress_minting::MintingFiles,
-) -> Result<(egress_minting::MintingYaml, Vec<maknae_vault::Audience>), EnrollError> {
-    let yaml = egress_minting::load(&egress_minting::minting_path())?;
-    #[cfg(target_os = "macos")]
-    if yaml.mints() {
-        return Err(EnrollError::MintingOnMacos);
-    }
-    let agent_mounts = agent::recorded_agent_mounts()?;
-    check_member_mounts(yaml.mount(), args, &agent_mounts)?;
-    let runners = runner_audiences(macos, read_runtime_mode(&crate::login::launch_path())?);
-    egress_minting::check_planned_mounts(
-        files,
-        yaml.mount(),
-        &args.proxy_approle_mount,
-        &runners,
-        &args.runner_approle_mount,
-    )?;
-    Ok((yaml, runners))
-}
-
-/// Runs once maknaed's enrollment is complete, so a failure here leaves it in place.
-#[allow(clippy::too_many_arguments)]
-async fn place_members<O: egress_minting::MintingOps>(
+/// Runs once the host's enrollment is complete, so a failure here leaves it in place.
+async fn place_minting<O: egress_minting::MintingOps>(
     locale: Locale,
     files: &egress_minting::MintingFiles,
     run: &dyn agent_access::Run,
-    ops: impl Fn(egress_minting::Member) -> O,
-    yaml: &egress_minting::MintingYaml,
-    proxy_mount: &str,
-    runners: &[maknae_vault::Audience],
-    runner_mount: &str,
+    ops: &O,
+    mount: &str,
     summary: String,
 ) -> Result<String, EnrollError> {
-    let done =
-        egress_minting::enroll_all(ops, files, run, yaml, proxy_mount, runners, runner_mount)
-            .await
-            .map_err(|e| EnrollError::MintingFailed(Box::new(e)))?;
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut lines: Vec<String> = done
-        .iter()
-        .map(|e| {
-            msg(locale, MsgId::EnrollMintingEnrolled)
-                .replace("{member}", &e.member.label())
-                .replace("{mount}", &e.mount)
-                .replace("{count}", &e.retired.to_string())
-        })
-        .collect();
-    #[cfg(target_os = "macos")]
-    lines.extend(restart_lines(
-        locale,
-        egress_minting::loaded_jobs(run, &done),
-    ));
-    Ok(format!("{}\n{summary}", lines.join("\n")))
+    let retired = egress_minting::enroll_egress(ops, files, run, mount)
+        .await
+        .map_err(|e| EnrollError::MintingFailed(Box::new(e)))?;
+    let line = msg(locale, MsgId::EnrollMintingEnrolled)
+        .replace("{member}", "the Egress Daemon")
+        .replace("{mount}", mount)
+        .replace("{count}", &retired.to_string());
+    Ok(format!("{line}\n{summary}"))
 }
 
-#[cfg(any(test, target_os = "macos"))]
-fn restart_lines(
+/// Runs once the host's enrollment is complete, so a failure here leaves it in place.
+async fn withdraw_minting<O: egress_minting::MintingOps>(
     locale: Locale,
-    jobs: Vec<(egress_minting::Member, String)>,
-) -> impl Iterator<Item = String> {
-    jobs.into_iter().map(move |(member, restart)| {
-        msg(locale, MsgId::EnrollMemberRestartMacos)
-            .replace("{member}", &member.label())
-            .replace("{restart}", &restart)
-    })
+    files: &egress_minting::MintingFiles,
+    run: &dyn agent_access::Run,
+    ops: &O,
+    summary: String,
+) -> Result<String, EnrollError> {
+    let destroyed = egress_minting::withdraw_egress(ops, files, run)
+        .await
+        .map_err(|e| EnrollError::MintingWithdrawFailed(Box::new(e)))?;
+    let line =
+        msg(locale, MsgId::EnrollMintingWithdrawn).replace("{count}", &destroyed.to_string());
+    Ok(format!("{line}\n{summary}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3179,20 +2773,14 @@ async fn finish_enrollment(
     macos: bool,
     #[cfg(target_os = "macos")] release_team: &str,
     seal_home: maknae_vault::SealPubHome,
-    daemon_role_id: &str,
-    daemon_secret: &MaknaeSecret,
     vault_ca_pem: &[u8],
-    root_ca_pem: &str,
-    int_ca_pem: &str,
-    minted: &[(String, String)],
     bindings_owners: &crate::policy_sync::Owners,
-    egress_approle_mount: &str,
 ) -> Result<String, EnrollError> {
-    // ---- Step 4: write the daemon's config artifacts -----------------------
-    let (vault_addr, deployment_id) = args.host_required()?;
+    // ---- Step 3: write the daemon's config artifacts -----------------------
+    let (vault_addr, deployment_id, _) = args.host_required()?;
     println!("{}", msg(locale, MsgId::EnrollWritingDaemonConfig));
 
-    let table = artifact_table::artifact_table(cli_dir, macos, args.insecure_plaintext_secret);
+    let table = artifact_table::artifact_table(cli_dir, macos);
     let resolver = artifact_write::RealOwnerResolver {
         operator_uid: operator.uid,
         operator_gid: operator.gid,
@@ -3207,156 +2795,49 @@ async fn finish_enrollment(
 
     let daemon_yaml = build_daemon_yaml(
         deployment_id,
-        vault_addr,
-        &args.approle_mount,
-        &args.runner_approle_mount,
-        &args.pki_int_mount,
-        &args.userpass_mount,
-        insecure_plaintext_path(args).as_deref(),
         jsonl_path,
         macos,
         userdb_available,
         socket_path,
         operator,
-        &args.plane_key,
-    );
-    let now = enroll_clock(maknae_io::now_unix())?;
-    let enroll_state_yaml = build_enroll_state_yaml(now, &args.approle_mount, minted);
-    // `target` is the sealed daemon secret's own row path — the single source
-    // of truth `artifact_table` already computes (reused again below at the
-    // actual seal step), never a second hardcoded copy of
-    // `maknaed-secret-id.cred` that could drift from it.
-    let sealed_row = table
-        .iter()
-        .find(|a| a.content == artifact_table::ContentKind::SealedDaemonSecret)
-        .expect("artifact_table always emits exactly one SealedDaemonSecret row");
-    let posture_yaml = build_posture_yaml(
-        now,
-        posture_mechanism(macos),
-        &sealed_row.path.to_string_lossy(),
     );
 
     let etc = Path::new("/etc/maknae");
     let mut contents: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
     contents.insert(etc.join("maknae.yaml"), daemon_yaml.into_bytes());
-    contents.insert(
-        etc.join("maknaed-approle-id"),
-        daemon_role_id.as_bytes().to_vec(),
-    );
     contents.insert(etc.join("tls/vault-ca.crt"), vault_ca_pem.to_vec());
     contents.insert(
         etc.join("egress").join(maknae_vault::EGRESS_VAULT_CA_FILE),
         vault_ca_pem.to_vec(),
     );
-    let plane = EgressPlaneFacts {
-        trust_domain: deployment_id,
-        pki_int_mount: &args.pki_int_mount,
-        plane_key: &args.plane_key,
-        approle_mount: egress_approle_mount,
-    };
     contents.insert(
         etc.join(maknae_config::EGRESS_BOUNDS_FILE),
-        build_egress_bounds_yaml(vault_addr, &plane, &args.kv_mount, &args.user_prefix)
+        build_egress_bounds_yaml(vault_addr, deployment_id, &args.kv_mount, &args.user_prefix)
             .into_bytes(),
     );
-    let (proxy_rows, proxy_contents) = proxy_files(
-        vault_addr,
-        &EgressPlaneFacts {
-            approle_mount: &args.proxy_approle_mount,
-            ..plane
-        },
-        vault_ca_pem,
-        root_ca_pem,
-        int_ca_pem,
-    );
+    let (proxy_rows, proxy_contents) = proxy_files(deployment_id);
     contents.extend(proxy_contents);
-    contents.insert(
-        etc.join("egress").join(maknae_vault::ROOT_CA_FILE),
-        root_ca_pem.as_bytes().to_vec(),
-    );
-    contents.insert(
-        etc.join("egress").join(maknae_vault::INT_CA_FILE),
-        int_ca_pem.as_bytes().to_vec(),
-    );
-    contents.insert(
-        etc.join("tls/maknae-root-ca.crt"),
-        root_ca_pem.as_bytes().to_vec(),
-    );
-    contents.insert(
-        etc.join("tls/maknae-int-ca.crt"),
-        int_ca_pem.as_bytes().to_vec(),
-    );
-    contents.insert(
-        etc.join(maknae_config::POSTURE_MARKER_FILE),
-        posture_yaml.into_bytes(),
-    );
-    contents.insert(
-        etc.join("private/enroll-state.yaml"),
-        enroll_state_yaml.into_bytes(),
-    );
-    if args.insecure_plaintext_secret {
-        contents.insert(
-            etc.join("private/maknae-secret-id"),
-            daemon_secret.expose().as_bytes().to_vec(),
-        );
-    }
 
-    // Only the rows `write_artifacts` can fill from `contents` — CLI rows are
-    // excluded (the operator-context helper's job, step 7).
+    // Only the rows `write_artifacts` can fill from `contents`: the CLI rows are the
+    // operator-context helper's (step 6).
     let daemon_rows: Vec<_> = table
         .iter()
         .filter(|a| {
-            a.content != artifact_table::ContentKind::SealedDaemonSecret
-                && a.content != artifact_table::ContentKind::SealedEgressSealKey
-                && a.content != artifact_table::ContentKind::SealedGraphKey
-                && !a.path.starts_with(cli_dir)
+            a.content != artifact_table::ContentKind::SealedGraphKey && !a.path.starts_with(cli_dir)
         })
         .cloned()
         .chain(proxy_rows)
         .collect();
     artifact_write::write_artifacts(&daemon_rows, &contents, &resolver)?;
 
-    // ---- Step 5: seal the daemon credential --------------------------------
-    println!("{}", msg(locale, MsgId::EnrollSealingDaemonCredential));
-    // `sealed_row` was already looked up above (posture-marker `target`) —
-    // reused here rather than re-derived, so both consumers share one lookup.
-    if macos {
+    // ---- Step 4: the keys enroll owns -------------------------------------
+    let layout = crate::first_start::Layout::host(seal_home, &resolver);
+    let store = crate::first_start::HostStore::new(
+        &layout,
         #[cfg(target_os = "macos")]
-        {
-            keychain_write::seal_secret_macos(
-                daemon_secret.expose(),
-                maknae_vault::KeychainPlane::Daemon,
-                keychain_write::DAEMON_BINARY,
-                release_team,
-            )
-            .await?;
-            artifact_write::write_file(
-                sealed_row,
-                maknae_vault::pointer_document(maknae_vault::KeychainPlane::Daemon).as_bytes(),
-                &resolver,
-            )?;
-        }
-    } else {
-        seal_linux(
-            daemon_secret.expose().as_bytes(),
-            &sealed_row.path,
-            maknae_vault::DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME,
-            args.verbose,
-        )
-        .await?;
-        artifact_write::apply_ownership_and_mode(sealed_row, &resolver)?;
-    }
-
-    place_seal_key(
-        args,
-        locale,
-        &table,
-        seal_home,
-        &resolver,
-        #[cfg(target_os = "macos")]
-        release_team,
-    )
-    .await?;
+        release_team.to_string(),
+    );
+    seal_key_on_enroll(&store, &layout, args.rotate_seal_key, locale).await?;
 
     place_graph_key(
         args,
@@ -3368,7 +2849,7 @@ async fn finish_enrollment(
     )
     .await?;
 
-    // ---- Step 6: group membership -------------------------------------------
+    // ---- Step 5: group membership -------------------------------------------
     let added = ensure_group_membership(operator, args.verbose).await?;
     if added {
         println!(
@@ -3382,22 +2863,17 @@ async fn finish_enrollment(
         );
     }
 
-    // ---- Step 7: CLI provisioning (operator context, via re-exec) ----------
+    // ---- Step 6: CLI provisioning (operator context, via re-exec) ----------
     println!("{}", msg(locale, MsgId::EnrollProvisioningCli));
     let job = ProvisionJob {
         cli_dir: cli_dir.to_path_buf(),
         macos,
-        insecure_plaintext: args.insecure_plaintext_secret,
         deployment_id: deployment_id.to_string(),
         vault_addr: vault_addr.to_string(),
-        pki_int_mount: args.pki_int_mount.clone(),
         userpass_mount: args.userpass_mount.clone(),
         kv_mount: args.kv_mount.clone(),
         user_prefix: args.user_prefix.clone(),
-        plane_key: args.plane_key.clone(),
         vault_ca_pem: String::from_utf8_lossy(vault_ca_pem).to_string(),
-        root_ca_pem: root_ca_pem.to_string(),
-        int_ca_pem: int_ca_pem.to_string(),
     };
     run_helper(operator, "provision", Some(job.to_yaml()), args.verbose)
         .await
@@ -3416,7 +2892,7 @@ async fn finish_enrollment(
         &maknae_vault::account_uid,
     )?;
 
-    // ---- Step 7b: root context — enroll IS root under sudo -------
+    // ---- Step 6b: root context — enroll IS root under sudo -------
     // Enroll grants the daemon nothing on the home; the deputy gets its
     // /etc/maknae traversal entry. Both are WARN-on-failure: enrollment
     // establishes identity and must not hinge on them.
@@ -3427,7 +2903,7 @@ async fn finish_enrollment(
         grant_egress_traversal_macos(args.verbose);
     }
 
-    // ---- Step 8: posture summary -------------------------------------------
+    // ---- Step 7: posture summary -------------------------------------------
     let summary = msg(locale, MsgId::EnrollPostureSummary)
         .replace("{cli_dir}", &cli_dir.display().to_string());
     Ok(format!(
@@ -3603,24 +3079,10 @@ mod tests {
     #[test]
     fn seal_argv_pins_the_credential_name_for_both_sealed_credentials() {
         let (bin, args) = seal_argv(
-            maknae_vault::DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME,
-            "/etc/maknae/private/maknaed-secret-id.cred",
-        );
-        assert_eq!(bin, Program::SystemdCreds);
-        assert_eq!(
-            args,
-            vec![
-                "encrypt",
-                "--with-key=tpm2",
-                "--name=maknaed-secret-id",
-                "-",
-                "/etc/maknae/private/maknaed-secret-id.cred"
-            ]
-        );
-        let (_, args) = seal_argv(
             maknae_vault::EGRESS_SEAL_KEY_CRED_NAME,
             "/etc/maknae/private/maknae-egress-seal-key.cred",
         );
+        assert_eq!(bin, Program::SystemdCreds);
         assert!(
             args.iter().any(|a| a == "--name=maknae-egress-seal-key"),
             "{args:?}"
@@ -3685,138 +3147,19 @@ mod tests {
     }
 
     #[test]
-    fn only_a_rootful_linux_host_enrolls_the_runners() {
-        use maknae_config::RuntimeMode::{Rootful, Rootless};
-        use maknae_vault::Audience::{Agents, People};
-        assert_eq!(runner_audiences(false, Rootful), vec![People, Agents]);
-        assert!(runner_audiences(false, Rootless).is_empty());
-        assert!(runner_audiences(true, Rootful).is_empty());
-        assert!(runner_audiences(true, Rootless).is_empty());
-    }
-
-    #[test]
-    fn the_runner_mount_default_is_the_one_the_runner_reads() {
-        use clap::Parser;
-        #[derive(Parser)]
-        struct Cli {
-            #[command(flatten)]
-            args: EnrollArgs,
-        }
-        let cli = Cli::parse_from([
-            "t",
-            "--vault-addr",
-            "https://v:8200",
-            "--deployment-id",
-            "d",
-            "--vault-ca",
-            "/x",
-        ]);
-        assert_eq!(cli.args.runner_approle_mount, "maknae-runner-approle");
-        assert_eq!(
-            cli.args.runner_approle_mount,
-            maknae_vault::DEFAULT_RUNNER_APPROLE_MOUNT
-        );
-        assert_eq!(cli.args.proxy_approle_mount, "maknae-proxy-approle");
-    }
-
-    #[test]
-    fn the_member_mounts_must_all_differ() {
-        let args = |runner: &str| EnrollArgs {
-            runner_approle_mount: runner.to_string(),
-            ..default_args()
-        };
-        assert!(
-            check_member_mounts("maknae-egress-approle", &args("maknae-runner-approle"), &[])
-                .is_ok()
-        );
-        for (egress, runner) in [
-            ("maknae-egress-approle", "maknae-approle"),
-            ("maknae-approle", "maknae-runner-approle"),
-            ("same", "same"),
-        ] {
-            let e = check_member_mounts(egress, &args(runner), &[]).unwrap_err();
-            assert!(
-                matches!(e, EnrollError::InvalidVaultMount(_)),
-                "{egress} {runner}: {e:?}"
-            );
-        }
-        let agents = vec!["maknae-runner-approle".to_string()];
-        assert!(check_member_mounts(
-            "maknae-egress-approle",
-            &args("maknae-runner-approle"),
-            &agents
-        )
-        .is_err());
-        assert!(check_member_mounts("maknae-egress-approle", &args("auth/runner"), &[]).is_err());
-        let with_proxy = |proxy: &str| EnrollArgs {
-            proxy_approle_mount: proxy.to_string(),
-            ..default_args()
-        };
-        for (egress, proxy, clash) in [
-            ("maknae-egress-approle", "maknae-approle", "maknaed's"),
-            (
-                "maknae-egress-approle",
-                "maknae-runner-approle",
-                "the proxy's",
-            ),
-            (
-                "maknae-egress-approle",
-                "maknae-egress-approle",
-                "the proxy's",
-            ),
-            (
-                "maknae-egress-approle",
-                "/maknae-egress-approle/",
-                "the proxy's",
-            ),
-        ] {
-            let e = check_member_mounts(egress, &with_proxy(proxy), &[]).unwrap_err();
-            assert!(
-                matches!(&e, EnrollError::InvalidVaultMount(m) if m.contains(&format!("also {clash} AppRole mount"))),
-                "{egress} {proxy}: {e:?}"
-            );
-        }
-        let e = check_member_mounts(
-            "maknae-egress-approle",
-            &EnrollArgs {
-                runner_approle_mount: "maknae-proxy-approle".to_string(),
-                ..default_args()
-            },
-            &[],
-        )
-        .unwrap_err();
-        assert!(
-            matches!(&e, EnrollError::InvalidVaultMount(m) if m.starts_with("--runner-approle-mount") && m.contains("also the proxy's AppRole mount")),
-            "{e:?}"
-        );
-        let agents = vec!["maknae-proxy-approle".to_string()];
-        let e = check_member_mounts("maknae-egress-approle", &default_args(), &agents).unwrap_err();
-        assert!(
-            matches!(&e, EnrollError::InvalidVaultMount(m) if m.starts_with("--proxy-approle-mount") && m.contains("also an agent's AppRole mount")),
-            "{e:?}"
-        );
-        assert!(
-            check_member_mounts("maknae-egress-approle", &with_proxy("auth/proxy"), &[]).is_err()
-        );
-    }
-
-    #[test]
-    fn a_member_failure_says_maknaed_is_enrolled() {
+    fn a_minting_failure_says_the_host_is_enrolled() {
         let e = EnrollError::MintingFailed(Box::new(EnrollError::State("boom".into())));
         assert_eq!(
             e.to_string(),
-            "maknaed is enrolled; enrolling the Egress Daemon, the proxy and the tool runners failed: boom"
+            "the host is enrolled; enrolling the Egress Daemon's minting login failed: boom"
         );
     }
 
     #[test]
     fn the_seal_names_are_the_names_the_shipped_units_load() {
         fn loaded(unit: &str) -> Vec<(String, String)> {
-            load(unit, "LoadCredentialEncrypted=")
-        }
-        fn load(unit: &str, key: &str) -> Vec<(String, String)> {
             unit.lines()
-                .filter_map(|l| l.trim().strip_prefix(key))
+                .filter_map(|l| l.trim().strip_prefix("LoadCredentialEncrypted="))
                 .map(|rest| {
                     let (name, path) = rest
                         .split_once(':')
@@ -3825,93 +3168,57 @@ mod tests {
                 })
                 .collect()
         }
-        let row = |kind| {
-            artifact_table::artifact_table(Path::new("/home/op/.maknae"), false, false)
+        let graph_key = artifact_table::artifact_table(Path::new("/home/op/.maknae"), false)
+            .into_iter()
+            .find(|a| a.content == artifact_table::ContentKind::SealedGraphKey)
+            .expect("the row exists")
+            .path
+            .to_string_lossy()
+            .into_owned();
+        let sealed = |key: artifact_table::SealedKey| {
+            let path = artifact_table::first_start_rows(maknae_vault::SealPubHome::RedHat, false)
                 .into_iter()
-                .find(|a| a.content == kind)
+                .find(|a| a.content == artifact_table::ContentKind::SealedKey(key.clone()))
                 .expect("the row exists")
                 .path
                 .to_string_lossy()
-                .into_owned()
+                .into_owned();
+            (key.cred_name().into_owned(), path)
         };
-        let maknaed = loaded(include_str!("../../../../packaging/common/maknaed.service"));
-        assert_eq!(
-            maknaed,
-            vec![
-                (
-                    maknae_vault::DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME.to_string(),
-                    row(artifact_table::ContentKind::SealedDaemonSecret)
-                ),
-                (
-                    maknae_vault::GRAPH_KEY_CRED_NAME.to_string(),
-                    row(artifact_table::ContentKind::SealedGraphKey)
-                ),
-            ]
-        );
-        let egress = loaded(include_str!(
-            "../../../../packaging/common/maknae-egress.service"
-        ));
-        let path = |rows: Vec<artifact_table::Artifact>, kind| {
-            rows.into_iter()
-                .find(|a| a.content == kind)
-                .expect("the row exists")
-                .path
-                .to_string_lossy()
-                .into_owned()
-        };
-        assert_eq!(
-            egress,
-            vec![
-                (
-                    maknae_vault::EGRESS_SEAL_KEY_CRED_NAME.to_string(),
-                    row(artifact_table::ContentKind::SealedEgressSealKey)
-                ),
-                (
-                    maknae_vault::EGRESS_SECRET_ID_CRED_NAME.to_string(),
-                    path(
-                        artifact_table::minting_rows(),
-                        artifact_table::ContentKind::SealedEgressSecretId
-                    )
-                ),
-            ]
-        );
-        assert_eq!(
-            loaded(include_str!(
-                "../../../../packaging/common/maknae-proxy.service"
-            )),
-            vec![(
-                maknae_vault::PROXY_SECRET_ID_CRED_NAME.to_string(),
-                path(
-                    artifact_table::proxy_rows(),
-                    artifact_table::ContentKind::SealedProxySecretId
-                )
-            )]
-        );
-        for (audience, unit) in [
+        use artifact_table::{Ca, Component, SealedKey};
+        for (unit, want) in [
             (
-                maknae_vault::Audience::People,
-                include_str!("../../../../packaging/launch/maknae-tool-run.service"),
+                include_str!("../../../../packaging/common/maknaed.service"),
+                vec![
+                    sealed(SealedKey::Ca(Ca::Internal)),
+                    (maknae_vault::GRAPH_KEY_CRED_NAME.to_string(), graph_key),
+                ],
             ),
             (
-                maknae_vault::Audience::Agents,
+                include_str!("../../../../packaging/common/maknae-egress.service"),
+                vec![
+                    sealed(SealedKey::EgressSeal),
+                    sealed(SealedKey::Identity(Component::Egress)),
+                ],
+            ),
+            (
+                include_str!("../../../../packaging/common/maknae-proxy.service"),
+                vec![sealed(SealedKey::Identity(Component::Proxy))],
+            ),
+            (
+                include_str!("../../../../packaging/launch/maknae-tool-run.service"),
+                vec![sealed(SealedKey::Identity(Component::Runner(
+                    maknae_vault::Audience::People,
+                )))],
+            ),
+            (
                 include_str!("../../../../packaging/launch/maknae-tool-run-agent.service"),
+                vec![sealed(SealedKey::Identity(Component::Runner(
+                    maknae_vault::Audience::Agents,
+                )))],
             ),
         ] {
-            let rows = || artifact_table::runner_rows(audience);
-            assert_eq!(
-                load(unit, "LoadCredential="),
-                vec![(
-                    maknae_vault::runner_role_id_credential(audience),
-                    path(rows(), artifact_table::ContentKind::RunnerRoleId)
-                )]
-            );
-            assert_eq!(
-                loaded(unit),
-                vec![(
-                    maknae_vault::runner_secret_id_credential(audience),
-                    path(rows(), artifact_table::ContentKind::SealedRunnerSecretId)
-                )]
-            );
+            assert_eq!(loaded(unit), want, "{unit}");
         }
     }
 
@@ -3975,15 +3282,14 @@ mod tests {
         }
     }
 
-    /// The mount refusal renders under its OWN identity, naming the flag —
-    /// round 6 of self-review found it rendering as "cannot parse
-    /// --vault-addr … as host:port" for an --approle-mount defect.
     #[test]
-    fn a_mount_refusal_names_the_flag_and_never_vault_addr() {
-        let why = maknae_config::mount_path_is_acceptable("auth/maknae-approle").unwrap_err();
-        let m = EnrollError::InvalidVaultMount(format!("--approle-mount {why}")).to_string();
+    fn a_mount_refusal_names_its_source_and_never_vault_addr() {
+        let e = egress_minting::check_mount("auth/maknae-egress-approle", &[]).unwrap_err();
+        let m = e.to_string();
         assert!(
-            m.starts_with("invalid Vault mount: --approle-mount starts with 'auth'"),
+            m.starts_with(
+                "invalid Vault mount: minting.yaml vault.approle_mount starts with 'auth'"
+            ),
             "{m}"
         );
         assert!(!m.contains("vault-addr") && !m.contains("host:port"), "{m}");
@@ -4307,78 +3613,20 @@ mod tests {
         assert_eq!(parse_host_port("https://:8200"), None);
     }
 
-    // ---- insecure_plaintext_path / CA path resolution (pure) ---------------
-
-    #[test]
-    fn insecure_plaintext_path_absent_by_default() {
-        let mut args = default_args();
-        args.insecure_plaintext_secret = false;
-        assert_eq!(insecure_plaintext_path(&args), None);
-    }
-
-    #[test]
-    fn insecure_plaintext_path_present_when_opted_in() {
-        let mut args = default_args();
-        args.insecure_plaintext_secret = true;
-        assert_eq!(
-            insecure_plaintext_path(&args),
-            Some(PathBuf::from("/etc/maknae/private/maknae-secret-id"))
-        );
-    }
-
-    #[test]
-    fn resolve_vault_ca_path_prefers_vault_ca() {
-        let mut args = default_args();
-        args.vault_ca = Some(PathBuf::from("/tmp/ca.crt"));
-        args.ca_dir = None;
-        assert_eq!(resolve_vault_ca_path(&args), PathBuf::from("/tmp/ca.crt"));
-    }
-
-    #[test]
-    fn resolve_vault_ca_path_derives_from_ca_dir() {
-        let mut args = default_args();
-        args.vault_ca = None;
-        args.ca_dir = Some(PathBuf::from("/tmp/cadir"));
-        assert_eq!(
-            resolve_vault_ca_path(&args),
-            PathBuf::from("/tmp/cadir/vault-ca.crt")
-        );
-    }
-
-    #[test]
-    fn root_ca_override_path_only_set_with_ca_dir() {
-        let mut args = default_args();
-        args.vault_ca = Some(PathBuf::from("/tmp/ca.crt"));
-        args.ca_dir = None;
-        assert_eq!(root_ca_override_path(&args), None);
-
-        args.vault_ca = None;
-        args.ca_dir = Some(PathBuf::from("/tmp/cadir"));
-        assert_eq!(
-            root_ca_override_path(&args),
-            Some(PathBuf::from("/tmp/cadir/maknae-root-ca.crt"))
-        );
-    }
+    // ---- EnrollArgs ----------------------------------------------------------
 
     fn default_args() -> EnrollArgs {
         EnrollArgs {
             vault_ca: Some(PathBuf::from("/tmp/ca.crt")),
-            ca_dir: None,
             vault_addr: Some("https://v.example:8200".to_string()),
             deployment_id: Some("dev-01".to_string()),
-            approle_mount: maknae_vault::DEFAULT_APPROLE_MOUNT.to_string(),
-            runner_approle_mount: maknae_vault::DEFAULT_RUNNER_APPROLE_MOUNT.to_string(),
-            proxy_approle_mount: "maknae-proxy-approle".to_string(),
-            pki_int_mount: maknae_vault::DEFAULT_PKI_INT_MOUNT.to_string(),
             userpass_mount: "maknae-userpass".to_string(),
             kv_mount: "maknae-kv".to_string(),
             user_prefix: "maknae/users".to_string(),
-            plane_key: "ml-dsa-87".to_string(),
             token_file: None,
             cli_dir: None,
             rotate: false,
             rotate_seal_key: false,
-            insecure_plaintext_secret: false,
             verbose: false,
             sub: None,
         }
@@ -4388,11 +3636,17 @@ mod tests {
     fn host_required_returns_the_vault_address_and_deployment() {
         assert_eq!(
             default_args().host_required().unwrap(),
-            ("https://v.example:8200", "dev-01")
+            ("https://v.example:8200", "dev-01", Path::new("/tmp/ca.crt"))
         );
-        let mut a = default_args();
-        a.deployment_id = None;
-        assert!(matches!(a.host_required(), Err(EnrollError::State(_))));
+        for edit in [
+            |a: &mut EnrollArgs| a.deployment_id = None,
+            |a: &mut EnrollArgs| a.vault_addr = None,
+            |a: &mut EnrollArgs| a.vault_ca = None,
+        ] {
+            let mut a = default_args();
+            edit(&mut a);
+            assert!(matches!(a.host_required(), Err(EnrollError::State(_))));
+        }
         let mut a = default_args();
         a.deployment_id = Some("Dev*".to_string());
         assert!(matches!(
@@ -4401,21 +3655,61 @@ mod tests {
                 maknae_vault::VaultError::InvalidDeploymentId(_)
             ))
         ));
+        for addr in [
+            "http://v.example:8200",
+            "https://user:pw@v.example:8200",
+            "v.example:8200",
+        ] {
+            let mut a = default_args();
+            a.vault_addr = Some(addr.to_string());
+            assert!(
+                matches!(
+                    a.host_required(),
+                    Err(EnrollError::Vault(maknae_vault::VaultError::InvalidAddr(_)))
+                ),
+                "{addr}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_vault_ca_with_no_certificate_in_it_is_refused_naming_the_file() {
+        let path = Path::new("/tmp/SENTINEL-ca.crt");
+        check_vault_ca(path, FIXTURE_CA_PEM.as_bytes()).unwrap();
+        let body = FIXTURE_CA_PEM
+            .lines()
+            .filter(|l| !l.starts_with("-----"))
+            .collect::<String>();
+        for bad in [
+            String::new(),
+            "not a certificate\n".to_string(),
+            FIXTURE_CA_PEM.replace("CERTIFICATE", "PRIVATE KEY"),
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                &body[..40]
+            ),
+        ] {
+            let e = check_vault_ca(path, bad.as_bytes())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("--vault-ca /tmp/SENTINEL-ca.crt") && e.contains("nothing was written"),
+                "{bad:?}: {e}"
+            );
+        }
     }
 
     // ---- YAML content builders ---------------------------------------------
 
     #[test]
-    fn the_cli_config_enroll_writes_loads_through_the_cli_loader_with_the_user_vault_layout() {
+    fn the_clis_file_loads_with_the_two_keys_a_persons_helper_reads() {
         use std::os::unix::fs::PermissionsExt;
         let text = build_cli_yaml(
             "dev-01",
             "https://v.example:8200",
-            "pm",
             "corp-userpass",
             "corp-kv",
             "corp/users",
-            "ml-dsa-87",
             false,
         );
         let d = std::env::temp_dir().join(format!("maknae-enroll-cli-yaml-{}", std::process::id()));
@@ -4432,31 +3726,33 @@ mod tests {
             });
         let _ = std::fs::remove_dir_all(&d);
         let vc = loaded.expect("the written CLI config loads");
+        assert_eq!(vc.deployment_id, "dev-01");
+        assert_eq!(vc.addr, "https://v.example:8200");
         assert_eq!(vc.user_auth.resolve().unwrap().mount(), "corp-userpass");
         assert_eq!(vc.kv_mount.as_deref(), Some("corp-kv"));
         assert_eq!(vc.user_prefix.as_deref(), Some("corp/users"));
-        assert_eq!(vc.pki_int_mount, "pm");
-        assert_eq!(vc.plane_key, maknae_crypto::plane_key::PlaneKey::MlDsa87);
-        assert!(!text.contains("approle_mount"), "{text}");
+        let v = maknae_config::load_str(&text).unwrap();
+        let Some(maknae_config::Value::Map(vault)) = section(&v, "vault") else {
+            panic!("{text}")
+        };
+        assert_eq!(
+            vault.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["addr", "user_auth", "kv_mount", "user_prefix"]
+        );
     }
 
     #[test]
     fn the_egress_bounds_enroll_writes_parse_through_the_parser_both_daemons_use() {
-        let plane = EgressPlaneFacts {
-            trust_domain: "td-sentinel",
-            pki_int_mount: "pki-sentinel",
-            plane_key: "ml-dsa-87",
-            approle_mount: "approle-sentinel",
-        };
-        let text =
-            build_egress_bounds_yaml("https://v.example:8200", &plane, "corp-kv", "corp/users");
+        let text = build_egress_bounds_yaml(
+            "https://v.example:8200",
+            "td-sentinel",
+            "corp-kv",
+            "corp/users",
+        );
         assert_eq!(
             maknae_config::plane_from_document(&maknae_config::load_str(&text).unwrap()).unwrap(),
             maknae_config::EgressPlane {
                 trust_domain: "td-sentinel".into(),
-                pki_int_mount: "pki-sentinel".into(),
-                plane_key: "ml-dsa-87".into(),
-                approle_mount: "approle-sentinel".into(),
             }
         );
         let bounds = maknae_config::bounds_from_document(&maknae_config::load_str(&text).unwrap())
@@ -4473,53 +3769,25 @@ mod tests {
         );
     }
 
-    fn proxy_plane() -> EgressPlaneFacts<'static> {
-        EgressPlaneFacts {
-            trust_domain: "td-sentinel",
-            pki_int_mount: "pki-sentinel",
-            plane_key: "ml-dsa-87",
-            approle_mount: "proxy-approle-sentinel",
-        }
-    }
-
     #[test]
     fn the_proxy_plane_file_round_trips_through_its_parser() {
-        let text = build_proxy_plane_yaml("https://v.example:8200", &proxy_plane());
+        let text = build_proxy_plane_yaml("td-sentinel");
         let doc = maknae_config::load_str(&text).unwrap();
         assert_eq!(
             maknae_config::proxy_plane_from_document(&doc).unwrap(),
             maknae_config::ProxyPlane {
-                vault_addr: "https://v.example:8200".into(),
-                plane: maknae_config::EgressPlane {
-                    trust_domain: "td-sentinel".into(),
-                    pki_int_mount: "pki-sentinel".into(),
-                    plane_key: "ml-dsa-87".into(),
-                    approle_mount: "proxy-approle-sentinel".into(),
-                },
+                trust_domain: "td-sentinel".into(),
             }
         );
     }
 
     #[test]
     fn enroll_writes_the_proxys_rows_on_linux_and_macos() {
-        let (rows, contents) = proxy_files(
-            "https://v.example:8200",
-            &proxy_plane(),
-            b"VAULT-CA-SENTINEL",
-            "ROOT-CA-SENTINEL",
-            "INT-CA-SENTINEL",
-        );
+        let (rows, contents) = proxy_files("td-sentinel");
         let names: Vec<_> = rows.iter().map(|a| a.path.clone()).collect();
         assert_eq!(
             names,
-            [
-                "/etc/maknae/proxy",
-                "/etc/maknae/proxy/plane.yaml",
-                "/etc/maknae/proxy/vault-ca.crt",
-                "/etc/maknae/proxy/maknae-root-ca.crt",
-                "/etc/maknae/proxy/maknae-int-ca.crt",
-            ]
-            .map(PathBuf::from)
+            ["/etc/maknae/proxy", "/etc/maknae/proxy/plane.yaml",].map(PathBuf::from)
         );
         let mut files = names[1..].to_vec();
         files.sort();
@@ -4549,23 +3817,15 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
         let dir = scratch.join("proxy");
         assert_eq!(mode(&dir), 0o750);
-        for (name, want) in [
-            ("vault-ca.crt", "VAULT-CA-SENTINEL"),
-            ("maknae-root-ca.crt", "ROOT-CA-SENTINEL"),
-            ("maknae-int-ca.crt", "INT-CA-SENTINEL"),
-        ] {
-            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), want);
-            assert_eq!(mode(&dir.join(name)), 0o640, "{name}");
-        }
         let plane_file = dir.join(maknae_config::PROXY_PLANE_FILE);
         assert_eq!(
             std::fs::read_to_string(&plane_file).unwrap(),
-            build_proxy_plane_yaml("https://v.example:8200", &proxy_plane())
+            build_proxy_plane_yaml("td-sentinel")
         );
         assert_eq!(mode(&plane_file), 0o640);
-        assert!(!dir.join("role-id").exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         for macos in [false, true] {
-            let table = artifact_table::artifact_table(Path::new("/home/op/.maknae"), macos, false);
+            let table = artifact_table::artifact_table(Path::new("/home/op/.maknae"), macos);
             assert!(
                 !table
                     .iter()
@@ -4597,16 +3857,6 @@ mod tests {
         assert!(refused(|a| a.userpass_mount = "maknae userpass".into())
             .starts_with("--userpass-mount"));
         assert!(refused(|a| a.kv_mount = "maknae-kv/data".into()).starts_with("--kv-mount"));
-        assert!(refused(|a| a.plane_key = "p256".into()).starts_with("--plane-key `p256`"));
-        assert!(refused(|a| a.plane_key = "p384".into()).starts_with("--plane-key `p384`"));
-        assert_eq!(
-            refused(|a| a.plane_key = "ecdsa-p384-sha384".into()),
-            "--plane-key `ecdsa-p384-sha384` is not one of ml-dsa-87"
-        );
-        assert_eq!(
-            refused(|a| a.plane_key = "ecdsa-p521-sha512".into()),
-            "--plane-key `ecdsa-p521-sha512` is not one of ml-dsa-87"
-        );
         assert!(refused(|a| a.user_prefix = "/maknae/users".into()).starts_with("--user-prefix"));
         assert!(refused(|a| a.user_prefix = "maknae/../users".into()).starts_with("--user-prefix"));
         assert!(
@@ -4635,37 +3885,21 @@ mod tests {
         };
         let linux = build_daemon_yaml(
             "dev-01",
-            "https://v.example:8200",
-            "am",
-            "rm",
-            "pm",
-            "corp-userpass",
-            None,
             "/var/log/maknae/audit.jsonl",
             false,
             true,
             None,
             &op,
-            "ml-dsa-87",
         );
         assert!(!linux.contains("transport"));
-        assert!(linux.contains("plane_key: ml-dsa-87"), "{linux}");
-        assert!(linux.contains("runner_approle_path: rm"), "{linux}");
 
         let macos = build_daemon_yaml(
             "dev-01",
-            "https://v.example:8200",
-            "am",
-            "rm",
-            "pm",
-            "corp-userpass",
-            None,
             "/var/log/maknae/audit.jsonl",
             true,
             false,
             Some(maknae_config::MACOS_DAEMON_SOCKET_PATH),
             &op,
-            "ml-dsa-87",
         );
         assert!(macos.contains("transport"));
         assert!(macos.contains("socket_path"));
@@ -4682,26 +3916,20 @@ mod tests {
         };
         build_daemon_yaml(
             "dev-01",
-            "https://v.example:8200",
-            "am",
-            "rm",
-            "pm",
-            "corp-userpass",
-            None,
             "/var/log/maknae/audit.jsonl",
             macos,
             !macos,
             macos.then_some(maknae_config::MACOS_DAEMON_SOCKET_PATH),
             &op,
-            "ml-dsa-87",
         )
     }
 
     #[cfg(unix)]
     #[test]
-    fn an_enrolled_daemon_config_loads_and_every_section_validates() {
+    fn the_daemons_file_names_no_vault_and_loads() {
         use std::os::unix::fs::PermissionsExt;
         for macos in [false, true] {
+            let text = enrolled_daemon_yaml(macos);
             let dir = std::env::temp_dir().join(format!(
                 "maknae-enroll-boots-{}-{macos}",
                 std::process::id()
@@ -4710,7 +3938,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
             let file = dir.join("maknae.yaml");
-            std::fs::write(&file, enrolled_daemon_yaml(macos)).unwrap();
+            std::fs::write(&file, &text).unwrap();
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
             let specs: Vec<maknae_config::SectionSpec> = maknae_config::DAEMON_SECTIONS
                 .iter()
@@ -4720,7 +3948,20 @@ mod tests {
                 })
                 .collect();
             let doc = maknae_config::load_config(&dir, &specs).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(!text.contains("vault"), "macos={macos}: {text}");
+            assert!(doc.section(maknae_vault::VAULT_SECTION).is_none());
             let section = |name: &str| doc.section(name);
+            let Some(maknae_config::Value::Map(core)) = section("core") else {
+                panic!("macos={macos}: {text}")
+            };
+            assert_eq!(
+                core.as_slice(),
+                [(
+                    "deployment_id".to_string(),
+                    maknae_config::Value::Str("dev-01".into())
+                )]
+            );
             maknae_config::transport_from_section(section(maknae_config::TRANSPORT_SECTION))
                 .unwrap();
             maknae_config::egress_from_section(section(maknae_config::EGRESS_SECTION)).unwrap();
@@ -4734,8 +3975,6 @@ mod tests {
             .is_some());
             maknae_config::deployment_from_section(section(maknae_config::DEPLOYMENT_SECTION))
                 .unwrap();
-            maknae_vault::vault_config_from_document(&doc).unwrap();
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -4769,18 +4008,11 @@ mod tests {
         let yaml = |macos: bool, userdb: bool| {
             build_daemon_yaml(
                 "dev-01",
-                "https://v.example:8200",
-                "am",
-                "rm",
-                "pm",
-                "corp-userpass",
-                None,
                 "/var/log/maknae/audit.jsonl",
                 macos,
                 userdb,
                 macos.then_some(maknae_config::MACOS_DAEMON_SOCKET_PATH),
                 &op,
-                "ml-dsa-87",
             )
         };
         let with_userdbd = yaml(false, true);
@@ -4847,28 +4079,19 @@ mod tests {
         };
         let daemon = socket(build_daemon_yaml(
             "dev-01",
-            "https://v.example:8200",
-            "am",
-            "rm",
-            "pm",
-            "corp-userpass",
-            None,
             "/var/log/maknae/audit.jsonl",
             true,
             false,
             Some(maknae_config::MACOS_DAEMON_SOCKET_PATH),
             &op,
-            "ml-dsa-87",
         ));
         let cli = |macos| {
             socket(build_cli_yaml(
                 "dev-01",
                 "https://v.example:8200",
-                "pm",
                 "maknae-userpass",
                 "maknae-kv",
                 "maknae/users",
-                "ml-dsa-87",
                 macos,
             ))
         };
@@ -4919,18 +4142,11 @@ mod tests {
         };
         let text = build_daemon_yaml(
             "dev-01",
-            "https://v.example:8200",
-            "am",
-            "rm",
-            "pm",
-            "corp-userpass",
-            None,
             "/var/log/maknae/audit.jsonl",
             false,
             true,
             None,
             &op,
-            "ml-dsa-87",
         );
         let v = maknae_config::load_str(&text).unwrap();
         match section(&v, "principal") {
@@ -4950,82 +4166,11 @@ mod tests {
         assert_eq!(principal.uid, 1000);
         let audit =
             maknae_config::audit_from_section(section(&v, "audit"), Path::new("/nope")).unwrap();
-        let vault = section(&v, "vault").expect("vault section present");
-        let user_auth = maknae_vault::user_auth_from_value(section(vault, "user_auth")).unwrap();
-        assert_eq!(user_auth.mount(), "corp-userpass");
+        assert!(section(&v, "vault").is_none(), "{text}");
         assert_eq!(
             audit.jsonl_path,
             PathBuf::from("/var/log/maknae/audit.jsonl")
         );
-    }
-
-    #[test]
-    fn build_enroll_state_yaml_round_trips_accessors() {
-        let text = build_enroll_state_yaml(
-            1_700_000_000,
-            "maknae-approle",
-            &[
-                ("maknaed".to_string(), "acc-1".to_string()),
-                ("maknae".to_string(), "acc-2".to_string()),
-                ("maknae-egress".to_string(), "acc-3".to_string()),
-            ],
-        );
-        let parsed = parse_state_accessors(&text).unwrap();
-        assert_eq!(
-            parsed,
-            vec![
-                ("maknaed".to_string(), "acc-1".to_string()),
-                ("maknae".to_string(), "acc-2".to_string()),
-                ("maknae-egress".to_string(), "acc-3".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_state_accessors_rejects_missing_key() {
-        assert!(parse_state_accessors("approle_mount: x\n").is_err());
-    }
-
-    #[test]
-    fn parse_state_accessors_rejects_malformed_entry() {
-        assert!(parse_state_accessors("accessors:\n  - role: maknaed\n").is_err());
-    }
-
-    #[test]
-    fn macos_seals_to_the_keychain_and_linux_to_the_tpm() {
-        assert_eq!(posture_mechanism(true), "keychain");
-        assert_eq!(posture_mechanism(false), "tpm2");
-    }
-
-    #[test]
-    fn the_posture_marker_carries_its_arguments_and_the_seal_time() {
-        let text = build_posture_yaml(1_700_000_123, "keychain", "/etc/maknae/private/x.keychain");
-        let marker =
-            maknae_config::PostureMarker::from_value(&maknae_config::load_str(&text).unwrap())
-                .expect("enroll writes a marker the daemon parses");
-        assert_eq!(marker.mechanism, "keychain");
-        assert_eq!(marker.target, "/etc/maknae/private/x.keychain");
-        assert_eq!(marker.timestamp, "1700000123");
-    }
-
-    #[test]
-    fn the_enroll_state_carries_the_enrollment_time() {
-        let text = build_enroll_state_yaml(1_700_000_456, "maknae-approle", &[]);
-        assert!(text.contains("enrolled_at_unix: 1700000456"), "{text}");
-    }
-
-    #[test]
-    fn the_clock_is_read_before_any_vault_step() {
-        let src = include_str!("mod.rs");
-        let body = &src[src.find("async fn enroll_inner(").unwrap()..];
-        let clock = body.find("enroll_clock(maknae_io::now_unix())?;").unwrap();
-        for later in [
-            "bindings_owners()",
-            "check_vault_reachable(",
-            "member_plan(args",
-        ] {
-            assert!(clock < body.find(later).unwrap(), "{later}");
-        }
     }
 
     fn exited(code: i32, stderr: &str) -> std::io::Result<std::process::Output> {
@@ -5113,140 +4258,111 @@ mod tests {
     }
 
     #[test]
-    fn the_recorded_member_mounts_are_checked_before_any_vault_step_on_the_files_enrolled() {
-        let src = include_str!("mod.rs");
-        let plan = &src[src.find("fn member_plan(").unwrap()..];
-        let plan = &plan[..plan.find("\n}\n").unwrap()];
-        assert!(plan.contains(
-            "check_planned_mounts(\n        files,\n        yaml.mount(),\n        &args.proxy_approle_mount,\n        &runners,\n        &args.runner_approle_mount,"
-        ));
-        let body = &src[src.find("async fn enroll_inner(").unwrap()..];
-        let body = &body[..body.find("\n}\n").unwrap()];
-        let plan_at = body
-            .find("member_plan(args, macos, &member_files)")
-            .unwrap();
-        assert!(plan_at < body.find("OperatorClient::new(").unwrap());
-        assert!(body[plan_at..].contains("&member_files,\n                &agent_access::Host,"));
-        assert_eq!(body.matches("MintingFiles::host(").count(), 1);
-    }
-
-    #[test]
-    fn the_macos_preflight_release_checks_every_planned_binary_after_the_plan() {
+    fn the_macos_preflight_release_checks_each_binary_a_keychain_item_will_trust_before_any_write()
+    {
         let src = include_str!("mod.rs");
         let body = &src[src.find("async fn enroll_inner(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
-        let check = body
-            .find("egress_minting::release_binaries(&runners)")
-            .unwrap();
-        assert!(
-            body.find("member_plan(args, macos, &member_files)")
-                .unwrap()
-                < check
-        );
-        assert!(check < body.find("intake_token(").unwrap());
+        let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("{what}"));
+        let check = at("keychain_write::signing_identifier(item)");
+        assert!(at("let mut items = vec![maknae_vault::KeychainPlane::Graph];") < check);
+        assert!(at("items.push(maknae_vault::KeychainPlane::Egress);") < check);
+        assert!(check < at("finish_enrollment("));
         assert_eq!(body.matches("verify_release(").count(), 1);
-        assert!(body.contains("verify_release(bin, identifier, &team)"));
     }
 
     #[test]
-    fn a_loaded_member_job_gets_a_line_naming_it_and_its_restart() {
-        let jobs = vec![(
-            egress_minting::Member::Proxy,
-            "launchctl kickstart -k system/io.maknae.maknae-proxy".to_string(),
-        )];
-        for locale in [Locale::EnUs, Locale::KoKr] {
-            let lines: Vec<String> = restart_lines(locale, jobs.clone()).collect();
-            assert_eq!(lines.len(), 1);
-            assert!(lines[0].contains("the proxy"), "{}", lines[0]);
-            assert!(
-                lines[0].contains("`sudo launchctl kickstart -k system/io.maknae.maknae-proxy`"),
-                "{}",
-                lines[0]
-            );
+    fn enroll_before_first_start_is_refused_and_writes_nothing() {
+        let (d, _) = agent::tests::scratch_anchor("first-start-check");
+        let issuer = d.join(maknae_vault::INT_CA_FILE);
+        let e = check_first_start(&issuer).unwrap_err().to_string();
+        for want in [
+            issuer.display().to_string(),
+            "first start has not made this host's certificate authority".to_string(),
+            "`sudo maknae first-start`".to_string(),
+        ] {
+            assert!(e.contains(&want), "{want}: {e}");
         }
-        assert_eq!(restart_lines(Locale::EnUs, Vec::new()).count(), 0);
+        assert_eq!(std::fs::read_dir(&*d).unwrap().count(), 0);
+        std::fs::write(&issuer, "issuer").unwrap();
+        check_first_start(&issuer).unwrap();
+        for home in [
+            maknae_vault::SealPubHome::RedHat,
+            maknae_vault::SealPubHome::Debian,
+            maknae_vault::SealPubHome::MacOs,
+        ] {
+            let written = artifact_table::ca_copy_rows(home)
+                .into_iter()
+                .find(|r| {
+                    r.content
+                        == artifact_table::ContentKind::PublicCaCertificate(
+                            artifact_table::Ca::Internal,
+                        )
+                })
+                .unwrap()
+                .path;
+            assert_eq!(public_issuer_path(home), written, "{home:?}");
+        }
+
+        let src = include_str!("mod.rs");
+        let body = &src[src.find("async fn enroll_inner(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("{what}"));
+        let check = at("check_first_start(&public_issuer_path(seal_home))?;");
+        assert!(at("args.host_required()?") < check);
+        let ca = at("check_vault_ca(vault_ca_path, &vault_ca_bytes)?;");
+        assert!(ca < check);
+        assert!(at("minting_plan(&operator, vault_addr)") < at("token_for("));
+        assert!(at("token_for(") < at("finish_enrollment("));
+        for later in [
+            "plan_bindings(",
+            "reach_vault(",
+            "minting_plan(",
+            "token_for(",
+            "finish_enrollment(",
+            "place_minting(",
+        ] {
+            assert!(check < at(later), "{later}");
+        }
     }
 
     #[test]
     fn the_vault_port_is_labeled_before_the_reach_probe() {
-        let src = include_str!("mod.rs");
-        let body = &src[src.find("async fn enroll_inner(").unwrap()..];
-        let label = body.find("label_vault_port(").unwrap();
-        assert!(label < body.find("check_vault_reachable(").unwrap());
-        assert!(body[..label].find("vault_addr").is_some());
-    }
-
-    #[test]
-    fn a_clock_before_the_epoch_refuses_enrollment() {
-        let clock = "the system clock reads before 1970".to_string();
-        assert!(
-            matches!(enroll_clock(Err(clock.clone())), Err(EnrollError::Clock(m)) if m == clock)
+        let addr = "https://vault.example:8201";
+        let log = std::cell::RefCell::new(Vec::new());
+        reach_vault(
+            addr,
+            true,
+            |p| {
+                log.borrow_mut().push(format!("label {p}"));
+                exited(0, "")
+            },
+            |a| {
+                log.borrow_mut().push(format!("reach {a}"));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *log.borrow(),
+            ["label 8201".to_string(), format!("reach {addr}")]
         );
-        assert!(matches!(enroll_clock(Ok(7)), Ok(7)));
+
+        let reached = std::cell::Cell::new(false);
+        let e = reach_vault(
+            addr,
+            true,
+            |_| exited(1, "refused"),
+            |_| {
+                reached.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(e, EnrollError::VaultPortLabel { .. }), "{e:?}");
+        assert!(!reached.get());
     }
 
-    // ---- round-1 review Important #2: rotate destroys against the RECORDED
-    // mount, not whatever --approle-mount the current invocation passed ----
-
-    #[test]
-    fn parse_state_mount_round_trips() {
-        let text = build_enroll_state_yaml(1_700_000_000, "maknae-approle", &[]);
-        assert_eq!(parse_state_mount(&text).unwrap(), "maknae-approle");
-    }
-
-    #[test]
-    fn parse_state_mount_returns_the_stored_mount_even_when_current_args_differ() {
-        // Pins the actual bug: enroll-state.yaml was minted under "old-approle";
-        // the CURRENT invocation's --approle-mount is "new-approle" (an operator
-        // who changed the flag between enrollments). The rotate destroy must
-        // target "old-approle" — what parse_state_mount returns — never
-        // whatever `args.approle_mount` happens to be right now.
-        let text = build_enroll_state_yaml(
-            1_700_000_000,
-            "old-approle",
-            &[("maknaed".to_string(), "acc-1".to_string())],
-        );
-        let recorded_mount = parse_state_mount(&text).unwrap();
-        let current_args_mount = "new-approle";
-        assert_eq!(recorded_mount, "old-approle");
-        assert_ne!(recorded_mount, current_args_mount);
-    }
-
-    #[test]
-    fn parse_state_mount_rejects_missing_key() {
-        assert!(parse_state_mount("accessors: []\n").is_err());
-    }
-
-    #[test]
-    fn parse_state_mount_rejects_non_map_document() {
-        assert!(parse_state_mount("- just\n- a\n- list\n").is_err());
-    }
-
-    #[test]
-    fn parse_state_mount_rejects_wrong_type() {
-        assert!(parse_state_mount("approle_mount: 1\naccessors: []\n").is_err());
-    }
-
-    // ---- round-1 review Important #1: rotate's pre-mint destroy is FATAL --
-    //
-    // The full flow (a live Vault destroy_accessor call actually failing mid-
-    // rotate, then asserting enroll returns Err AND enroll-state.yaml still
-    // holds the OLD accessors on disk) needs a live Vault — `OperatorClient`
-    // wraps a real `vaultrs::VaultClient` with no injectable transport, and
-    // this crate has no mock-Vault harness (T3, per the task brief: the live
-    // enroll flow is exercised manually, not in CI). What IS provable without
-    // a network call: `VaultClient::new` (verified against vaultrs 0.8.0's
-    // vendored source) reads+parses the CA file but makes NO request, so a
-    // real `OperatorClient` can be built here to exercise
-    // `destroy_previous_accessors_or_abort`'s structure for real. The
-    // `records.is_empty()` short-circuit is the one branch reachable without
-    // ever calling into Vault — proven below. The failure branch's fatality
-    // (`Err(RotateDestroyFailed)`, propagated by `?` in `enroll_inner` BEFORE
-    // any mint/state-file overwrite — see the `?` on the call in
-    // `enroll_inner`, and `destroy_and_report`'s doc comment contrasting the
-    // two fatality contracts) is a live-run assertion, documented in the
-    // task report's manual live-run procedure.
-    //
     // A fixed, valid, throwaway self-signed CA (P-384, generated once via
     // `openssl req -x509 -newkey ec ...`, no secret material) — embedding it
     // lets this test avoid a new `rcgen` dev-dependency for a single fixture.
@@ -5262,10 +4378,6 @@ Af8wCgYIKoZIzj0EAwIDZwAwZAIwC0JoylgM7l8gcIiSlyOkaj1mLQdddPXJgy5X\n\
 lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
 26pU6zb4+iAQy9t/45KRW6ugFuF0tfw=\n\
 -----END CERTIFICATE-----\n";
-
-    fn fixture_operator_client(tag: &str) -> maknae_vault::OperatorClient {
-        operator_client_at(tag, "https://vault.invalid.example:8200")
-    }
 
     pub(super) fn operator_client_at(tag: &str, addr: &str) -> maknae_vault::OperatorClient {
         let ca_path = std::env::temp_dir().join(format!(
@@ -5291,25 +4403,6 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
         client
     }
 
-    #[test]
-    fn rotate_cleanup_reports_the_previous_enrollment_not_a_failure() {
-        for (locale, failed) in [
-            (Locale::EnUs, "Enrollment failed"),
-            (Locale::KoKr, "등록에 실패했어요"),
-        ] {
-            assert!(msg(locale, MsgId::EnrollRollbackDestroyed).contains(failed));
-            let rotate = msg(locale, ROTATE_CLEANUP_DONE);
-            assert!(!rotate.contains(failed), "{locale:?}: {rotate}");
-        }
-        let src = include_str!("mod.rs");
-        let start = src
-            .find("async fn destroy_previous_accessors_or_abort(")
-            .expect("the rotate cleanup exists");
-        let body = &src[start..start + src[start..].find("\n}\n").expect("its body ends")];
-        assert!(body.contains("msg(locale, ROTATE_CLEANUP_DONE)"));
-        assert!(!body.contains("EnrollRollbackDestroyed"));
-    }
-
     #[tokio::test]
     async fn a_seal_to_a_non_utf8_path_is_refused_before_systemd_creds_runs() {
         use std::os::unix::ffi::OsStrExt;
@@ -5321,53 +4414,6 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
         );
     }
 
-    #[tokio::test]
-    async fn rotate_destroy_is_a_noop_when_nothing_was_recorded() {
-        // A fresh enroll (no prior enroll-state.yaml) or a state file that
-        // somehow recorded zero accessors: nothing to destroy, so this must
-        // resolve WITHOUT calling into Vault at all (there is no live Vault
-        // in this test) and WITHOUT treating "nothing to do" as a failure.
-        let client = fixture_operator_client("empty");
-        let result =
-            destroy_previous_accessors_or_abort(&client, "maknae-approle", &[], Locale::EnUs).await;
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn an_old_enroll_state_keeps_only_the_maknaed_accessor_for_destruction() {
-        let old = build_enroll_state_yaml(
-            1_700_000_000,
-            "maknae-approle",
-            &[
-                ("maknaed".to_string(), "acc-1".to_string()),
-                ("maknae".to_string(), "acc-2".to_string()),
-                ("maknae-egress".to_string(), "acc-3".to_string()),
-            ],
-        );
-        assert_eq!(
-            vault_ops::still_provisioned(&parse_state_accessors(&old).unwrap()),
-            vec![("maknaed".to_string(), "acc-1".to_string())]
-        );
-    }
-
-    #[tokio::test]
-    async fn rotate_skips_a_previous_enrollments_removed_roles_without_calling_vault() {
-        let client = fixture_operator_client("removed-roles");
-        let previous = parse_state_accessors(&build_enroll_state_yaml(
-            1_700_000_000,
-            "maknae-approle",
-            &[
-                ("maknae".to_string(), "acc-2".to_string()),
-                ("maknae-egress".to_string(), "acc-3".to_string()),
-            ],
-        ))
-        .unwrap();
-        let result =
-            destroy_previous_accessors_or_abort(&client, "maknae-approle", &previous, Locale::EnUs)
-                .await;
-        assert!(result.is_ok(), "{result:?}");
-    }
-
     // ---- ProvisionJob round trip --------------------------------------------
 
     #[test]
@@ -5375,22 +4421,21 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
         let job = ProvisionJob {
             cli_dir: PathBuf::from("/home/ops/.maknae"),
             macos: true,
-            insecure_plaintext: false,
             deployment_id: "dev-01".to_string(),
             vault_addr: "https://v.example:8200".to_string(),
-            pki_int_mount: "maknae-pki-int".to_string(),
             userpass_mount: "corp-userpass".to_string(),
             kv_mount: "corp-kv".to_string(),
             user_prefix: "corp/users".to_string(),
-            plane_key: "ml-dsa-87".to_string(),
             vault_ca_pem: "-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n".to_string(),
-            root_ca_pem: "-----BEGIN CERTIFICATE-----\nB\n-----END CERTIFICATE-----\n".to_string(),
-            int_ca_pem: "-----BEGIN CERTIFICATE-----\nC\n-----END CERTIFICATE-----\n".to_string(),
         };
         let text = job.to_yaml();
         assert_eq!(ProvisionJob::from_yaml(&text).unwrap(), job);
         assert!(
-            !text.contains("secret_id") && !text.contains("role_id") && !text.contains("approle"),
+            !text.contains("secret_id")
+                && !text.contains("role_id")
+                && !text.contains("approle")
+                && !text.contains("root_ca")
+                && !text.contains("int_ca"),
             "{text}"
         );
     }
@@ -5398,27 +4443,6 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
     #[test]
     fn provision_job_from_yaml_rejects_missing_field() {
         assert!(ProvisionJob::from_yaml("cli_dir: /x\n").is_err());
-    }
-
-    #[test]
-    fn the_seal_key_is_generated_only_when_custody_or_seal_pub_is_missing_or_rotation_is_asked() {
-        use SealKeyAction::{Generate, Keep};
-        for (custody, published, rotate, want) in [
-            (true, true, false, Keep),
-            (true, true, true, Generate),
-            (true, false, false, Generate),
-            (true, false, true, Generate),
-            (false, true, false, Generate),
-            (false, true, true, Generate),
-            (false, false, false, Generate),
-            (false, false, true, Generate),
-        ] {
-            assert_eq!(
-                seal_key_action(custody, published, rotate),
-                want,
-                "custody={custody} published={published} rotate={rotate}"
-            );
-        }
     }
 
     #[test]
@@ -5530,33 +4554,66 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
         let garbage = seal_pub_present(&p, owner);
         let _ = std::fs::remove_dir_all(&d);
 
-        assert!(!absent, "absent");
-        assert!(good, "a canonical root-artifact seal.pub");
-        assert!(!foreign, "another owner");
-        assert!(!writable, "group-writable");
-        assert!(!linked, "hard-linked");
-        assert!(!garbage, "not a P-384 SPKI PEM");
+        assert!(matches!(absent, Ok(false)), "absent: {absent:?}");
+        assert!(
+            matches!(good, Ok(true)),
+            "a canonical root-artifact seal.pub: {good:?}"
+        );
+        assert!(
+            matches!(garbage, Ok(false)),
+            "not a P-384 SPKI PEM: {garbage:?}"
+        );
+        for (why, got) in [
+            ("another owner", foreign),
+            ("group-writable", writable),
+            ("hard-linked", linked),
+        ] {
+            let e = got.expect_err(why).to_string();
+            assert!(e.starts_with(&p.display().to_string()), "{why}: {e}");
+            assert!(
+                e.contains("fails its checks, and is not replaced"),
+                "{why}: {e}"
+            );
+        }
     }
 
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn a_sealed_custody_file_counts_only_when_private_to_its_owner() {
-        use std::os::unix::fs::PermissionsExt;
-        let d = std::env::temp_dir().join(format!("maknae-custody-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let owner = nix::unistd::geteuid().as_raw();
-        let p = d.join("maknae-egress-seal-key.cred");
-        let absent = sealed_custody_present(&p, owner);
-        std::fs::write(&p, b"ciphertext").unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o400)).unwrap();
-        let private = sealed_custody_present(&p, owner);
-        let foreign = sealed_custody_present(&p, owner.wrapping_add(1));
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o440)).unwrap();
-        let shared = sealed_custody_present(&p, owner);
-        let _ = std::fs::remove_dir_all(&d);
+    const SEAL_UMASK_CHILD_ENV: &str = "MAKNAE_TEST_SEAL_UMASK_CHILD";
 
-        assert!(!absent && private && !foreign && !shared);
+    #[tokio::test]
+    async fn a_credential_is_sealed_under_umask_077_and_the_callers_umask_is_kept() {
+        use nix::sys::stat::{umask, Mode};
+        if let Some(out) = std::env::var_os(SEAL_UMASK_CHILD_ENV) {
+            umask(Mode::from_bits_truncate(0o022));
+            let mut sh = std::process::Command::new("/bin/sh");
+            sh.args(["-c", "umask > \"$0\"; cat > /dev/null"]).arg(&out);
+            seal_with(sh, b"secret").await.unwrap();
+            assert_eq!(
+                umask(Mode::from_bits_truncate(0o022)),
+                Mode::from_bits_truncate(0o022),
+                "the caller's umask is restored"
+            );
+            assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "0077");
+            return;
+        }
+        let out = std::env::temp_dir().join(format!("maknae-seal-umask-{}", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let name = concat!(
+            module_path!(),
+            "::a_credential_is_sealed_under_umask_077_and_the_callers_umask_is_kept"
+        );
+        let name = name.split_once("::").map_or(name, |(_, rest)| rest);
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .env(SEAL_UMASK_CHILD_ENV, &out)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&out);
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success(), "child failed: {stdout}");
+        assert!(
+            stdout.contains("1 passed"),
+            "the child ran no test: {stdout}"
+        );
     }
 
     #[test]
@@ -6159,15 +5216,14 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
         }
 
         #[test]
-        fn bindings_are_written_only_after_every_step_that_can_still_fail_and_roll_back() {
+        fn bindings_are_written_only_after_every_step_that_can_still_fail() {
             let src = include_str!("mod.rs");
             let body = &src[src.find("async fn finish_enrollment(").unwrap()..];
             let body = &body[..body.find("\n}\n").unwrap()];
             let write = body.find("write_bindings(").unwrap();
             for earlier in [
                 "write_artifacts(",
-                "seal_linux(",
-                "place_seal_key(",
+                "seal_key_on_enroll(",
                 "place_graph_key(",
                 "ensure_group_membership(",
                 "run_helper(",
@@ -6188,6 +5244,29 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
             );
             assert!(prod.contains("crate::policy_sync::install("));
         }
+    }
+
+    #[test]
+    fn a_sealed_key_of_another_owner_is_refused_and_not_read_as_absent() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("maknae-sealed-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("k.cred");
+        let owner = nix::unistd::geteuid().as_raw();
+        let present = |owner| sealed_key_present(&p, owner, "the key", "enroll", None);
+        let absent = present(owner).unwrap();
+        std::fs::write(&p, b"ciphertext").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let own = present(owner).unwrap();
+        let foreign = present(owner.wrapping_add(1));
+        let _ = std::fs::remove_dir_all(&d);
+
+        assert!(!absent && own);
+        assert!(foreign.is_err());
     }
 
     #[test]

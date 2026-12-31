@@ -22,7 +22,7 @@ use maknae_proto::{
     BindingRequest, Bytes, ConversationId, ConversationView, SecretText, SignedAddendum,
     SignedTask, TaskCursor, TaskId, TaskRef, TaskReportPage, TaskView, Turn,
 };
-use maknae_vault::TrustBundle;
+use maknae_vault::ControlTrust;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -31,7 +31,7 @@ pub const PERSONA_MAX_BYTES: u64 = 64 * 1024;
 
 /// What a delivered task's kernel signature is checked against.
 pub struct TaskTrust {
-    pub trust: Arc<TrustBundle>,
+    pub trust: Arc<ControlTrust>,
     pub trust_domain: String,
     pub agent: AgentId,
 }
@@ -272,6 +272,9 @@ impl<K: KeySupply + OwnCredentials, R: PersonaRead, D: Dial> Plane for AgentPlan
 
 impl<K: KeySupply + OwnCredentials, R: PersonaRead, D: Dial> TaskPlane for AgentPlane<K, R, D> {
     async fn claim(&mut self) -> Result<ClaimAnswer, String> {
+        if !self.plane.keys().live() {
+            return Ok(ClaimAnswer::Idle);
+        }
         let tasks = self.plane.tasks();
         let (answer, stamp) = tasks.claim_stamped().await?;
         if self.catalog.should_fetch(stamp) {
@@ -1110,6 +1113,216 @@ mod tests {
                 content_length: 12,
                 mode: maknae_proto::WriteMode::CreateExclusive,
             }
+        );
+    }
+
+    struct Login(AtomicBool);
+
+    impl crate::keys::WrappedRead for Login {
+        async fn read_wrapped(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<maknae_vault::WrappedSecret, maknae_vault::VaultError> {
+            Err(maknae_vault::VaultError::Auth("sentinel-929-read".into()))
+        }
+
+        fn live(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn no_claim_reaches_the_kernel_without_a_live_vault_login_and_a_held_tasks_heartbeat_does(
+    ) {
+        use crate::plane::fake::{refused, FakeKernel};
+        use maknae_proto::Verb;
+        maknae_crypto::init().unwrap();
+        let login = Arc::new(Login(AtomicBool::new(false)));
+        let keys = crate::keys::AgentKeys::new(
+            Arc::clone(&login),
+            maknae_config::AgentProvider {
+                provider: "openai".into(),
+                model: "m".into(),
+                key_subpath: "openai/main".into(),
+                key_field: "api_key".into(),
+                context_tokens: 128_000,
+                output_tokens: None,
+            },
+            "maknae-kv".into(),
+            "maknae/agents".into(),
+            hobi(),
+            maknae_seal::SealPrivateKey::generate()
+                .unwrap()
+                .public_key()
+                .clone(),
+        );
+        let lp = LoopPlane::with_dial(
+            FakeKernel::answering(vec![refused(); 2]),
+            maknae_config::TransportConfig::default(),
+            None,
+            4096,
+            keys,
+        );
+        let ca = TestCa::new(PlaneKey::MlDsa87);
+        let mut plane = AgentPlane::new(
+            lp,
+            TaskTrust {
+                trust: ca.trust(),
+                trust_domain: TRUST_DOMAIN.into(),
+                agent: hobi(),
+            },
+            PartitionPersona(PathBuf::from("/home/hobi")),
+            Box::new(|_| {}),
+        );
+        assert_eq!(plane.claim().await, Ok(ClaimAnswer::Idle));
+        let _ = plane.heartbeat(3).await;
+        login.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = plane.claim().await;
+        let sent: Vec<_> = plane
+            .plane
+            .link_for_test()
+            .finish()
+            .await
+            .requests
+            .into_iter()
+            .map(|r| r.verb)
+            .collect();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [
+                    Verb::TaskClaim {
+                        seen_follow_ups: Some(3)
+                    },
+                    Verb::TaskClaim {
+                        seen_follow_ups: None
+                    }
+                ]
+            ),
+            "{sent:?}"
+        );
+    }
+
+    #[derive(Clone)]
+    struct Ticks {
+        now: Arc<std::sync::Mutex<std::time::Duration>>,
+        slept: Arc<std::sync::Mutex<Vec<std::time::Duration>>>,
+        end: Arc<std::sync::Mutex<Option<maknae_agent::task_driver::ShutdownHandle>>>,
+    }
+
+    impl maknae_agent::task_driver::Clock for Ticks {
+        fn now(&self) -> std::time::Duration {
+            *self.now.lock().unwrap()
+        }
+        fn sleep(
+            &mut self,
+            d: std::time::Duration,
+        ) -> impl std::future::Future<Output = ()> + Send {
+            let mut now = self.now.lock().unwrap();
+            *now += d;
+            self.slept.lock().unwrap().push(d);
+            if *now > 2 * maknae_agent::task_driver::CLAIM_LEASE {
+                if let Some(end) = self.end.lock().unwrap().as_ref() {
+                    end.shut_down();
+                }
+            }
+            std::future::ready(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_driver_without_a_live_vault_login_polls_and_never_goes_quiet() {
+        use crate::plane::fake::FakeKernel;
+        use maknae_agent::task_driver::{
+            DriverConfig, PersonaMode, TaskDriver, POLL_EVERY, UNDECODABLE_WAIT,
+        };
+        use maknae_proto::{Payload, RespResult};
+        maknae_crypto::init().unwrap();
+        let keys = crate::keys::AgentKeys::new(
+            Arc::new(Login(AtomicBool::new(false))),
+            maknae_config::AgentProvider {
+                provider: "openai".into(),
+                model: "m".into(),
+                key_subpath: "openai/main".into(),
+                key_field: "api_key".into(),
+                context_tokens: 128_000,
+                output_tokens: None,
+            },
+            "maknae-kv".into(),
+            "maknae/agents".into(),
+            hobi(),
+            maknae_seal::SealPrivateKey::generate()
+                .unwrap()
+                .public_key()
+                .clone(),
+        );
+        let kernel = FakeKernel::answering(vec![RespResult::Ok(Payload::TaskIdle)]);
+        let seen = kernel.seen();
+        let lp = LoopPlane::with_dial(
+            kernel,
+            maknae_config::TransportConfig::default(),
+            None,
+            4096,
+            keys,
+        );
+        let ca = TestCa::new(PlaneKey::MlDsa87);
+        let plane = AgentPlane::new(
+            lp,
+            TaskTrust {
+                trust: ca.trust(),
+                trust_domain: TRUST_DOMAIN.into(),
+                agent: hobi(),
+            },
+            PartitionPersona(PathBuf::from("/home/hobi")),
+            Box::new(|_| {}),
+        );
+        let ticks = Ticks {
+            now: Arc::default(),
+            slept: Arc::default(),
+            end: Arc::default(),
+        };
+        let mut driver = TaskDriver::new(
+            plane,
+            ticks.clone(),
+            DriverConfig {
+                home: "/home/hobi".into(),
+                persona: PersonaMode::Own,
+                budget: maknae_agent::drive::Budget {
+                    max_steps: 8,
+                    max_tool_calls_per_step: 2,
+                },
+                context: maknae_agent::budget::ContextBudget::new(128_000, None).unwrap(),
+            },
+        );
+        driver.stops_handle().replace(maknae_proto::desired::State {
+            epoch: 7,
+            generation: 1,
+            stopped: vec![],
+        });
+        *ticks.end.lock().unwrap() = Some(driver.shutdown_handle());
+        tokio::time::timeout(std::time::Duration::from_secs(10), driver.run())
+            .await
+            .unwrap();
+        let slept = ticks.slept.lock().unwrap().clone();
+        assert!(!slept.contains(&UNDECODABLE_WAIT), "{slept:?}");
+        assert!(slept.iter().all(|d| *d == POLL_EVERY), "{slept:?}");
+        assert!(*ticks.now.lock().unwrap() > 2 * maknae_agent::task_driver::CLAIM_LEASE);
+        let sent: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .map(|r| r.verb.clone())
+            .collect();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [maknae_proto::Verb::TaskClaim {
+                    seen_follow_ups: Some(0)
+                }]
+            ),
+            "{sent:?}"
         );
     }
 

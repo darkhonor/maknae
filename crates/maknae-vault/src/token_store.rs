@@ -6,7 +6,6 @@ use crate::token_record::{
 };
 use crate::VaultError;
 use maknae_io::program::{command, Program};
-use maknae_io::MaknaeSecret;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -54,14 +53,6 @@ pub fn read_user_token(cli_dir: &Path) -> Result<StoredToken, VaultError> {
             .iter()
             .map(read_custody),
     )
-}
-
-pub fn load_user_token(
-    cli_dir: &Path,
-    vault_addr: &str,
-    now: u64,
-) -> Result<MaknaeSecret, VaultError> {
-    read_user_token(cli_dir)?.usable_at(vault_addr, now)
 }
 
 pub fn erase_user_token(cli_dir: &Path, keep: Option<&TokenCustody>) -> Result<bool, VaultError> {
@@ -319,7 +310,7 @@ mod tests {
 
     fn stored(token: &str, expires_at: u64) -> StoredToken {
         let login = crate::UserLogin {
-            token: MaknaeSecret::vault_token(Zeroizing::new(token.into())).unwrap(),
+            token: maknae_io::MaknaeSecret::vault_token(Zeroizing::new(token.into())).unwrap(),
             lease: Duration::from_secs(expires_at),
             renewable: true,
         };
@@ -428,13 +419,19 @@ mod tests {
         ));
         assert!(!erase_user_token(d.path(), None).unwrap());
         store_user_token(&residual(d.path()), &stored("hvs.r", 10_000)).unwrap();
-        assert!(load_user_token(d.path(), ADDR, 0).unwrap().expose() == "hvs.r");
+        assert!(
+            read_user_token(d.path())
+                .and_then(|t| t.usable_at(ADDR, 0))
+                .unwrap()
+                .expose()
+                == "hvs.r"
+        );
         assert!(matches!(
-            load_user_token(d.path(), ADDR, 10_000),
+            read_user_token(d.path()).and_then(|t| t.usable_at(ADDR, 10_000)),
             Err(VaultError::TokenExpired)
         ));
         assert!(matches!(
-            load_user_token(d.path(), "https://vault.other:8200/v1/", 0),
+            read_user_token(d.path()).and_then(|t| t.usable_at("https://vault.other:8200/v1/", 0)),
             Err(VaultError::TokenOtherVault(a)) if a == ADDR
         ));
         assert!(!erase_user_token(d.path(), Some(&residual(d.path()))).unwrap());

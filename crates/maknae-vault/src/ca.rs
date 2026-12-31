@@ -1,25 +1,21 @@
-//! CA-pin loader. The pinned trust **anchor is the ROOT** (`maknae-root-ca.crt`);
-//! the intermediate is kept for chain-building (the peer presents it, and it also
-//! rides the `pki/sign` response). Stage 2's rustls transport consumes these. The
-//! root is config-pinned (a spoofed Vault cannot swap the trust anchor).
+//! CA-pin loader. The pinned trust anchor is the Maknae issuer (`maknae-int-ca.crt`), never
+//! the root above it.
 use crate::VaultError;
 use std::path::Path;
-use x509_parser::prelude::FromDer;
 
 pub const ROOT_CA_FILE: &str = "maknae-root-ca.crt";
 pub const INT_CA_FILE: &str = "maknae-int-ca.crt";
+pub const CLIENT_CA_FILE: &str = "maknae-client-ca.crt";
 
-/// The pinned CA material (DER). Root is the trust anchor; intermediate builds chains.
+/// The pinned issuer certificate (DER), the one trust anchor.
 pub struct CaBundle {
-    pub root_der: Vec<u8>,
     pub int_der: Vec<u8>,
 }
 
-/// Parse the FIRST certificate from a PEM file into DER. Fail-closed on
-/// missing/malformed/empty (via `x509-parser`; rustls-pemfile is unmaintained).
-fn first_cert_der(path: &Path) -> Result<Vec<u8>, VaultError> {
-    let bytes = crate::read_storage(path)?;
-    let (_, pem) = x509_parser::pem::parse_x509_pem(&bytes)
+/// Parse the FIRST certificate of a PEM file into DER. Fail-closed on
+/// malformed/empty (via `x509-parser`; rustls-pemfile is unmaintained).
+pub(crate) fn cert_der_from_pem(bytes: &[u8]) -> Result<Vec<u8>, VaultError> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(bytes)
         .map_err(|_| VaultError::Pem("malformed certificate PEM"))?;
     if pem.label != "CERTIFICATE" {
         return Err(VaultError::Pem("not a CERTIFICATE PEM"));
@@ -27,21 +23,45 @@ fn first_cert_der(path: &Path) -> Result<Vec<u8>, VaultError> {
     // Validate the DER actually parses as an X.509 certificate NOW — a valid PEM
     // envelope around garbage/truncated bytes must fail at load, not later in the
     // transport (fail-closed, as the CA-pin loader advertises).
-    x509_parser::certificate::X509Certificate::from_der(&pem.contents)
-        .map_err(|_| VaultError::Pem("CA certificate DER is not a valid X.509 certificate"))?;
+    crate::verify::whole_certificate(&pem.contents).ok_or(VaultError::Pem(
+        "CA certificate DER is not a valid X.509 certificate",
+    ))?;
     Ok(pem.contents)
 }
 
-/// Load `<dir>/tls/maknae-root-ca.crt` + `<dir>/tls/maknae-int-ca.crt`.
-pub fn load_ca_pin(dir: &Path) -> Result<CaBundle, VaultError> {
-    load_ca_pin_in(&dir.join("tls"))
+/// The DER of the first certificate in a PEM file, refusing anything else.
+pub fn certificate_der_from_pem(bytes: &[u8]) -> Result<Vec<u8>, VaultError> {
+    cert_der_from_pem(bytes)
 }
 
-/// Load `<tls>/maknae-root-ca.crt` + `<tls>/maknae-int-ca.crt`.
-pub fn load_ca_pin_in(tls: &Path) -> Result<CaBundle, VaultError> {
+/// A certificate as PEM: 64-character base64 lines, a final newline.
+pub fn certificate_pem(der: &[u8]) -> String {
+    use base64::Engine;
+    let body = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut pem = String::with_capacity(body.len() + body.len() / 64 + 64);
+    pem.push_str("-----BEGIN CERTIFICATE-----");
+    for (i, c) in body.chars().enumerate() {
+        if i % 64 == 0 {
+            pem.push('\n');
+        }
+        pem.push(c);
+    }
+    pem.push_str("\n-----END CERTIFICATE-----\n");
+    pem
+}
+
+/// `<tls>/maknae-int-ca.crt`, once the pin and every directory and link from `from` down to it
+/// belong to `owner` and none of them is writable by group or others.
+pub fn load_owned_ca_pin_in(tls: &Path, owner: u32, from: &Path) -> Result<CaBundle, VaultError> {
+    let path = tls.join(INT_CA_FILE);
+    maknae_io::root_owned_target_from(from, &path, owner, maknae_io::Kind::File).map_err(|e| {
+        VaultError::UntrustedCaPin {
+            detail: e.to_string(),
+            path: path.clone(),
+        }
+    })?;
     Ok(CaBundle {
-        root_der: first_cert_der(&tls.join(ROOT_CA_FILE))?,
-        int_der: first_cert_der(&tls.join(INT_CA_FILE))?,
+        int_der: cert_der_from_pem(&crate::read_storage(&path)?)?,
     })
 }
 
@@ -50,6 +70,7 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_crypto::rcgen;
+    use std::os::unix::fs::PermissionsExt;
 
     struct TempDir(std::path::PathBuf);
     impl TempDir {
@@ -61,7 +82,20 @@ mod tests {
             ));
             let _ = std::fs::remove_dir_all(&p);
             std::fs::create_dir_all(p.join("tls")).unwrap();
+            for dir in [p.clone(), p.join("tls")] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
             TempDir(p)
+        }
+
+        fn write(&self, file: &str, contents: impl AsRef<[u8]>) {
+            let path = self.0.join("tls").join(file);
+            std::fs::write(&path, contents).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        fn load(&self) -> Result<CaBundle, VaultError> {
+            load_owned_ca_pin_in(&self.0.join("tls"), maknae_io::effective_uid(), &self.0)
         }
     }
     impl Drop for TempDir {
@@ -77,41 +111,82 @@ mod tests {
     }
 
     #[test]
-    fn loads_root_and_int() {
+    fn the_issuer_is_loaded_with_no_root_beside_it() {
         let d = TempDir::new("ok");
-        std::fs::write(d.0.join("tls/maknae-root-ca.crt"), self_signed_pem()).unwrap();
-        std::fs::write(d.0.join("tls/maknae-int-ca.crt"), self_signed_pem()).unwrap();
-        let b = load_ca_pin(&d.0).unwrap();
-        assert!(!b.root_der.is_empty());
-        assert!(!b.int_der.is_empty());
+        let pem = self_signed_pem();
+        d.write(INT_CA_FILE, &pem);
+        let b = d.load().unwrap();
+        let (_, want) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).unwrap();
+        assert_eq!(b.int_der, want.contents);
     }
 
     #[test]
-    fn missing_root_fails_closed() {
-        let d = TempDir::new("noroot");
-        std::fs::write(d.0.join("tls/maknae-int-ca.crt"), self_signed_pem()).unwrap();
-        assert!(matches!(load_ca_pin(&d.0), Err(VaultError::Io { .. })));
+    fn a_certificate_written_as_pem_reads_back_as_the_same_der() {
+        let pem = self_signed_pem();
+        let der = cert_der_from_pem(pem.as_bytes()).unwrap();
+        let written = certificate_pem(&der);
+        assert_eq!(written, pem);
+        assert_eq!(certificate_der_from_pem(written.as_bytes()).unwrap(), der);
+        assert_eq!(CLIENT_CA_FILE, "maknae-client-ca.crt");
     }
 
     #[test]
-    fn malformed_pem_fails_closed() {
-        let d = TempDir::new("bad");
-        std::fs::write(d.0.join("tls/maknae-root-ca.crt"), "not a pem").unwrap();
-        std::fs::write(d.0.join("tls/maknae-int-ca.crt"), self_signed_pem()).unwrap();
-        assert!(matches!(load_ca_pin(&d.0), Err(VaultError::Pem(_))));
+    fn a_missing_issuer_fails_closed_whatever_the_root() {
+        let d = TempDir::new("noint");
+        d.write(ROOT_CA_FILE, self_signed_pem());
+        assert!(matches!(d.load(), Err(VaultError::UntrustedCaPin { .. })));
     }
 
     #[test]
-    fn valid_envelope_garbage_der_fails_at_load() {
-        // A valid CERTIFICATE PEM envelope whose base64 decodes to non-cert bytes
-        // must fail NOW (not later in the transport).
-        let d = TempDir::new("garbageder");
-        std::fs::write(
-            d.0.join("tls/maknae-root-ca.crt"),
+    fn a_malformed_or_garbage_issuer_fails_at_load() {
+        for bad in [
+            "not a pem",
             "-----BEGIN CERTIFICATE-----\nAAAAAAAA\n-----END CERTIFICATE-----\n",
-        )
-        .unwrap();
-        std::fs::write(d.0.join("tls/maknae-int-ca.crt"), self_signed_pem()).unwrap();
-        assert!(matches!(load_ca_pin(&d.0), Err(VaultError::Pem(_))));
+            "-----BEGIN PRIVATE KEY-----\nAAAAAAAA\n-----END PRIVATE KEY-----\n",
+        ] {
+            let d = TempDir::new("bad");
+            d.write(INT_CA_FILE, bad);
+            assert!(matches!(d.load(), Err(VaultError::Pem(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_owned_pin_is_its_owners_all_the_way_down_and_a_refusal_names_it() {
+        let d = TempDir::new("owned");
+        let tls = d.0.join("tls");
+        let pin = tls.join(INT_CA_FILE);
+        let pem = self_signed_pem();
+        d.write(INT_CA_FILE, &pem);
+        let me = maknae_io::effective_uid();
+        let (_, want) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).unwrap();
+        assert_eq!(
+            load_owned_ca_pin_in(&tls, me, &d.0).unwrap().int_der,
+            want.contents
+        );
+        let refused = |owner: u32| match load_owned_ca_pin_in(&tls, owner, &d.0) {
+            Err(e @ VaultError::UntrustedCaPin { .. }) => e.to_string(),
+            other => panic!("{:?}", other.map(|_| ())),
+        };
+        let other = refused(me + 1);
+        assert!(
+            other.starts_with(&format!("the CA pin {} cannot be trusted: ", pin.display())),
+            "{other}"
+        );
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(refused(me).contains(&pin.display().to_string()));
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&tls, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(refused(me).contains(&pin.display().to_string()));
+        std::fs::set_permissions(&tls, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&pin, b"not a pem").unwrap();
+        assert!(matches!(
+            load_owned_ca_pin_in(&tls, me, &d.0),
+            Err(VaultError::Pem(_))
+        ));
+        std::fs::remove_file(&pin).unwrap();
+        assert!(matches!(
+            load_owned_ca_pin_in(&tls, me, &d.0),
+            Err(VaultError::UntrustedCaPin { .. })
+        ));
     }
 }

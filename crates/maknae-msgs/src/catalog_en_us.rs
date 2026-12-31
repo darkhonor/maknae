@@ -27,12 +27,8 @@ pub(crate) fn text(id: MsgId) -> &'static str {
         MsgId::EnrollTokenPrompt => "Vault token: ",
         MsgId::EnrollVaultOpsStarted => "Requesting credentials from Vault",
         MsgId::EnrollWritingDaemonConfig => "Writing the daemon's configuration",
-        MsgId::EnrollSealingDaemonCredential => "Sealing the daemon's credential",
         MsgId::EnrollSealKeyGenerated => {
             "Generated the Egress Daemon's sealing key and published its public key at {path}. An Egress Daemon that is already running still holds the previous key: restart it with `sudo {restart}`"
-        }
-        MsgId::EnrollSealKeyKept => {
-            "Kept the Egress Daemon's sealing key and its published public key; pass --rotate-seal-key to replace them"
         }
         MsgId::EnrollGraphKeyCreated => "Created the kernel graph key at {path}",
         MsgId::EnrollGraphKeyKept => {
@@ -58,14 +54,6 @@ pub(crate) fn text(id: MsgId) -> &'static str {
         }
         MsgId::EnrollEnableDaemonHintMacos => {
             "Start the daemon with: sudo launchctl enable system/io.maknae.maknaed && sudo launchctl bootstrap system /Library/LaunchDaemons/io.maknae.maknaed.plist"
-        }
-        MsgId::EnrollRotating => "Existing enrollment found — rotating credentials",
-        MsgId::EnrollRotatePreviousDestroyed => "Destroyed the previous enrollment's credentials",
-        MsgId::EnrollRollbackDestroyed => {
-            "Enrollment failed — destroyed the credentials just issued"
-        }
-        MsgId::EnrollRollbackDestroyPartial => {
-            "Enrollment failed — attempted to destroy the credentials just issued, but the rollback itself partially failed (see below)"
         }
         MsgId::EnrollBindingsWritten => {
             "Wrote {user} to bindings.yaml as admin"
@@ -98,8 +86,8 @@ pub(crate) fn text(id: MsgId) -> &'static str {
         MsgId::EnrollMintingEnrolled => {
             "Sealed the SecretID of {member} for AppRole mount {mount} and destroyed {count} earlier one(s)"
         }
-        MsgId::EnrollMemberRestartMacos => {
-            "{member} is loaded in launchd and keeps the SecretID it read at start, which enroll has replaced, so its next Vault login fails: restart it with `sudo {restart}`"
+        MsgId::EnrollMintingWithdrawn => {
+            "minting.yaml configures no GitHub App: removed the Egress Daemon's minting login, and none of its {count} SecretID(s) remains in Vault"
         }
         MsgId::EnrollAgentRetired => "Destroyed {count} earlier SecretID(s) of this agent",
         MsgId::EnrollAgentReload => {

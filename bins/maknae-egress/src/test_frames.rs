@@ -303,7 +303,6 @@ pub(crate) const DOMAIN: &str = "sentinel-874-egress";
 pub(crate) type Dialer = (Vec<CertificateDer<'static>>, Vec<u8>);
 
 pub(crate) struct Rig {
-    pub(crate) root: TestCa,
     pub(crate) int: TestCa,
     pub(crate) kernel_uid: u32,
     pub(crate) selinux: bool,
@@ -313,10 +312,8 @@ pub(crate) struct Rig {
 impl Rig {
     pub(crate) fn new() -> Self {
         maknae_crypto::init().unwrap();
-        let root = TestCa::new(PlaneKey::MlDsa87);
-        let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
+        let int = TestCa::new(PlaneKey::MlDsa87).intermediate("maknae-int", &PKCS_ML_DSA_87);
         Self {
-            root,
             int,
             kernel_uid: maknae_io::effective_uid(),
             selinux: false,
@@ -401,9 +398,7 @@ impl Rig {
             Arc::new(move |l: &str| journal.lock().unwrap().push(l.to_string())),
             self.within,
         ));
-        let trust =
-            ControlTrust::from_pin(&self.root.pin_over(&self.int), maknae_vault::Crl::none())
-                .unwrap();
+        let trust = ControlTrust::from_pin(&self.int.pin(), maknae_vault::Crl::none()).unwrap();
         let (chain, key) = self.as_plane(maknae_vault::Plane::Egress);
         let serving = {
             let _entered = rt.enter();

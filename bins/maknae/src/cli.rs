@@ -1,7 +1,6 @@
 //! `maknae` CLI — the untrusted interaction plane (spec §3). Resolves its own
-//! config dir, mints a short-lived plane leaf (required before it connects until #116
-//! retires it, though the daemon requests no client certificate), connects to `maknaed` over the
-//! server-authenticated TLS/UDS transport, and issues one verb per invocation
+//! config dir, connects to `maknaed` over the server-authenticated TLS/UDS
+//! transport with no certificate of its own, and issues one verb per invocation
 //! (`ping`/`whoami`) — OR, one-time and elevated, provisions the deployment via
 //! `enroll`/`enroll-helper` (`enroll/`, spec §4.1-§4.6, PR-J1 Task 8).
 //!
@@ -29,16 +28,17 @@ use maknae_config::{
 use maknae_loop::outcome::SentOutcome;
 use maknae_loop::send::send_verb;
 use maknae_proto::Payload;
-use maknae_vault::{load_ca_pin, PlaneClient, VAULT_SECTION};
+use maknae_vault::{CaBundle, ControlTrust, SanRule, VaultError, VAULT_SECTION};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 /// The `MAKNAE_CONFIG_DIR` env var name (overrides the `$HOME/.maknae` default).
 const CONFIG_DIR_ENV: &str = "MAKNAE_CONFIG_DIR";
 
 /// Resolve the CLI's own config directory: `MAKNAE_CONFIG_DIR` if set, else
 /// `$HOME/.maknae`. This is the CLI's OWN Stage-1 config dir (the user's
-/// Vault token custody + CA pin for `Plane::Cli`) — distinct from the daemon's
+/// Vault token custody and Vault CA) — distinct from the daemon's
 /// `/etc/maknae` (spec §3).
 pub fn resolve_config_dir() -> PathBuf {
     if let Ok(dir) = std::env::var(CONFIG_DIR_ENV) {
@@ -55,9 +55,9 @@ pub(crate) fn user_runtime_dir() -> Option<std::ffi::OsString> {
     std::env::var_os("XDG_RUNTIME_DIR")
 }
 
-/// The section registry the CLI loads its config under: `vault` (required — the CLI
-/// mints a plane leaf) + `transport` (optional — the daemon's socket path / frame cap;
-/// absent → documented defaults) + `agent` (optional — the loop's own advisory bounds,
+/// The section registry the CLI loads its config under: `vault` (required) +
+/// `transport` (optional — the daemon's socket path / frame cap; absent →
+/// documented defaults) + `agent` (optional — the loop's own advisory bounds,
 /// #241). `core` is auto-registered. Loading ONCE with this combined set is what lets a
 /// realistic `vault`+`transport` config load without each section's own loader rejecting
 /// the other as `UnknownSection` (the P1-B fix).
@@ -72,7 +72,7 @@ pub(crate) fn cli_config_specs() -> [SectionSpec; 3] {
     [
         SectionSpec {
             name: VAULT_SECTION.to_string(),
-            required: true,
+            required: false,
         },
         SectionSpec {
             name: TRANSPORT_SECTION.to_string(),
@@ -279,6 +279,12 @@ enum Command {
         /// The incident's or notice's number.
         id: u64,
     },
+    /// List a certificate as revoked, so no component accepts it. Granted by
+    /// admin.cert.revoke.
+    CertRevoke {
+        /// The certificate's serial in hexadecimal, as its `cert.issue` record names it.
+        serial: String,
+    },
     /// Print the accounts `audit.readers` grants read on the audit trail, validated, one
     /// per line. Run as root; the packages call it after every hold of /var/log/maknae.
     /// With --stopped it refuses unless maknaed is stopped (the runbook's file grant).
@@ -286,9 +292,6 @@ enum Command {
         #[arg(long)]
         stopped: bool,
     },
-    /// Print the TCP port of `vault.addr`, nothing else. Run as root; the RPM calls it to
-    /// label that port maknae_vault_port_t.
-    VaultPort,
     /// Your kernel-recorded conversations.
     Session {
         #[command(subcommand)]
@@ -319,6 +322,14 @@ enum Command {
     Policy {
         #[command(subcommand)]
         action: PolicyCommand,
+    },
+    /// Make this host's CA, its public certificates and the components' keys where they are
+    /// missing. Run as root by the first-start unit.
+    FirstStart,
+    /// The host's own certificate authority.
+    Ca {
+        #[command(subcommand)]
+        action: CaCommand,
     },
     /// Hidden operator-context helper `enroll` re-execs via `sudo -u` — not a
     /// user-facing verb.
@@ -421,6 +432,14 @@ enum PolicyCommand {
         #[arg(long)]
         check: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum CaCommand {
+    /// Re-sign both issuers with the root for another five years. Requires `sudo`.
+    Renew,
+    /// Print the host's root certificate, from its public copy.
+    Show,
 }
 
 #[derive(clap::Args, Debug)]
@@ -635,6 +654,9 @@ pub(crate) enum Verb {
     NoticeAcknowledge {
         id: u64,
     },
+    CertRevoke {
+        serial: Vec<u8>,
+    },
     SessionList {
         cwd: Option<PathBuf>,
     },
@@ -677,6 +699,7 @@ impl Verb {
             Verb::HeldList { .. } => "held list",
             Verb::HeldRelease { .. } => "held release",
             Verb::NoticeAcknowledge { .. } => "notice acknowledge",
+            Verb::CertRevoke { .. } => "cert revoke",
             Verb::SessionList { .. } => "session list",
             Verb::SessionClose { .. } => "session close",
             Verb::BoardSettings { .. } => "board settings",
@@ -750,6 +773,7 @@ fn payload_kind(p: &Payload) -> &'static str {
         Payload::Incidents(_) => "incident list",
         Payload::Notices(_) => "notice list",
         Payload::NoticeAcknowledged(_) => "notice acknowledgement",
+        Payload::CertRevoked(_) => "cert revocation",
         Payload::ToolCatalog(_) => "tool catalog",
         Payload::ToolForms(_) => "tool forms",
         Payload::BoardPosted(_) => "board post",
@@ -834,6 +858,9 @@ impl From<Verb> for maknae_proto::Verb {
                 after: None,
             },
             Verb::NoticeAcknowledge { id } => maknae_proto::Verb::AdminNoticeAcknowledge { id },
+            Verb::CertRevoke { serial } => maknae_proto::Verb::AdminCertRevoke {
+                serial: maknae_proto::Bytes::new(serial.into()),
+            },
             Verb::SessionList { .. } => maknae_proto::Verb::SessionList { cursor: None },
             Verb::SessionClose { conversation } => {
                 maknae_proto::Verb::SessionClose { conversation }
@@ -898,110 +925,76 @@ fn absolute_path(path: PathBuf) -> Result<String, String> {
 
 /// The FIPS provider installed, then the CLI's document and its transport section.
 pub(crate) fn cli_config() -> Result<(PathBuf, Document, TransportConfig), String> {
-    // Install the aws-lc-rs FIPS provider as the process default BEFORE any operation
-    // that asserts FIPS (`PlaneClient::for_user` → `mint()` assert `.fips()`). The
-    // daemon does the identical install-then-assert in `run_inner`; the CLI is a separate
-    // process with its own empty default provider, so it must install too — without this,
-    // `mint()` fails closed with "FIPS provider not active" and the CLI never connects.
-    // (Live-smoke-caught: the CLI tests only cover arg-parsing/config-discovery, never the
-    // live mint path, so no unit test exercised this.)
     maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
 
     let dir = resolve_config_dir();
 
-    // Load the CLI's config ONCE, registering EVERY section it uses (vault + transport
-    // + agent)
-    // so a realistic combined config is accepted; a genuinely-unknown section still
-    // fails closed with UnknownSection. The single document is then parsed by-section —
-    // transport here, vault inside `PlaneClient::for_user` — never re-loaded under a
-    // registry that would reject the other section (the P1-B fix).
+    // Loaded once with every section registered, never again under a narrower registry.
     let document = load_config(&dir, &cli_config_specs()).map_err(|e| e.to_string())?;
     let transport =
         transport_from_section(document.section(TRANSPORT_SECTION)).map_err(|e| e.to_string())?;
     Ok((dir, document, transport))
 }
 
-/// The user's plane client, minted, and the trust bundle its connections pin.
-pub(crate) async fn minted_plane(
-    document: &Document,
-    dir: &Path,
-    token: &maknae_io::MaknaeSecret,
-) -> Result<(PlaneClient, std::sync::Arc<maknae_vault::TrustBundle>), String> {
-    let client = PlaneClient::for_user(document, dir, crate::agent::token_copy(token)?)
-        .map_err(|e| e.to_string())?;
-    let ca = load_ca_pin(dir).map_err(|e| e.to_string())?;
-    let trust = maknae_vault::TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none())
-        .map_err(|e| e.to_string())?;
-    client.mint().await.map_err(|e| e.to_string())?;
-    Ok((client, trust))
+/// The host's public issuer as trust, and the kernel's name in the CLI's trust domain.
+pub(crate) fn kernel_trust(document: &Document) -> Result<(Arc<ControlTrust>, SanRule), String> {
+    trust_from(document, maknae_vault::read_public_issuer)
 }
 
-/// The full round trip: resolve config → mint a plane leaf → connect →
-/// request/response → print → shut down. Returns `Ok(true)` on a successful
-/// verb response, `Ok(false)` when the daemon returned a `ProtoError` (already
-/// printed to stderr — the caller maps this to a non-zero exit), `Err` for any
-/// earlier (config/mint/connect/frame) failure.
+fn trust_from(
+    document: &Document,
+    issuer: impl FnOnce() -> Result<CaBundle, VaultError>,
+) -> Result<(Arc<ControlTrust>, SanRule), String> {
+    let deployment_id = maknae_vault::deployment_id_of(document).map_err(|e| e.to_string())?;
+    let issuer = issuer().map_err(|e| e.to_string())?;
+    let trust =
+        ControlTrust::from_pin(&issuer, maknae_vault::Crl::none()).map_err(|e| e.to_string())?;
+    let kernel = SanRule::for_plane(maknae_vault::Plane::Kernel, &deployment_id);
+    Ok((trust, kernel))
+}
+
+/// The full round trip: resolve config → connect → request/response → print.
+/// Returns `Ok(true)` on a successful verb response, `Ok(false)` when the daemon
+/// returned a `ProtoError` (already printed to stderr — the caller maps this to a
+/// non-zero exit), `Err` for any earlier (config/connect/frame) failure.
 async fn execute(verb: Verb) -> Result<bool, String> {
+    execute_in(verb, cli_config, kernel_trust).await
+}
+
+async fn execute_in(
+    verb: Verb,
+    config: impl FnOnce() -> Result<(PathBuf, Document, TransportConfig), String>,
+    trust: impl FnOnce(&Document) -> Result<(Arc<ControlTrust>, SanRule), String>,
+) -> Result<bool, String> {
     let mut ending = match verb {
         Verb::BoardWatch { .. } => {
             Some(crate::screen::run::Ending::register().map_err(|e| e.to_string())?)
         }
         _ => None,
     };
-    let (dir, document, transport) = cli_config()?;
+    let (_, document, transport) = config()?;
 
-    let session = crate::login::user_session(&document, &dir)?;
     let (request, content) = request_from_input(
         verb.clone(),
         transport.prompt_max_bytes,
         &mut std::io::stdin().lock(),
     )?;
 
-    let (client, trust) = minted_plane(&document, &dir, &session.token).await?;
-    let trip = round_trip(
-        verb,
-        request,
-        content,
-        &transport,
-        &client,
-        &trust,
-        session.expires_at,
-    );
-    let outcome = match ending.as_mut() {
+    let (trust, kernel) = trust(&document)?;
+    let trip = round_trip(verb, request, content, &transport, &trust, &kernel);
+    match ending.as_mut() {
         Some(ending) => tokio::select! {
             biased;
             _ = ending.next() => Ok(true),
             outcome = trip => outcome,
         },
         None => trip.await,
-    };
-    if let Err(e) = client.shutdown().await {
-        crate::stderr::line(&mut std::io::stderr(), format_args!("maknae-vault: {e}"));
-    }
-    outcome
-}
-
-/// Readies the leaf before a request; `Err` is what the person is told.
-async fn leaf_ready(
-    leaf: &impl crate::agent_session::Leaf,
-    login_expires_at: u64,
-    now: u64,
-) -> Result<(), String> {
-    let login_expired = crate::agent::login_expired(login_expires_at, now);
-    match maknae_agent::plane::watch_leaf_step(leaf.not_after(), now, login_expired) {
-        maknae_agent::plane::LeafStep::Fresh => Ok(()),
-        maknae_agent::plane::LeafStep::LoginExpired => Err(crate::agent::LOGIN_EXPIRED.into()),
-        maknae_agent::plane::LeafStep::Remint { valid } => match leaf.remint().await {
-            Err(_) if valid => Ok(()),
-            minted => minted,
-        },
     }
 }
 
-/// The post-mint round trip: connect → request → (bounded) response → print. Split out so
-/// [`execute`] shuts the plane client down on every return path before propagating this
-/// result. Returns `Ok(true)` on a served verb, `Ok(false)` on a daemon
-/// `ProtoError` (already printed), `Err` on any transport/codec/timeout failure.
+/// Connect → request → (bounded) response → print. Returns `Ok(true)` on a served
+/// verb, `Ok(false)` on a daemon `ProtoError` (already printed), `Err` on any
+/// transport/codec/timeout failure.
 ///
 /// On this file's wire path, result printing lives here and in [`print_payload_for_verb`];
 /// `maknae -p` prints its own (`agent::print_end`). The sendable core is
@@ -1013,9 +1006,8 @@ async fn round_trip(
     request_verb: maknae_proto::Verb,
     content: Option<maknae_proto::Bytes>,
     transport: &maknae_config::TransportConfig,
-    client: &PlaneClient,
-    trust: &std::sync::Arc<maknae_vault::TrustBundle>,
-    login_expires_at: u64,
+    trust: &Arc<ControlTrust>,
+    kernel: &SanRule,
 ) -> Result<bool, String> {
     if let Verb::SessionList { cwd } = &verb {
         let entries = maknae_agent::conversations::list_all(|v| async move {
@@ -1024,8 +1016,8 @@ async fn round_trip(
                 None,
                 maknae_loop::mutation::WriteCheck::Unchecked,
                 transport,
-                client,
-                trust,
+                std::sync::Arc::clone(trust),
+                kernel.clone(),
                 &mut |l| errln!("{l}"),
             )
             .await
@@ -1043,8 +1035,8 @@ async fn round_trip(
             None,
             maknae_loop::mutation::WriteCheck::Unchecked,
             transport,
-            client,
-            trust,
+            std::sync::Arc::clone(trust),
+            kernel.clone(),
             &mut |l| errln!("{l}"),
         )
         .await
@@ -1075,16 +1067,12 @@ async fn round_trip(
         ));
     }
     if let Verb::BoardWatch { interval } = &verb {
-        let send = |v| async move {
-            leaf_ready(client, login_expires_at, maknae_io::now_unix()?).await?;
-            board_send(v).await
-        };
         let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
         let said = crate::board::watch(
             std::time::Duration::from_secs(u64::from(*interval)),
             &mut out,
             &mut err,
-            send,
+            board_send,
             tokio::time::sleep,
             std::time::Instant::now,
         )
@@ -1126,8 +1114,8 @@ async fn round_trip(
                         None,
                         maknae_loop::mutation::WriteCheck::Unchecked,
                         transport,
-                        client,
-                        trust,
+                        std::sync::Arc::clone(trust),
+                        kernel.clone(),
                         &mut |l| errln!("{l}"),
                     )
                     .await?
@@ -1153,8 +1141,8 @@ async fn round_trip(
                     None,
                     maknae_loop::mutation::WriteCheck::Unchecked,
                     transport,
-                    client,
-                    trust,
+                    std::sync::Arc::clone(trust),
+                    kernel.clone(),
                     &mut |l| errln!("{l}"),
                 )
                 .await
@@ -1173,8 +1161,8 @@ async fn round_trip(
                     None,
                     maknae_loop::mutation::WriteCheck::Unchecked,
                     transport,
-                    client,
-                    trust,
+                    std::sync::Arc::clone(trust),
+                    kernel.clone(),
                     &mut |l| errln!("{l}"),
                 )
                 .await
@@ -1188,8 +1176,8 @@ async fn round_trip(
         content,
         maknae_loop::mutation::WriteCheck::Unchecked,
         transport,
-        client,
-        trust,
+        std::sync::Arc::clone(trust),
+        kernel.clone(),
         &mut |l| errln!("{l}"),
     )
     .await?
@@ -1671,6 +1659,93 @@ where
     false
 }
 
+fn cert_revoke_verb(serial: &str) -> Result<Verb, String> {
+    let digits = serial.as_bytes();
+    let refused = || {
+        format!(
+            "maknae: a serial is 1 to {} bytes in hexadecimal, two digits to a byte",
+            maknae_proto::CERT_SERIAL_MAX_BYTES
+        )
+    };
+    if !digits.len().is_multiple_of(2) || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return Err(refused());
+    }
+    let bytes = digits
+        .chunks(2)
+        .map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+        })
+        .collect::<Option<Vec<u8>>>()
+        .ok_or_else(refused)?;
+    let serial = maknae_proto::cert_serial(&bytes).ok_or_else(refused)?;
+    Ok(Verb::CertRevoke {
+        serial: serial.to_vec(),
+    })
+}
+
+fn revoked_line(serial: &[u8], until: u64) -> String {
+    let hex: String = serial.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "serial {hex} is revoked; its certificate ends by {until} (Unix time), and the serial stays listed until {} hours after that. The kernel replaces its own; any other component stays cut off until it is restarted",
+        maknae_proto::CERT_REVOKED_KEPT_SECS / 3_600
+    )
+}
+
+/// Writes, as PEM, the root certificate read from its public copy in `dir`, once the copy and
+/// `dir` are held to `owner`.
+fn ca_show(dir: &Path, owner: u32, out: &mut impl std::io::Write) -> Result<(), String> {
+    let name = Path::new(maknae_vault::ROOT_CA_FILE);
+    let refused = |e: &dyn std::fmt::Display| format!("maknae: {}: {e}", dir.join(name).display());
+    let anchor = maknae_io::open_anchor(
+        dir,
+        maknae_io::AnchorRequired {
+            owner: Some(owner),
+            mode_mask: Some(0o022),
+        },
+        maknae_io::StrategyPref::Auto,
+    )
+    .map_err(|e| refused(&e))?;
+    let pem = anchor
+        .read(
+            name,
+            None,
+            maknae_io::TargetRequired {
+                owner: Some(owner),
+                mode_mask: Some(0o022),
+                nlink_exactly_one: true,
+                regular_file: true,
+                max_bytes: Some(maknae_vault::MAX_PUBLIC_ISSUER_BYTES as u64),
+            },
+        )
+        .map_err(|e| refused(&e))?
+        .value;
+    let der = maknae_vault::certificate_der_from_pem(&pem).map_err(|e| refused(&e))?;
+    out.write_all(maknae_vault::certificate_pem(&der).as_bytes())
+        .map_err(|e| format!("maknae: {e}"))
+}
+
+fn ca_show_exit() -> ExitCode {
+    let shown =
+        crate::enroll::seal_pub_home(cfg!(target_os = "macos"), crate::enroll::read_os_release)
+            .map_err(|e| format!("maknae: {e}"))
+            .and_then(|home| {
+                ca_show(
+                    maknae_vault::public_home_dir(home),
+                    0,
+                    &mut std::io::stdout(),
+                )
+            });
+    match shown {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            crate::stderr::line(&mut std::io::stderr(), format_args!("{e}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn acknowledged_line(a: &maknae_proto::NoticeAcknowledged) -> Result<String, String> {
     use maknae_proto::NoticeKind as K;
     match a.was {
@@ -2028,6 +2103,10 @@ pub(crate) fn print_payload_for_verb(verb: Verb, payload: Payload) -> Result<(),
             println!("{}", acknowledged_line(&a)?);
             Ok(())
         }
+        (Verb::CertRevoke { serial }, Payload::CertRevoked(r)) => {
+            println!("{}", revoked_line(&serial, r.until));
+            Ok(())
+        }
         (Verb::SessionClose { conversation }, Payload::ConversationClosed(v))
             if v.conversation == conversation =>
         {
@@ -2074,6 +2153,7 @@ pub(crate) fn print_payload_for_verb(verb: Verb, payload: Payload) -> Result<(),
         | (v, p @ Payload::Incidents(_))
         | (v, p @ Payload::Notices(_))
         | (v, p @ Payload::NoticeAcknowledged(_))
+        | (v, p @ Payload::CertRevoked(_))
         | (v, p @ Payload::ToolCatalog(_))
         | (v, p @ Payload::ToolForms(_))
         | (v, p @ Payload::BoardPosted(_))
@@ -2162,11 +2242,13 @@ pub async fn run_cli() -> ExitCode {
             execute(Verb::NoticeAcknowledge { id }).await,
             &mut std::io::stderr(),
         ),
+        Command::CertRevoke { serial } => {
+            operand_exit(cert_revoke_verb(&serial), &mut std::io::stderr()).await
+        }
         Command::StopAll => crate::agent_session::run_stop_all().await,
         Command::AuditReaders { stopped } => {
             crate::audit_readers::run(nix::unistd::geteuid().as_raw(), stopped)
         }
-        Command::VaultPort => crate::vault_port::run(nix::unistd::geteuid().as_raw()),
         Command::Write { path } => wire_exit_code(
             match absolute_path(path) {
                 Ok(path) => execute(Verb::Write { path }).await,
@@ -2270,6 +2352,13 @@ pub async fn run_cli() -> ExitCode {
         Command::Policy {
             action: PolicyCommand::Sync { check },
         } => crate::policy_sync::run(nix::unistd::geteuid().as_raw(), check),
+        Command::FirstStart => crate::first_start::run_first_start_command().await,
+        Command::Ca {
+            action: CaCommand::Renew,
+        } => crate::first_start::run_ca_renew_command().await,
+        Command::Ca {
+            action: CaCommand::Show,
+        } => ca_show_exit(),
         Command::EnrollHelper(args) => crate::enroll::run_enroll_helper(args).await,
     }
 }
@@ -2775,142 +2864,177 @@ mod tests {
         }
     }
 
-    struct TestLeaf {
-        not_after: Option<u64>,
-        mint_fails: bool,
-        mints: std::sync::atomic::AtomicU32,
+    /// A kernel on a certless socket, beside a config dir that holds no Vault login.
+    struct StandIn {
+        dir: PathBuf,
+        ca: maknae_vault::test_pki::TestCa,
+        listener: maknae_vault::PlaneListener,
     }
 
-    impl crate::agent_session::Leaf for TestLeaf {
-        fn not_after(&self) -> Option<u64> {
-            self.not_after
+    impl StandIn {
+        fn new(name: &str) -> StandIn {
+            use maknae_crypto::plane_key::PlaneKey;
+            use maknae_vault::{PeerAuth, Plane, PlaneListener, ServerIdentity};
+            use std::os::unix::fs::PermissionsExt;
+            maknae_crypto::init().unwrap();
+            let dir = PathBuf::from(format!("/tmp/maknae-cli-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let socket = dir.join("plane.sock");
+            let yaml = dir.join("maknae.yaml");
+            std::fs::write(
+                &yaml,
+                format!(
+                    "core:\n  deployment_id: d\nvault:\n  addr: https://127.0.0.1:1\ntransport:\n  socket_path: {}\n",
+                    socket.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&yaml, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
+            std::fs::create_dir(dir.join("tls")).unwrap();
+            std::fs::write(dir.join("tls/vault-ca.crt"), ca.pem()).unwrap();
+            let (chain, key) = ca.leaf_der(
+                &Plane::Kernel.uri_san("d"),
+                PlaneKey::MlDsa87.rcgen_algorithm(),
+            );
+            let listener = PlaneListener::bind(
+                &socket,
+                ServerIdentity::from_leaf_for_test(chain, key),
+                ca.trust(),
+                &PeerAuth::Certless,
+                maknae_vault::SocketAccess::Group(None),
+            )
+            .unwrap();
+            StandIn { dir, ca, listener }
         }
-        async fn remint(&self) -> Result<(), String> {
-            self.mints.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.mint_fails {
-                Err("vault: permission denied".into())
-            } else {
-                Ok(())
-            }
+
+        /// Answers `command`'s one request with `reply`, and returns how it ended with
+        /// the peer and request seen. A command that ends without dialing fails here.
+        async fn answering<T: std::fmt::Debug>(
+            &self,
+            reply: Payload,
+            command: impl std::future::Future<Output = T>,
+        ) -> (T, maknae_vault::ChannelPeer, maknae_proto::Verb) {
+            tokio::pin!(command);
+            let (raw, creds) = tokio::select! {
+                biased;
+                accepted = self.listener.accept_raw() => accepted.unwrap(),
+                ended = &mut command => panic!("the command ended without dialing: {ended:?}"),
+            };
+            let kernel = async {
+                let mut stream = self
+                    .listener
+                    .finish_handshake(raw, creds, std::time::Duration::from_secs(10))
+                    .await
+                    .unwrap();
+                let request = maknae_proto::read_frame_of_class(
+                    &mut stream,
+                    maknae_proto::FrameClass::Control,
+                    &maknae_proto::FrameCaps::responses(maknae_proto::CONTROL_REQUEST_MAX),
+                )
+                .await
+                .unwrap();
+                let reply = maknae_proto::encode_response(&maknae_proto::Response::new(
+                    maknae_proto::PROTOCOL_VERSION,
+                    maknae_proto::RespResult::Ok(reply),
+                    None,
+                ))
+                .unwrap();
+                maknae_proto::write_frame(&mut stream, maknae_proto::FrameClass::Control, &reply)
+                    .await
+                    .unwrap();
+                let verb = maknae_proto::decode_request(&request).unwrap().verb;
+                (stream.peer().clone(), verb)
+            };
+            let ((peer, verb), ended) = tokio::join!(kernel, command);
+            (ended, peer, verb)
+        }
+
+        fn config(&self) -> Result<(PathBuf, Document, TransportConfig), String> {
+            let document =
+                load_config(&self.dir, &cli_config_specs()).map_err(|e| e.to_string())?;
+            let transport = transport_from_section(document.section(TRANSPORT_SECTION))
+                .map_err(|e| e.to_string())?;
+            Ok((self.dir.clone(), document, transport))
+        }
+
+        fn trust(&self, document: &Document) -> Result<(Arc<ControlTrust>, SanRule), String> {
+            trust_from(document, || Ok(self.ca.pin()))
         }
     }
 
-    fn test_leaf(not_after: Option<u64>, mint_fails: bool) -> TestLeaf {
-        TestLeaf {
-            not_after,
-            mint_fails,
-            mints: std::sync::atomic::AtomicU32::new(0),
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
-
-    fn mints(leaf: &TestLeaf) -> u32 {
-        leaf.mints.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    const NOW: u64 = 1_000_000;
-    const LOGIN_VALID: u64 = NOW + 3600;
-    const LOGIN_GONE: u64 = NOW;
 
     #[tokio::test]
-    async fn the_watch_readies_its_leaf() {
-        let fresh = test_leaf(Some(NOW + 3600), false);
-        assert_eq!(leaf_ready(&fresh, LOGIN_VALID, NOW).await, Ok(()));
-        assert_eq!(mints(&fresh), 0);
-        assert_eq!(
-            leaf_ready(&fresh, LOGIN_GONE, NOW).await,
-            Err(crate::agent::LOGIN_EXPIRED.into())
-        );
-        assert_eq!(mints(&fresh), 0);
-
-        let near = test_leaf(Some(NOW + 10), false);
-        assert_eq!(leaf_ready(&near, LOGIN_VALID, NOW).await, Ok(()));
-        assert_eq!(mints(&near), 1);
-
-        let near_failing = test_leaf(Some(NOW + 10), true);
-        assert_eq!(leaf_ready(&near_failing, LOGIN_VALID, NOW).await, Ok(()));
-        assert_eq!(mints(&near_failing), 1);
-
-        let gone_failing = test_leaf(Some(NOW), true);
-        assert_eq!(
-            leaf_ready(&gone_failing, LOGIN_VALID, NOW).await,
-            Err("vault: permission denied".into())
-        );
-
-        let none = test_leaf(None, false);
-        assert_eq!(leaf_ready(&none, LOGIN_VALID, NOW).await, Ok(()));
-        assert_eq!(mints(&none), 1);
-
-        let expired = test_leaf(Some(NOW + 10), false);
-        assert_eq!(
-            leaf_ready(&expired, LOGIN_GONE, NOW).await,
-            Err(crate::agent::LOGIN_EXPIRED.into())
-        );
-        assert_eq!(mints(&expired), 0);
+    async fn a_command_reaches_the_kernel_with_no_vault_login_stored() {
+        let kernel = StandIn::new("ping");
+        let command = execute_in(Verb::Ping, || kernel.config(), |d| kernel.trust(d));
+        let (outcome, peer, verb) = kernel.answering(Payload::Pong, command).await;
+        assert_eq!(outcome, Ok(true));
+        assert_eq!(peer, maknae_vault::ChannelPeer::Certless);
+        assert_eq!(verb, maknae_proto::Verb::Ping);
     }
 
     #[tokio::test]
-    async fn an_expired_login_ends_the_watch_though_its_leaf_is_fresh() {
-        let leaf = test_leaf(Some(NOW + 3600), false);
-        let sent = std::cell::Cell::new(0);
-        let said = crate::board::watch(
-            std::time::Duration::from_secs(30),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            |_| {
-                let ready = leaf_ready(&leaf, LOGIN_GONE, NOW);
-                let sent = &sent;
-                async move {
-                    ready.await?;
-                    sent.set(sent.get() + 1);
-                    Ok(maknae_agent::wire::WireOutcome::Payload(
-                        maknae_proto::Payload::BoardSettings(maknae_proto::BoardSettings {
-                            enabled: true,
-                            report: maknae_proto::BoardReport::Off,
-                        }),
-                    ))
-                }
-            },
-            |_| -> std::future::Ready<()> { panic!("the watch slept") },
-            std::time::Instant::now,
+    async fn a_command_reaches_the_kernel_with_no_vault_section_and_a_login_still_needs_one() {
+        let kernel = StandIn::new("no-vault-section");
+        std::fs::write(
+            kernel.dir.join("maknae.yaml"),
+            format!(
+                "core:\n  deployment_id: d\ntransport:\n  socket_path: {}\n",
+                kernel.dir.join("plane.sock").display()
+            ),
         )
-        .await;
-        let (mut out, mut err) = (vec![], vec![]);
-        assert!(!print_said(&said, &mut out, &mut err));
+        .unwrap();
+        let command = execute_in(Verb::Ping, || kernel.config(), |d| kernel.trust(d));
+        let (outcome, _, verb) = kernel.answering(Payload::Pong, command).await;
+        assert_eq!(outcome, Ok(true));
+        assert_eq!(verb, maknae_proto::Verb::Ping);
+
+        let (_, document, _) = kernel.config().unwrap();
         assert_eq!(
-            String::from_utf8(err).unwrap(),
-            format!("maknae: {}\n", crate::agent::LOGIN_EXPIRED)
+            crate::login::user_session(&document, &kernel.dir).err(),
+            Some("required config key absent: vault".to_string())
         );
-        assert_eq!((sent.get(), mints(&leaf)), (0, 0));
     }
 
     #[tokio::test]
-    async fn an_expired_login_ends_the_watch_with_the_login_line() {
-        let leaf = test_leaf(Some(NOW + 10), false);
-        let mut sent = 0;
-        let said = crate::board::watch(
-            std::time::Duration::from_secs(10),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            |_| {
-                let ready = leaf_ready(&leaf, LOGIN_GONE, NOW);
-                sent += 1;
-                async move {
-                    ready.await?;
-                    Err("sent".to_owned())
-                }
-            },
-            |_| -> std::future::Ready<()> { panic!("the watch slept") },
-            std::time::Instant::now,
-        )
-        .await;
-        let (mut out, mut err) = (vec![], vec![]);
-        assert!(!print_said(&said, &mut out, &mut err));
-        assert_eq!(out, b"");
-        assert_eq!(
-            String::from_utf8(err).unwrap(),
-            format!("maknae: {}\n", crate::agent::LOGIN_EXPIRED)
-        );
-        assert_eq!((sent, mints(&leaf)), (1, 0));
+    async fn the_agent_list_reaches_the_kernel_with_no_vault_login_stored() {
+        let page = maknae_proto::AgentPage {
+            entries: vec![],
+            next: None,
+            undecided: 0,
+            banner: None,
+        };
+        let kernel = StandIn::new("agents");
+        let command = crate::agent_session::run_list_in(|| kernel.config(), |d| kernel.trust(d));
+        let (code, _, verb) = kernel.answering(Payload::Agents(page), command).await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(verb, maknae_proto::Verb::AgentList { after: None });
+    }
+
+    #[tokio::test]
+    async fn stop_all_reaches_the_kernel_with_no_vault_login_stored() {
+        let stopped = maknae_proto::StoppedAllView {
+            stopped: 1,
+            dropped: 0,
+            aborted: 0,
+            applied: true,
+        };
+        let kernel = StandIn::new("stop-all");
+        let command =
+            crate::agent_session::run_stop_all_in(|| kernel.config(), |d| kernel.trust(d));
+        let (code, _, verb) = kernel
+            .answering(Payload::StoppedAll(stopped), command)
+            .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(verb, maknae_proto::Verb::StopAll);
     }
 
     #[test]
@@ -3479,18 +3603,13 @@ mod tests {
         match cli.command.unwrap() {
             Command::Enroll(args) => {
                 assert_eq!(args.vault_ca, Some(std::path::PathBuf::from("/tmp/ca.crt")));
-                assert_eq!(args.ca_dir, None);
                 assert_eq!(args.vault_addr.as_deref(), Some("https://v.example:8200"));
                 assert_eq!(args.deployment_id.as_deref(), Some("dev-01"));
-                assert_eq!(args.approle_mount, maknae_vault::DEFAULT_APPROLE_MOUNT);
-                assert_eq!(args.pki_int_mount, maknae_vault::DEFAULT_PKI_INT_MOUNT);
                 assert_eq!(args.userpass_mount, "maknae-userpass");
                 assert_eq!(args.kv_mount, "maknae-kv");
                 assert_eq!(args.user_prefix, "maknae/users");
-                assert_eq!(args.plane_key, "ml-dsa-87");
                 assert!(!args.rotate);
                 assert!(!args.rotate_seal_key);
-                assert!(!args.insecure_plaintext_secret);
                 assert!(!args.verbose);
             }
             other => panic!("expected Command::Enroll, got {other:?}"),
@@ -3727,49 +3846,32 @@ mod tests {
     }
 
     #[test]
-    fn enroll_accepts_ca_dir_instead_of_vault_ca() {
-        let cli = Cli::try_parse_from([
-            "maknae",
-            "enroll",
-            "--ca-dir",
-            "/tmp/cadir",
-            "--vault-addr",
-            "https://v.example:8200",
-            "--deployment-id",
-            "dev-01",
-        ])
-        .expect("parses");
-        match cli.command.unwrap() {
-            Command::Enroll(args) => {
-                assert_eq!(args.ca_dir, Some(std::path::PathBuf::from("/tmp/cadir")));
-                assert_eq!(args.vault_ca, None);
-            }
-            other => panic!("expected Command::Enroll, got {other:?}"),
+    fn a_removed_flag_is_refused_by_the_parser() {
+        for flag in [
+            &["--approle-mount", "m"][..],
+            &["--runner-approle-mount", "m"],
+            &["--proxy-approle-mount", "m"],
+            &["--pki-int-mount", "m"],
+            &["--plane-key", "ml-dsa-87"],
+            &["--ca-dir", "/tmp/cadir"],
+            &["--insecure-plaintext-secret"],
+        ] {
+            let mut argv: Vec<&str> = ENROLL_REQUIRED.to_vec();
+            argv.extend(flag);
+            let e = Cli::try_parse_from(argv).unwrap_err();
+            assert_eq!(
+                e.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{flag:?}"
+            );
         }
     }
 
     #[test]
-    fn enroll_missing_ca_source_is_refused() {
+    fn enroll_without_the_vault_ca_is_refused() {
         assert!(Cli::try_parse_from([
             "maknae",
             "enroll",
-            "--vault-addr",
-            "https://v.example:8200",
-            "--deployment-id",
-            "dev-01",
-        ])
-        .is_err());
-    }
-
-    #[test]
-    fn enroll_both_ca_sources_is_refused() {
-        assert!(Cli::try_parse_from([
-            "maknae",
-            "enroll",
-            "--vault-ca",
-            "/tmp/ca.crt",
-            "--ca-dir",
-            "/tmp/cadir",
             "--vault-addr",
             "https://v.example:8200",
             "--deployment-id",
@@ -3808,10 +3910,6 @@ mod tests {
     fn enroll_overrides_mounts_rotate_and_flags() {
         let mut argv: Vec<&str> = ENROLL_REQUIRED.to_vec();
         argv.extend([
-            "--approle-mount",
-            "alt-approle",
-            "--pki-int-mount",
-            "alt-pki-int",
             "--userpass-mount",
             "corp-userpass",
             "--kv-mount",
@@ -3820,20 +3918,16 @@ mod tests {
             "corp/users",
             "--rotate",
             "--rotate-seal-key",
-            "--insecure-plaintext-secret",
             "--verbose",
         ]);
         let cli = Cli::try_parse_from(argv).expect("parses");
         match cli.command.unwrap() {
             Command::Enroll(args) => {
-                assert_eq!(args.approle_mount, "alt-approle");
-                assert_eq!(args.pki_int_mount, "alt-pki-int");
                 assert_eq!(args.userpass_mount, "corp-userpass");
                 assert_eq!(args.kv_mount, "corp-kv");
                 assert_eq!(args.user_prefix, "corp/users");
                 assert!(args.rotate);
                 assert!(args.rotate_seal_key);
-                assert!(args.insecure_plaintext_secret);
                 assert!(args.verbose);
             }
             other => panic!("expected Command::Enroll, got {other:?}"),
@@ -3852,6 +3946,22 @@ mod tests {
             "1000",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn first_start_and_ca_renew_parse_and_take_no_arguments() {
+        let cli = Cli::try_parse_from(["maknae", "first-start"]).expect("parses");
+        assert!(matches!(cli.command.unwrap(), Command::FirstStart));
+        let cli = Cli::try_parse_from(["maknae", "ca", "renew"]).expect("parses");
+        assert!(matches!(
+            cli.command.unwrap(),
+            Command::Ca {
+                action: CaCommand::Renew
+            }
+        ));
+        assert!(Cli::try_parse_from(["maknae", "first-start", "--force"]).is_err());
+        assert!(Cli::try_parse_from(["maknae", "ca", "renew", "now"]).is_err());
+        assert!(Cli::try_parse_from(["maknae", "ca"]).is_err());
     }
 
     #[test]
@@ -4326,10 +4436,6 @@ mod tests {
         CfgDir(p)
     }
 
-    // A realistic combined vault + transport CLI config loads under the ONE registry
-    // and both sections parse — the P1-B gap: the old CLI loaded `transport`-only, then
-    // re-loaded `vault`-only inside `from_config_dir`, so each rejected the other's
-    // section with UnknownSection.
     #[cfg(unix)]
     #[test]
     fn combined_vault_transport_cli_config_loads() {
@@ -4622,12 +4728,6 @@ mod tests {
             cli.command.unwrap(),
             Command::AuditReaders { stopped: true }
         ));
-    }
-
-    #[test]
-    fn vault_port_is_the_verb_the_rpm_calls() {
-        let cli = Cli::try_parse_from(["maknae", "vault-port"]).expect("parses");
-        assert!(matches!(cli.command.unwrap(), Command::VaultPort));
     }
 
     #[test]
@@ -6120,6 +6220,129 @@ mod tests {
             answer(8, Some(K::Stop)),
             Err("protocol error: daemon returned a notice acknowledgement payload for a notice acknowledge request".into())
         );
+    }
+
+    #[tokio::test]
+    async fn a_serial_that_is_not_hex_is_refused_before_anything_is_sent() {
+        const REFUSED: &str =
+            "maknae: a serial is 1 to 20 bytes in hexadecimal, two digits to a byte\n";
+        let over = "ab".repeat(21);
+        for bad in [
+            "",
+            "a",
+            "abc",
+            "zz",
+            "+f",
+            "0x0f",
+            "ab cd",
+            "\u{e9}\u{e9}",
+            "00",
+            "0000",
+            over.as_str(),
+        ] {
+            let mut err = Vec::new();
+            let code = operand_exit(cert_revoke_verb(bad), &mut err).await;
+            assert_eq!(code, ExitCode::FAILURE, "{bad:?}");
+            assert_eq!(String::from_utf8(err).unwrap(), REFUSED, "{bad:?}");
+        }
+        let cli = Cli::try_parse_from(["maknae", "cert-revoke", "0aFf"]).expect("parses");
+        let serial = match cli.command.unwrap() {
+            Command::CertRevoke { serial } => serial,
+            other => panic!("{other:?}"),
+        };
+        let verb = cert_revoke_verb(&serial).unwrap();
+        assert_eq!(verb.kind(), "cert revoke");
+        assert_eq!(
+            maknae_proto::Verb::from(verb.clone()),
+            maknae_proto::Verb::AdminCertRevoke {
+                serial: maknae_proto::Bytes::new(vec![0x0a, 0xff].into())
+            }
+        );
+        assert_eq!(
+            cert_revoke_verb("00000aff").map(maknae_proto::Verb::from),
+            Ok(maknae_proto::Verb::AdminCertRevoke {
+                serial: maknae_proto::Bytes::new(vec![0x0a, 0xff].into())
+            })
+        );
+        let longest = format!("00{}", "0123456789abcdefABCD".repeat(2));
+        assert_eq!(
+            cert_revoke_verb(&longest).map(maknae_proto::Verb::from),
+            Ok(maknae_proto::Verb::AdminCertRevoke {
+                serial: maknae_proto::Bytes::new(
+                    vec![
+                        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0x01, 0x23,
+                        0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xab, 0xcd
+                    ]
+                    .into()
+                )
+            })
+        );
+        let answer = |until| {
+            print_payload_for_verb(
+                verb.clone(),
+                Payload::CertRevoked(maknae_proto::CertRevoked { until }),
+            )
+        };
+        assert_eq!(answer(1_900_000_000), Ok(()));
+        assert_eq!(
+            revoked_line(&[0x0a, 0xff], 1_900_000_000),
+            "serial 0aff is revoked; its certificate ends by 1900000000 (Unix time), and the serial stays listed until 72 hours after that. The kernel replaces its own; any other component stays cut off until it is restarted"
+        );
+        assert_eq!(
+            print_payload_for_verb(verb, Payload::Pong),
+            Err("protocol error: daemon returned a pong payload for a cert revoke request".into())
+        );
+    }
+
+    #[test]
+    fn ca_show_prints_the_root_certificate_from_the_public_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let me = nix::unistd::geteuid().as_raw();
+        let home = std::env::temp_dir().join(format!("maknae-cli-ca-show-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir(&home).unwrap();
+        let dir = home.as_path();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let file = dir.join(maknae_vault::ROOT_CA_FILE);
+        std::fs::write(dir.join(maknae_vault::INT_CA_FILE), "not the root").unwrap();
+        let shown = |owner| {
+            let mut out = Vec::new();
+            ca_show(dir, owner, &mut out).map(|()| out)
+        };
+        assert!(shown(me).unwrap_err().contains("maknae-root-ca.crt"));
+        std::fs::write(&file, root.pem()).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(shown(me).unwrap(), root.pem().as_bytes());
+        std::fs::write(&file, format!("{}trailing bytes\n", root.pem())).unwrap();
+        assert_eq!(
+            shown(me).unwrap(),
+            root.pem().as_bytes(),
+            "the certificate that was checked, not the file's bytes"
+        );
+        assert!(
+            shown(me + 1).is_err(),
+            "a file another account owns is refused"
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(shown(me).is_err(), "a file its group may write is refused");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(shown(me).is_err(), "a home its group may write is refused");
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&file, "-----BEGIN CERTIFICATE-----\nnot one\n").unwrap();
+        assert!(
+            shown(me).is_err(),
+            "a file that is not a certificate is not printed"
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+        let cli = Cli::try_parse_from(["maknae", "ca", "show"]).expect("parses");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Ca {
+                action: CaCommand::Show
+            })
+        ));
     }
 }
 

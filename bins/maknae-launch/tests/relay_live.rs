@@ -41,7 +41,7 @@ use maknae_proto::{
     FrameCaps, FrameClass, Payload, ProxyIdentityHex, Request, RespResult, SecretText, SlotValue,
     ToolCall, Verb, WireObligation, ATTEMPT_REQUEST_MAX, CONTROL_REQUEST_MAX, PROTOCOL_VERSION,
 };
-use maknae_vault::{load_ca_pin, PlaneClient, PlaneConnector, TrustBundle, VAULT_SECTION};
+use maknae_vault::{read_public_issuer, ControlTrust, PlaneConnector, VAULT_SECTION};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -794,16 +794,11 @@ async fn invoke(entry: &str, script: &str) -> Permit {
     let doc = load_config(&dir, &specs).unwrap();
     let transport: TransportConfig =
         transport_from_section(doc.section(TRANSPORT_SECTION)).unwrap();
-    let vault = maknae_vault::vault_config_from_document(&doc).unwrap();
-    let now = maknae_io::now_unix().unwrap();
-    let api =
-        maknae_vault::VaultApi::new(&vault.addr, &dir.join("tls").join("vault-ca.crt")).unwrap();
-    let token = maknae_vault::load_user_token(&dir, api.vault_addr(), now).unwrap();
-    let client = PlaneClient::for_user(&doc, &dir, token).unwrap();
-    client.mint().await.unwrap();
-    let ca = load_ca_pin(&dir).unwrap();
-    let trust = TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none()).unwrap();
-    let mut stream = PlaneConnector::connect(&transport.socket_path, &client, &trust)
+    let deployment_id = maknae_vault::deployment_id_of(&doc).unwrap();
+    let ca = read_public_issuer().unwrap();
+    let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
+    let kernel = maknae_vault::SanRule::for_plane(maknae_vault::Plane::Kernel, &deployment_id);
+    let mut stream = PlaneConnector::connect_certless(&transport.socket_path, &trust, kernel)
         .await
         .unwrap();
     let verb = Verb::ToolInvoke {
@@ -845,7 +840,6 @@ async fn invoke(entry: &str, script: &str) -> Permit {
     .unwrap()
     .unwrap();
     let response = decode_response(&reply).unwrap();
-    let _ = client.shutdown().await;
     let mut signed = response
         .obligations
         .unwrap_or_default()
@@ -1014,7 +1008,14 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         maknae_config::load_agent_client,
     )
     .unwrap();
-    let ca = load_ca_pin(&inputs.ca_dir).unwrap();
+    let ca = boot::issuer_pin(
+        &source,
+        Path::new("/etc/maknae"),
+        0,
+        Path::new("/"),
+        read_public_issuer,
+    )
+    .unwrap();
     let runtime = private();
     let state = private();
     let booted = boot(
@@ -1025,7 +1026,7 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         &[],
         true,
         GateInputs {
-            trust: TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none()).unwrap(),
+            trust: ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap(),
             trust_domain: inputs.trust_domain,
             uid,
             is_agent: false,

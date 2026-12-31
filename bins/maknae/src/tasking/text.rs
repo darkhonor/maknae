@@ -20,7 +20,6 @@ pub const CONNECTING: &str = "connecting";
 pub const CONNECTED: &str = "connected";
 pub const UNREACHABLE: &str = "kernel unreachable, retrying";
 pub const UNREADABLE: &str = "kernel answer unreadable, retrying";
-pub const NO_IDENTITY: &str = "cannot get a plane identity, retrying";
 pub const CLOCK: &str = "the system clock reads before 1970; set the clock";
 pub const MORE_NOTICES: &str = "more notices were not shown";
 pub const LOGIN_STOPPED: &str = "not sent: your Vault login expired";
@@ -67,7 +66,6 @@ pub(crate) fn header_state(state: HeaderState) -> &'static str {
         HeaderState::LoginEnded => LOGIN_ENDED,
         HeaderState::Unreachable => UNREACHABLE,
         HeaderState::Unreadable => UNREADABLE,
-        HeaderState::NoIdentity => NO_IDENTITY,
         HeaderState::Clock => CLOCK,
         HeaderState::Removed => "removed",
         HeaderState::Contained => "on hold (contained)",
@@ -367,7 +365,6 @@ impl Out<'_> {
     fn not_sent(&mut self, sent: Sent, cause: &Cause) {
         match cause {
             Cause::Unreachable => self.put("the kernel could not be reached"),
-            Cause::Unauthenticated => self.put("no plane identity could be had"),
             Cause::Clock => self.put("the system clock reads before 1970"),
             Cause::Other(why) => self.untrusted(why),
         }
@@ -384,7 +381,6 @@ impl Out<'_> {
             Failure::Refused { .. } => self.put("the kernel refused it"),
             Failure::Unreachable { .. } => self.put("the kernel could not be reached; try again"),
             Failure::Unreadable => self.put("the kernel's answer could not be read; try again"),
-            Failure::Unauthenticated => self.put("no plane identity could be had; try again"),
             Failure::Clock => {
                 self.put("the system clock reads before 1970; set the clock, then try again");
             }
@@ -2070,8 +2066,8 @@ mod tests {
                 "the kernel could not be reached; nothing was sent".into(),
             ),
             (
-                Notice::NotSent { sent: Sent::Stop(1), cause: Cause::Unauthenticated },
-                "no plane identity could be had; nothing was sent".into(),
+                Notice::NotSent { sent: Sent::Stop(1), cause: Cause::Unreachable },
+                "the kernel could not be reached; nothing was sent".into(),
             ),
             (
                 Notice::NotSent { sent: Sent::Drop(1), cause: Cause::Clock },
@@ -2097,10 +2093,6 @@ mod tests {
             (
                 Notice::ReadFailed(Failure::Unreadable),
                 "the kernel's answer could not be read; try again".into(),
-            ),
-            (
-                Notice::ReadFailed(Failure::Unauthenticated),
-                "no plane identity could be had; try again".into(),
             ),
             (
                 Notice::ReadFailed(Failure::Clock),
@@ -2219,10 +2211,6 @@ mod tests {
             (
                 HeaderState::Unreadable,
                 "kernel answer unreadable, retrying",
-            ),
-            (
-                HeaderState::NoIdentity,
-                "cannot get a plane identity, retrying",
             ),
             (
                 HeaderState::Clock,

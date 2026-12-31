@@ -2,15 +2,12 @@
 //! `maknae-config`'s `ConfigError` pattern (no extra dep). Every fallible path in
 //! the crate returns one of these; there is no partial-identity / non-FIPS / file
 //! fallback anywhere.
-use maknae_crypto::plane_key::PlaneKey;
 use std::path::PathBuf;
 
 #[derive(Debug)]
 pub enum VaultError {
     /// The process is not running the aws-lc-rs FIPS provider.
     FipsUnavailable,
-    /// `vault.plane_key` is not one of the closed values (#573).
-    InvalidPlaneKey(String),
     /// The process default is not exactly the crypto policy's provider (#589).
     PolicyDrift,
     /// A config-load failure from `maknae-config`.
@@ -27,9 +24,8 @@ pub enum VaultError {
     /// `vault.addr` is not a valid `https://` URL (a non-TLS addr would disclose
     /// credentials; the CA cert cannot protect a plaintext connection).
     InvalidAddr(String),
-    /// A Vault MOUNT name in `maknae.yaml` (`vault.approle_mount`,
-    /// `vault.pki_int_mount`) failed the shape check (#240b). Its own variant:
-    /// the message names the key, never `vault.addr`.
+    /// A Vault mount name failed the shape check (#240b). Its own variant: the
+    /// message names the key, never `vault.addr`.
     InvalidMount(String),
     /// A file could not be read.
     Io {
@@ -54,8 +50,6 @@ pub enum VaultError {
     Auth(String),
     /// Local keypair / CSR generation failed.
     CsrGen(String),
-    /// `pki/sign` was rejected (e.g. a SAN mismatch surfaced by Vault).
-    Sign(String),
     /// The renewable token hit `token_max_ttl` — the caller must re-authenticate.
     RenewalExpired,
     /// A single background `renew_self` attempt failed (transient or terminal — the
@@ -153,11 +147,35 @@ pub enum VaultError {
         path: PathBuf,
         detail: String,
     },
+    PublicIssuerAbsent,
+    PublicIssuerAmbiguous {
+        first: &'static str,
+        second: &'static str,
+    },
+    PublicIssuerRefused {
+        path: PathBuf,
+        detail: String,
+    },
+    PublicIssuerMalformed {
+        path: PathBuf,
+        detail: String,
+    },
+    /// The issuer pin, or a directory or link on the way to it, is not its owner's alone.
+    UntrustedCaPin {
+        path: PathBuf,
+        detail: String,
+    },
     SealKey(&'static str),
     GraphKey(&'static str),
     GraphKeyAbsent(String),
     Random,
     Crypto(String),
+    /// The kernel refused a certificate request, or the leaf it issued is not the one asked for.
+    Issue(String),
+    /// An identity key, or the public half the registry holds, is malformed.
+    IdentityKey(&'static str),
+    /// The internal issuer's key, as its credential or keychain item holds it, is malformed.
+    IssuerKey(&'static str),
 }
 
 impl From<maknae_crypto::CryptoError> for VaultError {
@@ -180,11 +198,6 @@ impl std::fmt::Display for VaultError {
             VaultError::FipsUnavailable => write!(
                 f,
                 "FIPS provider not active: the process default is not the aws-lc-rs FIPS provider"
-            ),
-            VaultError::InvalidPlaneKey(v) => write!(
-                f,
-                "vault.plane_key `{v}` is not one of {}",
-                PlaneKey::ALL.map(PlaneKey::as_str).join(", ")
             ),
             VaultError::PolicyDrift => write!(
                 f,
@@ -211,7 +224,6 @@ impl std::fmt::Display for VaultError {
             VaultError::Pem(what) => write!(f, "malformed PEM: {what}"),
             VaultError::Auth(msg) => write!(f, "AppRole login failed: {msg}"),
             VaultError::CsrGen(msg) => write!(f, "keypair/CSR generation failed: {msg}"),
-            VaultError::Sign(msg) => write!(f, "pki/sign rejected: {msg}"),
             VaultError::RenewalExpired => write!(
                 f,
                 "token reached max_ttl — re-authentication with a fresh SecretID required"
@@ -228,7 +240,7 @@ impl std::fmt::Display for VaultError {
             VaultError::PeerCertificate(m) => write!(f, "peer certificate refused: {m}"),
             VaultError::ControlAnchor(key) => write!(
                 f,
-                "the control plane anchors the Maknae intermediate, whose key is {key}, not ml-dsa-87"
+                "the Maknae issuer's key is {key}; Maknae's plane accepts only ml-dsa-87"
             ),
             VaultError::Operator(msg) => write!(f, "operator Vault operation failed: {msg}"),
             VaultError::CredentialSource(msg) => write!(f, "credential source failed: {msg}"),
@@ -314,6 +326,29 @@ impl std::fmt::Display for VaultError {
                 "the Egress Daemon public key at {} could not be used ({detail}): ask your administrator",
                 path.display()
             ),
+            VaultError::PublicIssuerAbsent => write!(
+                f,
+                "no Maknae issuer certificate is published on this host: ask your administrator to run `sudo maknae first-start`"
+            ),
+            VaultError::PublicIssuerAmbiguous { first, second } => write!(
+                f,
+                "Maknae issuer certificates are published at both {first} and {second}, and exactly one is expected: ask your administrator to remove the stale one"
+            ),
+            VaultError::PublicIssuerRefused { path, detail } => write!(
+                f,
+                "the Maknae issuer certificate at {} was refused ({detail}): it must be a regular file with one link, owned by root, not writable by group or others, in a directory only root can write; ask your administrator",
+                path.display()
+            ),
+            VaultError::PublicIssuerMalformed { path, detail } => write!(
+                f,
+                "the Maknae issuer certificate at {} could not be used ({detail}): ask your administrator",
+                path.display()
+            ),
+            VaultError::UntrustedCaPin { path, detail } => write!(
+                f,
+                "the CA pin {} cannot be trusted: {detail}",
+                path.display()
+            ),
             VaultError::SealKey(why) => write!(
                 f,
                 "the Egress Daemon seal key is malformed ({why}): run `sudo maknae enroll --rotate-seal-key`"
@@ -321,6 +356,9 @@ impl std::fmt::Display for VaultError {
             VaultError::GraphKey(why) => write!(f, "the kernel graph key is malformed ({why})"),
             VaultError::Random => write!(f, "the FIPS random generator failed"),
             VaultError::Crypto(e) => write!(f, "a cryptographic operation failed: {e}"),
+            VaultError::Issue(why) => write!(f, "the certificate request failed: {why}"),
+            VaultError::IdentityKey(why) => write!(f, "the identity key is malformed ({why})"),
+            VaultError::IssuerKey(why) => write!(f, "the issuer key is malformed ({why})"),
             VaultError::GraphKeyAbsent(detail) => write!(
                 f,
                 "no kernel graph key ({detail}): run `sudo maknae enroll`"
@@ -496,11 +534,31 @@ mod tests {
                 path: PathBuf::from("/etc/pki/maknae/seal.pub"),
                 detail: "not UTF-8".into(),
             },
+            VaultError::PublicIssuerAbsent,
+            VaultError::PublicIssuerAmbiguous {
+                first: "/etc/pki/maknae/maknae-int-ca.crt",
+                second: "/etc/ssl/maknae/maknae-int-ca.crt",
+            },
+            VaultError::PublicIssuerRefused {
+                path: PathBuf::from("/etc/pki/maknae/maknae-int-ca.crt"),
+                detail: "mode 664".into(),
+            },
+            VaultError::PublicIssuerMalformed {
+                path: PathBuf::from("/etc/pki/maknae/maknae-int-ca.crt"),
+                detail: "not a CERTIFICATE PEM".into(),
+            },
+            VaultError::UntrustedCaPin {
+                path: PathBuf::from("/etc/maknae/tls/maknae-int-ca.crt"),
+                detail: "mode 664".into(),
+            },
             VaultError::SealKey("empty or over 512 bytes"),
             VaultError::GraphKey("not exactly 32 bytes"),
             VaultError::GraphKeyAbsent("no credential".into()),
             VaultError::Random,
             VaultError::Crypto("x".into()),
+            VaultError::Issue("refused".into()),
+            VaultError::IdentityKey("not hex"),
+            VaultError::IssuerKey("not hex"),
         ];
         for e in cases {
             assert!(!format!("{e}").is_empty());
@@ -541,6 +599,47 @@ mod tests {
         assert!(!VaultError::TokenStore("x".into())
             .to_string()
             .contains("maknae login"));
+    }
+
+    #[test]
+    fn each_issuer_refusal_names_the_file_and_who_can_fix_it() {
+        let path = PathBuf::from("/etc/ssl/maknae/maknae-int-ca.crt");
+        assert_eq!(
+            VaultError::PublicIssuerAbsent.to_string(),
+            "no Maknae issuer certificate is published on this host: ask your administrator to run `sudo maknae first-start`"
+        );
+        for (refusal, says) in [
+            (
+                VaultError::PublicIssuerAmbiguous {
+                    first: "/etc/pki/maknae/maknae-int-ca.crt",
+                    second: "/etc/ssl/maknae/maknae-int-ca.crt",
+                },
+                [
+                    "/etc/pki/maknae/maknae-int-ca.crt",
+                    "/etc/ssl/maknae/maknae-int-ca.crt",
+                ],
+            ),
+            (
+                VaultError::PublicIssuerRefused {
+                    path: path.clone(),
+                    detail: "mode 664".into(),
+                },
+                ["/etc/ssl/maknae/maknae-int-ca.crt", "mode 664"],
+            ),
+            (
+                VaultError::PublicIssuerMalformed {
+                    path,
+                    detail: "not a CERTIFICATE PEM".into(),
+                },
+                ["/etc/ssl/maknae/maknae-int-ca.crt", "not a CERTIFICATE PEM"],
+            ),
+        ] {
+            let m = refusal.to_string();
+            assert!(
+                m.contains(says[0]) && m.contains(says[1]) && m.contains("administrator"),
+                "{m}"
+            );
+        }
     }
 
     #[test]

@@ -9,7 +9,10 @@ use microkosmos_proxy_engine::{Revocation, RevokeReason};
 use tokio::io::AsyncWriteExt;
 
 use super::*;
-use crate::test_fakes::{a_person, offline_client, offline_login, proxy_plane, state, Pki, DOMAIN};
+use crate::test_fakes::{a_person, state, unminted, Pki, Session, DOMAIN};
+use maknae_crypto::plane_key::PlaneKey;
+use maknae_vault::test_pki::{IssueAnswer, TestCa, TRUST_DOMAIN};
+use maknae_vault::IdentityKey;
 
 fn lines() -> (Journal, Arc<Mutex<Vec<String>>>) {
     crate::test_fakes::journal()
@@ -552,102 +555,192 @@ fn the_control_socket_is_the_one_systemd_passed_or_the_one_macos_binds() {
 }
 
 #[test]
-fn the_login_is_the_plane_files_facts_and_the_role_id_beside_it() {
-    let dir = PathBuf::from("/etc/maknae/proxy");
-    let asked = Mutex::new(Vec::new());
-    let made = login(&dir, &proxy_plane(), |p| {
-        asked.lock().unwrap().push(p.to_path_buf());
-        Ok("role-sentinel-875".into())
-    })
-    .unwrap();
-    assert_eq!(*asked.lock().unwrap(), [dir.join("role-id")]);
-    assert_eq!(
-        format!("{made:?}"),
-        format!(
-            "{:?}",
-            EgressLogin {
-                addr: "https://127.0.0.1:1".into(),
-                trust_domain: DOMAIN.into(),
-                pki_int_mount: "pki-int".into(),
-                plane_key: PlaneKey::MlDsa87,
-                approle_mount: "maknae-proxy-approle".into(),
-                role_id: "role-sentinel-875".into(),
-                credential: "maknae-proxy-secret-id".into(),
-                ca_dir: dir.clone(),
-                keychain_dir: dir.clone(),
-            }
+fn the_proxy_refuses_to_start_without_its_identity_key_or_its_issuer_pin() {
+    use std::os::unix::fs::PermissionsExt;
+    let pki = Pki::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let creds = tempfile::tempdir().unwrap();
+    let refused = |trust_domain: &str| {
+        plane(
+            trust_domain,
+            dir.path(),
+            me(),
+            dir.path(),
+            creds.path().to_str(),
         )
-    );
-    let unread = login(&dir, &proxy_plane(), |_| {
-        Err(ConfigError::InvalidMintRoleId("SENTINEL"))
-    });
-    assert!(
-        unread
-            .as_ref()
-            .err()
-            .is_some_and(|e| e.starts_with("the role id could not be read: ")),
-        "{unread:?}"
-    );
-    let mut odd = proxy_plane();
-    odd.plane.plane_key = "rsa".into();
-    assert_eq!(
-        login(&dir, &odd, |_| unreachable!()).err(),
-        Some("unknown plane key \"rsa\"".into())
-    );
+        .err()
+        .expect("no start")
+    };
+    let why = refused(DOMAIN);
+    assert!(why.starts_with("the plane issuer pin: "), "{why}");
+    let pin = dir.path().join(maknae_vault::INT_CA_FILE);
+    std::fs::write(&pin, pki.int.pem()).unwrap();
+    std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let why = refused(DOMAIN);
+    assert!(why.starts_with("the identity key: "), "{why}");
+    let key = IdentityKey::generate().unwrap();
+    std::fs::write(
+        creds
+            .path()
+            .join(maknae_vault::PROXY_IDENTITY_KEY_CRED_NAME),
+        &*key.to_pkcs8().unwrap(),
+    )
+    .unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let why = refused(DOMAIN);
+        assert!(why.starts_with("the identity key: "), "{why}");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let why = refused("not a trust domain");
+        assert!(why.starts_with("the plane client: "), "{why}");
+        let plane = plane(DOMAIN, dir.path(), me(), dir.path(), creds.path().to_str()).unwrap();
+        assert_eq!(
+            plane.kernel,
+            SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN)
+        );
+        assert!(
+            plane.client.current_identity().is_none(),
+            "nothing is minted"
+        );
+        std::fs::remove_file(dir.path().join(maknae_vault::INT_CA_FILE)).unwrap();
+        let why = refused(DOMAIN);
+        assert!(why.starts_with("the plane issuer pin: "), "{why}");
+    }
 }
 
 #[test]
-fn the_proxy_refuses_to_start_without_its_leaf() {
+fn the_proxy_refuses_by_name_an_issuer_pin_another_could_change() {
+    use std::os::unix::fs::PermissionsExt;
     let pki = Pki::new();
-    let rt = runtime();
-    let (dir, creds, login) = offline_login(&pki);
-    let socket = tempfile::tempdir_in("/tmp").unwrap();
-    let path = socket.path().join("control.sock");
-    let (journal, lines) = lines();
-    let started = |login: &EgressLogin| match plane(login, creds.path().to_str()) {
-        Err(why) => why,
-        Ok(plane) => {
-            let at = ControlSocket::Bound {
-                path: path.clone(),
-                group: nix::unistd::getegid(),
-            };
-            let code = rt
-                .block_on(start(
-                    &plane.client,
-                    listening(&plane, at),
-                    Box::pin(std::future::pending()),
-                    &journal,
-                ))
-                .err()
-                .expect("no leaf, no start");
-            assert_eq!(code, 1);
-            assert!(plane.client.current_identity().is_none());
-            std::mem::take(&mut *lines.lock().unwrap()).remove(0)
-        }
-    };
-    let blank = EgressLogin {
-        role_id: " ".into(),
-        ..login.clone()
-    };
-    assert!(started(&blank).starts_with("the plane client: "));
-    let why = started(&login);
-    assert!(
-        why.starts_with("maknae-proxy: refusing to start: the plane leaf: "),
-        "{why}"
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pin = dir.path().join(maknae_vault::INT_CA_FILE);
+    std::fs::write(&pin, pki.int.pem()).unwrap();
+    let named = format!(
+        "the plane issuer pin: the CA pin {} cannot be trusted: ",
+        pin.display()
     );
-    assert!(!path.exists(), "nothing listens");
-    std::fs::remove_file(dir.path().join(maknae_vault::ROOT_CA_FILE)).unwrap();
-    assert!(started(&login).starts_with("the plane CA pins: "));
+    for (owner, mode) in [(me() + 1, 0o644), (me(), 0o664)] {
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(mode)).unwrap();
+        let why = plane(DOMAIN, dir.path(), owner, dir.path(), None)
+            .err()
+            .expect("no start");
+        assert!(why.starts_with(&named), "{why}");
+    }
+}
 
-    let (_dir, creds, login) = offline_login(&pki);
-    let plane = plane(&login, creds.path().to_str()).unwrap();
-    assert_eq!(
-        plane.kernel,
-        SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN)
+fn issuing_ca() -> TestCa {
+    maknae_crypto::init().unwrap();
+    TestCa::new(PlaneKey::MlDsa87)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_proxy_refused_its_leaf_asks_again_and_listens_once_it_holds_one() {
+    let ca = issuing_ca();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let issue = dir.path().join("issue.sock");
+    let _kernel = ca.serve_issue(
+        &issue,
+        ca.kernel(PlaneKey::MlDsa87, None),
+        vec![IssueAnswer::Refuse, IssueAnswer::Issue],
     );
+    let plane = plane_over(
+        issue,
+        TRUST_DOMAIN,
+        &ca.pin(),
+        IdentityKey::generate().unwrap(),
+    )
+    .unwrap();
+    let (journal, lines) = lines();
+    let path = dir.path().join("control.sock");
+    let socket = ControlSocket::Bound {
+        path: path.clone(),
+        group: nix::unistd::getegid(),
+    };
+    let listener = listening(&plane, socket, &journal).await.unwrap();
+    tokio::time::resume();
+    let seen = said(&lines);
+    assert_eq!(seen.len(), 1, "{seen:?}");
     assert!(
-        plane.client.current_identity().is_none(),
-        "nothing is minted"
+        seen[0].starts_with("maknae-proxy: asking for the plane leaf failed (")
+            && seen[0].ends_with("; asking again in 1s"),
+        "{seen:?}"
+    );
+    assert!(plane.client.current_identity().is_some());
+
+    let control = Arc::new(Control::over(
+        (kernel_here(), Arc::clone(&plane.crl)),
+        Arc::new(Tickets::default()),
+        journal,
+    ));
+    let _serving = tokio::spawn(serve(listener, control));
+    let (chain, key) = ca.leaf_der(
+        &maknae_vault::Plane::Kernel.uri_san(TRUST_DOMAIN),
+        &maknae_crypto::rcgen::PKCS_ML_DSA_87,
+    );
+    let mut kernel = Session(
+        maknae_vault::PlaneConnector::connect_control_as_for_test(
+            &path,
+            chain,
+            key,
+            &ca.trust(),
+            SanRule::for_plane(maknae_vault::Plane::Proxy, TRUST_DOMAIN),
+        )
+        .await
+        .expect("the kernel verifies the issued leaf against the issuer alone"),
+    );
+    assert_eq!(
+        kernel.applied(state(1, Vec::new())).await,
+        Some(sentinel_ack(1))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_while_the_proxy_waits_for_its_leaf_exits_zero_having_served_nothing() {
+    let ca = issuing_ca();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let issue = dir.path().join("issue.sock");
+    let (asked, mut refused) = tokio::sync::mpsc::unbounded_channel();
+    let _kernel = ca.serve_issue_with(&issue, ca.kernel(PlaneKey::MlDsa87, None), move |_, _| {
+        let _ = asked.send(());
+        maknae_proto::issue::IssueReply::Refused
+    });
+    let plane = plane_over(
+        issue,
+        TRUST_DOMAIN,
+        &ca.pin(),
+        IdentityKey::generate().unwrap(),
+    )
+    .unwrap();
+    let (journal, lines) = lines();
+    let path = dir.path().join("control.sock");
+    let socket = ControlSocket::Bound {
+        path: path.clone(),
+        group: nix::unistd::getegid(),
+    };
+    let stop = Box::pin(async move {
+        refused.recv().await;
+    });
+    let code = start(
+        &plane.client,
+        listening(&plane, socket, &journal),
+        stop,
+        &journal,
+    )
+    .await
+    .err()
+    .expect("nothing listens");
+    assert_eq!(code, 0);
+    assert!(!path.exists(), "no control socket was bound");
+    assert!(plane.client.current_identity().is_none());
+    let seen = said(&lines);
+    assert_eq!(
+        seen.last().map(String::as_str),
+        Some("maknae-proxy: stopped by SIGTERM or SIGINT"),
+        "{seen:?}"
     );
 }
 
@@ -657,22 +750,21 @@ fn a_minted_leaf_listens_on_the_passed_or_the_bound_socket_and_the_start_keeps_i
     let sockets = tempfile::tempdir_in("/tmp").unwrap();
     let (journal, lines) = lines();
     let minted = || {
-        let (dir, creds, client) = offline_client(&pki);
+        let client = unminted(&pki, maknae_vault::Plane::Proxy);
         client.install_identity_for_test(pki.int.leaf(
             &maknae_vault::Plane::Proxy.uri_san(DOMAIN),
             PlaneKey::MlDsa87,
             None,
         ));
-        let plane = Plane {
+        Plane {
             client,
             trust: pki.trust(),
             kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN),
             crl: maknae_vault::Crl::none(),
-        };
-        (dir, creds, plane)
+        }
     };
     runtime().block_on(async {
-        let (_dir, _creds, plane) = minted();
+        let plane = minted();
         let path = sockets.path().join("bound.sock");
         let bound = listen(
             &plane,
@@ -694,7 +786,7 @@ fn a_minted_leaf_listens_on_the_passed_or_the_bound_socket_and_the_start_keeps_i
             .err()
             .is_some_and(|e| e.starts_with("the plane leaf: ")));
 
-        let (_dir, _creds, plane) = minted();
+        let plane = minted();
         let path = sockets.path().join("passed.sock");
         let fd = OwnedFd::from(std::os::unix::net::UnixListener::bind(&path).unwrap());
         let passed = listen(&plane, ControlSocket::Inherited(fd)).unwrap();
@@ -706,7 +798,7 @@ fn a_minted_leaf_listens_on_the_passed_or_the_bound_socket_and_the_start_keeps_i
             "the leaf is kept"
         );
 
-        let (_dir, _creds, plane) = minted();
+        let plane = minted();
         let file = sockets.path().join("not-a-socket");
         std::fs::write(&file, "").unwrap();
         let fd = OwnedFd::from(std::fs::File::open(&file).unwrap());
@@ -722,7 +814,7 @@ fn a_refusal_or_a_stop_before_the_endpoint_listens_retires_the_leaf() {
     let pki = Pki::new();
     let rt = runtime();
     let ends = |refused: bool| {
-        let (_dir, _creds, client) = offline_client(&pki);
+        let client = unminted(&pki, maknae_vault::Plane::Proxy);
         client.install_identity_for_test(pki.int.leaf(
             &maknae_vault::Plane::Proxy.uri_san(DOMAIN),
             PlaneKey::MlDsa87,
@@ -758,7 +850,7 @@ fn a_refusal_or_a_stop_before_the_endpoint_listens_retires_the_leaf() {
         ends(false),
         (
             0,
-            vec!["maknae-proxy: stopped by SIGTERM or SIGINT; the leaf is retired and its Vault token revoked".to_string()]
+            vec!["maknae-proxy: stopped by SIGTERM or SIGINT; the leaf is retired".to_string()]
         )
     );
 }
@@ -770,10 +862,14 @@ fn the_proxy_ends_on_a_stop_the_endpoints_failure_or_the_leafs_lapse() {
         .enable_all()
         .build()
         .unwrap();
-    let ended = |serving_fails: bool, stops: bool, unanswered_login: bool| {
-        let (_dir, _creds, client) = offline_client(&pki);
-        if unanswered_login {
-            assert!(rt.block_on(client.mint()).is_err());
+    let ended = |serving_fails: bool, stops: bool, holds_a_leaf: bool| {
+        let client = unminted(&pki, maknae_vault::Plane::Proxy);
+        if holds_a_leaf {
+            client.install_identity_for_test(pki.int.leaf(
+                &maknae_vault::Plane::Proxy.uri_san(DOMAIN),
+                PlaneKey::MlDsa87,
+                None,
+            ));
         }
         let (journal, lines) = lines();
         let serving = async move {
@@ -799,29 +895,33 @@ fn the_proxy_ends_on_a_stop_the_endpoints_failure_or_the_leafs_lapse() {
         assert!(client.current_identity().is_none());
         (code, said(&lines))
     };
-    let unrevoked = "maknae-proxy: its Vault token was not revoked (";
-    let (code, said) = ended(true, true, true);
-    assert_eq!(code, 1, "a failure ready with a stop wins");
-    assert_eq!(said.len(), 3, "{said:?}");
-    assert_eq!(said[..2], ["halted", "maknae-proxy: sentinel-875-serving"]);
-    assert!(said[2].starts_with(unrevoked), "{said:?}");
-    let (code, said) = ended(false, true, true);
-    assert_eq!(code, 0);
-    assert_eq!(said.len(), 1, "a stop alone does not halt: {said:?}");
-    assert!(
-        said[0].starts_with("maknae-proxy: stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked ("),
-        "{said:?}"
-    );
-    assert_eq!(
-        ended(true, false, false),
+    let failed = || {
         (
             1,
             vec![
                 "halted".to_string(),
-                "maknae-proxy: sentinel-875-serving".to_string()
-            ]
+                "maknae-proxy: sentinel-875-serving".to_string(),
+            ],
         )
+    };
+    assert_eq!(
+        ended(true, true, true),
+        failed(),
+        "a failure ready with a stop wins"
     );
+    assert_eq!(ended(true, false, false), failed());
+    let stopped = || {
+        (
+            0,
+            vec!["maknae-proxy: stopped by SIGTERM or SIGINT; the leaf is retired".to_string()],
+        )
+    };
+    assert_eq!(
+        ended(false, true, true),
+        stopped(),
+        "a stop alone does not halt"
+    );
+    assert_eq!(ended(false, true, false), stopped());
     let (code, said) = ended(false, false, false);
     assert_eq!(code, 1);
     assert_eq!(said.len(), 2, "{said:?}");

@@ -40,7 +40,8 @@ permissions:
 # `web.search` (#566) let a role use the web tools; they reach nothing until maknae.yaml
 # has a web: section, and `web.*` names both. `admin.notice.list` and
 # `admin.notice.acknowledge` (#775) read and clear the open containment incidents and
-# stop notices; `admin.status` alone shows how many are open.
+# stop notices; `admin.status` alone shows how many are open. `admin.cert.revoke` lists
+# a certificate's serial as revoked, so no component accepts it.
 roles:
   admin:
     allow:
@@ -64,6 +65,7 @@ roles:
       - "tool.invoke"
       - "admin.notice.list"
       - "admin.notice.acknowledge"
+      - "admin.cert.revoke"
   user:
     allow:
       - "session.prompt"

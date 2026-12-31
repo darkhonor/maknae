@@ -3,7 +3,8 @@
 //! (leaf rotation), `next_wake` (earliest-deadline sleep) and `retry_deadline`
 //! (RetryAction → next single-attempt deadline) — live in `supervisor.rs` (T1, pure,
 //! mutation-tested to 0-missed); this module is the I/O loop that consults them and
-//! calls back into `PlaneClient`/`SupervisorCtx` for the actual Vault work. Excluded
+//! calls back into `SupervisorCtx` (a `PlaneClient`'s leaf) or a `SecretsLogin` (a Vault
+//! token) for the actual work. Excluded
 //! from mutation testing (`.cargo/mutants.toml`) — it is a driver, not a decision; the
 //! decisions it drives ARE mutation-tested.
 //!
@@ -22,10 +23,11 @@
 use crate::auth::LoginRefusal;
 use crate::client::{PlaneClient, SupervisorCtx};
 use crate::error::VaultError;
-use crate::plane::PlaneTokenSource;
+use crate::secrets_login::SecretsLogin;
 use crate::supervisor::{
-    leaf_rotate_deadline, next_wake, retry_action, retry_deadline, rotate_now,
+    leaf_rotate_deadline, next_wake, retry_action, retry_deadline, rotate_now, sleep_secs,
 };
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -38,101 +40,124 @@ fn token_renew_after(lease_secs: u64) -> u64 {
 }
 
 impl PlaneClient {
-    /// Spawn the background credential-supervisor loop on a SHARED handle (not
-    /// `&mut self`, so serving, renewal, and rotation all proceed concurrently).
-    /// **MUST be called after a successful `mint()`** — there is no token to renew
-    /// before minting; a zero lease fails closed immediately rather than guessing an
-    /// interval (mirrors the removed `spawn_renewal`, which this replaces).
+    /// Spawn the background leaf supervisor on a SHARED handle (not `&mut self`, so
+    /// serving and rotation proceed concurrently). **MUST be called after a successful
+    /// `mint()`**: with no leaf held it fails closed at once.
     ///
-    /// Two INDEPENDENTLY-scheduled responsibilities, both driven by the T1 pure
-    /// decisions in `supervisor.rs` (ADR-0018 Decision 3), each attempted at most ONCE
-    /// per wake so neither can starve the other:
-    ///
-    /// - **Token renewal.** When its own deadline (~2/3 of the current lease) is due,
-    ///   attempt `renew_self` ONCE. On success the lease + next deadline recompute from
-    ///   the fresh lease; on a transient failure `retry_action` → `retry_deadline`
-    ///   re-arms the renewal deadline to a sooner wake (identity left intact — a Vault
-    ///   blip is absorbed). A renewal capped below the previous lease, a zero lease, or
-    ///   an exhausted budget logs in again with the standing SecretID; a failed login
-    ///   retries on the capped backoff. Renewal is attempted WHENEVER its deadline is
-    ///   due, regardless of rotation state.
-    /// - **Leaf rotation.** Independently tracks leaf age off the ACTUAL issued
-    ///   validity window (`SupervisorCtx::leaf_age_and_ttl_secs`); once
-    ///   `leaf_rotate_deadline` is due, attempt `rotate_leaf()` ONCE on the still-valid
-    ///   token. A rotation failure does NOT loop inline: `retry_action` →
-    ///   `retry_deadline` re-arms the rotation deadline to a sooner wake and control
-    ///   returns to the loop (so a due renewal is still attempted); sustained failure
-    ///   past the leaf's own remaining validity fails closed.
+    /// The leaf's age is tracked off its ACTUAL issued validity window
+    /// (`SupervisorCtx::leaf_age_and_ttl_secs`); once `leaf_rotate_deadline` is due,
+    /// `rotate_leaf()` is attempted ONCE. A failure re-arms the rotation deadline through
+    /// `retry_action` → `retry_deadline`; sustained failure past the leaf's own remaining
+    /// validity fails closed.
     ///
     /// The handle resolves to `RenewalExpired` when the leaf cannot be kept; at that
     /// point the shared identity is CLEARED (`SupervisorCtx::expire_now`) so
     /// `current_identity()` returns `None` (fail closed) whether or not the caller
     /// observes the handle.
     pub fn spawn_supervisor(&self) -> tokio::task::JoinHandle<VaultError> {
-        self.spawn_supervisor_then(|| {})
-    }
-
-    /// [`Self::spawn_supervisor`], calling `rotated` after each rotation of the leaf succeeds.
-    pub fn spawn_supervisor_then(
-        &self,
-        rotated: impl Fn() + Send + 'static,
-    ) -> tokio::task::JoinHandle<VaultError> {
-        if self.token_source() == PlaneTokenSource::StoredUserLogin {
-            return tokio::spawn(async {
-                VaultError::Renew(
-                    "a stored user login is never renewed by the credential supervisor".into(),
-                )
-            });
-        }
         let ctx = self.supervisor_ctx();
-        tokio::spawn(async move { supervisor_loop(ctx, rotated).await })
+        tokio::spawn(async move { supervisor_loop(ctx).await })
+    }
+}
+
+impl SecretsLogin {
+    /// Spawn the background token supervisor. **MUST be called after a successful
+    /// `log_in()`**: with no lease it fails closed at once.
+    ///
+    /// When its deadline (~2/3 of the current lease) is due, `renew_self` is attempted
+    /// ONCE. On success the lease and next deadline recompute from the fresh lease; on a
+    /// transient failure `retry_action` → `retry_deadline` re-arms the renewal to a
+    /// sooner wake. A renewal capped below the previous lease, a zero lease, or an
+    /// exhausted budget logs in again with the standing SecretID, and the token it
+    /// replaced is revoked, retried until Vault confirms it. The handle resolves to
+    /// `RenewalExpired` when Vault denies the login once the token has lapsed.
+    pub fn spawn_supervisor(self: &Arc<Self>) -> tokio::task::JoinHandle<VaultError> {
+        let login = Arc::clone(self);
+        tokio::spawn(async move { supervisor_loop(login).await })
     }
 }
 
 /// Seam so the FULL supervisor loop (both token renewal AND leaf rotation) is
-/// unit-testable without a live Vault. `SupervisorCtx` (Vault-backed) is the real
-/// implementation used by `spawn_supervisor`; tests substitute a fake that tracks call
-/// counts instead of talking to Vault — letting a test drive a persistently-failing
+/// unit-testable without a live Vault. A `PlaneClient` keeps a leaf and a `SecretsLogin`
+/// a token, so each real driver answers for one side alone; tests substitute a fake that
+/// drives both and tracks call counts — letting a test drive a persistently-failing
 /// rotation and assert a due token renewal is STILL attempted on its own deadline.
 trait SupervisorDriver {
-    /// The last-known token lease (seconds); 0 before the first mint.
+    /// False for a driver with no token: only its leaf is kept.
+    fn renews_a_token(&self) -> bool;
+    /// The last-known token lease (seconds); 0 before the first login.
     fn current_lease_secs(&self) -> u64;
     /// `(leaf_age_secs, leaf_ttl_secs)` off the current leaf's ACTUAL issued
-    /// validity window — `rotate_now`/`leaf_rotate_deadline`'s inputs.
+    /// validity window — `rotate_now`/`leaf_rotate_deadline`'s inputs; `(0, 0)` with no
+    /// leaf to keep.
     fn leaf_age_and_ttl_secs(&self) -> (u64, u64);
     /// One token-renewal attempt on the current token; returns the fresh lease.
     async fn renew_token_once(&self) -> Result<u64, VaultError>;
-    /// Re-mint the leaf on the current token.
+    /// A fresh leaf.
     async fn rotate_leaf(&self) -> Result<(), VaultError>;
     /// A fresh AppRole login; returns its lease.
     async fn log_in_again(&self) -> Result<u64, LoginRefusal>;
     /// Revokes the tokens logins replaced; true once none is left.
     async fn revoke_superseded(&self) -> bool;
-    /// Fail-closed retirement (clears the shared identity).
+    /// Fail-closed retirement of what the driver keeps.
     fn expire_now(&self) -> VaultError;
 }
 
+fn no_token() -> VaultError {
+    VaultError::Renew("a plane client holds no Vault token".into())
+}
+
 impl SupervisorDriver for SupervisorCtx {
+    fn renews_a_token(&self) -> bool {
+        false
+    }
     fn current_lease_secs(&self) -> u64 {
-        SupervisorCtx::current_lease_secs(self)
+        0
     }
     fn leaf_age_and_ttl_secs(&self) -> (u64, u64) {
         SupervisorCtx::leaf_age_and_ttl_secs(self)
     }
     async fn renew_token_once(&self) -> Result<u64, VaultError> {
-        SupervisorCtx::renew_token_once(self).await
+        Err(no_token())
     }
     async fn rotate_leaf(&self) -> Result<(), VaultError> {
-        SupervisorCtx::rotate_leaf(self).await
+        self.issue().await.map(drop)
     }
     async fn log_in_again(&self) -> Result<u64, LoginRefusal> {
-        SupervisorCtx::log_in_again(self).await
+        Err(LoginRefusal::Refused(no_token()))
     }
     async fn revoke_superseded(&self) -> bool {
-        SupervisorCtx::revoke_superseded(self).await
+        true
     }
     fn expire_now(&self) -> VaultError {
         SupervisorCtx::expire_now(self)
+    }
+}
+
+impl SupervisorDriver for Arc<SecretsLogin> {
+    fn renews_a_token(&self) -> bool {
+        true
+    }
+    fn current_lease_secs(&self) -> u64 {
+        SecretsLogin::current_lease_secs(self)
+    }
+    fn leaf_age_and_ttl_secs(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    async fn renew_token_once(&self) -> Result<u64, VaultError> {
+        SecretsLogin::renew_token_once(self).await
+    }
+    async fn rotate_leaf(&self) -> Result<(), VaultError> {
+        Err(VaultError::Issue("a Vault login holds no leaf".into()))
+    }
+    async fn log_in_again(&self) -> Result<u64, LoginRefusal> {
+        SecretsLogin::log_in_again(self).await
+    }
+    async fn revoke_superseded(&self) -> bool {
+        SecretsLogin::revoke_superseded(self).await
+    }
+    fn expire_now(&self) -> VaultError {
+        VaultError::RenewalExpired
     }
 }
 
@@ -141,25 +166,24 @@ impl SupervisorDriver for SupervisorCtx {
 /// drive the whole loop against a fake (no live Vault).
 ///
 /// Token renewal and leaf rotation are INDEPENDENTLY scheduled, single-attempt-per-wake
-/// (codex round-4 P1). Each holds its own absolute wall-clock deadline; a failed single
+/// (codex round-4 P1). Each holds its own deadline; a failed single
 /// attempt re-arms only THAT operation's deadline (via `retry_deadline`) to a sooner
 /// wake — it never loops inline, so the other operation's due attempt is never blocked.
-/// `next_wake` sleeps until the earliest of the two deadlines (each already folding in
-/// any pending retry-backoff deadline).
-async fn supervisor_loop<D: SupervisorDriver>(ctx: D, rotated: impl Fn()) -> VaultError {
+/// The loop sleeps toward the earliest of the two deadlines (each already folding in
+/// any pending retry-backoff deadline), at most `LONGEST_SLEEP_SECS` at a time.
+async fn supervisor_loop<D: SupervisorDriver>(ctx: D) -> VaultError {
     // Fail closed if spawned before mint() — no token to renew, and we must never
-    // guess an interval that could outlast a short lease.
+    // guess an interval that could outlast a short lease. A client with no token is held
+    // to its leaf instead.
+    let renews = ctx.renews_a_token();
     let mut lease = ctx.current_lease_secs();
-    if lease == 0 {
+    let minted = match renews {
+        true => lease > 0,
+        false => ctx.leaf_age_and_ttl_secs().1 > 0,
+    };
+    if !minted {
         return ctx.expire_now();
     }
-    // The scheduling clock is a MONOTONIC `tokio::time::Instant` (not wall-clock): it
-    // advances at the same rate as `tokio::time::sleep` — the two agree in production
-    // AND under `#[tokio::test(start_paused)]` (where sleeps auto-advance virtual time)
-    // — and it is immune to wall-clock steps (NTP/leap-second) that could otherwise jump
-    // a deadline. `now()` is whole seconds since loop start; every deadline below is in
-    // that same "seconds since start" base. The leaf's age/ttl are RELATIVE durations
-    // (`leaf_age_and_ttl_secs`), so mixing them with this relative clock is sound.
     let clock = Instant::now();
     let now = || clock.elapsed().as_secs();
 
@@ -169,8 +193,13 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D, rotated: impl Fn()) -> Vau
     // - `token_expires_at`: the token's hard expiry — the retry budget `retry_action`
     //   reasons about (recomputed from each successful renewal's fresh lease, which
     //   Vault may shorten near token_max_ttl).
-    let mut token_deadline = now().saturating_add(token_renew_after(lease));
-    let mut token_expires_at = now().saturating_add(lease);
+    let (mut token_deadline, mut token_expires_at) = match renews {
+        true => (
+            now().saturating_add(token_renew_after(lease)),
+            now().saturating_add(lease),
+        ),
+        false => (u64::MAX, u64::MAX),
+    };
     let mut token_attempt: u32 = 0;
     // Leaf-rotation schedule: `leaf_backoff_until` is `Some` only while backing off a
     // failed rotation (so the loop waits the backoff instead of busy-retrying an
@@ -178,7 +207,7 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D, rotated: impl Fn()) -> Vau
     // `leaf_rotate_deadline` (constant until a rotation issues a fresh leaf) governs.
     let mut leaf_backoff_until: Option<u64> = None;
     let mut leaf_attempt: u32 = 0;
-    let mut superseded_at: Option<u64> = Some(0);
+    let mut superseded_at: Option<u64> = renews.then_some(0);
     let mut superseded_attempt: u32 = 0;
 
     loop {
@@ -195,7 +224,7 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D, rotated: impl Fn()) -> Vau
             leaf_backoff_until.unwrap_or_else(|| leaf_rotate_deadline(t, leaf_age, leaf_ttl));
         let wake =
             next_wake(t, token_deadline, leaf_deadline).min(superseded_at.unwrap_or(u64::MAX));
-        tokio::time::sleep(Duration::from_secs(wake.saturating_sub(t))).await;
+        tokio::time::sleep(Duration::from_secs(sleep_secs(t, wake))).await;
 
         // --- Leaf rotation: at most ONE attempt when it is due. --------------------
         // Due = rotation is warranted (`rotate_now`, the mutation-tested T1 decision)
@@ -212,7 +241,6 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D, rotated: impl Fn()) -> Vau
                     // the future now) govern again.
                     leaf_backoff_until = None;
                     leaf_attempt = 0;
-                    rotated();
                 }
                 Err(_) => {
                     leaf_attempt += 1;
@@ -311,6 +339,7 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D, rotated: impl Fn()) -> Vau
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::supervisor::LONGEST_SLEEP_SECS;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -341,6 +370,7 @@ mod tests {
         revoke_fail_first: Arc<AtomicU32>,
         revoke_takes: Arc<AtomicU64>,
         login_lease_zero: Arc<AtomicBool>,
+        renews: Arc<AtomicBool>,
     }
 
     /// A driver probed this often is busy-spinning without advancing virtual time.
@@ -371,6 +401,7 @@ mod tests {
                 revoke_fail_first: Arc::new(AtomicU32::new(0)),
                 revoke_takes: Arc::new(AtomicU64::new(0)),
                 login_lease_zero: Arc::new(AtomicBool::new(false)),
+                renews: Arc::new(AtomicBool::new(true)),
             }
         }
 
@@ -386,6 +417,9 @@ mod tests {
     struct FakeDriver(Shared);
 
     impl SupervisorDriver for FakeDriver {
+        fn renews_a_token(&self) -> bool {
+            self.0.renews.load(Ordering::Relaxed)
+        }
         fn current_lease_secs(&self) -> u64 {
             self.0.lease.load(Ordering::Relaxed)
         }
@@ -423,7 +457,7 @@ mod tests {
         async fn rotate_leaf(&self) -> Result<(), VaultError> {
             let n = self.0.rotate_calls.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= self.0.rotate_fail_first.load(Ordering::Relaxed) {
-                return Err(VaultError::Sign("fake rotate_leaf failure".into()));
+                return Err(VaultError::Issue("fake rotate_leaf failure".into()));
             }
             self.0.leaf_age.store(0, Ordering::Relaxed);
             *self.0.leaf_issued.lock().unwrap() = Instant::now();
@@ -467,40 +501,168 @@ mod tests {
     }
 
     async fn run_loop_bounded(driver: FakeDriver) -> VaultError {
-        tokio::time::timeout(
-            Duration::from_secs(10_000_000),
-            supervisor_loop(driver, || {}),
-        )
-        .await
-        .expect("supervisor_loop must terminate (endless-sleep mutant?)")
+        tokio::time::timeout(Duration::from_secs(10_000_000), supervisor_loop(driver))
+            .await
+            .expect("supervisor_loop must terminate (endless-sleep mutant?)")
     }
 
     /// `None` when the loop is still serving after `secs` of virtual time.
     async fn run_for(driver: FakeDriver, secs: u64) -> Option<VaultError> {
-        tokio::time::timeout(Duration::from_secs(secs), supervisor_loop(driver, || {}))
+        tokio::time::timeout(Duration::from_secs(secs), supervisor_loop(driver))
             .await
             .ok()
     }
 
     #[tokio::test(start_paused = true)]
-    async fn each_rotation_that_succeeds_calls_the_hook_and_a_failed_one_does_not() {
-        let shared = Shared::new(1_000_000, 0, 30);
-        shared.rotate_fail_first.store(1, Ordering::Relaxed);
+    async fn a_client_with_no_token_only_rotates_its_leaf() {
+        let shared = Shared::new(0, 0, 3_000);
+        shared.renews.store(false, Ordering::Relaxed);
+        assert!(run_for(FakeDriver(shared.clone()), 100_000).await.is_none());
+        assert!(Shared::count(&shared.rotate_calls) >= 40);
+        assert_eq!(Shared::count(&shared.renew_calls), 0);
+        assert_eq!(Shared::count(&shared.login_calls), 0);
+        assert_eq!(Shared::count(&shared.revoke_calls), 0);
+        assert!(!shared.expired.load(Ordering::Relaxed));
+    }
+
+    fn a_leaf_only_driver(leaf_ttl: u64) -> Shared {
+        let shared = Shared::new(0, 0, leaf_ttl);
+        shared.renews.store(false, Ordering::Relaxed);
+        shared
+    }
+
+    const PAST_THE_CAP: Duration = Duration::from_secs(LONGEST_SLEEP_SECS + 1);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wall_clock_jump_past_the_rotation_point_rotates_within_the_cap() {
+        let shared = a_leaf_only_driver(72 * 3600);
+        let supervisor = tokio::spawn(supervisor_loop(FakeDriver(shared.clone())));
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(Shared::count(&shared.rotate_calls), 0);
+
+        shared.leaf_age.fetch_add(60 * 3600, Ordering::Relaxed);
+        tokio::time::sleep(PAST_THE_CAP).await;
+        assert_eq!(Shared::count(&shared.rotate_calls), 1);
+        assert!(!shared.expired.load(Ordering::Relaxed));
+        assert!(!supervisor.is_finished());
+        supervisor.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_leaf_found_expired_after_a_jump_is_rotated_and_kept() {
+        let shared = a_leaf_only_driver(72 * 3600);
+        let supervisor = tokio::spawn(supervisor_loop(FakeDriver(shared.clone())));
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+
+        shared.leaf_age.fetch_add(100 * 3600, Ordering::Relaxed);
+        tokio::time::sleep(PAST_THE_CAP).await;
+        assert_eq!(Shared::count(&shared.rotate_calls), 1);
+        assert!(!shared.expired.load(Ordering::Relaxed));
+        assert!(!supervisor.is_finished());
+        supervisor.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_capped_wakes_call_nothing_on_the_driver() {
+        let shared = Shared::new(1_000_000, 0, 1_000_000);
         let probe = shared.clone();
-        let calls = Arc::new(AtomicU32::new(0));
-        let counted = Arc::clone(&calls);
-        let hook = move || {
-            counted.fetch_add(1, Ordering::Relaxed);
-        };
-        let ran = tokio::time::timeout(
-            Duration::from_secs(200),
-            supervisor_loop(FakeDriver(shared), hook),
+        let hours = 10;
+
+        assert!(run_for(FakeDriver(shared), hours * 3600).await.is_none());
+        let wakes = hours * 3600 / LONGEST_SLEEP_SECS;
+        assert!(
+            u64::from(Shared::count(&probe.probes)) >= 2 * wakes,
+            "{} probes in {hours} hours",
+            Shared::count(&probe.probes)
+        );
+        assert_eq!(Shared::count(&probe.rotate_calls), 0);
+        assert_eq!(Shared::count(&probe.renew_calls), 0);
+        assert_eq!(Shared::count(&probe.login_calls), 0);
+        assert_eq!(
+            Shared::count(&probe.revoke_calls),
+            1,
+            "only the start's revoke"
+        );
+        assert!(!probe.expired.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_with_no_token_and_no_leaf_fails_closed() {
+        let shared = Shared::new(1_000, 0, 0);
+        shared.renews.store(false, Ordering::Relaxed);
+        assert!(matches!(
+            run_loop_bounded(FakeDriver(shared.clone())).await,
+            VaultError::RenewalExpired
+        ));
+        assert_eq!(Shared::count(&shared.rotate_calls), 0);
+    }
+
+    struct CountingSource {
+        ca: crate::test_pki::TestCa,
+        issued: AtomicU32,
+    }
+
+    impl crate::LeafSource for CountingSource {
+        fn issue<'a>(
+            &'a self,
+            csr_der: &'a [u8],
+        ) -> crate::standing::BoxFuture<'a, Result<Vec<u8>, VaultError>> {
+            Box::pin(async move {
+                let first = self.issued.fetch_add(1, Ordering::Relaxed) == 0;
+                let key = maknae_crypto::ca::csr_public_key(csr_der).unwrap();
+                let uri = egress().san(crate::test_pki::TRUST_DOMAIN);
+                Ok(self
+                    .ca
+                    .leaf_for_key(&key, &uri, first.then_some((2000, 2030))))
+            })
+        }
+    }
+
+    fn egress() -> crate::PlaneSubject {
+        crate::PlaneSubject::Fixed(crate::Plane::Egress)
+    }
+
+    fn sourced() -> (Arc<CountingSource>, PlaneClient) {
+        maknae_crypto::init().unwrap();
+        let source = Arc::new(CountingSource {
+            ca: crate::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87),
+            issued: AtomicU32::new(0),
+        });
+        let client = PlaneClient::with_source(
+            egress(),
+            crate::test_pki::TRUST_DOMAIN,
+            Arc::clone(&source) as Arc<dyn crate::LeafSource>,
         )
-        .await;
-        assert!(ran.is_err(), "the loop still serves");
-        let rotations = Shared::count(&probe.rotate_calls);
-        assert!(rotations >= 3, "{rotations}");
-        assert_eq!(Shared::count(&calls), rotations - 1);
+        .unwrap();
+        (source, client)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_with_a_leaf_source_rotates_its_leaf_and_renews_no_token() {
+        let (source, client) = sourced();
+        let first = client.mint().await.unwrap().leaf_pem().to_string();
+        let supervisor = client.spawn_supervisor();
+        tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+        assert!(
+            !supervisor.is_finished(),
+            "the supervisor still keeps the leaf"
+        );
+        assert_eq!(Shared::count(&source.issued), 2);
+        let now = client.current_identity().expect("a leaf is held");
+        assert_ne!(now.leaf_pem(), first, "the rotated leaf is the one held");
+        supervisor.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_leaf_source_client_supervised_before_it_holds_a_leaf_fails_closed() {
+        let (source, client) = sourced();
+        let ended = tokio::time::timeout(Duration::from_secs(60), client.spawn_supervisor())
+            .await
+            .expect("the supervisor ends")
+            .unwrap();
+        assert!(matches!(ended, VaultError::RenewalExpired));
+        assert_eq!(Shared::count(&source.issued), 0);
+        assert!(client.current_identity().is_none());
     }
 
     #[tokio::test(start_paused = true)]

@@ -25,7 +25,7 @@ resource "vault_policy" "egress_minting" {
 resource "vault_approle_auth_backend_role" "egress" {
   backend                 = vault_auth_backend.egress_approle.path
   role_name               = "maknae-egress"
-  token_policies          = local.minting ? [vault_policy.member["maknae-egress"].name, vault_policy.egress_minting[0].name] : [vault_policy.member["maknae-egress"].name]
+  token_policies          = local.minting ? [vault_policy.egress.name, vault_policy.egress_minting[0].name] : [vault_policy.egress.name]
   token_ttl               = var.egress_token_ttl
   token_max_ttl           = var.egress_token_max_ttl
   token_explicit_max_ttl  = var.egress_token_max_ttl

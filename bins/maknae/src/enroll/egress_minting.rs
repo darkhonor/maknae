@@ -1,10 +1,8 @@
-//! The control-plane members' AppRole logins (#168, #874, #875, ADR-0038). Enroll writes the
-//! Egress Daemon's role id and `minting.yaml` vault section, the proxy's role id, and for each tool
-//! runner of a rootful host its role id, and keeps a SecretID of each in custody. Linux seals it
-//! for the unit's credentials; macOS keeps the Egress Daemon's and the proxy's in the System
-//! keychain.
+//! The Egress Daemon's AppRole login for minting (#168, ADR-0038). When `minting.yaml` configures
+//! a GitHub App, enroll writes the daemon's role id and seals a SecretID for its unit's
+//! credentials, and takes the login back once it no longer does. macOS does not mint.
 #![cfg_attr(target_os = "macos", allow(dead_code))]
-use super::agent::{dedup, io_error, is_not_found, AgentState};
+use super::agent::{io_error, is_not_found, AgentState};
 use super::agent_access::Run;
 use super::artifact_table::{self, Artifact, ContentKind};
 use super::artifact_write::{self, OwnerResolver};
@@ -13,15 +11,11 @@ use super::EnrollError;
 use maknae_config::MintingConfig;
 use maknae_io::program::Program;
 use maknae_io::{AnchorRequired, FileOwner, MaknaeSecret, Mode, StrategyPref, TargetRequired};
-use maknae_vault::Audience;
 use std::path::{Path, PathBuf};
 
 pub(crate) const ROLE: &str = "maknae-egress";
 pub(crate) const UNIT: &str = "maknae-egress.service";
-pub(crate) const DEFAULT_MOUNT: &str = "maknae-egress-approle";
-pub(crate) const PROXY_ROLE: &str = "maknae-proxy";
-pub(crate) const PROXY_UNIT: &str = "maknae-proxy.service";
-pub(crate) const DEFAULT_PROXY_MOUNT: &str = "maknae-proxy-approle";
+const LABEL: &str = "the Egress Daemon";
 const SMALL_FILE: u64 = 64 * 1024;
 
 pub(crate) trait MintingOps {
@@ -29,91 +23,23 @@ pub(crate) trait MintingOps {
     async fn mint(&self, mount: &str) -> Result<(MaknaeSecret, String), EnrollError>;
     async fn list_accessors(&self, mount: &str) -> Result<Vec<String>, EnrollError>;
     async fn destroy(&self, mount: &str, accessor: &str) -> Result<(), EnrollError>;
-    /// `false` when Vault has no such mount or role.
     async fn role_exists(&self, mount: &str) -> Result<bool, EnrollError>;
     async fn seal(&self, secret: &MaknaeSecret, custody: &Path) -> Result<(), EnrollError>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Member {
-    Egress,
-    Proxy,
-    Runner(Audience),
-}
-
-impl Member {
-    pub(crate) fn role(self) -> String {
-        match self {
-            Member::Egress => ROLE.to_string(),
-            Member::Proxy => PROXY_ROLE.to_string(),
-            Member::Runner(audience) => format!("maknae-tool-run-{}", audience.as_str()),
-        }
-    }
-
-    pub(crate) fn label(self) -> String {
-        match self {
-            Member::Egress => "the Egress Daemon".to_string(),
-            Member::Proxy => "the proxy".to_string(),
-            Member::Runner(audience) => format!("the {} tool runner", audience.as_str()),
-        }
-    }
-
-    fn unit(self) -> &'static str {
-        match self {
-            Member::Egress => UNIT,
-            Member::Proxy => PROXY_UNIT,
-            Member::Runner(Audience::People) => "maknae-tool-run.service",
-            Member::Runner(Audience::Agents) => "maknae-tool-run-agent.service",
-        }
-    }
-
-    fn rows(self) -> Vec<Artifact> {
-        match self {
-            Member::Egress => artifact_table::minting_rows(),
-            Member::Proxy => artifact_table::proxy_rows(),
-            Member::Runner(audience) => artifact_table::runner_rows(audience),
-        }
-    }
-
-    fn role_id_kind(self) -> ContentKind {
-        match self {
-            Member::Egress => ContentKind::MintRoleId,
-            Member::Proxy => ContentKind::ProxyRoleId,
-            Member::Runner(_) => ContentKind::RunnerRoleId,
-        }
-    }
-
-    fn sealed_kind(self) -> ContentKind {
-        match self {
-            Member::Egress => ContentKind::SealedEgressSecretId,
-            Member::Proxy => ContentKind::SealedProxySecretId,
-            Member::Runner(_) => ContentKind::SealedRunnerSecretId,
-        }
-    }
-
-    fn credential_name(self) -> String {
-        match self {
-            Member::Egress => maknae_vault::EGRESS_SECRET_ID_CRED_NAME.to_string(),
-            Member::Proxy => maknae_vault::PROXY_SECRET_ID_CRED_NAME.to_string(),
-            Member::Runner(audience) => maknae_vault::runner_secret_id_credential(audience),
-        }
-    }
-}
-
-fn row(member: Member, kind: ContentKind) -> Artifact {
-    member
-        .rows()
+fn row(kind: ContentKind) -> Artifact {
+    artifact_table::minting_rows()
         .into_iter()
         .find(|a| a.content == kind)
-        .expect("a member's rows carry one row of each kind")
+        .expect("the minting rows carry one row of each kind")
 }
 
 fn leaf(a: &Artifact) -> PathBuf {
     PathBuf::from(a.path.file_name().expect("a row path has a file name"))
 }
 
-fn parent(member: Member, kind: ContentKind) -> PathBuf {
-    row(member, kind)
+fn parent(kind: ContentKind) -> PathBuf {
+    row(kind)
         .path
         .parent()
         .expect("a row path has a parent")
@@ -121,63 +47,72 @@ fn parent(member: Member, kind: ContentKind) -> PathBuf {
 }
 
 pub(crate) fn minting_path() -> PathBuf {
-    parent(Member::Egress, ContentKind::MintRoleId).join(maknae_config::MINTING_FILE)
+    parent(ContentKind::MintRoleId).join(maknae_config::MINTING_FILE)
 }
 
-/// What `egress/minting.yaml` holds. Enroll adds the `vault` section when it is missing.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum MintingYaml {
-    Absent,
-    NoVault,
-    Vault(MintingConfig),
-}
-
-impl MintingYaml {
-    pub(crate) fn mount(&self) -> &str {
-        match self {
-            MintingYaml::Vault(config) => &config.vault.approle_mount,
-            MintingYaml::Absent | MintingYaml::NoVault => DEFAULT_MOUNT,
-        }
-    }
-
-    #[cfg(any(test, target_os = "macos"))]
-    pub(crate) fn mints(&self) -> bool {
-        matches!(self, MintingYaml::Vault(c) if !c.github_apps.is_empty())
-    }
-}
-
-pub(crate) fn load(path: &Path) -> Result<MintingYaml, EnrollError> {
+/// The minting `minting.yaml` asks for, by the rule the Egress Daemon reads it with.
+pub(crate) fn load(path: &Path) -> Result<Option<MintingConfig>, EnrollError> {
     maknae_config::load_minting(path)
-        .map(classify)
+        .map(|f| f.and_then(maknae_config::MintingFile::into_minting))
         .map_err(|e| EnrollError::MintingConfig {
             path: path.to_path_buf(),
             detail: e.to_string(),
         })
 }
 
-fn classify(file: Option<maknae_config::MintingFile>) -> MintingYaml {
-    match file {
-        None => MintingYaml::Absent,
-        Some(f) => match f.into_minting() {
-            Some(config) => MintingYaml::Vault(config),
-            None => MintingYaml::NoVault,
-        },
-    }
+/// What enroll does with the Egress Daemon's minting login.
+#[derive(Debug)]
+pub(crate) enum MintingStep {
+    Mint(MintingFiles, String),
+    Withdraw(MintingFiles),
 }
 
-/// Every member logs in on a mount of its own: not maknaed's, not an agent's, not another member's.
-pub(crate) fn check_mount(
-    what: &str,
-    mount: &str,
-    others: &[(&str, &str)],
-    agent_mounts: &[String],
-) -> Result<(), EnrollError> {
-    let same = |other: &str| mount.trim_matches('/') == other.trim_matches('/');
-    if let Some((name, _)) = others.iter().find(|(_, m)| same(m)) {
-        return Err(EnrollError::InvalidVaultMount(format!(
-            "{what} {mount} is also {name}'s AppRole mount; each login class uses a mount of its own"
-        )));
+/// What [`plan`] reads from the host, each read only when the plan needs it.
+pub(crate) struct PlanInputs<'a> {
+    pub macos: bool,
+    pub login: bool,
+    pub vault_addr: &'a str,
+    pub recorded_vault: &'a dyn Fn() -> Result<String, String>,
+    pub agent_mounts: &'a dyn Fn() -> Result<Vec<String>, EnrollError>,
+    pub files: &'a dyn Fn() -> Result<MintingFiles, EnrollError>,
+}
+
+/// A mint when `minting.yaml` asks for one, the withdrawal of a login an earlier enroll placed
+/// when it does not, otherwise nothing; every refusal comes before anything is written.
+pub(crate) fn plan(
+    config: Option<&MintingConfig>,
+    host: &PlanInputs<'_>,
+) -> Result<Option<MintingStep>, EnrollError> {
+    if host.macos {
+        return match config {
+            Some(_) => Err(EnrollError::MintingOnMacos),
+            None => Ok(None),
+        };
     }
+    if host.login {
+        check_login_vault(
+            Path::new(super::agent::EGRESS_BOUNDS),
+            (host.recorded_vault)(),
+            host.vault_addr,
+        )?;
+    }
+    let Some(config) = config else {
+        if !host.login {
+            return Ok(None);
+        }
+        return Ok(Some(MintingStep::Withdraw((host.files)()?)));
+    };
+    let mount = config.vault.approle_mount.clone();
+    check_mount(&mount, &(host.agent_mounts)()?)?;
+    let files = (host.files)()?;
+    check_recorded_mount(&files, &mount)?;
+    Ok(Some(MintingStep::Mint(files, mount)))
+}
+
+/// The Egress Daemon logs in on a mount of its own, not an agent's.
+pub(crate) fn check_mount(mount: &str, agent_mounts: &[String]) -> Result<(), EnrollError> {
+    let what = "minting.yaml vault.approle_mount";
+    let same = |other: &str| mount.trim_matches('/') == other.trim_matches('/');
     if agent_mounts.iter().any(|m| same(m)) {
         return Err(EnrollError::InvalidVaultMount(format!(
             "{what} {mount} is also an agent's AppRole mount; each login class uses a mount of its own"
@@ -186,95 +121,37 @@ pub(crate) fn check_mount(
     super::agent::check_mount(what, mount)
 }
 
-/// Where this host keeps the members' artifacts; `root` owns every one, and the Egress Daemon's
-/// and the proxy's role ids are readable by `egress_group` and `proxy_group`.
+/// Where this host keeps the Egress Daemon's login; `root` owns every file, and the role id is
+/// readable by `egress_group`.
+#[derive(Debug)]
 pub(crate) struct MintingFiles {
     pub egress: PathBuf,
-    pub proxy: PathBuf,
     pub private: PathBuf,
-    /// The systemd unit directory; `None` where no unit runs the Egress Daemon (macOS).
-    pub units: Option<PathBuf>,
-    pub egress_custody: ContentKind,
-    pub proxy_custody: ContentKind,
+    pub units: PathBuf,
     pub root: FileOwner,
     pub egress_group: u32,
-    pub proxy_group: u32,
-}
-
-/// Where systemd keeps the Egress Daemon's unit (not on macOS), and what holds its SecretID:
-/// the sealed credential on Linux, the keychain pointer on macOS.
-fn host_layout(macos: bool) -> (Option<PathBuf>, ContentKind) {
-    if macos {
-        (None, ContentKind::EgressSecretIdPointer)
-    } else {
-        (
-            Some(PathBuf::from(super::agent_unit::UNIT_DIR)),
-            ContentKind::SealedEgressSecretId,
-        )
-    }
-}
-
-/// What holds the proxy's SecretID: the sealed credential on Linux, the keychain pointer on macOS.
-fn proxy_custody(macos: bool) -> ContentKind {
-    if macos {
-        ContentKind::ProxySecretIdPointer
-    } else {
-        ContentKind::SealedProxySecretId
-    }
 }
 
 impl MintingFiles {
     pub(crate) fn host(
         resolver: &artifact_write::RealOwnerResolver,
     ) -> Result<MintingFiles, EnrollError> {
-        let group = |owner, name: &str| match resolver.resolve(owner)? {
-            (_, Some(gid)) => Ok(gid.as_raw()),
-            (_, None) => Err(EnrollError::Owner(format!("no {name} group"))),
+        let egress_group = match resolver.resolve(artifact_table::Owner::RootMaknaeEgressGroup)? {
+            (_, Some(gid)) => gid.as_raw(),
+            (_, None) => return Err(EnrollError::Owner("no _maknae-egress group".to_string())),
         };
-        let egress_group = group(
-            artifact_table::Owner::RootMaknaeEgressGroup,
-            "_maknae-egress",
-        )?;
-        let proxy_group = group(artifact_table::Owner::RootMaknaeProxyGroup, "_maknae-proxy")?;
-        let macos = cfg!(target_os = "macos");
-        let (units, egress_custody) = host_layout(macos);
         Ok(MintingFiles {
-            egress: parent(Member::Egress, ContentKind::MintRoleId),
-            proxy: parent(Member::Proxy, ContentKind::ProxyRoleId),
-            private: parent(Member::Egress, ContentKind::SealedEgressSecretId),
-            units,
-            egress_custody,
-            proxy_custody: proxy_custody(macos),
+            egress: parent(ContentKind::MintRoleId),
+            private: parent(ContentKind::SealedEgressSecretId),
+            units: PathBuf::from(super::agent_unit::UNIT_DIR),
             root: FileOwner { uid: 0, gid: 0 },
             egress_group,
-            proxy_group,
         })
     }
 
-    pub(crate) fn custody_path(&self, member: Member) -> PathBuf {
-        let kind = match member {
-            Member::Egress => self.egress_custody,
-            Member::Proxy => self.proxy_custody,
-            Member::Runner(_) => ContentKind::SealedRunnerSecretId,
-        };
-        self.login_dir(member, kind)
-            .0
-            .join(leaf(&row(member, kind)))
-    }
-
-    /// The directory a login file lives in, and the mode bits its anchor must not carry: the
-    /// Egress Daemon's and the proxy's role id and keychain pointer sit in their own directory,
-    /// everything else in `private/`.
-    fn login_dir(&self, member: Member, kind: ContentKind) -> (&PathBuf, u32) {
-        match (member, kind) {
-            (Member::Egress, ContentKind::MintRoleId | ContentKind::EgressSecretIdPointer) => {
-                (&self.egress, 0o022)
-            }
-            (Member::Proxy, ContentKind::ProxyRoleId | ContentKind::ProxySecretIdPointer) => {
-                (&self.proxy, 0o022)
-            }
-            _ => (&self.private, 0o027),
-        }
+    pub(crate) fn custody_path(&self) -> PathBuf {
+        self.private
+            .join(leaf(&row(ContentKind::SealedEgressSecretId)))
     }
 
     /// Held from the state read through retirement, so two enrolls never each
@@ -285,45 +162,73 @@ impl MintingFiles {
         };
         private.try_lock_exclusive().map(Some).map_err(|e| match e {
             maknae_io::IoError::Locked { .. } => EnrollError::State(
-                "another maknae enroll is running; the members' SecretIDs are left as they were"
+                "another maknae enroll is running; the Egress Daemon's SecretIDs are left as they were"
                     .to_string(),
             ),
             e => io_error(&self.private, e),
         })
     }
 
-    fn state_path(&self, member: Member) -> PathBuf {
-        self.private
-            .join(leaf(&row(member, ContentKind::EnrollState)))
+    fn state_path(&self) -> PathBuf {
+        self.private.join(leaf(&row(ContentKind::EnrollState)))
     }
 
     fn anchor(&self, dir: &Path, mode_mask: u32) -> Result<Option<maknae_io::Anchor>, EnrollError> {
-        let required = AnchorRequired {
-            owner: Some(self.root.uid),
-            mode_mask: Some(mode_mask),
-        };
-        match maknae_io::open_anchor(dir, required, StrategyPref::Auto) {
-            Ok(a) => Ok(Some(a)),
-            Err(e) if is_not_found(&e) => Ok(None),
-            Err(e) => Err(io_error(dir, e)),
-        }
+        root_anchor(dir, self.root.uid, mode_mask)
     }
 
-    fn remove_stale_drop_in(&self, units: &Path) -> Result<bool, EnrollError> {
-        let Some(anchor) = self.anchor(units, 0o022)? else {
+    /// `Ok(false)` when there was nothing to remove.
+    fn remove_in(&self, dir: &Path, mode_mask: u32, file: &Path) -> Result<bool, EnrollError> {
+        let Some(anchor) = self.anchor(dir, mode_mask)? else {
             return Ok(false);
         };
-        let dir = format!("{UNIT}.d");
-        let rel = Path::new(&dir).join(STALE_DROP_IN);
-        let removed = match anchor.remove(&rel, None) {
-            Ok(o) => o.value,
-            Err(e) if is_not_found(&e) => false,
-            Err(e) => return Err(io_error(&units.join(&rel), e)),
+        anchor
+            .remove(file, None)
+            .map(|o| o.value)
+            .map_err(|e| io_error(&dir.join(file), e))
+    }
+
+    fn remove_state(&self) -> Result<(), EnrollError> {
+        self.remove_in(&self.private, 0o027, &leaf(&row(ContentKind::EnrollState)))
+            .map(drop)
+    }
+
+    fn remove_login(&self) -> Result<(), EnrollError> {
+        self.remove_in(
+            &self.private,
+            0o027,
+            &leaf(&row(ContentKind::SealedEgressSecretId)),
+        )?;
+        self.remove_in(&self.egress, 0o022, &leaf(&row(ContentKind::MintRoleId)))
+            .map(drop)
+    }
+
+    fn write_drop_in(&self) -> Result<(), EnrollError> {
+        super::agent::write_drop_in_as(
+            &self.units,
+            &drop_in_dir(),
+            DROP_IN,
+            &drop_in_text(),
+            self.root,
+            &AsOwner(self.root),
+        )
+    }
+
+    fn remove_drop_in(&self) -> Result<(), EnrollError> {
+        let Some(anchor) = self.anchor(&self.units, 0o022)? else {
+            return Ok(());
         };
+        let dir = drop_in_dir();
+        let rel = Path::new(&dir).join(DROP_IN);
+        match anchor.remove(&rel, None) {
+            Ok(_) => {}
+            Err(e) if is_not_found(&e) => {}
+            Err(e) => return Err(io_error(&self.units.join(&rel), e)),
+        }
         anchor
             .remove_empty_dir(std::ffi::OsStr::new(&dir))
-            .map_err(|e| io_error(&units.join(&dir), e))?;
-        Ok(removed)
+            .map(drop)
+            .map_err(|e| io_error(&self.units.join(&dir), e))
     }
 
     fn existing(&self, dir: &Path, mode_mask: u32) -> Result<maknae_io::Anchor, EnrollError> {
@@ -331,7 +236,7 @@ impl MintingFiles {
             .ok_or_else(|| EnrollError::State(format!("{} does not exist", dir.display())))
     }
 
-    fn read_state(&self, member: Member) -> Result<AgentState, EnrollError> {
+    fn read_state(&self) -> Result<AgentState, EnrollError> {
         let Some(anchor) = self.anchor(&self.private, 0o027)? else {
             return Ok(AgentState::default());
         };
@@ -342,8 +247,8 @@ impl MintingFiles {
             regular_file: true,
             max_bytes: Some(SMALL_FILE),
         };
-        let path = self.state_path(member);
-        match anchor.read(&leaf(&row(member, ContentKind::EnrollState)), None, target) {
+        let path = self.state_path();
+        match anchor.read(&leaf(&row(ContentKind::EnrollState)), None, target) {
             Ok(out) => std::str::from_utf8(&out.value)
                 .map_err(|_| EnrollError::State(format!("{} is not UTF-8", path.display())))
                 .and_then(AgentState::parse)
@@ -353,60 +258,8 @@ impl MintingFiles {
         }
     }
 
-    /// Whether the member's state file or any login file is on disk.
-    fn has_footprint(&self, member: Member) -> Result<bool, EnrollError> {
-        for kind in [
-            ContentKind::EnrollState,
-            member.sealed_kind(),
-            member.role_id_kind(),
-        ] {
-            let (dir, mask) = self.login_dir(member, kind);
-            let Some(anchor) = self.anchor(dir, mask)? else {
-                continue;
-            };
-            let name = leaf(&row(member, kind));
-            match anchor.entry_identity(name.as_os_str()) {
-                Ok(None) => {}
-                Ok(Some(_)) => return Ok(true),
-                Err(e) => return Err(io_error(&dir.join(&name), e)),
-            }
-        }
-        Ok(false)
-    }
-
-    /// `Ok(false)` when there was nothing to remove.
-    fn remove_in(&self, dir: &Path, mode_mask: u32, file: &Path) -> Result<bool, EnrollError> {
-        let Some(anchor) = self.anchor(dir, mode_mask)? else {
-            return Ok(false);
-        };
-        match anchor.remove(file, None) {
-            Ok(out) => Ok(out.value),
-            Err(e) if is_not_found(&e) => Ok(false),
-            Err(e) => Err(io_error(&dir.join(file), e)),
-        }
-    }
-
-    fn remove_state(&self, member: Member) -> Result<(), EnrollError> {
-        self.remove_in(
-            &self.private,
-            0o027,
-            &leaf(&row(member, ContentKind::EnrollState)),
-        )
-        .map(drop)
-    }
-
-    /// Removes a runner's role id and credential; `true` when either existed.
-    fn remove_login(&self, member: Member) -> Result<bool, EnrollError> {
-        let mut removed = false;
-        for kind in [member.sealed_kind(), member.role_id_kind()] {
-            let (dir, mask) = self.login_dir(member, kind);
-            removed |= self.remove_in(dir, mask, &leaf(&row(member, kind)))?;
-        }
-        Ok(removed)
-    }
-
-    fn write_state(&self, member: Member, state: &AgentState) -> Result<(), EnrollError> {
-        let r = row(member, ContentKind::EnrollState);
+    fn write_state(&self, state: &AgentState) -> Result<(), EnrollError> {
+        let r = row(ContentKind::EnrollState);
         self.existing(&self.private, 0o027)?
             .publish_owned(
                 &leaf(&r),
@@ -416,92 +269,128 @@ impl MintingFiles {
                 self.root,
             )
             .map(drop)
-            .map_err(|e| io_error(&self.state_path(member), e))
+            .map_err(|e| io_error(&self.state_path(), e))
     }
 
-    fn write_role_id(&self, member: Member, role_id: &str) -> Result<(), EnrollError> {
-        let kind = member.role_id_kind();
-        let r = row(member, kind);
-        let (dir, mask) = self.login_dir(member, kind);
-        let owner = match member {
-            Member::Egress => FileOwner {
-                uid: self.root.uid,
-                gid: self.egress_group,
-            },
-            Member::Proxy => FileOwner {
-                uid: self.root.uid,
-                gid: self.proxy_group,
-            },
-            Member::Runner(_) => self.root,
+    fn write_role_id(&self, role_id: &str) -> Result<(), EnrollError> {
+        let r = row(ContentKind::MintRoleId);
+        let owner = FileOwner {
+            uid: self.root.uid,
+            gid: self.egress_group,
         };
-        let path = dir.join(leaf(&r));
-        self.existing(dir, mask)?
+        let path = self.egress.join(leaf(&r));
+        self.existing(&self.egress, 0o022)?
             .publish_owned(&leaf(&r), None, role_id.as_bytes(), Mode(r.mode), owner)
             .map_err(|e| io_error(&path, e))?;
         artifact_write::RELABEL.restorecon(&path);
         Ok(())
     }
 
-    /// Adds the `vault` section to `minting.yaml` when it has none; every other byte stays.
-    pub(crate) fn write_vault_section(&self, yaml: &MintingYaml) -> Result<(), EnrollError> {
-        let name = PathBuf::from(maknae_config::MINTING_FILE);
-        let path = self.egress.join(&name);
-        let section = format!("vault:\n  approle_mount: {DEFAULT_MOUNT}\n");
-        let anchor = self.existing(&self.egress, 0o022)?;
-        let text = match yaml {
-            MintingYaml::Vault(_) => return Ok(()),
-            MintingYaml::Absent => section,
-            MintingYaml::NoVault => {
-                let target = TargetRequired {
-                    owner: Some(self.root.uid),
-                    mode_mask: Some(0o137),
-                    nlink_exactly_one: false,
-                    regular_file: true,
-                    max_bytes: Some(SMALL_FILE),
-                };
-                let out = anchor
-                    .read(&name, None, target)
-                    .map_err(|e| io_error(&path, e))?;
-                let mut text = String::from_utf8(out.value.to_vec())
-                    .map_err(|_| EnrollError::State(format!("{} is not UTF-8", path.display())))?;
-                if !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text + &section
-            }
-        };
-        anchor
-            .publish_owned(
-                &name,
-                None,
-                text.as_bytes(),
-                Mode(0o640),
-                FileOwner {
-                    uid: self.root.uid,
-                    gid: self.egress_group,
-                },
-            )
-            .map_err(|e| io_error(&path, e))?;
-        artifact_write::RELABEL.restorecon(&path);
-        Ok(())
+    /// Points the unit at the credential just sealed and restarts it.
+    fn activate(&self, run: &dyn Run) -> Result<(), EnrollError> {
+        self.write_drop_in()?;
+        super::agent_unit::systemctl(run, &["daemon-reload"])?;
+        try_restart(run, UNIT)
     }
 
-    /// Restarts the member's unit, which loads the credential just placed.
-    fn activate(&self, member: Member, run: &dyn Run) -> Result<(), EnrollError> {
-        match (member, &self.units) {
-            (Member::Egress, Some(units)) => {
-                if self.remove_stale_drop_in(units)? {
-                    super::agent_unit::systemctl(run, &["daemon-reload"])?;
-                }
-                try_restart(run, UNIT)
-            }
-            (Member::Egress | Member::Proxy, None) => Ok(()),
-            (Member::Proxy, Some(_)) | (Member::Runner(_), _) => try_restart(run, member.unit()),
-        }
+    /// The unit stops loading the credential before the file goes, so no start meets a
+    /// credential line whose file is missing.
+    fn deactivate(&self, run: &dyn Run) -> Result<(), EnrollError> {
+        self.remove_drop_in()?;
+        super::agent_unit::systemctl(run, &["daemon-reload"])?;
+        self.remove_login()?;
+        try_restart(run, UNIT)
     }
 }
 
-const STALE_DROP_IN: &str = "50-minting.conf";
+fn root_anchor(
+    dir: &Path,
+    owner: u32,
+    mode_mask: u32,
+) -> Result<Option<maknae_io::Anchor>, EnrollError> {
+    let required = AnchorRequired {
+        owner: Some(owner),
+        mode_mask: Some(mode_mask),
+    };
+    match maknae_io::open_anchor(dir, required, StrategyPref::Auto) {
+        Ok(a) => Ok(Some(a)),
+        Err(e) if is_not_found(&e) => Ok(None),
+        Err(e) => Err(io_error(dir, e)),
+    }
+}
+
+fn state_present(private: &Path, owner: u32) -> Result<bool, EnrollError> {
+    let Some(anchor) = root_anchor(private, owner, 0o027)? else {
+        return Ok(false);
+    };
+    let name = leaf(&row(ContentKind::EnrollState));
+    anchor
+        .entry_identity(name.as_os_str())
+        .map(|e| e.is_some())
+        .map_err(|e| io_error(&private.join(&name), e))
+}
+
+/// A recorded login is placed and taken back only at the Vault it was placed in, which
+/// `bounds` names until this enroll rewrites it.
+pub(crate) fn check_login_vault(
+    bounds: &Path,
+    recorded: Result<String, String>,
+    addr: &str,
+) -> Result<(), EnrollError> {
+    let state = row(ContentKind::EnrollState).path;
+    let same = |a: &str| a.trim_end_matches('/') == addr.trim_end_matches('/');
+    match recorded {
+        Ok(old) if same(&old) => Ok(()),
+        Ok(old) => Err(EnrollError::State(format!(
+            "{} records the Egress Daemon's minting login in the Vault at {old}, which {} names, but --vault-addr is {addr}; nothing was changed. Take the login back from {old} first: remove the GitHub Apps from minting.yaml and run maknae enroll with --vault-addr {old}, then enroll with {addr}",
+            state.display(),
+            bounds.display()
+        ))),
+        Err(e) => Err(EnrollError::State(format!(
+            "{} records the Egress Daemon's minting login, but {} cannot say which Vault holds it: {e}; nothing was changed",
+            state.display(),
+            bounds.display()
+        ))),
+    }
+}
+
+/// Whether an earlier enroll left the Egress Daemon a login on this host.
+pub(crate) fn host_has_login() -> Result<bool, EnrollError> {
+    state_present(&parent(ContentKind::EnrollState), 0)
+}
+
+const DROP_IN: &str = "50-minting.conf";
+
+fn drop_in_dir() -> String {
+    format!("{UNIT}.d")
+}
+
+fn drop_in_text() -> String {
+    format!(
+        "[Service]\nLoadCredentialEncrypted={}:{}\n",
+        maknae_vault::EGRESS_SECRET_ID_CRED_NAME,
+        row(ContentKind::SealedEgressSecretId).path.display()
+    )
+}
+
+struct AsOwner(FileOwner);
+
+impl OwnerResolver for AsOwner {
+    fn resolve(
+        &self,
+        owner: artifact_table::Owner,
+    ) -> Result<(Option<nix::unistd::Uid>, Option<nix::unistd::Gid>), EnrollError> {
+        match owner {
+            artifact_table::Owner::RootRoot => Ok((
+                Some(nix::unistd::Uid::from_raw(self.0.uid)),
+                Some(nix::unistd::Gid::from_raw(self.0.gid)),
+            )),
+            other => Err(EnrollError::Owner(format!(
+                "the Egress Daemon's drop-in is not written as {other:?}"
+            ))),
+        }
+    }
+}
 
 const SYSTEMCTL_NO_SUCH_UNIT: i32 = 5;
 
@@ -524,7 +413,6 @@ fn try_restart(run: &dyn Run, unit: &str) -> Result<(), EnrollError> {
 struct Slot<'a, O> {
     ops: &'a O,
     files: &'a MintingFiles,
-    member: Member,
     mount: &'a str,
 }
 
@@ -536,12 +424,12 @@ impl<O: MintingOps> SecretSlot for Slot<'_, O> {
     }
 
     fn write_state(&self, state: &AgentState) -> Result<(), EnrollError> {
-        self.files.write_state(self.member, state)
+        self.files.write_state(state)
     }
 
     async fn seal(&self, secret: &MaknaeSecret) -> Result<(), EnrollError> {
         self.ops
-            .seal(secret, &self.files.custody_path(self.member))
+            .seal(secret, &self.files.custody_path())
             .await
             .map_err(|e| super::agent::redact_error(e, &super::agent::secret_filter(secret)))
     }
@@ -552,46 +440,54 @@ impl<O: MintingOps> SecretSlot for Slot<'_, O> {
 
     fn orphaned(&self, accessor: String, cause: EnrollError, recorded: bool) -> EnrollError {
         EnrollError::MemberOrphanedAccessor {
-            member: self.member.label(),
+            member: LABEL.to_string(),
             accessor,
             cause: cause.to_string(),
-            state: self.files.state_path(self.member),
+            state: self.files.state_path(),
             recorded,
         }
     }
 }
 
-/// Mints and seals a new SecretID for `member`, then retires the earlier ones; the count retired.
-pub(crate) async fn enroll_member<O: MintingOps>(
+/// Refuses a mount other than the one the state file records, before anything is minted or
+/// written.
+pub(crate) fn check_recorded_mount(files: &MintingFiles, mount: &str) -> Result<(), EnrollError> {
+    let source = "minting.yaml vault.approle_mount";
+    let recorded = files.read_state()?.approle_mount;
+    if !recorded.is_empty() && recorded != mount {
+        return Err(EnrollError::State(format!(
+            "{} records SecretIDs for {ROLE} on AppRole mount {recorded}, but {source} is {mount}; set {source} to {recorded} and run maknae enroll again, or destroy those SecretIDs in Vault and remove the file",
+            files.state_path().display(),
+        )));
+    }
+    Ok(())
+}
+
+/// Mints and seals a new SecretID for the Egress Daemon, then retires the earlier ones; the
+/// count retired.
+pub(crate) async fn enroll_egress<O: MintingOps>(
     ops: &O,
     files: &MintingFiles,
     run: &dyn Run,
-    member: Member,
     mount: &str,
 ) -> Result<usize, EnrollError> {
     let _slot = files.lock_slot()?;
-    let prior = files.read_state(member)?;
+    let prior = files.read_state()?;
     if !prior.approle_mount.is_empty() && prior.approle_mount != mount {
         return Err(EnrollError::State(format!(
-            "{} records SecretIDs for {} on AppRole mount {}, but this enrollment names {mount}; destroy those SecretIDs in Vault, remove the file, and run maknae enroll again",
-            files.state_path(member).display(),
-            member.role(),
+            "{} records SecretIDs for {ROLE} on AppRole mount {}, but this enrollment names {mount}; destroy those SecretIDs in Vault, remove the file, and run maknae enroll again",
+            files.state_path().display(),
             prior.approle_mount
         )));
     }
     let role_id = ops.read_role_id(mount).await?;
-    files.write_role_id(member, &role_id)?;
+    files.write_role_id(&role_id)?;
     let base = AgentState {
         approle_mount: mount.to_string(),
-        role: member.role(),
+        role: ROLE.to_string(),
         ..prior
     };
-    let slot = Slot {
-        ops,
-        files,
-        member,
-        mount,
-    };
+    let slot = Slot { ops, files, mount };
     let (acc, ()) = secret_slot::mint_and_seal(&slot, &base).await?;
     let listed = ops.list_accessors(mount).await?;
     let retiring = secret_slot::retiring(&base, &listed, &acc);
@@ -601,47 +497,46 @@ pub(crate) async fn enroll_member<O: MintingOps>(
         retiring: retiring.clone(),
         ..base
     };
-    files.write_state(member, &live)?;
-    files.activate(member, run)?;
+    files.write_state(&live)?;
+    files.activate(run)?;
     let (_, failures) = secret_slot::retire(&slot, live).await?;
     if !failures.is_empty() {
         return Err(EnrollError::MemberRetireFailed {
-            member: member.label(),
+            member: LABEL.to_string(),
             accessors: failures,
-            state: files.state_path(member),
+            state: files.state_path(),
             cause: None,
         });
     }
     Ok(retiring.len())
 }
 
-/// Local revocation first, so it never waits on Vault: remove the login files, restart the unit,
-/// then destroy the recorded SecretIDs, and delete the state file last. A failure at any step
-/// leaves the state file and the next enroll redoes the sequence, every step idempotent. A
+/// Takes back a login `minting.yaml` no longer asks for: the drop-in and the login files go and
+/// the unit restarts before Vault is reached, then every SecretID recorded or listed for the role
+/// is destroyed, and the state file goes last so a failure is retried by the next enroll. A
 /// destroy that fails stays recorded under `retiring`, unless Vault no longer has the role or
-/// mount: those SecretIDs are gone with it.
-pub(crate) async fn withdraw_runner<O: MintingOps>(
+/// mount.
+pub(crate) async fn withdraw_egress<O: MintingOps>(
     ops: &O,
     files: &MintingFiles,
     run: &dyn Run,
-    audience: Audience,
 ) -> Result<usize, EnrollError> {
-    let member = Member::Runner(audience);
     let _slot = files.lock_slot()?;
-    let prior = files.read_state(member)?;
-    files.remove_login(member)?;
-    try_restart(run, member.unit())?;
-    if prior.approle_mount.is_empty() {
-        files.remove_state(member)?;
-        return Ok(0);
-    }
+    let prior = files.read_state()?;
+    files.deactivate(run)?;
     let mount = prior.approle_mount.clone();
-    let all = dedup(
+    let listed = if mount.is_empty() {
+        Vec::new()
+    } else {
+        listed_at_vault(ops, &mount).await?
+    };
+    let all = super::agent::dedup(
         prior
             .live
             .iter()
             .chain(&prior.pending)
-            .chain(&prior.retiring),
+            .chain(&prior.retiring)
+            .chain(&listed),
     );
     let retiring = AgentState {
         live: Vec::new(),
@@ -649,11 +544,10 @@ pub(crate) async fn withdraw_runner<O: MintingOps>(
         retiring: all.clone(),
         ..prior
     };
-    files.write_state(member, &retiring)?;
+    files.write_state(&retiring)?;
     let slot = Slot {
         ops,
         files,
-        member,
         mount: &mount,
     };
     let (_, failures) = secret_slot::retire(&slot, retiring).await?;
@@ -665,186 +559,66 @@ pub(crate) async fn withdraw_runner<O: MintingOps>(
         };
         if let Some(cause) = cause {
             return Err(EnrollError::MemberRetireFailed {
-                member: member.label(),
+                member: LABEL.to_string(),
                 accessors: failures,
-                state: files.state_path(member),
+                state: files.state_path(),
                 cause,
             });
         }
     }
-    files.remove_state(member)?;
+    files.remove_state()?;
     Ok(all.len())
 }
 
-#[derive(Debug)]
-pub(crate) struct Enrolled {
-    pub member: Member,
-    pub mount: String,
-    pub retired: usize,
-}
-
-fn members(runners: &[Audience]) -> impl Iterator<Item = Member> + '_ {
-    [Member::Egress, Member::Proxy]
-        .into_iter()
-        .chain(runners.iter().map(|a| Member::Runner(*a)))
-}
-
-fn planned<'a>(
-    egress_mount: &'a str,
-    proxy_mount: &'a str,
-    runners: &'a [Audience],
-    runner_mount: &'a str,
-) -> impl Iterator<Item = (Member, &'a str, &'static str)> + 'a {
-    members(runners).map(move |member| match member {
-        Member::Egress => (member, egress_mount, "minting.yaml vault.approle_mount"),
-        Member::Proxy => (member, proxy_mount, "--proxy-approle-mount"),
-        Member::Runner(_) => (member, runner_mount, "--runner-approle-mount"),
-    })
-}
-
-/// maknaed's binary, then each binary a planned member's keychain item is trusted to, with the
-/// signing identifier its release check pins.
-#[cfg(any(test, target_os = "macos"))]
-pub(crate) fn release_binaries(runners: &[Audience]) -> Vec<(&'static str, &'static str)> {
-    use super::keychain_write::{signing_identifier, DAEMON_BINARY};
-    let mut out = vec![(
-        DAEMON_BINARY,
-        signing_identifier(maknae_vault::KeychainPlane::Daemon),
-    )];
-    for (plane, binary) in members(runners).filter_map(keychain_item) {
-        let entry = (binary, signing_identifier(plane));
-        if !out.contains(&entry) {
-            out.push(entry);
-        }
+/// The role's SecretIDs at Vault, none when Vault no longer has the role or mount.
+async fn listed_at_vault<O: MintingOps>(ops: &O, mount: &str) -> Result<Vec<String>, EnrollError> {
+    match ops.list_accessors(mount).await {
+        Ok(listed) => Ok(listed),
+        Err(e) => match ops.role_exists(mount).await {
+            Ok(false) => Ok(Vec::new()),
+            Ok(true) | Err(_) => Err(e),
+        },
     }
-    out
-}
-
-/// Refuses a member whose state file records a mount other than the one this enrollment names,
-/// before anything is minted or written.
-pub(crate) fn check_planned_mounts(
-    files: &MintingFiles,
-    egress_mount: &str,
-    proxy_mount: &str,
-    runners: &[Audience],
-    runner_mount: &str,
-) -> Result<(), EnrollError> {
-    for (member, mount, source) in planned(egress_mount, proxy_mount, runners, runner_mount) {
-        let recorded = files.read_state(member)?.approle_mount;
-        if !recorded.is_empty() && recorded != mount {
-            return Err(EnrollError::State(format!(
-                "{} records SecretIDs for {} on AppRole mount {recorded}, but {source} is {mount}; set {source} to {recorded} and run maknae enroll again, or destroy those SecretIDs in Vault and remove the file",
-                files.state_path(member).display(),
-                member.role(),
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// The Egress Daemon first, then the proxy, then each runner; a failure stops the sequence where
-/// it is. A runner audience left out of `runners` is withdrawn.
-pub(crate) async fn enroll_all<O: MintingOps>(
-    ops: impl Fn(Member) -> O,
-    files: &MintingFiles,
-    run: &dyn Run,
-    yaml: &MintingYaml,
-    proxy_mount: &str,
-    runners: &[Audience],
-    runner_mount: &str,
-) -> Result<Vec<Enrolled>, EnrollError> {
-    files.write_vault_section(yaml)?;
-    let mut done = Vec::new();
-    for (member, mount, _) in planned(yaml.mount(), proxy_mount, runners, runner_mount) {
-        let retired = enroll_member(&ops(member), files, run, member, mount).await?;
-        done.push(Enrolled {
-            member,
-            mount: mount.to_string(),
-            retired,
-        });
-    }
-    for audience in [Audience::People, Audience::Agents] {
-        let member = Member::Runner(audience);
-        if !runners.contains(&audience) && files.has_footprint(member)? {
-            withdraw_runner(&ops(Member::Runner(audience)), files, run, audience).await?;
-        }
-    }
-    Ok(done)
 }
 
 pub(crate) struct RealMintingOps<'a> {
     pub client: &'a maknae_vault::OperatorClient,
     pub verbose: bool,
-    pub member: Member,
-    #[cfg(target_os = "macos")]
-    pub release_team: &'a str,
 }
 
 impl MintingOps for RealMintingOps<'_> {
     async fn read_role_id(&self, mount: &str) -> Result<String, EnrollError> {
-        Ok(self.client.read_role_id(mount, &self.member.role()).await?)
+        Ok(self.client.read_role_id(mount, ROLE).await?)
     }
 
     async fn mint(&self, mount: &str) -> Result<(MaknaeSecret, String), EnrollError> {
-        Ok(self
-            .client
-            .mint_secret_id(mount, &self.member.role())
-            .await?)
+        Ok(self.client.mint_secret_id(mount, ROLE).await?)
     }
 
     async fn list_accessors(&self, mount: &str) -> Result<Vec<String>, EnrollError> {
-        Ok(self
-            .client
-            .list_secret_id_accessors(mount, &self.member.role())
-            .await?)
+        Ok(self.client.list_secret_id_accessors(mount, ROLE).await?)
     }
 
     async fn destroy(&self, mount: &str, accessor: &str) -> Result<(), EnrollError> {
         Ok(self
             .client
-            .destroy_accessor_if_present(mount, &self.member.role(), accessor)
+            .destroy_accessor_if_present(mount, ROLE, accessor)
             .await?)
     }
 
     async fn role_exists(&self, mount: &str) -> Result<bool, EnrollError> {
-        Ok(self
-            .client
-            .find_role_id(mount, &self.member.role())
-            .await?
-            .is_some())
+        Ok(self.client.find_role_id(mount, ROLE).await?.is_some())
     }
 
-    #[cfg(not(target_os = "macos"))]
     async fn seal(&self, secret: &MaknaeSecret, custody: &Path) -> Result<(), EnrollError> {
         super::seal_linux(
             secret.expose().as_bytes(),
             custody,
-            &self.member.credential_name(),
+            maknae_vault::EGRESS_SECRET_ID_CRED_NAME,
             self.verbose,
         )
         .await?;
         own_sealed(
-            self.member,
-            custody,
-            &artifact_write::RealOwnerResolver {
-                operator_uid: 0,
-                operator_gid: 0,
-            },
-        )
-    }
-
-    #[cfg(target_os = "macos")]
-    async fn seal(&self, secret: &MaknaeSecret, custody: &Path) -> Result<(), EnrollError> {
-        let _ = self.verbose;
-        let Some((plane, binary)) = keychain_item(self.member) else {
-            return Err(EnrollError::State(
-                "the tool runners exist only on Linux".to_string(),
-            ));
-        };
-        super::keychain_write::seal_secret_macos(secret.expose(), plane, binary, self.release_team)
-            .await?;
-        write_pointer(
-            self.member,
             custody,
             &artifact_write::RealOwnerResolver {
                 operator_uid: 0,
@@ -854,85 +628,12 @@ impl MintingOps for RealMintingOps<'_> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn own_sealed(
-    member: Member,
-    custody: &Path,
-    resolver: &dyn OwnerResolver,
-) -> Result<(), EnrollError> {
+fn own_sealed(custody: &Path, resolver: &dyn OwnerResolver) -> Result<(), EnrollError> {
     artifact_write::apply_ownership_and_mode(
         &Artifact {
             path: custody.to_path_buf(),
-            ..row(member, member.sealed_kind())
+            ..row(ContentKind::SealedEgressSecretId)
         },
-        resolver,
-    )
-}
-
-/// The System keychain item a member's SecretID is kept in on macOS, and the binary it is
-/// trusted to; `None` for a member that does not run there.
-#[cfg(any(test, target_os = "macos"))]
-fn keychain_item(member: Member) -> Option<(maknae_vault::KeychainPlane, &'static str)> {
-    match member {
-        Member::Egress => Some((
-            maknae_vault::KeychainPlane::EgressSecretId,
-            super::keychain_write::EGRESS_BINARY,
-        )),
-        Member::Proxy => Some((
-            maknae_vault::KeychainPlane::ProxySecretId,
-            super::keychain_write::PROXY_BINARY,
-        )),
-        Member::Runner(_) => None,
-    }
-}
-
-#[cfg(any(test, target_os = "macos"))]
-fn launchd_label(member: Member) -> Option<&'static str> {
-    match member {
-        Member::Egress => Some("io.maknae.maknae-egress"),
-        Member::Proxy => Some("io.maknae.maknae-proxy"),
-        Member::Runner(_) => None,
-    }
-}
-
-/// The restart for each enrolled member whose launchd job may still hold the SecretID enroll
-/// replaced: one launchd holds, or one whose state `launchctl print` could not tell.
-#[cfg(any(test, target_os = "macos"))]
-pub(crate) fn loaded_jobs(run: &dyn Run, done: &[Enrolled]) -> Vec<(Member, String)> {
-    done.iter()
-        .filter_map(|e| launchd_label(e.member).map(|label| (e.member, format!("system/{label}"))))
-        .filter(|(_, target)| super::agent_launchd::job_loaded(run, target).unwrap_or(true))
-        .map(|(member, target)| (member, format!("launchctl kickstart -k {target}")))
-        .collect()
-}
-
-#[cfg(target_os = "macos")]
-fn write_pointer(
-    member: Member,
-    custody: &Path,
-    resolver: &dyn OwnerResolver,
-) -> Result<(), EnrollError> {
-    let (plane, kind) = match member {
-        Member::Egress => (
-            maknae_vault::KeychainPlane::EgressSecretId,
-            ContentKind::EgressSecretIdPointer,
-        ),
-        Member::Proxy => (
-            maknae_vault::KeychainPlane::ProxySecretId,
-            ContentKind::ProxySecretIdPointer,
-        ),
-        Member::Runner(_) => {
-            return Err(EnrollError::State(
-                "the tool runners exist only on Linux".to_string(),
-            ))
-        }
-    };
-    artifact_write::write_file(
-        &Artifact {
-            path: custody.to_path_buf(),
-            ..row(member, kind)
-        },
-        maknae_vault::pointer_document(plane).as_bytes(),
         resolver,
     )
 }
@@ -952,11 +653,6 @@ mod tests {
     const SENTINEL: &str = "e9e55e11-0000-4000-8000-5ec7e7aa0000";
     const ROLE_ID: &str = "egress-role-uuid-1111";
     const MOUNT: &str = "maknae-egress-approle";
-    const RUNNER_MOUNT: &str = "maknae-runner-approle";
-    const DAEMON_MOUNT: &str = "maknae-approle";
-    const PROXY_MOUNT: &str = "maknae-proxy-approle";
-    const PEOPLE: Member = Member::Runner(Audience::People);
-    const AGENTS: Member = Member::Runner(Audience::Agents);
 
     #[derive(Default)]
     struct Fake {
@@ -965,13 +661,23 @@ mod tests {
         fail: HashSet<String>,
         minted: Cell<u32>,
         role_gone: bool,
-        role_check_fails: bool,
-        unit_missing: bool,
+        state_at_destroy: Option<PathBuf>,
+        seen: RefCell<Vec<AgentState>>,
+        on_disk: Option<(PathBuf, PathBuf)>,
+        at: RefCell<Vec<(String, bool, bool)>>,
     }
 
     impl Fake {
         fn log(&self) -> Vec<String> {
             self.log.borrow().clone()
+        }
+
+        fn probe(&self, what: &str) {
+            if let Some((drop_in, custody)) = &self.on_disk {
+                self.at
+                    .borrow_mut()
+                    .push((what.to_string(), drop_in.exists(), custody.exists()));
+            }
         }
 
         fn push(&self, line: String) -> Result<(), EnrollError> {
@@ -1010,18 +716,22 @@ mod tests {
         }
 
         async fn destroy(&self, mount: &str, accessor: &str) -> Result<(), EnrollError> {
+            if let Some(state) = &self.state_at_destroy {
+                let text = std::fs::read_to_string(state).unwrap();
+                self.seen
+                    .borrow_mut()
+                    .push(AgentState::parse(&text).unwrap());
+            }
             self.push(format!("destroy {mount} {accessor}"))
         }
 
         async fn role_exists(&self, mount: &str) -> Result<bool, EnrollError> {
             self.push(format!("role_exists {mount}"))?;
-            if self.role_check_fails {
-                return Err(EnrollError::State("vault unreachable".into()));
-            }
             Ok(!self.role_gone)
         }
 
         async fn seal(&self, secret: &MaknaeSecret, custody: &Path) -> Result<(), EnrollError> {
+            self.probe("seal");
             self.push("seal".into())?;
             std::fs::write(custody, secret.expose().as_bytes()).unwrap();
             std::fs::set_permissions(custody, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1029,42 +739,15 @@ mod tests {
         }
     }
 
-    impl MintingOps for &Fake {
-        async fn read_role_id(&self, mount: &str) -> Result<String, EnrollError> {
-            (**self).read_role_id(mount).await
-        }
-        async fn mint(&self, mount: &str) -> Result<(MaknaeSecret, String), EnrollError> {
-            (**self).mint(mount).await
-        }
-        async fn list_accessors(&self, mount: &str) -> Result<Vec<String>, EnrollError> {
-            (**self).list_accessors(mount).await
-        }
-        async fn destroy(&self, mount: &str, accessor: &str) -> Result<(), EnrollError> {
-            (**self).destroy(mount, accessor).await
-        }
-        async fn role_exists(&self, mount: &str) -> Result<bool, EnrollError> {
-            (**self).role_exists(mount).await
-        }
-        async fn seal(&self, secret: &MaknaeSecret, custody: &Path) -> Result<(), EnrollError> {
-            (**self).seal(secret, custody).await
-        }
-    }
-
     impl Run for Fake {
         fn run(&self, program: Program, args: &[String]) -> Result<Ran, String> {
             let line = format!("{program} {}", args.join(" "));
-            let missing = self.unit_missing && line.contains("try-restart");
-            let ok = !self.fail.contains(&line) && !missing;
+            self.probe(&line);
+            let ok = !self.fail.contains(&line);
             self.log.borrow_mut().push(line);
             Ok(Ran {
                 ok,
-                code: Some(if ok {
-                    0
-                } else if missing {
-                    5
-                } else {
-                    1
-                }),
+                code: Some(if ok { 0 } else { 1 }),
                 stdout: String::new(),
                 stderr: String::new(),
             })
@@ -1082,7 +765,7 @@ mod tests {
     }
 
     struct Host {
-        _dirs: [Scratch; 4],
+        _dirs: [Scratch; 3],
         files: MintingFiles,
     }
 
@@ -1092,31 +775,20 @@ mod tests {
             std::fs::set_permissions(&*d, std::fs::Permissions::from_mode(0o750)).unwrap();
             d
         };
-        let (e, x, p, u) = (dir("egress"), dir("proxy"), dir("private"), dir("units"));
+        let (e, p, u) = (dir("egress"), dir("private"), dir("units"));
         let me = FileOwner {
             uid: nix::unistd::geteuid().as_raw(),
             gid: nix::unistd::getegid().as_raw(),
         };
-        let other = ["everyone", "staff", "admin", "wheel", "adm", "users"]
-            .into_iter()
-            .filter(|name| maknae_io::in_group(me.uid, name).unwrap_or(false))
-            .filter_map(|name| maknae_io::group_by_name(name).ok().flatten())
-            .map(|g| g.gid.as_raw())
-            .find(|g| *g != me.gid)
-            .unwrap_or(me.gid);
         let files = MintingFiles {
             egress: e.to_path_buf(),
-            proxy: x.to_path_buf(),
             private: p.to_path_buf(),
-            units: Some(u.to_path_buf()),
-            egress_custody: ContentKind::SealedEgressSecretId,
-            proxy_custody: ContentKind::SealedProxySecretId,
+            units: u.to_path_buf(),
             root: me,
             egress_group: me.gid,
-            proxy_group: other,
         };
         Host {
-            _dirs: [e, x, p, u],
+            _dirs: [e, p, u],
             files,
         }
     }
@@ -1125,24 +797,17 @@ mod tests {
         fn role_id(&self) -> PathBuf {
             self.files.egress.join("role-id")
         }
-        fn state(&self) -> PathBuf {
-            self.files.private.join("maknae-egress-enroll-state.yaml")
-        }
-        fn read_state(&self, member: Member) -> AgentState {
-            AgentState::parse(&std::fs::read_to_string(self.files.state_path(member)).unwrap())
-                .unwrap()
+        fn read_state(&self) -> AgentState {
+            AgentState::parse(&std::fs::read_to_string(self.files.state_path()).unwrap()).unwrap()
         }
         fn write_state(&self, live: &[&str]) {
             self.files
-                .write_state(
-                    Member::Egress,
-                    &AgentState {
-                        approle_mount: MOUNT.into(),
-                        role: ROLE.into(),
-                        live: strings(live),
-                        ..AgentState::default()
-                    },
-                )
+                .write_state(&AgentState {
+                    approle_mount: MOUNT.into(),
+                    role: ROLE.into(),
+                    live: strings(live),
+                    ..AgentState::default()
+                })
                 .unwrap();
         }
         fn yaml(&self) -> PathBuf {
@@ -1150,62 +815,93 @@ mod tests {
         }
     }
 
-    async fn egress(h: &Host, fake: &Fake) -> Result<usize, EnrollError> {
-        enroll_member(fake, &h.files, fake, Member::Egress, MOUNT).await
+    #[test]
+    fn a_missing_private_directory_is_no_login_and_an_untrusted_one_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, _) = scratch_anchor("minting-private-trust");
+        let me = maknae_io::effective_uid();
+        let private = base.join("private");
+        assert!(!state_present(&private, me).unwrap());
+        assert!(!state_present(&private.join("below"), me).unwrap());
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(!state_present(&private, me).unwrap());
+        let state = private.join(leaf(&row(ContentKind::EnrollState)));
+        std::fs::write(&state, "live: []\n").unwrap();
+        assert!(state_present(&private, me).unwrap());
+        let refused = |owner: u32| match state_present(&private, owner) {
+            Err(e @ EnrollError::Io { .. }) => e,
+            other => panic!("{other:?}"),
+        };
+        refused(me + 1);
+        std::fs::remove_file(&state).unwrap();
+        refused(me + 1);
+        for mode in [0o770, 0o757] {
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(mode)).unwrap();
+            refused(me);
+        }
     }
 
-    async fn runner(h: &Host, fake: &Fake, member: Member) -> Result<usize, EnrollError> {
-        enroll_member(fake, &h.files, fake, member, RUNNER_MOUNT).await
+    async fn egress(h: &Host, fake: &Fake) -> Result<usize, EnrollError> {
+        enroll_egress(fake, &h.files, fake, MOUNT).await
     }
 
     const RESTART: &str = "/usr/bin/systemctl try-restart maknae-egress.service";
-    const RUNNER_RESTART: &str = "/usr/bin/systemctl try-restart maknae-tool-run.service";
-    const RUNNER_AGENT_RESTART: &str =
-        "/usr/bin/systemctl try-restart maknae-tool-run-agent.service";
+    const RELOAD: &str = "/usr/bin/systemctl daemon-reload";
+    const DROP_IN_TEXT: &str = "[Service]\nLoadCredentialEncrypted=maknae-egress-secret-id:/etc/maknae/private/maknae-egress-secret-id.cred\n";
+
+    impl Host {
+        fn drop_in(&self) -> PathBuf {
+            self.files
+                .units
+                .join("maknae-egress.service.d/50-minting.conf")
+        }
+        fn has_state(&self) -> bool {
+            state_present(&self.files.private, self.files.root.uid).unwrap()
+        }
+        fn files_again(&self) -> MintingFiles {
+            MintingFiles {
+                egress: self.files.egress.clone(),
+                private: self.files.private.clone(),
+                units: self.files.units.clone(),
+                root: self.files.root,
+                egress_group: self.files.egress_group,
+            }
+        }
+        fn probing(&self) -> Fake {
+            Fake {
+                on_disk: Some((self.drop_in(), self.files.custody_path())),
+                ..Fake::default()
+            }
+        }
+    }
 
     #[tokio::test]
-    async fn enrolling_the_egress_daemon_removes_the_stale_minting_drop_in_and_reloads_first() {
-        let h = host("stale-drop-in");
-        let units = h.files.units.clone().unwrap();
-        let dir = units.join("maknae-egress.service.d");
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("50-minting.conf"), "[Service]\n").unwrap();
-        let fake = Fake::default();
+    async fn the_drop_in_is_written_after_the_sealed_credential_then_the_unit_reloads_and_restarts()
+    {
+        let h = host("drop-in");
+        let fake = h.probing();
         assert_eq!(egress(&h, &fake).await.unwrap(), 0);
-        assert!(!dir.exists());
-        let log = fake.log();
+        assert_eq!(std::fs::read_to_string(h.drop_in()).unwrap(), DROP_IN_TEXT);
+        let meta = std::fs::metadata(h.drop_in()).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o644);
+        assert_eq!(meta.uid(), h.files.root.uid);
         assert_eq!(
-            log[log.len() - 2..],
-            strings(&["/usr/bin/systemctl daemon-reload", RESTART])
+            *fake.at.borrow(),
+            [
+                ("seal".to_string(), false, false),
+                (RELOAD.to_string(), true, true),
+                (RESTART.to_string(), true, true),
+            ]
         );
+        let log = fake.log();
+        assert_eq!(log[log.len() - 2..], strings(&[RELOAD, RESTART]));
     }
 
     #[tokio::test]
-    async fn a_stale_minting_drop_in_beside_another_keeps_the_directory() {
-        let h = host("stale-drop-in-kept");
-        let dir = h
-            .files
-            .units
-            .clone()
-            .unwrap()
-            .join("maknae-egress.service.d");
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("50-minting.conf"), "[Service]\n").unwrap();
-        std::fs::write(dir.join("60-site.conf"), "[Service]\n").unwrap();
-        egress(&h, &Fake::default()).await.unwrap();
-        assert!(!dir.join("50-minting.conf").exists());
-        assert!(dir.join("60-site.conf").exists());
-    }
-
-    #[tokio::test]
-    async fn a_stale_drop_in_that_cannot_be_removed_fails_naming_it_and_restarts_nothing() {
-        let h = host("stale-drop-in-stuck");
-        let stuck = h
-            .files
-            .units
-            .clone()
-            .unwrap()
-            .join("maknae-egress.service.d/50-minting.conf");
+    async fn a_drop_in_that_cannot_be_written_fails_naming_it_restarts_nothing_and_runs_again() {
+        let h = host("drop-in-stuck");
+        let stuck = h.drop_in();
         std::fs::create_dir_all(stuck.join("inner")).unwrap();
         let fake = Fake::default();
         let e = egress(&h, &fake).await.unwrap_err().to_string();
@@ -1215,6 +911,38 @@ mod tests {
             "{:?}",
             fake.log()
         );
+        assert_eq!(h.read_state().live, strings(&["acc-new"]));
+
+        std::fs::remove_dir_all(&stuck).unwrap();
+        let again = Fake {
+            listed: strings(&["acc-new"]),
+            minted: Cell::new(1),
+            ..Fake::default()
+        };
+        assert_eq!(egress(&h, &again).await.unwrap(), 1);
+        assert!(again.log().contains(&format!("destroy {MOUNT} acc-new")));
+        assert_eq!(std::fs::read_to_string(h.drop_in()).unwrap(), DROP_IN_TEXT);
+        assert_eq!(h.read_state().live, strings(&["acc-new-1"]));
+    }
+
+    #[tokio::test]
+    async fn a_reload_that_fails_after_the_drop_in_is_written_runs_again() {
+        let h = host("drop-in-reload");
+        let fake = Fake {
+            fail: [RELOAD.to_string()].into(),
+            ..Fake::default()
+        };
+        assert!(egress(&h, &fake).await.is_err());
+        assert!(!fake.log().contains(&RESTART.to_string()));
+        assert!(h.drop_in().exists());
+        let again = Fake {
+            listed: strings(&["acc-new"]),
+            minted: Cell::new(1),
+            ..Fake::default()
+        };
+        assert_eq!(egress(&h, &again).await.unwrap(), 1);
+        let log = again.log();
+        assert!(log.contains(&RESTART.to_string()), "{log:?}");
     }
 
     #[tokio::test]
@@ -1227,11 +955,11 @@ mod tests {
         assert_eq!(meta.mode() & 0o7777, 0o640);
         assert_eq!(meta.gid(), h.files.egress_group);
         assert_eq!(
-            std::fs::read_to_string(h.files.custody_path(Member::Egress)).unwrap(),
+            std::fs::read_to_string(h.files.custody_path()).unwrap(),
             SENTINEL
         );
         assert_eq!(
-            h.files.custody_path(Member::Egress),
+            h.files.custody_path(),
             h.files.private.join("maknae-egress-secret-id.cred")
         );
         assert_eq!(
@@ -1241,11 +969,12 @@ mod tests {
                 &format!("mint {MOUNT}"),
                 "seal",
                 &format!("list {MOUNT}"),
+                RELOAD,
                 RESTART,
             ])
         );
         assert_eq!(
-            h.read_state(Member::Egress),
+            h.read_state(),
             AgentState {
                 approle_mount: MOUNT.into(),
                 role: ROLE.into(),
@@ -1255,68 +984,22 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_runner_gets_a_root_only_role_id_and_sealed_secret_id_and_a_restart() {
-        let h = host("runner");
-        let fake = Fake::default();
-        assert_eq!(runner(&h, &fake, PEOPLE).await.unwrap(), 0);
-        let role_id = h.files.private.join("maknae-tool-run-people-approle-id");
-        assert_eq!(std::fs::read_to_string(&role_id).unwrap(), ROLE_ID);
-        let meta = std::fs::metadata(&role_id).unwrap();
-        assert_eq!(meta.mode() & 0o7777, 0o400);
-        assert_eq!(meta.gid(), h.files.root.gid);
-        assert_eq!(
-            h.files.custody_path(PEOPLE),
-            h.files
-                .private
-                .join("maknae-tool-run-people-secret-id.cred")
-        );
-        assert_eq!(
-            std::fs::read_to_string(h.files.custody_path(PEOPLE)).unwrap(),
-            SENTINEL
-        );
-        assert_eq!(
-            fake.log(),
-            strings(&[
-                &format!("read_role_id {RUNNER_MOUNT}"),
-                &format!("mint {RUNNER_MOUNT}"),
-                "seal",
-                &format!("list {RUNNER_MOUNT}"),
-                "/usr/bin/systemctl try-restart maknae-tool-run.service",
-            ])
-        );
-        assert_eq!(
-            h.read_state(PEOPLE),
-            AgentState {
-                approle_mount: RUNNER_MOUNT.into(),
-                role: "maknae-tool-run-people".into(),
-                live: strings(&["acc-new"]),
-                ..AgentState::default()
+    #[test]
+    fn a_unit_that_is_not_installed_is_not_running_and_any_other_failure_is_refused() {
+        for (code, ok) in [(5, true), (1, false)] {
+            struct Exit(i32);
+            impl Run for Exit {
+                fn run(&self, _: Program, _: &[String]) -> Result<Ran, String> {
+                    Ok(Ran {
+                        ok: false,
+                        code: Some(self.0),
+                        stdout: String::new(),
+                        stderr: "no".into(),
+                    })
+                }
             }
-        );
-        assert!(!h.role_id().exists());
-        assert!(!h.state().exists());
-    }
-
-    #[tokio::test]
-    async fn each_audience_has_its_own_files_state_and_unit() {
-        let h = host("audiences");
-        let fake = Fake::default();
-        runner(&h, &fake, PEOPLE).await.unwrap();
-        runner(&h, &fake, AGENTS).await.unwrap();
-        assert_ne!(h.files.custody_path(PEOPLE), h.files.custody_path(AGENTS));
-        assert_ne!(h.files.state_path(PEOPLE), h.files.state_path(AGENTS));
-        assert_eq!(h.read_state(AGENTS).role, "maknae-tool-run-agents");
-        assert_eq!(h.read_state(PEOPLE).role, "maknae-tool-run-people");
-        assert!(h
-            .files
-            .private
-            .join("maknae-tool-run-agents-approle-id")
-            .exists());
-        assert_eq!(
-            fake.log().last().unwrap(),
-            "/usr/bin/systemctl try-restart maknae-tool-run-agent.service"
-        );
+            assert_eq!(try_restart(&Exit(code), UNIT).is_ok(), ok, "{code}");
+        }
     }
 
     #[tokio::test]
@@ -1324,48 +1007,12 @@ mod tests {
         let h = host("again");
         let fake = Fake::default();
         egress(&h, &fake).await.unwrap();
-        runner(&h, &fake, PEOPLE).await.unwrap();
         let role_id = std::fs::read(h.role_id()).unwrap();
         assert_eq!(egress(&h, &fake).await.unwrap(), 1);
-        assert_eq!(runner(&h, &fake, PEOPLE).await.unwrap(), 1);
         assert_eq!(std::fs::read(h.role_id()).unwrap(), role_id);
-        assert_eq!(h.read_state(Member::Egress).live, strings(&["acc-new-2"]));
-        assert_eq!(h.read_state(PEOPLE).live, strings(&["acc-new-3"]));
-        assert!(h.read_state(PEOPLE).retiring.is_empty());
+        assert_eq!(h.read_state().live, strings(&["acc-new-1"]));
+        assert!(h.read_state().retiring.is_empty());
         assert!(fake.log().contains(&format!("destroy {MOUNT} acc-new")));
-        assert!(fake
-            .log()
-            .contains(&format!("destroy {RUNNER_MOUNT} acc-new-1")));
-    }
-
-    #[tokio::test]
-    async fn on_macos_the_egress_secret_id_goes_to_the_pointer_and_no_unit_is_touched() {
-        let mut h = host("darwin");
-        h.files.units = None;
-        h.files.egress_custody = ContentKind::EgressSecretIdPointer;
-        let fake = Fake::default();
-        assert_eq!(egress(&h, &fake).await.unwrap(), 0);
-        let pointer = h
-            .files
-            .egress
-            .join("maknae-egress-approle-secret-id.keychain");
-        assert_eq!(h.files.custody_path(Member::Egress), pointer);
-        assert_eq!(std::fs::read_to_string(&pointer).unwrap(), SENTINEL);
-        assert!(!h
-            .files
-            .private
-            .join("maknae-egress-secret-id.cred")
-            .exists());
-        assert_eq!(std::fs::read_to_string(h.role_id()).unwrap(), ROLE_ID);
-        assert_eq!(
-            fake.log(),
-            strings(&[
-                &format!("read_role_id {MOUNT}"),
-                &format!("mint {MOUNT}"),
-                "seal",
-                &format!("list {MOUNT}"),
-            ])
-        );
     }
 
     #[tokio::test]
@@ -1384,17 +1031,18 @@ mod tests {
                 &format!("mint {MOUNT}"),
                 "seal",
                 &format!("list {MOUNT}"),
+                RELOAD,
                 RESTART,
                 &format!("destroy {MOUNT} old"),
                 &format!("destroy {MOUNT} stray"),
             ])
         );
         assert_eq!(
-            std::fs::read_to_string(h.files.custody_path(Member::Egress)).unwrap(),
+            std::fs::read_to_string(h.files.custody_path()).unwrap(),
             SENTINEL
         );
         assert_eq!(
-            h.read_state(Member::Egress),
+            h.read_state(),
             AgentState {
                 approle_mount: MOUNT.into(),
                 role: ROLE.into(),
@@ -1419,7 +1067,7 @@ mod tests {
                 &format!("destroy {MOUNT} acc-new"),
             ])
         );
-        assert_eq!(h.read_state(Member::Egress).live, strings(&["old"]));
+        assert_eq!(h.read_state().live, strings(&["old"]));
     }
 
     #[tokio::test]
@@ -1435,25 +1083,11 @@ mod tests {
             matches!(&e, EnrollError::MemberRetireFailed { accessors, .. } if accessors == &strings(&["a1"])),
             "{e:?}"
         );
-        assert_eq!(h.read_state(Member::Egress).retiring, strings(&["a1"]));
+        assert_eq!(h.read_state().retiring, strings(&["a1"]));
         let shown = e.to_string();
         assert!(
             shown.contains("the Egress Daemon")
                 && shown.contains("maknae-egress-enroll-state.yaml"),
-            "{shown}"
-        );
-
-        let h = host("retire-fails-runner");
-        let fake = Fake {
-            fail: [format!("destroy {RUNNER_MOUNT} acc-new")].into(),
-            ..Fake::default()
-        };
-        runner(&h, &fake, AGENTS).await.unwrap();
-        let e = runner(&h, &fake, AGENTS).await.unwrap_err();
-        let shown = e.to_string();
-        assert!(
-            shown.contains("the agents tool runner")
-                && shown.contains("maknae-tool-run-agents-enroll-state.yaml"),
             "{shown}"
         );
     }
@@ -1463,13 +1097,10 @@ mod tests {
         let h = host("mounts");
         let fake = Fake::default();
         h.files
-            .write_state(
-                Member::Egress,
-                &AgentState {
-                    approle_mount: "elsewhere".into(),
-                    ..AgentState::default()
-                },
-            )
+            .write_state(&AgentState {
+                approle_mount: "elsewhere".into(),
+                ..AgentState::default()
+            })
             .unwrap();
         let e = egress(&h, &fake).await.unwrap_err();
         assert!(e.to_string().contains("elsewhere"), "{e}");
@@ -1478,30 +1109,19 @@ mod tests {
     }
 
     #[test]
-    fn a_mount_another_login_class_uses_is_refused() {
-        let others = [("maknaed", DAEMON_MOUNT), ("the tool runner", RUNNER_MOUNT)];
-        let e = check_mount("m", DAEMON_MOUNT, &others, &[]).unwrap_err();
-        assert!(
-            matches!(&e, EnrollError::InvalidVaultMount(m) if m.contains("also maknaed's AppRole mount")),
-            "{e:?}"
-        );
-        let e = check_mount("m", &format!("/{RUNNER_MOUNT}/"), &others, &[]).unwrap_err();
-        assert!(
-            matches!(&e, EnrollError::InvalidVaultMount(m) if m.contains("also the tool runner's AppRole mount")),
-            "{e:?}"
-        );
+    fn an_agents_mount_is_refused_for_the_egress_daemon() {
         for agents in [
             strings(&[MOUNT]),
             strings(&["maknae-agent-approle", &format!("/{MOUNT}/")]),
         ] {
-            let e = check_mount("m", MOUNT, &others, &agents).unwrap_err();
+            let e = check_mount(MOUNT, &agents).unwrap_err();
             assert!(
-                matches!(&e, EnrollError::InvalidVaultMount(m) if m.contains("also an agent's AppRole mount")),
+                matches!(&e, EnrollError::InvalidVaultMount(m) if m.contains("minting.yaml vault.approle_mount maknae-egress-approle is also an agent's AppRole mount")),
                 "{e:?}"
             );
         }
-        assert!(check_mount("m", MOUNT, &others, &strings(&["maknae-agent-approle"])).is_ok());
-        assert!(check_mount("m", "auth/x", &others, &[]).is_err());
+        assert!(check_mount(MOUNT, &strings(&["maknae-agent-approle"])).is_ok());
+        assert!(check_mount("auth/x", &[]).is_err());
     }
 
     #[tokio::test]
@@ -1519,24 +1139,26 @@ mod tests {
         )
         .unwrap();
         let _lock = held.try_lock_exclusive().unwrap();
-        for member in [Member::Egress, PEOPLE] {
-            let e = enroll_member(&fake, &h.files, &fake, member, MOUNT)
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(&e, EnrollError::State(m) if m.contains("another maknae enroll is running")),
-                "{e:?}"
-            );
-        }
+        let e = egress(&h, &fake).await.unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::State(m) if m.contains("another maknae enroll is running")),
+            "{e:?}"
+        );
         assert!(fake.log().is_empty(), "{:?}", fake.log());
-        assert_eq!(h.read_state(Member::Egress).live, strings(&["old"]));
+        assert_eq!(h.read_state().live, strings(&["old"]));
         assert!(!h.role_id().exists());
     }
 
-    fn parsed(h: &Host) -> MintingYaml {
+    fn parsed(h: &Host) -> Option<MintingConfig> {
         let text = std::fs::read_to_string(h.yaml()).unwrap();
-        let doc = maknae_config::load_str(&text).unwrap();
-        classify(Some(maknae_config::minting_from_document(&doc).unwrap()))
+        config(&text)
+    }
+
+    fn config(text: &str) -> Option<MintingConfig> {
+        let doc = maknae_config::load_str(text).unwrap();
+        maknae_config::minting_from_document(&doc)
+            .unwrap()
+            .into_minting()
     }
 
     fn yaml_perms(h: &Host, text: &str) {
@@ -1544,485 +1166,242 @@ mod tests {
         std::fs::set_permissions(h.yaml(), std::fs::Permissions::from_mode(0o640)).unwrap();
     }
 
-    #[tokio::test]
-    async fn the_egress_daemon_then_the_proxy_then_each_runner_is_enrolled_on_its_own_mount() {
-        let h = host("all");
-        let fake = Fake::default();
-        let done = enroll_all(
-            |_| &fake,
-            &h.files,
-            &fake,
-            &MintingYaml::Absent,
-            PROXY_MOUNT,
-            &[Audience::People, Audience::Agents],
-            RUNNER_MOUNT,
-        )
-        .await
-        .unwrap();
-        let shown: Vec<_> = done
-            .iter()
-            .map(|e| (e.member, e.mount.as_str(), e.retired))
-            .collect();
-        assert_eq!(
-            shown,
-            vec![
-                (Member::Egress, MOUNT, 0),
-                (Member::Proxy, PROXY_MOUNT, 0),
-                (PEOPLE, RUNNER_MOUNT, 0),
-                (AGENTS, RUNNER_MOUNT, 0)
-            ]
-        );
-        assert!(std::fs::read_to_string(h.yaml())
-            .unwrap()
-            .contains("approle_mount: maknae-egress-approle"));
-        let minted: Vec<_> = fake
-            .log()
-            .into_iter()
-            .filter(|l| l.starts_with("mint "))
-            .collect();
-        assert_eq!(
-            minted,
-            strings(&[
-                &format!("mint {MOUNT}"),
-                &format!("mint {PROXY_MOUNT}"),
-                &format!("mint {RUNNER_MOUNT}"),
-                &format!("mint {RUNNER_MOUNT}")
-            ])
-        );
+    const MINTS: &str = "vault:\n  approle_mount: m\ngithub_apps:\n  acme:\n    app_id: 1\n    installation_id: 2\n    host: github.com\n    api: https://api.github.com\n    transit_mount: t\n    transit_key: k\napis:\n  github.com:\n    provider: github\n    api: https://api.github.com\n";
+
+    const VAULT_AT: &str = "https://vault.example:8200";
+
+    #[derive(Default)]
+    struct Asked {
+        recorded_vault: Cell<u32>,
+        agent_mounts: Cell<u32>,
+        files: Cell<u32>,
     }
 
-    #[tokio::test]
-    async fn an_audience_dropped_from_the_plan_is_withdrawn() {
-        let h = host("withdraw");
-        let fake = Fake::default();
-        let both = [Audience::People, Audience::Agents];
-        enroll_all(
-            |_| &fake,
-            &h.files,
-            &fake,
-            &MintingYaml::Absent,
-            PROXY_MOUNT,
-            &both,
-            RUNNER_MOUNT,
-        )
-        .await
-        .unwrap();
-        let gone = [
-            h.files.private.join("maknae-tool-run-agents-approle-id"),
-            h.files.custody_path(AGENTS),
-            h.files.state_path(AGENTS),
-        ];
-        assert!(gone.iter().all(|p| p.exists()));
-        let before = fake.log().len();
-        let done = enroll_all(
-            |_| &fake,
-            &h.files,
-            &fake,
-            &MintingYaml::Absent,
-            PROXY_MOUNT,
-            &[Audience::People],
-            RUNNER_MOUNT,
-        )
-        .await
-        .unwrap();
-        assert_eq!(done.len(), 3);
-        for p in &gone {
-            assert!(!p.exists(), "{}", p.display());
+    impl Asked {
+        fn counts(&self) -> (u32, u32, u32) {
+            (
+                self.recorded_vault.get(),
+                self.agent_mounts.get(),
+                self.files.get(),
+            )
         }
-        assert!(fake.log()[before..].contains(&format!("destroy {RUNNER_MOUNT} acc-new-3")));
-        assert!(h.files.custody_path(PEOPLE).exists());
-        assert!(h.files.state_path(PEOPLE).exists());
+    }
+
+    fn planned(
+        h: &Host,
+        config: Option<&MintingConfig>,
+        macos: bool,
+        login: bool,
+        recorded: &str,
+        mounts: &[&str],
+        asked: &Asked,
+    ) -> Result<Option<MintingStep>, EnrollError> {
+        let recorded = recorded.to_string();
+        let mounts = strings(mounts);
+        plan(
+            config,
+            &PlanInputs {
+                macos,
+                login,
+                vault_addr: VAULT_AT,
+                recorded_vault: &|| {
+                    asked.recorded_vault.set(asked.recorded_vault.get() + 1);
+                    Ok(recorded.clone())
+                },
+                agent_mounts: &|| {
+                    asked.agent_mounts.set(asked.agent_mounts.get() + 1);
+                    Ok(mounts.clone())
+                },
+                files: &|| {
+                    asked.files.set(asked.files.get() + 1);
+                    Ok(h.files_again())
+                },
+            },
+        )
+    }
+
+    fn token_asked(step: Option<MintingStep>) -> u32 {
+        let calls = Cell::new(0);
+        let token = super::super::token_for(step, || {
+            calls.set(calls.get() + 1);
+            Ok(MaknaeSecret::new(Zeroizing::new("t".to_string())).unwrap())
+        })
+        .unwrap();
+        assert_eq!(token.is_some(), calls.get() == 1);
+        calls.get()
+    }
+
+    #[test]
+    fn a_host_with_no_minting_is_enrolled_without_a_vault_token() {
+        let h = host("plan-nothing");
+        let apis_only =
+            "apis:\n  github.com:\n    provider: github\n    api: https://api.github.com\n";
+        for text in [None, Some(apis_only), Some("vault:\n  approle_mount: m\n")] {
+            let c = text.and_then(config);
+            assert!(c.is_none(), "{text:?}");
+            for macos in [false, true] {
+                let asked = Asked::default();
+                let step = planned(&h, c.as_ref(), macos, false, VAULT_AT, &[], &asked).unwrap();
+                assert!(step.is_none());
+                assert_eq!(asked.counts(), (0, 0, 0), "{text:?} macos {macos}");
+                assert_eq!(token_asked(step), 0);
+            }
+        }
+        assert!(std::fs::read_dir(&h.files.private)
+            .unwrap()
+            .next()
+            .is_none());
+        assert!(matches!(
+            super::super::token_for(Some(()), || Err(EnrollError::MissingToken)),
+            Err(EnrollError::MissingToken)
+        ));
+    }
+
+    #[test]
+    fn the_plan_mints_when_asked_and_takes_back_a_login_no_longer_asked_for() {
+        let h = host("plan");
+        let mints = config(MINTS);
+        let asked = Asked::default();
+        let step = planned(
+            &h,
+            mints.as_ref(),
+            false,
+            false,
+            VAULT_AT,
+            &["other"],
+            &asked,
+        );
+        assert!(matches!(step, Ok(Some(MintingStep::Mint(_, ref m))) if m == "m"));
+        assert_eq!(asked.counts(), (0, 1, 1));
+        assert_eq!(token_asked(step.unwrap()), 1);
+
+        let asked = Asked::default();
+        let step = planned(&h, mints.as_ref(), false, true, VAULT_AT, &[], &asked);
+        assert!(matches!(step, Ok(Some(MintingStep::Mint(..)))));
+        assert_eq!(asked.counts(), (1, 1, 1));
+
+        let asked = Asked::default();
+        let step = planned(&h, None, false, true, &format!("{VAULT_AT}/"), &[], &asked);
+        assert!(matches!(step, Ok(Some(MintingStep::Withdraw(_)))));
+        assert_eq!(asked.counts(), (1, 0, 1));
+        assert_eq!(token_asked(step.unwrap()), 1);
+
+        let asked = Asked::default();
+        let e = planned(&h, mints.as_ref(), true, false, VAULT_AT, &[], &asked).unwrap_err();
+        assert!(matches!(e, EnrollError::MintingOnMacos), "{e:?}");
+        assert_eq!(asked.counts(), (0, 0, 0));
+    }
+
+    #[test]
+    fn the_mount_and_address_refusals_come_before_any_file_is_touched() {
+        let h = host("plan-refused");
+        let mints = config(MINTS);
+        let asked = Asked::default();
+        let e = planned(&h, mints.as_ref(), false, false, VAULT_AT, &["m/"], &asked).unwrap_err();
+        assert!(matches!(e, EnrollError::InvalidVaultMount(_)), "{e:?}");
+        assert_eq!(asked.counts(), (0, 1, 0));
+
+        for config in [mints.as_ref(), None] {
+            let asked = Asked::default();
+            let e = planned(
+                &h,
+                config,
+                false,
+                true,
+                "https://vault.old:8200",
+                &[],
+                &asked,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                e.contains("https://vault.old:8200") && e.contains(VAULT_AT),
+                "{e}"
+            );
+            assert_eq!(asked.counts(), (1, 0, 0));
+        }
+
+        h.write_state(&["old"]);
+        let before = h.read_state();
+        let asked = Asked::default();
+        let e = planned(&h, mints.as_ref(), false, true, VAULT_AT, &[], &asked)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(MOUNT) && e.contains("minting.yaml vault.approle_mount is m"),
+            "{e}"
+        );
+        assert_eq!(asked.counts(), (1, 1, 1));
+        assert_eq!(h.read_state(), before);
+        assert!(!h.role_id().exists() && !h.files.custody_path().exists());
     }
 
     #[tokio::test]
-    async fn a_withdrawal_that_cannot_destroy_keeps_the_accessors_recorded() {
-        let h = host("withdraw-fails");
+    async fn a_withdrawal_also_destroys_the_secret_ids_vault_lists_for_the_role() {
+        let h = host("withdraw-listed");
+        egress(&h, &Fake::default()).await.unwrap();
         let fake = Fake {
-            fail: [format!("destroy {RUNNER_MOUNT} acc-new")].into(),
+            listed: strings(&["stray", "acc-new"]),
+            state_at_destroy: Some(h.files.state_path()),
             ..Fake::default()
         };
-        runner(&h, &fake, AGENTS).await.unwrap();
-        let e = withdraw_runner(&&fake, &h.files, &fake, Audience::Agents)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&e, EnrollError::MemberRetireFailed { accessors, .. } if accessors == &strings(&["acc-new"])),
-            "{e:?}"
-        );
-        assert_eq!(h.read_state(AGENTS).retiring, strings(&["acc-new"]));
-        assert!(!h.files.custody_path(AGENTS).exists());
-        assert!(!h
-            .files
-            .private
-            .join("maknae-tool-run-agents-approle-id")
-            .exists());
-        assert!(fake.log().contains(&RUNNER_AGENT_RESTART.to_string()));
+        assert_eq!(withdraw_egress(&fake, &h.files, &fake).await.unwrap(), 2);
+        let log = fake.log();
         assert_eq!(
-            withdraw_runner(
-                &&Fake::default(),
-                &h.files,
-                &Fake::default(),
-                Audience::Agents
-            )
-            .await
-            .unwrap(),
-            1
+            log,
+            strings(&[
+                RELOAD,
+                RESTART,
+                &format!("list {MOUNT}"),
+                &format!("destroy {MOUNT} acc-new"),
+                &format!("destroy {MOUNT} stray"),
+            ])
         );
-        assert!(!h.files.state_path(AGENTS).exists());
+        for at_destroy in fake.seen.borrow().iter() {
+            assert_eq!(at_destroy.retiring, strings(&["acc-new", "stray"]));
+        }
+        assert!(!h.files.state_path().exists());
     }
 
     #[tokio::test]
-    async fn withdrawing_a_member_that_was_never_enrolled_changes_nothing() {
-        let h = host("withdraw-none");
-        let fake = Fake::default();
-        assert_eq!(
-            withdraw_runner(&&fake, &h.files, &fake, Audience::People)
-                .await
-                .unwrap(),
-            0
-        );
-        assert_eq!(fake.log(), vec![RUNNER_RESTART.to_string()]);
-    }
-
-    #[tokio::test]
-    async fn withdrawal_completes_once_vault_no_longer_has_the_role_or_mount() {
-        let h = host("withdraw-gone");
+    async fn a_list_that_fails_is_tolerated_only_when_vault_no_longer_has_the_role() {
+        let h = host("withdraw-list-fails");
+        egress(&h, &Fake::default()).await.unwrap();
         let fake = Fake {
-            fail: [format!("destroy {RUNNER_MOUNT} acc-new")].into(),
+            fail: [format!("list {MOUNT}")].into(),
+            ..Fake::default()
+        };
+        assert!(withdraw_egress(&fake, &h.files, &fake).await.is_err());
+        assert!(!fake.log().iter().any(|l| l.starts_with("destroy")));
+        assert_eq!(h.read_state().live, strings(&["acc-new"]));
+
+        let fake = Fake {
+            fail: [format!("list {MOUNT}")].into(),
             role_gone: true,
             ..Fake::default()
         };
-        runner(&h, &fake, AGENTS).await.unwrap();
-        assert_eq!(
-            withdraw_runner(&&fake, &h.files, &fake, Audience::Agents)
-                .await
-                .unwrap(),
-            1
-        );
-        assert!(!h.files.state_path(AGENTS).exists());
-        assert!(fake.log().contains(&format!("role_exists {RUNNER_MOUNT}")));
-        assert_eq!(
-            withdraw_runner(&&fake, &h.files, &fake, Audience::Agents)
-                .await
-                .unwrap(),
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn a_withdrawn_runner_unit_is_restarted_and_a_missing_unit_is_not_an_error() {
-        let h = host("withdraw-restart");
-        let fake = Fake::default();
-        runner(&h, &fake, PEOPLE).await.unwrap();
-        let before = fake.log().len();
-        withdraw_runner(&&fake, &h.files, &fake, Audience::People)
-            .await
-            .unwrap();
-        let log = fake.log();
-        let destroy = log[before..]
-            .iter()
-            .position(|l| l.starts_with("destroy"))
-            .unwrap();
-        let restart = log[before..]
-            .iter()
-            .position(|l| l == RUNNER_RESTART)
-            .unwrap();
-        assert!(restart < destroy, "{log:?}");
-
-        let h = host("withdraw-no-unit");
-        let fake = Fake {
-            unit_missing: true,
-            ..Fake::default()
-        };
-        runner(&h, &fake, PEOPLE).await.unwrap();
-        egress(&h, &fake).await.unwrap();
-        withdraw_runner(&&fake, &h.files, &fake, Audience::People)
-            .await
-            .unwrap();
-
-        let h = host("restart-fails");
-        let fake = Fake {
-            fail: ["/usr/bin/systemctl try-restart maknae-tool-run.service".to_string()].into(),
-            ..Fake::default()
-        };
-        let e = runner(&h, &fake, PEOPLE).await.unwrap_err();
-        assert!(matches!(e, EnrollError::Command { .. }), "{e:?}");
-    }
-
-    #[tokio::test]
-    async fn a_restart_failure_during_withdrawal_keeps_the_state_and_the_next_enroll_retries_it() {
-        let h = host("withdraw-restart-fails");
-        let first = Fake::default();
-        runner(&h, &first, PEOPLE).await.unwrap();
-        let failing = Fake {
-            fail: [RUNNER_RESTART.to_string()].into(),
-            ..Fake::default()
-        };
-        let e = withdraw_runner(&&failing, &h.files, &failing, Audience::People)
-            .await
-            .unwrap_err();
-        assert!(matches!(e, EnrollError::Command { .. }), "{e:?}");
-        assert!(!failing.log().iter().any(|l| l.starts_with("destroy")));
-        assert!(h.files.state_path(PEOPLE).exists());
-        assert!(!h.files.custody_path(PEOPLE).exists());
-
-        let retry = Fake::default();
-        withdraw_runner(&&retry, &h.files, &retry, Audience::People)
-            .await
-            .unwrap();
-        assert!(retry.log().contains(&RUNNER_RESTART.to_string()));
-        assert!(retry
-            .log()
-            .contains(&format!("destroy {RUNNER_MOUNT} acc-new")));
-        assert!(!h.files.state_path(PEOPLE).exists());
-    }
-
-    #[tokio::test]
-    async fn an_unreachable_vault_still_removes_the_login_and_restarts_the_unit() {
-        let h = host("withdraw-offline");
-        let first = Fake::default();
-        runner(&h, &first, PEOPLE).await.unwrap();
-        let offline = Fake {
-            fail: [format!("destroy {RUNNER_MOUNT} acc-new")].into(),
-            role_check_fails: true,
-            ..Fake::default()
-        };
-        withdraw_runner(&&offline, &h.files, &offline, Audience::People)
-            .await
-            .unwrap_err();
-        assert!(!h.files.custody_path(PEOPLE).exists());
-        assert!(!h
-            .files
-            .private
-            .join("maknae-tool-run-people-approle-id")
-            .exists());
-        assert!(offline.log().contains(&RUNNER_RESTART.to_string()));
-        assert_eq!(h.read_state(PEOPLE).retiring, strings(&["acc-new"]));
-    }
-
-    #[tokio::test]
-    async fn the_empty_mount_branch_removes_the_login_and_restarts() {
-        let h = host("withdraw-empty-mount");
-        let fake = Fake::default();
-        let stray = h.files.private.join("maknae-tool-run-people-approle-id");
-        std::fs::write(&stray, "role").unwrap();
-        withdraw_runner(&&fake, &h.files, &fake, Audience::People)
-            .await
-            .unwrap();
-        assert!(!stray.exists());
-        assert_eq!(fake.log(), vec![RUNNER_RESTART.to_string()]);
-
-        let failing = Fake {
-            fail: [RUNNER_RESTART.to_string()].into(),
-            ..Fake::default()
-        };
-        std::fs::write(h.files.state_path(PEOPLE), "").unwrap();
-        withdraw_runner(&&failing, &h.files, &failing, Audience::People)
-            .await
-            .unwrap_err();
-        assert!(h.files.state_path(PEOPLE).exists());
-    }
-
-    #[tokio::test]
-    async fn a_vault_error_while_checking_the_role_keeps_the_state_and_names_the_member() {
-        let h = host("withdraw-role-check");
-        let first = Fake::default();
-        runner(&h, &first, AGENTS).await.unwrap();
-        let broken = Fake {
-            fail: [format!("destroy {RUNNER_MOUNT} acc-new")].into(),
-            role_check_fails: true,
-            ..Fake::default()
-        };
-        let e = withdraw_runner(&&broken, &h.files, &broken, Audience::Agents)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&e, EnrollError::MemberRetireFailed { member, accessors, .. }
-                if member == "the agents tool runner" && accessors == &strings(&["acc-new"])),
-            "{e:?}"
-        );
-        assert!(e.to_string().contains("vault unreachable"), "{e}");
-        assert!(h.files.state_path(AGENTS).exists());
-    }
-
-    #[tokio::test]
-    async fn a_never_enrolled_audience_runs_no_systemctl_and_cannot_fail_the_enroll() {
-        let h = host("never-enrolled");
-        let fake = Fake {
-            fail: [RUNNER_RESTART.to_string(), RUNNER_AGENT_RESTART.to_string()].into(),
-            ..Fake::default()
-        };
-        enroll_all(
-            |_| &fake,
-            &h.files,
-            &fake,
-            &MintingYaml::Absent,
-            PROXY_MOUNT,
-            &[],
-            RUNNER_MOUNT,
-        )
-        .await
-        .unwrap();
-        assert!(
-            !fake.log().iter().any(|l| l.contains("maknae-tool-run")),
-            "{:?}",
-            fake.log()
-        );
-    }
-
-    #[tokio::test]
-    async fn an_audience_with_only_a_stray_login_file_is_still_withdrawn() {
-        let h = host("stray-login");
-        let fake = Fake::default();
-        let stray = h.files.private.join("maknae-tool-run-people-approle-id");
-        std::fs::write(&stray, "role").unwrap();
-        enroll_all(
-            |_| &fake,
-            &h.files,
-            &fake,
-            &MintingYaml::Absent,
-            PROXY_MOUNT,
-            &[],
-            RUNNER_MOUNT,
-        )
-        .await
-        .unwrap();
-        assert!(!stray.exists());
-        assert!(fake.log().contains(&RUNNER_RESTART.to_string()));
-        assert!(!fake.log().contains(&RUNNER_AGENT_RESTART.to_string()));
-    }
-
-    #[tokio::test]
-    async fn a_rootless_host_enrolls_the_egress_daemon_and_the_proxy_alone() {
-        let h = host("rootless");
-        let fake = Fake::default();
-        let done = enroll_all(
-            |_| &fake,
-            &h.files,
-            &fake,
-            &MintingYaml::Absent,
-            PROXY_MOUNT,
-            &[],
-            RUNNER_MOUNT,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            done.iter().map(|e| e.member).collect::<Vec<_>>(),
-            [Member::Egress, Member::Proxy]
-        );
-        assert!(!h
-            .files
-            .private
-            .join("maknae-tool-run-people-approle-id")
-            .exists());
-        assert!(h.role_id().exists());
-        assert!(h.files.proxy.join("role-id").exists());
-    }
-
-    #[tokio::test]
-    async fn a_failing_runner_leaves_the_egress_daemon_enrolled_and_stops() {
-        let h = host("stops");
-        let fake = Fake {
-            fail: [format!("mint {RUNNER_MOUNT}")].into(),
-            ..Fake::default()
-        };
-        let e = enroll_all(
-            |_| &fake,
-            &h.files,
-            &fake,
-            &MintingYaml::Absent,
-            PROXY_MOUNT,
-            &[Audience::People, Audience::Agents],
-            RUNNER_MOUNT,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(&e, EnrollError::State(m) if m == &format!("mint {RUNNER_MOUNT} failed")),
-            "{e:?}"
-        );
-        assert!(h.files.custody_path(Member::Egress).exists());
-        assert!(h.files.custody_path(Member::Proxy).exists());
-        assert!(!h.files.custody_path(AGENTS).exists());
-        let minted = fake.log().iter().filter(|l| l.starts_with("mint ")).count();
-        assert_eq!(minted, 3);
-    }
-
-    #[test]
-    fn a_missing_minting_yaml_gets_the_vault_section_and_loads_as_one() {
-        let h = host("yaml-absent");
-        h.files.write_vault_section(&MintingYaml::Absent).unwrap();
-        let text = std::fs::read_to_string(h.yaml()).unwrap();
-        assert_eq!(text, "vault:\n  approle_mount: maknae-egress-approle\n");
-        let meta = std::fs::metadata(h.yaml()).unwrap();
-        assert_eq!(
-            (meta.mode() & 0o7777, meta.gid()),
-            (0o640, h.files.egress_group)
-        );
-        let loaded = parsed(&h);
-        assert_eq!(loaded.mount(), MOUNT);
-        assert!(matches!(loaded, MintingYaml::Vault(_)));
-        assert!(!loaded.mints());
-    }
-
-    #[test]
-    fn a_minting_yaml_with_only_apis_keeps_them_and_gains_the_vault_section() {
-        let h = host("yaml-apis");
-        let apis = "apis:\n  github.com:\n    provider: github\n    api: https://api.github.com";
-        yaml_perms(&h, apis);
-        let before = parsed(&h);
-        assert_eq!(before, MintingYaml::NoVault);
-        h.files.write_vault_section(&before).unwrap();
-        let text = std::fs::read_to_string(h.yaml()).unwrap();
-        assert_eq!(
-            text,
-            format!("{apis}\nvault:\n  approle_mount: maknae-egress-approle\n")
-        );
-        assert!(matches!(parsed(&h), MintingYaml::Vault(_)));
-    }
-
-    #[test]
-    fn a_minting_yaml_that_names_a_vault_is_left_untouched() {
-        let h = host("untouched");
-        yaml_perms(&h, "vault:\n  approle_mount: my-egress\n");
-        let before = std::fs::metadata(h.yaml()).unwrap();
-        let bytes = std::fs::read(h.yaml()).unwrap();
-        let loaded = parsed(&h);
-        assert_eq!(loaded.mount(), "my-egress");
-        for _ in 0..2 {
-            h.files.write_vault_section(&loaded).unwrap();
-        }
-        let after = std::fs::metadata(h.yaml()).unwrap();
-        assert_eq!(std::fs::read(h.yaml()).unwrap(), bytes);
-        assert_eq!(
-            (after.ino(), after.mode(), after.mtime(), after.mtime_nsec()),
-            (
-                before.ino(),
-                before.mode(),
-                before.mtime(),
-                before.mtime_nsec()
-            )
-        );
+        assert_eq!(withdraw_egress(&fake, &h.files, &fake).await.unwrap(), 1);
+        assert!(fake.log().contains(&format!("destroy {MOUNT} acc-new")));
+        assert!(!h.files.state_path().exists());
     }
 
     #[test]
     fn only_github_apps_make_the_daemon_mint() {
         let h = host("mints");
-        yaml_perms(
-            &h,
-            "vault:\n  approle_mount: m\ngithub_apps:\n  acme:\n    app_id: 1\n    installation_id: 2\n    host: github.com\n    api: https://api.github.com\n    transit_mount: t\n    transit_key: k\napis:\n  github.com:\n    provider: github\n    api: https://api.github.com\n",
+        yaml_perms(&h, MINTS);
+        assert_eq!(
+            parsed(&h).map(|c| c.vault.approle_mount),
+            Some("m".to_string())
         );
-        assert!(parsed(&h).mints());
-        assert!(!MintingYaml::Absent.mints());
-        assert!(!MintingYaml::NoVault.mints());
+        yaml_perms(&h, "vault:\n  approle_mount: m\n");
+        assert!(parsed(&h).is_none());
     }
 
     #[test]
     fn a_minting_yaml_that_cannot_be_used_names_its_path_and_requirement() {
         let (d, _) = scratch_anchor("minting-load");
         let path = d.join("minting.yaml");
-        assert_eq!(load(&path).unwrap(), MintingYaml::Absent);
+        assert_eq!(load(&path).unwrap(), None);
         for (mode, text) in [
             (0o644, "vault:\n  approle_mount: m\n"),
             (0o640, "vault: [\n"),
@@ -2041,80 +1420,23 @@ mod tests {
     }
 
     #[test]
-    fn the_minting_path_is_the_one_the_egress_daemon_reads() {
+    fn the_minting_path_and_the_names_are_the_ones_the_egress_daemon_reads() {
         assert_eq!(minting_path(), Path::new("/etc/maknae/egress/minting.yaml"));
         assert_eq!(ROLE, "maknae-egress");
-    }
-
-    #[test]
-    fn the_default_mount_and_the_unit_names_are_what_the_deployment_ships() {
-        assert_eq!(DEFAULT_MOUNT, "maknae-egress-approle");
-        assert_eq!(PEOPLE.unit(), "maknae-tool-run.service");
-        assert_eq!(AGENTS.unit(), "maknae-tool-run-agent.service");
-        assert_eq!(PEOPLE.role(), "maknae-tool-run-people");
+        assert_eq!(UNIT, "maknae-egress.service");
+        let h = host("names");
         assert_eq!(
-            PEOPLE.credential_name(),
-            maknae_vault::runner_secret_id_credential(Audience::People)
+            h.files.custody_path().file_name().unwrap(),
+            format!("{}.cred", maknae_vault::EGRESS_SECRET_ID_CRED_NAME).as_str()
         );
         assert_eq!(
-            Member::Egress.credential_name(),
-            maknae_vault::EGRESS_SECRET_ID_CRED_NAME
-        );
-    }
-
-    #[test]
-    fn the_host_layout_has_the_unit_dir_and_a_sealed_credential_on_linux_and_a_pointer_on_macos() {
-        assert_eq!(
-            host_layout(true),
-            (None, ContentKind::EgressSecretIdPointer)
+            parent(ContentKind::EnrollState),
+            Path::new("/etc/maknae/private")
         );
         assert_eq!(
-            host_layout(false),
-            (
-                Some(PathBuf::from("/etc/systemd/system")),
-                ContentKind::SealedEgressSecretId
-            )
+            row(ContentKind::EnrollState).path,
+            Path::new("/etc/maknae/private/maknae-egress-enroll-state.yaml")
         );
-    }
-
-    fn wrote(h: &Host, member: Member) {
-        let (dir, _) = h.files.login_dir(member, member.sealed_kind());
-        std::fs::write(dir.join(leaf(&row(member, member.sealed_kind()))), "x").unwrap();
-    }
-
-    #[test]
-    fn removing_a_login_reports_whether_anything_was_there() {
-        let h = host("remove-login");
-        assert!(!h.files.remove_login(PEOPLE).unwrap());
-        wrote(&h, PEOPLE);
-        assert!(h.files.remove_login(PEOPLE).unwrap());
-        assert!(!h.files.custody_path(PEOPLE).exists());
-        let role = h.files.private.join("maknae-tool-run-agents-approle-id");
-        std::fs::write(&role, "x").unwrap();
-        assert!(h.files.remove_login(AGENTS).unwrap());
-        assert!(!role.exists());
-    }
-
-    #[test]
-    fn remove_in_tells_a_missing_name_from_one_it_cannot_remove() {
-        let h = host("remove-in");
-        let (private, mask) = (h.files.private.clone(), 0o027);
-        assert!(!h
-            .files
-            .remove_in(&private, mask, Path::new("absent"))
-            .unwrap());
-        assert!(!h
-            .files
-            .remove_in(&private, mask, Path::new("no-such-dir/x"))
-            .unwrap());
-        let stuck = private.join("stuck");
-        std::fs::create_dir(&stuck).unwrap();
-        std::fs::write(stuck.join("inner"), "x").unwrap();
-        let e = h
-            .files
-            .remove_in(&private, mask, Path::new("stuck"))
-            .unwrap_err();
-        assert!(matches!(e, EnrollError::Io { .. }), "{e:?}");
     }
 
     fn envelope(data: &str) -> String {
@@ -2154,20 +1476,19 @@ mod tests {
         .unwrap()
     }
 
-    fn real<'a>(client: &'a maknae_vault::OperatorClient, member: Member) -> RealMintingOps<'a> {
+    fn real(client: &maknae_vault::OperatorClient) -> RealMintingOps<'_> {
         RealMintingOps {
             client,
             verbose: false,
-            member,
-            #[cfg(target_os = "macos")]
-            release_team: "TEAM",
         }
     }
 
     #[tokio::test]
-    async fn the_real_adapters_speak_to_vault_for_their_own_role() {
+    async fn the_real_adapters_speak_to_vault_for_the_egress_role() {
         let s = stub(|method, path| {
-            if path.ends_with("/role-id") {
+            if path.starts_with("/v1/auth/gone/") {
+                (404, r#"{"errors":[]}"#.into())
+            } else if path.ends_with("/role-id") {
                 (200, envelope(r#"{"role_id":"rid-7"}"#))
             } else if path.contains("secret-id-accessor/destroy") {
                 (204, String::new())
@@ -2178,7 +1499,7 @@ mod tests {
             }
         });
         let client = operator(&s);
-        let ops = real(&client, AGENTS);
+        let ops = real(&client);
         assert_eq!(ops.read_role_id("m1").await.unwrap(), "rid-7");
         assert_eq!(
             ops.list_accessors("m1").await.unwrap(),
@@ -2186,34 +1507,30 @@ mod tests {
         );
         ops.destroy("m1", "acc-9").await.unwrap();
         assert!(ops.role_exists("m1").await.unwrap());
+        assert!(!ops.role_exists("gone").await.unwrap());
         let seen = s.vault.seen();
-        let role = AGENTS.role();
         for want in [
-            format!("/v1/auth/m1/role/{role}/role-id"),
-            format!("/v1/auth/m1/role/{role}/secret-id"),
-            format!("/v1/auth/m1/role/{role}/secret-id-accessor/destroy"),
+            "/v1/auth/m1/role/maknae-egress/role-id",
+            "/v1/auth/m1/role/maknae-egress/secret-id",
+            "/v1/auth/m1/role/maknae-egress/secret-id-accessor/destroy",
         ] {
             assert!(
-                seen.iter().any(|(_, p)| p.starts_with(&want)),
+                seen.iter().any(|(_, p)| p.starts_with(want)),
                 "{want}: {seen:?}"
             );
         }
     }
 
     #[tokio::test]
-    async fn the_real_adapters_report_what_vault_refuses_or_does_not_have() {
-        let gone = stub(|_, _| (404, r#"{"errors":[]}"#.into()));
-        let client = operator(&gone);
-        let ops = real(&client, PEOPLE);
-        assert!(!ops.role_exists("m1").await.unwrap());
-
+    async fn the_real_adapters_report_what_vault_refuses() {
         let broken = stub(|_, _| (500, r#"{"errors":["boom"]}"#.into()));
         let client = operator(&broken);
-        let ops = real(&client, PEOPLE);
-        assert!(ops.role_exists("m1").await.is_err());
+        let ops = real(&client);
         assert!(ops.destroy("m1", "acc").await.is_err());
         assert!(ops.read_role_id("m1").await.is_err());
         assert!(ops.list_accessors("m1").await.is_err());
+        assert!(ops.mint("m1").await.is_err());
+        assert!(ops.role_exists("m1").await.is_err());
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -2229,7 +1546,7 @@ mod tests {
         let s = stub(|_, _| (404, String::new()));
         let client = operator(&s);
         let secret = MaknaeSecret::new(Zeroizing::new("sentinel".to_string())).unwrap();
-        let out = real(&client, PEOPLE)
+        let out = real(&client)
             .seal(&secret, Path::new("/nonexistent-maknae-dir/x.cred"))
             .await;
         assert!(
@@ -2238,408 +1555,402 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_sealed_credential_gets_the_rows_mode_at_the_path_it_was_sealed_to() {
         let h = host("own-sealed");
-        let custody = h.files.custody_path(PEOPLE);
+        let custody = h.files.custody_path();
         std::fs::write(&custody, "sealed").unwrap();
         std::fs::set_permissions(&custody, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let before = std::fs::metadata(&custody).unwrap().mode() & 0o7777;
-        assert_ne!(before, 0o400);
-        own_sealed(PEOPLE, &custody, &Mine).unwrap();
+        own_sealed(&custody, &Mine).unwrap();
         assert_eq!(std::fs::metadata(&custody).unwrap().mode() & 0o7777, 0o400);
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn a_runner_cannot_be_sealed_on_macos() {
-        let s = stub(|_, _| (404, String::new()));
-        let client = operator(&s);
-        let secret = MaknaeSecret::new(Zeroizing::new("sentinel".to_string())).unwrap();
-        let e = real(&client, PEOPLE)
-            .seal(&secret, Path::new("/nonexistent-maknae-dir/x"))
-            .await
-            .unwrap_err();
+    async fn a_login_minting_no_longer_asks_for_is_withdrawn_on_the_next_enroll() {
+        let h = host("withdraw");
+        let fake = Fake::default();
+        assert!(!h.has_state());
+        egress(&h, &fake).await.unwrap();
+        assert!(h.has_state());
+        let gone = [
+            h.role_id(),
+            h.files.custody_path(),
+            h.files.state_path(),
+            h.drop_in(),
+        ];
+        assert!(gone.iter().all(|p| p.exists()));
+
+        let fake = h.probing();
+        assert_eq!(withdraw_egress(&fake, &h.files, &fake).await.unwrap(), 1);
+        for p in &gone {
+            assert!(!p.exists(), "{}", p.display());
+        }
+        assert!(!h.files.units.join("maknae-egress.service.d").exists());
+        assert!(!h.has_state());
+        assert_eq!(
+            fake.log(),
+            strings(&[
+                RELOAD,
+                RESTART,
+                &format!("list {MOUNT}"),
+                &format!("destroy {MOUNT} acc-new")
+            ])
+        );
+        assert_eq!(
+            *fake.at.borrow(),
+            [
+                (RELOAD.to_string(), false, true),
+                (RESTART.to_string(), false, false),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_whose_destroy_fails_keeps_the_state_and_names_what_is_still_live() {
+        let h = host("withdraw-fails");
+        let fake = Fake {
+            fail: [format!("destroy {MOUNT} acc-new")].into(),
+            ..Fake::default()
+        };
+        egress(&h, &Fake::default()).await.unwrap();
+        let e = withdraw_egress(&fake, &h.files, &fake).await.unwrap_err();
         assert!(
-            matches!(&e, EnrollError::State(m) if m == "the tool runners exist only on Linux"),
+            matches!(&e, EnrollError::MemberRetireFailed { accessors, cause: None, .. } if accessors == &strings(&["acc-new"])),
             "{e:?}"
         );
-    }
+        let shown = super::super::EnrollError::MintingWithdrawFailed(Box::new(e)).to_string();
+        for want in [
+            "acc-new",
+            &h.files.state_path().display().to_string(),
+            "the next `maknae enroll` retries them",
+        ] {
+            assert!(shown.contains(want), "{want}: {shown}");
+        }
+        assert_eq!(h.read_state().retiring, strings(&["acc-new"]));
+        assert!(h.read_state().live.is_empty());
+        assert!(!h.role_id().exists());
+        assert!(!h.files.custody_path().exists());
+        assert!(fake.log().contains(&RESTART.to_string()));
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn the_keychain_pointer_is_written_where_the_seal_was_asked_to_put_it() {
-        let h = host("pointer");
-        let custody = h.files.egress.join("pointer-here");
-        write_pointer(Member::Egress, &custody, &Mine).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&custody).unwrap(),
-            maknae_vault::pointer_document(maknae_vault::KeychainPlane::EgressSecretId)
-        );
-        let custody = h.files.proxy.join("pointer-here");
-        write_pointer(Member::Proxy, &custody, &Mine).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&custody).unwrap(),
-            maknae_vault::pointer_document(maknae_vault::KeychainPlane::ProxySecretId)
-        );
-        assert!(write_pointer(PEOPLE, &custody, &Mine).is_err());
+        let again = Fake::default();
+        assert_eq!(withdraw_egress(&again, &h.files, &again).await.unwrap(), 1);
+        assert!(again.log().contains(&format!("destroy {MOUNT} acc-new")));
+        assert!(!h.files.state_path().exists());
     }
 
     #[tokio::test]
-    async fn place_members_reports_each_member_and_the_summary() {
-        let h = host("place-members");
+    async fn a_withdrawal_destroys_every_recorded_secret_id_live_pending_and_retiring() {
+        let h = host("withdraw-all");
+        h.files
+            .write_state(&AgentState {
+                approle_mount: MOUNT.into(),
+                role: ROLE.into(),
+                live: strings(&["acc-l"]),
+                pending: strings(&["acc-p", "acc-l"]),
+                retiring: strings(&["acc-r"]),
+                ..AgentState::default()
+            })
+            .unwrap();
+        let fake = Fake {
+            state_at_destroy: Some(h.files.state_path()),
+            ..Fake::default()
+        };
+        assert_eq!(withdraw_egress(&fake, &h.files, &fake).await.unwrap(), 3);
+        for at_destroy in fake.seen.borrow().iter() {
+            let mut recorded = at_destroy.retiring.clone();
+            recorded.sort();
+            assert_eq!(recorded, strings(&["acc-l", "acc-p", "acc-r"]));
+            assert!(at_destroy.live.is_empty() && at_destroy.pending.is_empty());
+        }
+        assert_eq!(fake.seen.borrow().len(), 3);
+        let mut destroyed: Vec<String> = fake
+            .log()
+            .into_iter()
+            .filter(|l| l.starts_with("destroy "))
+            .collect();
+        destroyed.sort();
+        assert_eq!(
+            destroyed,
+            strings(&[
+                &format!("destroy {MOUNT} acc-l"),
+                &format!("destroy {MOUNT} acc-p"),
+                &format!("destroy {MOUNT} acc-r"),
+            ])
+        );
+        assert!(!h.files.state_path().exists());
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_completes_once_vault_no_longer_has_the_role_or_mount() {
+        let h = host("withdraw-gone");
+        egress(&h, &Fake::default()).await.unwrap();
+        let fake = Fake {
+            fail: [format!("destroy {MOUNT} acc-new")].into(),
+            role_gone: true,
+            ..Fake::default()
+        };
+        assert_eq!(withdraw_egress(&fake, &h.files, &fake).await.unwrap(), 1);
+        assert!(fake.log().contains(&format!("role_exists {MOUNT}")));
+        assert!(!h.files.state_path().exists());
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_that_cannot_restart_reaches_no_vault_and_keeps_the_state() {
+        let h = host("withdraw-restart");
+        egress(&h, &Fake::default()).await.unwrap();
+        let fake = Fake {
+            fail: [RESTART.to_string()].into(),
+            ..Fake::default()
+        };
+        assert!(withdraw_egress(&fake, &h.files, &fake).await.is_err());
+        assert_eq!(fake.log(), strings(&[RELOAD, RESTART]));
+        assert!(!h.files.custody_path().exists());
+        assert_eq!(h.read_state().live, strings(&["acc-new"]));
+    }
+
+    #[tokio::test]
+    async fn a_state_with_no_mount_is_removed_with_the_login_and_reaches_no_vault() {
+        let h = host("withdraw-no-mount");
+        h.files.write_state(&AgentState::default()).unwrap();
+        std::fs::write(h.role_id(), ROLE_ID).unwrap();
         let fake = Fake::default();
-        let out = super::super::place_members(
+        assert_eq!(withdraw_egress(&fake, &h.files, &fake).await.unwrap(), 0);
+        assert_eq!(fake.log(), strings(&[RELOAD, RESTART]));
+        assert!(!h.role_id().exists());
+        assert!(!h.has_state());
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_while_another_enroll_holds_the_slot_changes_nothing() {
+        let h = host("withdraw-locked");
+        egress(&h, &Fake::default()).await.unwrap();
+        let held = maknae_io::open_anchor(
+            &h.files.private,
+            AnchorRequired {
+                owner: None,
+                mode_mask: None,
+            },
+            StrategyPref::Auto,
+        )
+        .unwrap();
+        let _lock = held.try_lock_exclusive().unwrap();
+        let fake = Fake::default();
+        let e = withdraw_egress(&fake, &h.files, &fake).await.unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::State(m) if m.contains("another maknae enroll is running")),
+            "{e:?}"
+        );
+        assert!(fake.log().is_empty(), "{:?}", fake.log());
+        assert!(h.role_id().exists() && h.files.custody_path().exists());
+        assert_eq!(h.read_state().live, strings(&["acc-new"]));
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_cut_after_the_reload_keeps_the_login_files_and_runs_again() {
+        let h = host("withdraw-reload");
+        egress(&h, &Fake::default()).await.unwrap();
+        let fake = Fake {
+            fail: [RELOAD.to_string()].into(),
+            ..Fake::default()
+        };
+        assert!(withdraw_egress(&fake, &h.files, &fake).await.is_err());
+        assert_eq!(fake.log(), strings(&[RELOAD]));
+        assert!(!h.drop_in().exists());
+        assert!(h.files.custody_path().exists() && h.role_id().exists());
+        assert_eq!(h.read_state().live, strings(&["acc-new"]));
+
+        let again = Fake::default();
+        assert_eq!(withdraw_egress(&again, &h.files, &again).await.unwrap(), 1);
+        assert!(!h.files.custody_path().exists() && !h.files.state_path().exists());
+    }
+
+    #[tokio::test]
+    async fn a_drop_in_that_cannot_be_removed_stops_the_withdrawal_before_anything_else() {
+        let h = host("withdraw-drop-in-stuck");
+        egress(&h, &Fake::default()).await.unwrap();
+        std::fs::remove_file(h.drop_in()).unwrap();
+        std::fs::create_dir_all(h.drop_in().join("inner")).unwrap();
+        let fake = Fake::default();
+        let e = withdraw_egress(&fake, &h.files, &fake)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(&h.drop_in().display().to_string()), "{e}");
+        assert!(fake.log().is_empty(), "{:?}", fake.log());
+        assert!(h.files.custody_path().exists() && h.role_id().exists());
+    }
+
+    #[tokio::test]
+    async fn withdrawing_keeps_another_drop_in_and_its_directory() {
+        let h = host("withdraw-sibling");
+        egress(&h, &Fake::default()).await.unwrap();
+        let sibling = h.files.units.join("maknae-egress.service.d/60-site.conf");
+        std::fs::write(&sibling, "[Service]\n").unwrap();
+        let fake = Fake::default();
+        withdraw_egress(&fake, &h.files, &fake).await.unwrap();
+        assert!(!h.drop_in().exists());
+        assert!(sibling.exists());
+    }
+
+    #[test]
+    fn a_recorded_login_is_touched_only_at_the_vault_it_was_placed_in() {
+        let bounds = Path::new("/etc/maknae/egress-bounds.yaml");
+        let at = "https://vault.old:8200";
+        for same in [at, "https://vault.old:8200/"] {
+            check_login_vault(bounds, Ok(at.into()), same).unwrap();
+        }
+        let e = check_login_vault(bounds, Ok(at.into()), "https://vault.new:8200")
+            .unwrap_err()
+            .to_string();
+        for want in [
+            "/etc/maknae/private/maknae-egress-enroll-state.yaml",
+            "the Vault at https://vault.old:8200",
+            "/etc/maknae/egress-bounds.yaml",
+            "--vault-addr is https://vault.new:8200",
+            "nothing was changed",
+            "--vault-addr https://vault.old:8200",
+        ] {
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        let e = check_login_vault(bounds, Err("SENTINEL-UNREADABLE".into()), at)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("SENTINEL-UNREADABLE") && e.contains("nothing was changed"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_login_file_that_cannot_be_removed_is_refused_naming_it() {
+        let h = host("withdraw-stuck");
+        let stuck = h.files.custody_path();
+        std::fs::create_dir(&stuck).unwrap();
+        std::fs::write(stuck.join("inner"), "x").unwrap();
+        let e = h.files.remove_login().unwrap_err().to_string();
+        assert!(e.contains(&stuck.display().to_string()), "{e}");
+        h.files.remove_login().unwrap_err();
+        std::fs::remove_dir_all(&stuck).unwrap();
+        h.files.remove_login().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_reports_what_it_destroyed_or_says_the_host_is_enrolled() {
+        let h = host("withdraw-minting");
+        egress(&h, &Fake::default()).await.unwrap();
+        let fake = Fake::default();
+        let out = super::super::withdraw_minting(
             super::super::Locale::EnUs,
             &h.files,
             &fake,
-            |_| &fake,
-            &MintingYaml::Absent,
-            PROXY_MOUNT,
-            &[Audience::People],
-            RUNNER_MOUNT,
+            &fake,
             "SUMMARY-LINE".to_string(),
         )
         .await
         .unwrap();
-        assert!(out.ends_with("\nSUMMARY-LINE"), "{out}");
-        assert!(out.contains(MOUNT) && out.contains(RUNNER_MOUNT), "{out}");
-        assert!(out.contains(&PEOPLE.label()), "{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
         assert!(
-            out.contains(PROXY_MOUNT) && out.contains("the proxy"),
+            lines[0].contains("no GitHub App") && lines[0].contains(" 1 SecretID"),
             "{out}"
         );
-        let restarts: Vec<&str> = out.lines().filter(|l| l.contains("kickstart")).collect();
-        if cfg!(target_os = "macos") {
-            assert_eq!(
-                restarts,
-                [
-                    "the Egress Daemon is loaded in launchd and keeps the SecretID it read at start, which enroll has replaced, so its next Vault login fails: restart it with `sudo launchctl kickstart -k system/io.maknae.maknae-egress`",
-                    "the proxy is loaded in launchd and keeps the SecretID it read at start, which enroll has replaced, so its next Vault login fails: restart it with `sudo launchctl kickstart -k system/io.maknae.maknae-proxy`",
-                ],
-                "{out}"
-            );
-        } else {
-            assert!(restarts.is_empty(), "{out}");
-            assert!(!fake.log().iter().any(|l| l.contains("launchctl")), "{out}");
-        }
-        assert_eq!(out.lines().count(), 4 + restarts.len(), "{out}");
-    }
+        assert_eq!(lines[1], "SUMMARY-LINE");
 
-    #[tokio::test]
-    async fn place_members_wraps_a_member_failure_so_maknaed_stays_enrolled() {
-        let h = host("place-members-fail");
+        egress(&h, &Fake::default()).await.unwrap();
         let fake = Fake {
-            fail: ["mint maknae-egress-approle".to_string()].into(),
+            fail: [RESTART.to_string()].into(),
             ..Fake::default()
         };
-        let e = super::super::place_members(
+        let e = super::super::withdraw_minting(
             super::super::Locale::EnUs,
             &h.files,
             &fake,
-            |_| &fake,
-            &MintingYaml::Absent,
-            PROXY_MOUNT,
-            &[],
-            RUNNER_MOUNT,
+            &fake,
+            String::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, EnrollError::MintingWithdrawFailed(_)), "{e:?}");
+        assert!(e.to_string().starts_with("the host is enrolled;"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn the_egress_secret_id_is_still_placed_when_minting_is_configured() {
+        let h = host("place-minting");
+        let fake = Fake::default();
+        let out = super::super::place_minting(
+            super::super::Locale::EnUs,
+            &h.files,
+            &fake,
+            &fake,
+            MOUNT,
+            "SUMMARY-LINE".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(h.role_id()).unwrap(), ROLE_ID);
+        assert_eq!(
+            std::fs::read_to_string(h.files.custody_path()).unwrap(),
+            SENTINEL
+        );
+        assert!(
+            fake.log().contains(&RESTART.to_string()),
+            "{:?}",
+            fake.log()
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(
+            lines[0].contains("the Egress Daemon") && lines[0].contains(MOUNT),
+            "{out}"
+        );
+        assert_eq!(lines[1], "SUMMARY-LINE");
+
+        let h = host("place-minting-fails");
+        let fake = Fake {
+            fail: [format!("mint {MOUNT}")].into(),
+            ..Fake::default()
+        };
+        let e = super::super::place_minting(
+            super::super::Locale::EnUs,
+            &h.files,
+            &fake,
+            &fake,
+            MOUNT,
             String::new(),
         )
         .await
         .unwrap_err();
         assert!(matches!(e, EnrollError::MintingFailed(_)), "{e:?}");
-    }
-
-    async fn proxy(h: &Host, fake: &Fake) -> Result<usize, EnrollError> {
-        enroll_member(fake, &h.files, fake, Member::Proxy, PROXY_MOUNT).await
-    }
-
-    const PROXY_RESTART: &str = "/usr/bin/systemctl try-restart maknae-proxy.service";
-
-    #[tokio::test]
-    async fn enrolling_the_proxy_writes_its_role_id_and_sealed_secret_id_and_restarts_it() {
-        let h = host("proxy");
-        let fake = Fake::default();
-        assert_eq!(proxy(&h, &fake).await.unwrap(), 0);
-        let role_id = h.files.proxy.join("role-id");
-        assert_eq!(std::fs::read_to_string(&role_id).unwrap(), ROLE_ID);
-        let meta = std::fs::metadata(&role_id).unwrap();
-        assert_eq!(meta.mode() & 0o7777, 0o640);
-        assert_eq!(meta.gid(), h.files.proxy_group);
-        assert_eq!(
-            h.files.custody_path(Member::Proxy),
-            h.files.private.join("maknae-proxy-secret-id.cred")
-        );
-        assert_eq!(
-            std::fs::read_to_string(h.files.custody_path(Member::Proxy)).unwrap(),
-            SENTINEL
-        );
-        assert_eq!(
-            fake.log(),
-            strings(&[
-                &format!("read_role_id {PROXY_MOUNT}"),
-                &format!("mint {PROXY_MOUNT}"),
-                "seal",
-                &format!("list {PROXY_MOUNT}"),
-                PROXY_RESTART,
-            ])
-        );
-        assert_eq!(
-            h.files.state_path(Member::Proxy),
-            h.files.private.join("maknae-proxy-enroll-state.yaml")
-        );
-        assert_eq!(
-            h.read_state(Member::Proxy),
-            AgentState {
-                approle_mount: PROXY_MOUNT.into(),
-                role: "maknae-proxy".into(),
-                live: strings(&["acc-new"]),
-                ..AgentState::default()
-            }
-        );
-        assert!(!h.role_id().exists());
-        assert!(!h.state().exists());
-    }
-
-    #[tokio::test]
-    async fn on_macos_the_proxy_secret_id_goes_to_its_own_pointer_and_no_unit_is_touched() {
-        let mut h = host("proxy-darwin");
-        h.files.units = None;
-        h.files.proxy_custody = ContentKind::ProxySecretIdPointer;
-        let fake = Fake::default();
-        assert_eq!(proxy(&h, &fake).await.unwrap(), 0);
-        let pointer = h.files.proxy.join("maknae-proxy-secret-id.keychain");
-        assert_eq!(h.files.custody_path(Member::Proxy), pointer);
-        assert_eq!(std::fs::read_to_string(&pointer).unwrap(), SENTINEL);
-        assert!(!h.files.private.join("maknae-proxy-secret-id.cred").exists());
-        assert_eq!(
-            fake.log(),
-            strings(&[
-                &format!("read_role_id {PROXY_MOUNT}"),
-                &format!("mint {PROXY_MOUNT}"),
-                "seal",
-                &format!("list {PROXY_MOUNT}"),
-            ])
-        );
-    }
-
-    struct Launchd(
-        Vec<(&'static str, Result<i32, &'static str>)>,
-        RefCell<Vec<String>>,
-    );
-
-    impl Run for Launchd {
-        fn run(&self, program: Program, args: &[String]) -> Result<Ran, String> {
-            let line = format!("{program} {}", args.join(" "));
-            self.1.borrow_mut().push(line.clone());
-            let (_, answer) = self
-                .0
-                .iter()
-                .find(|(label, _)| line == format!("/bin/launchctl print system/{label}"))
-                .unwrap_or_else(|| panic!("unexpected {line}"));
-            answer
-                .map(|code| Ran {
-                    ok: code == 0,
-                    code: Some(code),
-                    stdout: String::new(),
-                    stderr: String::new(),
-                })
-                .map_err(str::to_string)
-        }
-    }
-
-    #[test]
-    fn each_loaded_member_job_is_named_with_its_restart_and_an_unreadable_one_too() {
-        let enrolled = |member| Enrolled {
-            member,
-            mount: String::new(),
-            retired: 1,
-        };
-        let done = [
-            enrolled(Member::Egress),
-            enrolled(Member::Proxy),
-            enrolled(Member::Runner(Audience::People)),
-        ];
-        let egress = (
-            Member::Egress,
-            "launchctl kickstart -k system/io.maknae.maknae-egress".to_string(),
-        );
-        let proxy = (
-            Member::Proxy,
-            "launchctl kickstart -k system/io.maknae.maknae-proxy".to_string(),
-        );
-        for (e, p, want) in [
-            (Ok(0), Ok(113), vec![egress.clone()]),
-            (Ok(113), Ok(0), vec![proxy.clone()]),
-            (Ok(113), Ok(113), vec![]),
-            (
-                Ok(1),
-                Err("no launchctl"),
-                vec![egress.clone(), proxy.clone()],
-            ),
-        ] {
-            let run = Launchd(
-                vec![
-                    ("io.maknae.maknae-egress", e),
-                    ("io.maknae.maknae-proxy", p),
-                ],
-                RefCell::default(),
-            );
-            assert_eq!(loaded_jobs(&run, &done), want, "{e:?} {p:?}");
-            assert_eq!(run.1.borrow().len(), 2);
-        }
-    }
-
-    #[test]
-    fn every_binary_a_planned_keychain_item_trusts_is_release_checked_under_its_signing_identifier()
-    {
-        use super::super::keychain_write::{
-            signing_identifier, DAEMON_BINARY, EGRESS_BINARY, PROXY_BINARY,
-        };
-        let want = vec![
-            (DAEMON_BINARY, "io.maknae.maknaed"),
-            (EGRESS_BINARY, "io.maknae.maknae-egress"),
-            (PROXY_BINARY, "io.maknae.maknae-proxy"),
-        ];
-        for runners in [&[][..], &[Audience::People, Audience::Agents][..]] {
-            let checked = release_binaries(runners);
-            assert_eq!(checked, want);
-            for member in [Member::Egress, Member::Proxy]
-                .into_iter()
-                .chain(runners.iter().map(|a| Member::Runner(*a)))
-            {
-                if let Some((plane, bin)) = keychain_item(member) {
-                    assert!(
-                        checked.contains(&(bin, signing_identifier(plane))),
-                        "{member:?}"
-                    );
-                }
-            }
-        }
+        assert!(!h.files.custody_path().exists());
     }
 
     #[test]
     fn a_mount_other_than_the_recorded_one_is_refused_before_anything_is_written_naming_its_source()
     {
-        let both = [Audience::People, Audience::Agents];
-        for (member, source) in [
-            (Member::Egress, "minting.yaml vault.approle_mount"),
-            (Member::Proxy, "--proxy-approle-mount"),
-            (Member::Runner(Audience::People), "--runner-approle-mount"),
-            (Member::Runner(Audience::Agents), "--runner-approle-mount"),
-        ] {
-            let h = host(&format!("recorded-{}", member.role()));
-            check_planned_mounts(&h.files, MOUNT, PROXY_MOUNT, &both, RUNNER_MOUNT).unwrap();
-            h.files
-                .write_state(
-                    member,
-                    &AgentState {
-                        approle_mount: "custom".into(),
-                        role: member.role(),
-                        live: strings(&["acc-old"]),
-                        ..AgentState::default()
-                    },
-                )
-                .unwrap();
-            let before = std::fs::read_dir(&h.files.private).unwrap().count();
-            let EnrollError::State(m) =
-                check_planned_mounts(&h.files, MOUNT, PROXY_MOUNT, &both, RUNNER_MOUNT)
-                    .unwrap_err()
-            else {
-                panic!("{member:?}: not a state refusal")
-            };
-            for part in [
-                h.files.state_path(member).display().to_string(),
-                format!("on AppRole mount custom, but {source} is "),
-                format!("set {source} to custom"),
-            ] {
-                assert!(m.contains(&part), "{member:?}: {part} not in {m}");
-            }
-            assert_eq!(std::fs::read_dir(&h.files.private).unwrap().count(), before);
-            assert!(!h.files.egress.join("role-id").exists());
-            assert!(!h.files.proxy.join("role-id").exists());
-        }
-        let h = host("recorded-withdrawn");
+        let h = host("recorded");
+        check_recorded_mount(&h.files, MOUNT).unwrap();
         h.files
-            .write_state(
-                Member::Runner(Audience::Agents),
-                &AgentState {
-                    approle_mount: "custom".into(),
-                    role: Member::Runner(Audience::Agents).role(),
-                    ..AgentState::default()
-                },
-            )
+            .write_state(&AgentState {
+                approle_mount: "custom".into(),
+                role: ROLE.into(),
+                live: strings(&["acc-old"]),
+                ..AgentState::default()
+            })
             .unwrap();
-        check_planned_mounts(
-            &h.files,
-            MOUNT,
-            PROXY_MOUNT,
-            &[Audience::People],
-            RUNNER_MOUNT,
-        )
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn re_enrolling_destroys_the_proxys_previous_secret_id() {
-        let h = host("proxy-again");
-        let fake = Fake::default();
-        proxy(&h, &fake).await.unwrap();
-        egress(&h, &fake).await.unwrap();
-        let fake = Fake {
-            listed: strings(&["acc-new", "stray"]),
-            ..Fake::default()
+        check_recorded_mount(&h.files, "custom").unwrap();
+        let before = std::fs::read_dir(&h.files.private).unwrap().count();
+        let EnrollError::State(m) = check_recorded_mount(&h.files, MOUNT).unwrap_err() else {
+            panic!("not a state refusal")
         };
-        fake.minted.set(2);
-        assert_eq!(proxy(&h, &fake).await.unwrap(), 2);
-        assert_eq!(
-            fake.log(),
-            strings(&[
-                &format!("read_role_id {PROXY_MOUNT}"),
-                &format!("mint {PROXY_MOUNT}"),
-                "seal",
-                &format!("list {PROXY_MOUNT}"),
-                PROXY_RESTART,
-                &format!("destroy {PROXY_MOUNT} acc-new"),
-                &format!("destroy {PROXY_MOUNT} stray"),
-            ])
-        );
-        assert_eq!(h.read_state(Member::Proxy).live, strings(&["acc-new-2"]));
-        assert!(h.read_state(Member::Proxy).retiring.is_empty());
-        assert_eq!(h.read_state(Member::Egress).live, strings(&["acc-new-1"]));
-    }
-
-    #[test]
-    fn the_proxys_names_are_what_the_deployment_ships() {
-        assert_eq!(Member::Proxy.role(), "maknae-proxy");
-        assert_eq!(Member::Proxy.unit(), "maknae-proxy.service");
-        assert_eq!(DEFAULT_PROXY_MOUNT, "maknae-proxy-approle");
-        assert_eq!(Member::Proxy.label(), "the proxy");
-        assert_eq!(
-            Member::Proxy.credential_name(),
-            maknae_vault::PROXY_SECRET_ID_CRED_NAME
-        );
-        assert_eq!(proxy_custody(false), ContentKind::SealedProxySecretId);
-        assert_eq!(proxy_custody(true), ContentKind::ProxySecretIdPointer);
-    }
-
-    #[test]
-    fn each_macos_member_keeps_its_secret_id_in_its_own_keychain_item() {
-        assert_eq!(
-            keychain_item(Member::Egress),
-            Some((
-                maknae_vault::KeychainPlane::EgressSecretId,
-                "/usr/local/bin/maknae-egress"
-            ))
-        );
-        assert_eq!(
-            keychain_item(Member::Proxy),
-            Some((
-                maknae_vault::KeychainPlane::ProxySecretId,
-                "/usr/local/bin/maknae-proxy"
-            ))
-        );
-        assert_eq!(keychain_item(PEOPLE), None);
-        assert_eq!(keychain_item(AGENTS), None);
+        for part in [
+            h.files.state_path().display().to_string(),
+            "on AppRole mount custom, but minting.yaml vault.approle_mount is ".to_string(),
+            "set minting.yaml vault.approle_mount to custom".to_string(),
+        ] {
+            assert!(m.contains(&part), "{part} not in {m}");
+        }
+        assert_eq!(std::fs::read_dir(&h.files.private).unwrap().count(), before);
+        assert!(!h.files.egress.join("role-id").exists());
     }
 }

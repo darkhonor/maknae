@@ -29,7 +29,8 @@ impl MintingFile {
         self.apis.get(host)
     }
 
-    /// `None` unless the file has a `vault` mapping: `apis` alone enables no minting.
+    /// `None` unless the file has a `vault` mapping and a GitHub App to mint for: `apis` alone,
+    /// or a `vault` with no `github_apps`, enables no minting.
     pub fn minting(&self) -> Option<&MintingConfig> {
         self.minting.as_ref()
     }
@@ -245,7 +246,7 @@ pub fn minting_from_document(v: &Value) -> Result<MintingFile, ConfigError> {
     };
     Ok(MintingFile {
         apis,
-        minting: Some(MintingConfig { vault, github_apps }),
+        minting: (!github_apps.is_empty()).then_some(MintingConfig { vault, github_apps }),
     })
 }
 
@@ -445,7 +446,20 @@ mod tests {
         assert!(parse_file("vault:\n  approle_mount: m\n")
             .unwrap()
             .minting()
-            .is_some());
+            .is_none());
+    }
+
+    #[test]
+    fn a_vault_with_no_github_app_is_held_to_its_grammar_and_enables_no_minting() {
+        for apps in ["", "github_apps: {}\n"] {
+            let f = parse_file(&format!("vault:\n  approle_mount: m\n{X_API}{apps}")).unwrap();
+            assert!(f.minting().is_none(), "{apps:?}");
+            assert!(f.clone().into_minting().is_none(), "{apps:?}");
+            assert_eq!(f.api("x.example").unwrap().provider, ForgeProvider::Github);
+        }
+        assert!(parse_file("vault:\n  approle_mount: \"a b\"\n").is_err());
+        assert!(parse_file("vault:\n  approle_mount: m\n  extra: 1\n").is_err());
+        assert!(parse(&app("https://x.example", "t", "k")).is_ok());
     }
 
     #[test]
@@ -545,18 +559,6 @@ mod tests {
             "https://ghe.example:8443"
         );
         assert_eq!(MINTING_FILE, "minting.yaml");
-    }
-
-    #[test]
-    fn an_empty_app_table_and_a_missing_one_are_both_valid() {
-        assert!(parse("vault:\n  approle_mount: m\n")
-            .unwrap()
-            .github_apps
-            .is_empty());
-        assert!(parse("vault:\n  approle_mount: m\ngithub_apps: {}\n")
-            .unwrap()
-            .github_apps
-            .is_empty());
     }
 
     #[test]

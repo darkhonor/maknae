@@ -343,7 +343,7 @@ The maintainer's observation, this date: *"the vault path that a user provides f
 Adding a backend is the contained part — `KeySource` is already the seam (item 3 above). What does not survive the change unexamined:
 
 - **The containment bound's shape.** `key_vault_path_prefix` is a path prefix inside one KV v2 mount. Across backends with different naming grammars a path prefix is not a bound at all. The question becomes *"may this subject use this registered source?"* rather than *"is this string beneath that string"* — a named-source grant, closer in shape to `destinations:` than to a path check.
-- **One client, one AppRole — and nothing on the wire to select among several.** The deputy holds a single Vault client under a single AppRole, and `KeySource::read` takes only a path. Several sources means several credentials *to reach credentials* — a recursion this design has not addressed, including who holds the user's store credential and whether the deputy ever may — **and** a way for the kernel to name which source a request means. See the frame's omissions above and question 21: a path string is not a source identifier, and treating it as one is source confusion at the credential boundary.
+- **One client, one AppRole — and nothing on the wire to select among several.** The deputy holds a single Vault client under a single AppRole, for its minting alone, and `KeySource::read` takes only a path. Several sources means several credentials *to reach credentials* — a recursion this design has not addressed, including who holds the user's store credential and whether the deputy ever may — **and** a way for the kernel to name which source a request means. See the frame's omissions above and question 21: a path string is not a source identifier, and treating it as one is source confusion at the credential boundary.
 - **What the audit record can say.** A release decision names the destination. If the credential came from a store outside the deployment's control, the record should say *which source* was consulted, or an investigator cannot distinguish "the administrator's key was used" from "a user's own key was used" — a distinction that matters precisely in the enterprise case.
 
 ### A candidate answer to question 21: an administrator-authorized source list, with user-held credentials
@@ -378,11 +378,11 @@ So *"administrators must not hold the user's credential"* and *"the deputy must 
 
 **And one property changes hands: reconciliation moves from boot to use time.** Today the equivalent check is deliberately a **boot** refusal — `egress-bounds.yaml`'s prefix is validated against every registered `key_vault_path` at boot precisely so that a mismatch is *"a boot refusal, not a silent 403 at request time."* A per-user document cannot be boot-validated: it may not exist yet, and it may change while the daemon runs. So the reconciliation becomes a **per-request decision**, and it must be an **audited refusal naming the unauthorized endpoint** — never a silent failure, and never a fallback to an administrator-held credential, which would be the worst outcome available.
 
-### Vault currently fuses the certificate authority with the secret store
+### Vault fused the certificate authority with the secret store
 
-The sharpest structural finding from this discussion, and a **separate seam** from the one above.
+The sharpest structural finding from this discussion, and a **separate seam** from the one above. [ADR-0043](adr/ADR-0043-maknaes-own-certificate-authority.md) has since separated them: the host's own CA issues the plane's certificates, and `deploy/vault-pki` provisions only secrets and logins.
 
-`deploy/vault-pki/main.tf` provisions, from one Vault: the PKI root certificate, the intermediate, the signing roles for each principal — **and** the `maknae_kv` mount holding provider keys. The HomeLab model the maintainer describes splits exactly these: **Let's Encrypt for certificates, 1Password or Bitwarden for secrets.** So two independent concerns are one component today:
+`deploy/vault-pki/main.tf` provisioned, from one Vault: the PKI root certificate, the intermediate, the signing roles for each principal — **and** the `maknae_kv` mount holding provider keys. The HomeLab model the maintainer describes splits exactly these: **Let's Encrypt for certificates, 1Password or Bitwarden for secrets.** So two independent concerns are one component today:
 
 - **secret source** — already seamed at `KeySource`;
 - **certificate provenance** — **not seamed at all**; `maknae-vault` *is* the TLS identity path.

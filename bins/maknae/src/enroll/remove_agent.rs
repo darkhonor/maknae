@@ -12,6 +12,7 @@ use super::agent_fence;
 use super::agent_launchd;
 #[cfg(not(target_os = "macos"))]
 use super::agent_unit;
+use super::artifact_table::{Artifact, ContentKind};
 use super::EnrollError;
 use crate::stderr::errln;
 use clap::Args;
@@ -38,6 +39,7 @@ pub(crate) trait RemoveOps: AgentVaultOps {
     fn stop_agent(&self, agent: &AgentId) -> Result<(), EnrollError>;
     fn revoke_access(&self, agent: &AgentId) -> Result<(), EnrollError>;
     fn retire_uid(&self, agent: &AgentId, uid: u32) -> Result<(), EnrollError>;
+    async fn remove_identity(&self, agent: &AgentId) -> Result<(), EnrollError>;
     fn remove_enrollment(&self, agent: &AgentId) -> Result<(), EnrollError>;
     async fn remove_sealed_secret(&self, agent: &AgentId) -> Result<(), EnrollError>;
     fn remove_state(&self, agent: &AgentId) -> Result<(), EnrollError>;
@@ -49,7 +51,6 @@ pub(crate) fn resolve_mount(
     agent: &AgentId,
     record_mount: Option<&str>,
     state_mount: &str,
-    host_mount: &str,
 ) -> Result<String, EnrollError> {
     let mount = match (record_mount, state_mount.is_empty()) {
         (None, true) => {
@@ -67,9 +68,6 @@ pub(crate) fn resolve_mount(
         }
         (_, false) => state_mount,
     };
-    if mount == host_mount {
-        return Err(EnrollError::AgentMountIsDaemons(mount.to_string()));
-    }
     Ok(mount.to_string())
 }
 
@@ -111,6 +109,7 @@ pub(crate) async fn remove_agent<O: RemoveOps>(
         |uid| ops.retire_uid(agent, uid),
         |s| ops.write_state(agent, s),
     )?;
+    ops.remove_identity(agent).await?;
     ops.remove_enrollment(agent)?;
 
     let mount = state.approle_mount.clone();
@@ -240,6 +239,93 @@ pub(crate) fn remove_enrollment_file(
     Ok(())
 }
 
+struct IdentityFile<'a> {
+    row: Artifact,
+    leaf: PathBuf,
+    anchor: &'a maknae_io::Anchor,
+    what: &'static str,
+}
+
+/// The agent's identity files, registry files first, each under the anchor that holds it; the
+/// registry's are skipped when it has no directory.
+fn identity_files<'a>(
+    private: &'a maknae_io::Anchor,
+    registry: Option<&'a maknae_io::Anchor>,
+    agent: &AgentId,
+    macos: bool,
+) -> Vec<IdentityFile<'a>> {
+    let mut files: Vec<_> = super::artifact_table::agent_identity_rows(agent, macos)
+        .into_iter()
+        .filter_map(|row| {
+            let (anchor, what) = match row.content {
+                ContentKind::IdentityPublic(_) => (registry?, "the registry entry"),
+                _ => (private, "the sealed identity key"),
+            };
+            let leaf = PathBuf::from(row.path.file_name().unwrap_or_default());
+            Some(IdentityFile {
+                row,
+                leaf,
+                anchor,
+                what,
+            })
+        })
+        .collect();
+    files.sort_by_key(|f| !matches!(f.row.content, ContentKind::IdentityPublic(_)));
+    files
+}
+
+fn registry_anchor(etc: &Path, owner: u32) -> Result<Option<maknae_io::Anchor>, EnrollError> {
+    let dir = etc.join(maknae_vault::IDENTITY_REGISTRY_DIR);
+    let required = maknae_io::AnchorRequired {
+        owner: Some(owner),
+        mode_mask: Some(0o022),
+    };
+    match maknae_io::open_anchor(&dir, required, maknae_io::StrategyPref::Auto) {
+        Ok(a) => Ok(Some(a)),
+        Err(e) if is_not_found(&e) => Ok(None),
+        Err(e) => Err(io_error(&dir, e)),
+    }
+}
+
+/// Removes an agent's registry files, then its sealed identity keys; an absent one is removed.
+pub(crate) fn remove_identity_files(
+    private: &maknae_io::Anchor,
+    etc: &Path,
+    owner: u32,
+    agent: &AgentId,
+    macos: bool,
+) -> Result<(), EnrollError> {
+    let registry = registry_anchor(etc, owner)?;
+    for f in identity_files(private, registry.as_ref(), agent, macos) {
+        f.anchor
+            .remove(&f.leaf, None)
+            .map_err(|e| io_error(&f.row.path, e))?;
+    }
+    Ok(())
+}
+
+/// The agent's identity files still on disk, by what each is.
+pub(crate) fn identity_leftovers(
+    private: &maknae_io::Anchor,
+    etc: &Path,
+    owner: u32,
+    agent: &AgentId,
+    macos: bool,
+) -> Result<Vec<String>, EnrollError> {
+    let registry = registry_anchor(etc, owner)?;
+    let mut out = Vec::new();
+    for f in identity_files(private, registry.as_ref(), agent, macos) {
+        if f.anchor
+            .entry_identity(f.leaf.as_os_str())
+            .map_err(|e| io_error(&f.row.path, e))?
+            .is_some()
+        {
+            out.push(format!("{} {}", f.what, f.row.path.display()));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(not(target_os = "macos"))]
 async fn sealed_secret_present(
     private: &maknae_io::Anchor,
@@ -276,6 +362,7 @@ struct RealRemoveOps {
     units: Box<dyn Fn() -> Result<maknae_io::Anchor, EnrollError>>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     units_owner: u32,
+    etc_owner: u32,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -380,6 +467,20 @@ impl RemoveOps for RealRemoveOps {
         Ok(())
     }
 
+    async fn remove_identity(&self, agent: &AgentId) -> Result<(), EnrollError> {
+        let macos = cfg!(target_os = "macos");
+        remove_identity_files(
+            &self.vault.private,
+            &self.root,
+            self.etc_owner,
+            agent,
+            macos,
+        )?;
+        #[cfg(target_os = "macos")]
+        super::keychain_write::delete_agent_identity_macos(agent).await?;
+        Ok(())
+    }
+
     fn remove_enrollment(&self, agent: &AgentId) -> Result<(), EnrollError> {
         remove_enrollment_file(&self.agents, agent)?;
         #[cfg(not(target_os = "macos"))]
@@ -411,6 +512,17 @@ impl RemoveOps for RealRemoveOps {
             .map_err(|e| io_error(&super::agent::state_path(agent), e))?;
         if present.is_some() {
             out.push("the enroll state file".to_string());
+        }
+        out.extend(identity_leftovers(
+            &self.vault.private,
+            &self.root,
+            self.etc_owner,
+            agent,
+            cfg!(target_os = "macos"),
+        )?);
+        #[cfg(target_os = "macos")]
+        if super::keychain_write::agent_identity_present_macos(agent).await? {
+            out.push("the identity key in the System keychain".to_string());
         }
         Ok(out)
     }
@@ -449,7 +561,6 @@ pub(crate) async fn run_remove_agent(
 
     let agent = AgentId::parse(&args.id)?;
     let host = read_host()?;
-    check_mount("maknae.yaml vault.approle_mount", &host.approle_mount)?;
 
     let agents = open_dir(AGENTS_DIR, 0o022)?;
     let _lock = agents.try_lock_exclusive().map_err(|e| match e {
@@ -466,7 +577,6 @@ pub(crate) async fn run_remove_agent(
         &agent,
         record.as_ref().map(|r| r.approle_mount.as_str()),
         &state.approle_mount,
-        &host.approle_mount,
     )?;
     check_mount("the agent's AppRole mount", &mount)?;
     state.approle_mount = mount;
@@ -490,6 +600,7 @@ pub(crate) async fn run_remove_agent(
         }),
         units: Box::new(unit_dir),
         units_owner: 0,
+        etc_owner: 0,
     };
     let out = remove_with_record(&ops, &agent, state, record_uid).await?;
     Ok(summary(locale, &agent, &out))
@@ -522,6 +633,13 @@ mod tests {
                 .borrow_mut()
                 .push(format!("retire_uid {} {uid}", agent.as_str()));
             self.check("retire_uid")
+        }
+
+        async fn remove_identity(&self, agent: &AgentId) -> Result<(), EnrollError> {
+            self.log
+                .borrow_mut()
+                .push(format!("remove_identity {}", agent.as_str()));
+            self.check("remove_identity")
         }
 
         fn remove_enrollment(&self, _agent: &AgentId) -> Result<(), EnrollError> {
@@ -582,6 +700,7 @@ mod tests {
             strings(&[
                 "stop_agent hobi",
                 "revoke_access",
+                "remove_identity hobi",
                 "remove_enrollment",
                 "read_role_id",
                 "entity maknae-agent-hobi",
@@ -825,6 +944,7 @@ mod tests {
             owner,
             units: no_units(),
             units_owner: nix::unistd::geteuid().as_raw(),
+            etc_owner: nix::unistd::geteuid().as_raw(),
         };
         (agents_dir, private_dir, ops, host)
     }
@@ -868,6 +988,7 @@ mod tests {
                 .map_err(|e| io_error(&path, e))
             }),
             units_owner: nix::unistd::geteuid().as_raw(),
+            etc_owner: nix::unistd::geteuid().as_raw(),
         };
         (units_dir, ops)
     }
@@ -1034,7 +1155,7 @@ mod tests {
         std::fs::write(d.join("hobi").join(maknae_config::PERSONA_FILE), "x").unwrap();
         ops.revoke_access(&hobi()).unwrap();
         let calls = host.calls();
-        assert_eq!(calls.len(), 9, "{calls:?}");
+        assert_eq!(calls.len(), 8, "{calls:?}");
         assert!(calls.iter().any(|c| c.ends_with("/hobi/enrollment.yaml")));
         assert!(calls.iter().any(|c| c.ends_with("/hobi/persona.md")));
         assert!(!calls.iter().any(|c| c.ends_with("/hobi/agent.yaml")));
@@ -1142,6 +1263,7 @@ mod tests {
                 strings(&[
                     "stop_agent hobi",
                     "revoke_access",
+                    "remove_identity hobi",
                     "remove_enrollment",
                     "read_role_id",
                     "entity maknae-agent-hobi"
@@ -1186,7 +1308,12 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             fake.log(),
-            strings(&["stop_agent hobi", "revoke_access", "remove_enrollment"])
+            strings(&[
+                "stop_agent hobi",
+                "revoke_access",
+                "remove_identity hobi",
+                "remove_enrollment"
+            ])
         );
     }
 
@@ -1216,6 +1343,7 @@ mod tests {
             strings(&[
                 "stop_agent hobi",
                 "revoke_access",
+                "remove_identity hobi",
                 "remove_enrollment",
                 "read_role_id",
                 "entity maknae-agent-hobi",
@@ -1268,6 +1396,7 @@ mod tests {
             strings(&[
                 "stop_agent hobi",
                 "revoke_access",
+                "remove_identity hobi",
                 "remove_enrollment",
                 "read_role_id"
             ])
@@ -1328,21 +1457,17 @@ mod tests {
     #[test]
     fn resolve_mount_branches() {
         let a = hobi();
-        let r = |rec, st, host| resolve_mount(&a, rec, st, host);
-        assert_eq!(r(Some("m"), "", "d").unwrap(), "m");
-        assert_eq!(r(None, "m", "d").unwrap(), "m");
-        assert_eq!(r(Some("m"), "m", "d").unwrap(), "m");
-        let e = r(None, "", "d").unwrap_err();
+        let r = |rec, st| resolve_mount(&a, rec, st);
+        assert_eq!(r(Some("m"), "").unwrap(), "m");
+        assert_eq!(r(None, "m").unwrap(), "m");
+        assert_eq!(r(Some("m"), "m").unwrap(), "m");
+        let e = r(None, "").unwrap_err();
         assert!(e.to_string().contains("not enrolled"), "{e}");
-        let e = r(Some("m1"), "m2", "d").unwrap_err();
+        let e = r(Some("m1"), "m2").unwrap_err();
         assert!(
             e.to_string().contains("m1") && e.to_string().contains("m2"),
             "{e}"
         );
-        let e = r(Some("d"), "", "d").unwrap_err();
-        assert!(matches!(e, EnrollError::AgentMountIsDaemons(m) if m == "d"));
-        let e = r(None, "d", "d").unwrap_err();
-        assert!(matches!(e, EnrollError::AgentMountIsDaemons(_)));
     }
 
     fn scratch(tag: &str) -> PathBuf {
@@ -1474,6 +1599,7 @@ mod tests {
             owner: None,
             units: no_units(),
             units_owner: nix::unistd::geteuid().as_raw(),
+            etc_owner: nix::unistd::geteuid().as_raw(),
         };
         (agents_dir, private_dir, ops)
     }
@@ -1493,6 +1619,7 @@ mod tests {
             owner: None,
             units: no_units(),
             units_owner: nix::unistd::geteuid().as_raw(),
+            etc_owner: nix::unistd::geteuid().as_raw(),
         };
         std::fs::create_dir(agents_dir.join("hobi")).unwrap();
         let uid = 2_147_000_123;
@@ -1605,5 +1732,259 @@ mod tests {
         s.retired_uids = vec![610];
         remove_agent(&fake, &hobi(), s).await.unwrap_err();
         assert!(!fake.log().contains(&"remove_enrollment".to_string()));
+    }
+
+    mod identity {
+        use super::super::super::agent::tests::{scratch_anchor, Scratch};
+        use super::super::super::artifact_table::{agent_identity_rows, ContentKind};
+        use super::*;
+
+        struct Etc {
+            etc: Scratch,
+            private: maknae_io::Anchor,
+        }
+
+        fn owner() -> u32 {
+            nix::unistd::geteuid().as_raw()
+        }
+
+        fn etc(tag: &str) -> Etc {
+            let (etc, _) = scratch_anchor(&format!("{tag}-etc"));
+            std::fs::create_dir(etc.join("identity")).unwrap();
+            std::fs::create_dir(etc.join("private")).unwrap();
+            let private = maknae_io::open_anchor(
+                &etc.join("private"),
+                maknae_io::AnchorRequired {
+                    owner: None,
+                    mode_mask: None,
+                },
+                maknae_io::StrategyPref::Auto,
+            )
+            .unwrap();
+            Etc { etc, private }
+        }
+
+        /// Each of `agent`'s identity files as it sits under the scratch root.
+        fn files(e: &Etc, agent: &AgentId, macos: bool) -> Vec<PathBuf> {
+            agent_identity_rows(agent, macos)
+                .into_iter()
+                .map(|r| e.etc.join(r.path.strip_prefix("/etc/maknae").unwrap()))
+                .collect()
+        }
+
+        fn place(e: &Etc, agent: &AgentId, macos: bool) {
+            for f in files(e, agent, macos) {
+                std::fs::write(f, b"x").unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn removal_takes_the_public_halves_out_of_the_registry_before_the_enrollment() {
+            let fake = Fake::default().listing(&["a"]);
+            remove_agent(&fake, &hobi(), state(&["a"], &[], &[]))
+                .await
+                .unwrap();
+            let log = fake.log();
+            let at = |l: &str| log.iter().position(|x| x == l).unwrap();
+            assert!(
+                at("stop_agent hobi") < at("remove_identity hobi"),
+                "{log:?}"
+            );
+            assert!(
+                at("remove_identity hobi") < at("remove_enrollment"),
+                "{log:?}"
+            );
+
+            let jin = AgentId::parse("jin").unwrap();
+            for macos in [false, true] {
+                let e = etc(&format!("rm-identity-{macos}"));
+                place(&e, &hobi(), macos);
+                place(&e, &jin, macos);
+                remove_identity_files(&e.private, &e.etc, owner(), &hobi(), macos).unwrap();
+                for f in files(&e, &hobi(), macos) {
+                    assert!(!f.exists(), "macos {macos}: {}", f.display());
+                }
+                for f in files(&e, &jin, macos) {
+                    assert!(f.exists(), "macos {macos}: {}", f.display());
+                }
+                remove_identity_files(&e.private, &e.etc, owner(), &hobi(), macos).unwrap();
+            }
+            assert_eq!(
+                files(&etc("rm-identity-paths"), &hobi(), false)
+                    .iter()
+                    .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>(),
+                [
+                    "agent-hobi-identity-key.cred",
+                    "maknae-agent-hobi.pub",
+                    "helper-hobi-identity-key.cred",
+                    "maknae-helper-hobi.pub",
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_failed_registry_removal_leaves_the_enrollment_in_place() {
+            let fake = Fake::failing(&["remove_identity"]).listing(&["a"]);
+            let e = remove_agent(&fake, &hobi(), state(&["a"], &[], &[]))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&e, EnrollError::State(m) if m == "remove_identity failed"),
+                "{e:?}"
+            );
+            assert!(!fake.log().contains(&"remove_enrollment".to_string()));
+            assert!(!fake.log().iter().any(|l| l.starts_with("delete_fence")));
+
+            let e = etc("rm-identity-stuck");
+            place(&e, &hobi(), false);
+            let stuck = e.etc.join("identity/maknae-agent-hobi.pub");
+            std::fs::remove_file(&stuck).unwrap();
+            std::fs::create_dir(&stuck).unwrap();
+            std::fs::write(stuck.join("held"), b"x").unwrap();
+            let err = remove_identity_files(&e.private, &e.etc, owner(), &hobi(), false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("/etc/maknae/identity/maknae-agent-hobi.pub"),
+                "{err}"
+            );
+            for f in files(&e, &hobi(), false)
+                .iter()
+                .filter(|f| f.extension().is_some_and(|x| x == "cred"))
+            {
+                assert!(f.exists(), "{}", f.display());
+            }
+        }
+
+        #[test]
+        fn a_registry_directory_refused_for_its_mode_fails_the_removal_and_the_leftover_check() {
+            use std::os::unix::fs::PermissionsExt;
+            for macos in [false, true] {
+                let e = etc(&format!("rm-identity-mode-{macos}"));
+                place(&e, &hobi(), macos);
+                std::fs::set_permissions(
+                    e.etc.join("identity"),
+                    std::fs::Permissions::from_mode(0o775),
+                )
+                .unwrap();
+                let dir = e.etc.join("identity").display().to_string();
+                let err = remove_identity_files(&e.private, &e.etc, owner(), &hobi(), macos)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains(&dir), "macos {macos}: {err}");
+                for f in files(&e, &hobi(), macos) {
+                    assert!(f.exists(), "macos {macos}: {}", f.display());
+                }
+                let err = identity_leftovers(&e.private, &e.etc, owner(), &hobi(), macos)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains(&dir), "macos {macos}: {err}");
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        #[tokio::test]
+        async fn the_real_removal_takes_all_four_identity_files_away_and_no_other_agents() {
+            use std::os::unix::fs::PermissionsExt;
+            let (root, private, ops, _host) = revoking_ops("identity-real", None);
+            std::fs::create_dir(root.join("identity")).unwrap();
+            std::fs::set_permissions(
+                root.join("identity"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            let files = |id: &str| {
+                [
+                    private.join(format!("agent-{id}-identity-key.cred")),
+                    private.join(format!("helper-{id}-identity-key.cred")),
+                    root.join("identity").join(format!("maknae-agent-{id}.pub")),
+                    root.join("identity")
+                        .join(format!("maknae-helper-{id}.pub")),
+                ]
+            };
+            for f in files("hobi").iter().chain(&files("jin")) {
+                std::fs::write(f, b"x").unwrap();
+            }
+            assert!(ops
+                .leftovers(&hobi())
+                .await
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("identity")));
+
+            ops.remove_identity(&hobi()).await.unwrap();
+            for f in files("hobi") {
+                assert!(!f.exists(), "{}", f.display());
+            }
+            for f in files("jin") {
+                assert!(f.exists(), "{}", f.display());
+            }
+            let left = ops.leftovers(&hobi()).await.unwrap();
+            assert!(!left.iter().any(|l| l.contains("identity")), "{left:?}");
+        }
+
+        #[tokio::test]
+        async fn leftovers_name_an_identity_file_that_survived() {
+            let id = AgentId::parse("neversealedprobe").unwrap();
+            for macos in [false, true] {
+                let e = etc(&format!("rm-identity-left-{macos}"));
+                let left = || identity_leftovers(&e.private, &e.etc, owner(), &id, macos).unwrap();
+                assert_eq!(left(), Vec::<String>::new(), "macos {macos}");
+                let rows = agent_identity_rows(&id, macos);
+                let mut want = Vec::new();
+                for (row, f) in rows.iter().zip(files(&e, &id, macos)) {
+                    std::fs::write(&f, b"x").unwrap();
+                    let name = match &row.content {
+                        ContentKind::SealedKey(k) => {
+                            format!("the sealed identity key {}", k.credential_path().display())
+                        }
+                        ContentKind::IdentityPublic(c) => format!(
+                            "the registry entry {}",
+                            maknae_vault::identity_registry_file(
+                                Path::new("/etc/maknae"),
+                                &c.subject()
+                            )
+                            .display()
+                        ),
+                        other => panic!("{other:?}"),
+                    };
+                    assert_eq!(left(), std::slice::from_ref(&name), "macos {macos}");
+                    std::fs::remove_file(&f).unwrap();
+                    want.push(name);
+                }
+                assert_eq!(want.len(), if macos { 1 } else { 4 });
+                place(&e, &id, macos);
+                let mut all = left();
+                all.sort();
+                want.sort();
+                assert_eq!(all, want, "macos {macos}");
+                remove_identity_files(&e.private, &e.etc, owner(), &id, macos).unwrap();
+                assert_eq!(left(), Vec::<String>::new(), "macos {macos}");
+            }
+
+            let (agents_dir, private_dir, ops) = real_remove_ops("rm-identity-real");
+            std::fs::create_dir(agents_dir.join("identity")).unwrap();
+            let registry = agents_dir.join("identity/maknae-agent-neversealedprobe.pub");
+            std::fs::write(&registry, b"x").unwrap();
+            assert_eq!(
+                ops.leftovers(&id).await.unwrap(),
+                ["the registry entry /etc/maknae/identity/maknae-agent-neversealedprobe.pub"]
+            );
+            std::fs::remove_file(&registry).unwrap();
+            #[cfg(not(target_os = "macos"))]
+            {
+                std::fs::write(
+                    private_dir.join("helper-neversealedprobe-identity-key.cred"),
+                    b"x",
+                )
+                .unwrap();
+                assert_eq!(
+                    ops.leftovers(&id).await.unwrap(),
+                    ["the sealed identity key /etc/maknae/private/helper-neversealedprobe-identity-key.cred"]
+                );
+            }
+            let _ = private_dir;
+        }
     }
 }

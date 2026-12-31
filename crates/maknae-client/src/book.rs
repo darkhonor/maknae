@@ -98,8 +98,6 @@ pub enum Failure {
     },
     /// The answer could not be read.
     Unreadable,
-    /// The connection could not prove who the person is, so nothing was sent.
-    Unauthenticated,
     Clock,
     /// The connection refused before sending, for this reason.
     NotSent(Untrusted),
@@ -112,7 +110,7 @@ impl Failure {
             Failure::Refused { outcome_unknown } => *outcome_unknown,
             Failure::Unreachable { maybe_sent } => *maybe_sent,
             Failure::Unreadable => true,
-            Failure::Unauthenticated | Failure::Clock | Failure::NotSent(_) => false,
+            Failure::Clock | Failure::NotSent(_) => false,
         }
     }
 }
@@ -152,7 +150,6 @@ pub enum Link {
     Connected,
     Unreachable,
     Unreadable,
-    Unauthenticated,
     Clock,
 }
 
@@ -805,7 +802,6 @@ impl Book {
             Ok(_) | Err(Failure::Refused { .. }) => self.connection = Link::Connected,
             Err(Failure::Unreachable { .. }) => self.connection = Link::Unreachable,
             Err(Failure::Unreadable) => self.connection = Link::Unreadable,
-            Err(Failure::Unauthenticated) => self.connection = Link::Unauthenticated,
             Err(Failure::Clock) => self.connection = Link::Clock,
             Err(Failure::NotSent(_)) => {}
         }
@@ -905,7 +901,6 @@ impl Book {
         }
         let cause = match e {
             Failure::Unreachable { .. } => Cause::Unreachable,
-            Failure::Unauthenticated => Cause::Unauthenticated,
             Failure::Clock => Cause::Clock,
             Failure::NotSent(why) => Cause::Other(why.clone()),
             Failure::Refused { .. } | Failure::Unreadable => {

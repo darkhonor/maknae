@@ -7,7 +7,7 @@ use maknae_proto::{
     FrameCaps, Payload, Request, RespResult, ATTEMPT_REQUEST_MAX, CONTROL_REQUEST_MAX,
     PROTOCOL_VERSION,
 };
-use maknae_vault::{PlaneClient, PlaneConnector, TrustBundle};
+use maknae_vault::{ControlTrust, PlaneConnector, SanRule};
 use std::sync::Arc;
 
 fn response_caps(transport: &maknae_config::TransportConfig) -> FrameCaps {
@@ -130,6 +130,13 @@ fn verb_wait(
             return class_wait(maknae_proto::FrameClass::Control, transport)
                 + std::time::Duration::from_millis(
                     maknae_config::NOTICE_ACKNOWLEDGE_REPLY_STAGES
+                        * maknae_config::BLOCKING_STAGE_TIMEOUT_MS,
+                )
+        }
+        maknae_proto::Verb::AdminCertRevoke { .. } => {
+            return class_wait(maknae_proto::FrameClass::Control, transport)
+                + std::time::Duration::from_millis(
+                    maknae_config::CERT_REVOKE_REPLY_STAGES
                         * maknae_config::BLOCKING_STAGE_TIMEOUT_MS,
                 )
         }
@@ -275,12 +282,12 @@ pub async fn send_verb(
     content: Option<maknae_proto::Bytes>,
     check: crate::mutation::WriteCheck,
     transport: &maknae_config::TransportConfig,
-    client: &PlaneClient,
-    trust: &Arc<TrustBundle>,
+    trust: Arc<ControlTrust>,
+    kernel: SanRule,
     diag: &mut (dyn FnMut(String) + Send),
 ) -> Result<SentOutcome, String> {
     send_via(
-        PlaneConnector::connect(&transport.socket_path, client, trust),
+        PlaneConnector::connect_certless(&transport.socket_path, &trust, kernel),
         None,
         request_verb,
         content,
@@ -2100,6 +2107,22 @@ mod tests {
     }
 
     #[test]
+    fn a_cert_revocation_waits_out_its_save_its_records_and_the_kernels_new_leaf() {
+        let transport = maknae_config::TransportConfig {
+            read_timeout_ms: READ_TIMEOUT_MS,
+            ..Default::default()
+        };
+        let stage = maknae_config::BLOCKING_STAGE_TIMEOUT_MS;
+        let verb = maknae_proto::Verb::AdminCertRevoke {
+            serial: maknae_proto::Bytes::new(vec![1].into()),
+        };
+        assert_eq!(
+            reply_wait(&verb, &transport),
+            std::time::Duration::from_millis(READ_TIMEOUT_MS + SESSION_CHECKS_MS + 4 * stage)
+        );
+    }
+
+    #[test]
     fn admin_live_edits_wait_out_every_bounded_daemon_stage() {
         let transport = maknae_config::TransportConfig {
             read_timeout_ms: READ_TIMEOUT_MS,
@@ -2177,8 +2200,8 @@ mod tests {
     #[allow(dead_code)]
     fn assert_send_verb_future_is_send(
         t: &maknae_config::TransportConfig,
-        c: &PlaneClient,
-        trust: &Arc<TrustBundle>,
+        trust: Arc<ControlTrust>,
+        kernel: SanRule,
     ) {
         fn s<T: Send>(_: T) {}
         s(send_verb(
@@ -2186,8 +2209,8 @@ mod tests {
             None,
             crate::mutation::WriteCheck::Unchecked,
             t,
-            c,
             trust,
+            kernel,
             &mut |_| {},
         ));
     }

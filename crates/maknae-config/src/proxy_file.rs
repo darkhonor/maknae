@@ -270,11 +270,10 @@ pub fn load_proxy_file(path: &Path) -> Result<ProxyFile, ConfigError> {
     proxy_file_from_document(&crate::load_root_file(path)?)
 }
 
-/// Where the proxy logs in for its plane leaf (#875), and the facts of that leaf.
+/// The proxy's plane facts (#875): the trust domain its leaf names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyPlane {
-    pub vault_addr: String,
-    pub plane: crate::EgressPlane,
+    pub trust_domain: String,
 }
 
 pub fn proxy_plane_from_document(v: &Value) -> Result<ProxyPlane, ConfigError> {
@@ -282,15 +281,9 @@ pub fn proxy_plane_from_document(v: &Value) -> Result<ProxyPlane, ConfigError> {
     let Value::Map(m) = v else {
         return Err(refuse("expected a mapping at the top level".into()));
     };
-    let section = format!("proxy/{PROXY_PLANE_FILE}");
-    crate::reject_unknown_keys(&section, m, &["vault"])?;
-    let Some((_, Value::Map(vm))) = m.iter().find(|(k, _)| k == "vault") else {
-        return Err(refuse("'vault' is required and must be a mapping".into()));
-    };
-    crate::reject_unknown_keys(&format!("{section}/vault"), vm, &crate::bounds::VAULT_KEYS)?;
+    crate::reject_unknown_keys(&format!("proxy/{PROXY_PLANE_FILE}"), m, &["trust_domain"])?;
     Ok(ProxyPlane {
-        vault_addr: crate::bounds::vault_addr_in(vm, refuse)?,
-        plane: crate::bounds::plane_in(vm, refuse)?,
+        trust_domain: crate::bounds::trust_domain_in(m, "", refuse)?,
     })
 }
 
@@ -700,7 +693,7 @@ mod tests {
         );
     }
 
-    const PLANE: &str = "vault:\n  addr: https://vault.example:8200\n  trust_domain: dev-01\n  pki_int_mount: pki-int\n  plane_key: ml-dsa-87\n  approle_mount: maknae-proxy-approle\n";
+    const PLANE: &str = "trust_domain: dev-01\n";
 
     fn plane(text: &str) -> Result<ProxyPlane, ConfigError> {
         proxy_plane_from_document(&crate::load_str(text).unwrap())
@@ -714,89 +707,61 @@ mod tests {
     }
 
     #[test]
-    fn the_plane_file_requires_every_fact() {
+    fn the_proxys_plane_file_holds_the_trust_domain_and_any_vault_key_is_refused() {
         assert_eq!(
             plane(PLANE).unwrap(),
             ProxyPlane {
-                vault_addr: "https://vault.example:8200".into(),
-                plane: crate::EgressPlane {
-                    trust_domain: "dev-01".into(),
-                    pki_int_mount: "pki-int".into(),
-                    plane_key: "ml-dsa-87".into(),
-                    approle_mount: "maknae-proxy-approle".into(),
-                },
+                trust_domain: "dev-01".into(),
             }
         );
-        for fact in [
-            "addr",
-            "trust_domain",
-            "pki_int_mount",
-            "plane_key",
-            "approle_mount",
-        ] {
-            let without: String = PLANE
-                .lines()
-                .filter(|l| !l.trim_start().starts_with(&format!("{fact}:")))
-                .map(|l| format!("{l}\n"))
-                .collect();
-            let why = plane_reason(plane(&without));
-            assert!(
-                why.starts_with(&format!("'vault.{fact}' is required")),
-                "{fact}: {why}"
-            );
-        }
-        for (bad, key) in [
+        for (text, key) in [
             (
-                "addr: https://vault.example:8200",
-                "addr: \"https://v :8200\"",
+                format!("{PLANE}vault:\n  addr: https://vault.example:8200\n"),
+                "vault",
             ),
-            ("trust_domain: dev-01", "trust_domain: \"dev 01\""),
-            ("pki_int_mount: pki-int", "pki_int_mount: \"/pki\""),
+            ("vault:\n  trust_domain: dev-01\n".to_string(), "vault"),
+            (format!("{PLANE}pki_int_mount: pki-int\n"), "pki_int_mount"),
+            (format!("{PLANE}plane_key: ml-dsa-87\n"), "plane_key"),
+            (format!("{PLANE}secret_id: s\n"), "secret_id"),
         ] {
-            let why = plane_reason(plane(&PLANE.replace(bad, key)));
-            assert!(why.starts_with("'vault."), "{key}: {why}");
+            assert_eq!(
+                plane(&text),
+                Err(ConfigError::UnknownKey {
+                    section: "proxy/plane.yaml".into(),
+                    key: key.into(),
+                }),
+                "{text}"
+            );
         }
         assert_eq!(
             plane_reason(plane("{}\n")),
-            "'vault' is required and must be a mapping"
+            "'trust_domain' is required and must be a string"
         );
         assert_eq!(
-            plane_reason(plane("vault: https://vault.example:8200\n")),
-            "'vault' is required and must be a mapping"
+            plane_reason(plane("trust_domain: 1\n")),
+            "'trust_domain' is required and must be a string"
         );
+        for bad in ["\"\"", "\"dev 01\""] {
+            assert_eq!(
+                plane_reason(plane(&format!("trust_domain: {bad}\n"))),
+                format!(
+                    "'trust_domain' must be non-empty, without whitespace, at most {} bytes",
+                    crate::MAX_KEY_PREFIX_BYTES
+                ),
+                "{bad}"
+            );
+        }
+        let edge = "a".repeat(crate::MAX_KEY_PREFIX_BYTES);
+        assert!(plane(&format!("trust_domain: {edge}\n")).is_ok());
+        assert!(plane(&format!("trust_domain: {edge}a\n")).is_err());
         assert_eq!(
-            plane_reason(plane("- vault\n")),
+            plane_reason(plane("- trust_domain\n")),
             "expected a mapping at the top level"
         );
         assert_eq!(
             ConfigError::InvalidProxyPlane("x".into()).to_string(),
             "proxy/plane.yaml: x"
         );
-    }
-
-    #[test]
-    fn an_unknown_key_in_the_plane_file_is_refused() {
-        for (text, section, key) in [
-            (
-                format!("{PLANE}secret_id: s\n"),
-                "proxy/plane.yaml",
-                "secret_id",
-            ),
-            (
-                format!("{PLANE}  token: t\n"),
-                "proxy/plane.yaml/vault",
-                "token",
-            ),
-        ] {
-            assert_eq!(
-                plane(&text),
-                Err(ConfigError::UnknownKey {
-                    section: section.into(),
-                    key: key.into(),
-                }),
-                "{text}"
-            );
-        }
     }
 
     #[test]

@@ -8,15 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use maknae_config::{ConfigError, ProxyPlane};
-use maknae_crypto::plane_key::PlaneKey;
 use maknae_launch_gate::accept::accepted;
 use maknae_launch_gate::throttle::{self, PerUid};
 use maknae_proto::desired::{ApplyFailure, Resource, State, TaskRun};
 use maknae_vault::standing::{serve_standing, Apply, BoxFuture, Seat, StandingEnd};
 use maknae_vault::{
-    AuthenticatedStream, ControlTrust, EgressLogin, KernelOnly, PeerCreds, PlaneClient,
-    PlaneListener, RawAcceptError, RawPlaneConn, RejectReason, SanRule, ServerIdentity,
+    AuthenticatedStream, CaBundle, ControlTrust, IdentityKey, KernelOnly, PeerCreds, PlaneClient,
+    PlaneListener, PlaneSubject, RawAcceptError, RawPlaneConn, RejectReason, SanRule,
+    ServerIdentity, SocketIssuer,
 };
 use tokio::sync::Semaphore;
 
@@ -32,53 +31,54 @@ pub const OPENING: usize = 8;
 /// The name the socket unit gives the control socket (`FileDescriptorName=`).
 pub const CONTROL_NAME: &str = "control";
 
-/// The proxy's plane login: its AppRole's role id, read from `dir` by `role_id`, and the plane
-/// facts `maknae enroll` writes.
-pub fn login(
-    dir: &Path,
-    plane: &ProxyPlane,
-    role_id: impl FnOnce(&Path) -> Result<String, ConfigError>,
-) -> Result<EgressLogin, String> {
-    let facts = &plane.plane;
-    let plane_key = PlaneKey::parse(&facts.plane_key)
-        .ok_or_else(|| format!("unknown plane key {:?}", facts.plane_key))?;
-    let role_id = role_id(&dir.join(maknae_config::MINT_ROLE_ID_FILE))
-        .map_err(|e| format!("the role id could not be read: {e}"))?;
-    Ok(EgressLogin {
-        addr: plane.vault_addr.clone(),
-        trust_domain: facts.trust_domain.clone(),
-        pki_int_mount: facts.pki_int_mount.clone(),
-        plane_key,
-        approle_mount: facts.approle_mount.clone(),
-        role_id,
-        credential: maknae_vault::PROXY_SECRET_ID_CRED_NAME.to_string(),
-        ca_dir: dir.to_path_buf(),
-        keychain_dir: dir.to_path_buf(),
-    })
-}
+const SUBJECT: PlaneSubject = PlaneSubject::Fixed(maknae_vault::Plane::Proxy);
 
-/// The proxy's plane client before its leaf is minted, and the kernel's trust.
+/// The proxy's plane client before its leaf is issued, and the kernel's trust.
 pub struct Plane {
     pub client: Arc<PlaneClient>,
     trust: Arc<ControlTrust>,
     kernel: SanRule,
-    /// The CA's list `trust` checks against, which the kernel's standing session fills.
+    /// The issuer's list `trust` checks against, which the kernel's standing session fills.
     pub crl: Arc<maknae_vault::Crl>,
 }
 
-/// The CA pins and the plane client; nothing is minted.
-pub fn plane(login: &EgressLogin, credentials_dir: Option<&str>) -> Result<Plane, String> {
-    let ca = maknae_vault::load_ca_pin_in(&login.ca_dir)
-        .map_err(|e| format!("the plane CA pins: {e}"))?;
+/// The issuer pin in `ca_dir`, `owner`'s from `from` down, the identity key and the plane client
+/// that asks the kernel's issue socket for its leaf; nothing is issued.
+pub fn plane(
+    trust_domain: &str,
+    ca_dir: &Path,
+    owner: u32,
+    from: &Path,
+    credentials_dir: Option<&str>,
+) -> Result<Plane, String> {
+    let pin = maknae_vault::load_owned_ca_pin_in(ca_dir, owner, from)
+        .map_err(|e| format!("the plane issuer pin: {e}"))?;
+    let key = maknae_vault::read_identity_key(&SUBJECT, credentials_dir.map(Path::new))
+        .map_err(|e| format!("the identity key: {e}"))?;
+    plane_over(
+        PathBuf::from(maknae_config::ISSUE_SOCKET),
+        trust_domain,
+        &pin,
+        key,
+    )
+}
+
+fn plane_over(
+    issue_socket: PathBuf,
+    trust_domain: &str,
+    pin: &CaBundle,
+    key: IdentityKey,
+) -> Result<Plane, String> {
     let crl = maknae_vault::Crl::none();
-    let trust = ControlTrust::from_pin(&ca, Arc::clone(&crl))
-        .map_err(|e| format!("the plane CA pins: {e}"))?;
-    let client = PlaneClient::for_proxy(login, credentials_dir)
+    let trust = ControlTrust::from_pin(pin, Arc::clone(&crl))
+        .map_err(|e| format!("the plane issuer pin: {e}"))?;
+    let issuer = SocketIssuer::new(issue_socket, SUBJECT, key, Arc::clone(&trust), trust_domain);
+    let client = PlaneClient::with_source(SUBJECT, trust_domain, Arc::new(issuer))
         .map_err(|e| format!("the plane client: {e}"))?;
     Ok(Plane {
         client: Arc::new(client),
         trust,
-        kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, &login.trust_domain),
+        kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, trust_domain),
         crl,
     })
 }
@@ -117,13 +117,15 @@ pub fn control_socket(
     }
 }
 
-/// Mints the leaf and listens with it on `socket`; called on the runtime.
-pub async fn listening(plane: &Plane, socket: ControlSocket) -> Result<PlaneListener, String> {
-    plane
-        .client
-        .mint()
-        .await
-        .map_err(|e| format!("the plane leaf: {e}"))?;
+/// Asks for the leaf until it is issued, journalling each refusal, and listens with it on
+/// `socket`; called on the runtime.
+pub async fn listening(
+    plane: &Plane,
+    socket: ControlSocket,
+    journal: &Journal,
+) -> Result<PlaneListener, String> {
+    let say = |line: &str| journal(format!("maknae-proxy: {line}"));
+    plane.client.mint_until_held(&say).await;
     listen(plane, socket)
 }
 
@@ -135,15 +137,19 @@ fn listen(plane: &Plane, socket: ControlSocket) -> Result<PlaneListener, String>
         ControlSocket::Inherited(fd) => {
             PlaneListener::control_from_inherited(fd, identity, trust, kernel)
         }
-        ControlSocket::Bound { path, group } => {
-            PlaneListener::bind_control(&path, identity, trust, kernel, Some(group))
-        }
+        ControlSocket::Bound { path, group } => PlaneListener::bind(
+            &path,
+            identity,
+            trust,
+            &maknae_vault::PeerAuth::PlaneLeaf { accept: kernel },
+            maknae_vault::SocketAccess::Group(Some(group)),
+        ),
     }
     .map_err(|e| format!("the control socket: {e}"))
 }
 
-/// Waits for `started` to mint the leaf and listen with it. A stop first, or a failure of
-/// `started`, retires the leaf, revokes its token and is the exit code returned as the error.
+/// Waits for `started` to be issued the leaf and listen with it. A stop first, or a failure of
+/// `started`, retires any leaf held and is the exit code returned as the error.
 pub async fn start<S: Future<Output = ()> + Unpin>(
     client: &PlaneClient,
     started: impl Future<Output = Result<PlaneListener, String>>,
@@ -153,7 +159,13 @@ pub async fn start<S: Future<Output = ()> + Unpin>(
     let started = tokio::select! {
         biased;
         got = started => got,
-        () = &mut stop => return Err(retired(client, None, journal).await),
+        () = &mut stop => return Err(match client.current_identity() {
+            Some(_) => retired(client, None, journal).await,
+            None => {
+                journal("maknae-proxy: stopped by SIGTERM or SIGINT".into());
+                0
+            }
+        }),
     };
     match started {
         Ok(listener) => Ok((listener, stop)),
@@ -175,8 +187,8 @@ pub fn stopped() -> io::Result<impl Future<Output = ()>> {
 }
 
 /// Runs the leaf's supervisor until a stop, `serving`'s failure or the leaf's lapse, then
-/// retires the leaf and revokes its token; a failure ready with a stop wins, and is answered by
-/// `halt` before the leaf is retired. The exit code is 0 for a stop alone.
+/// retires the leaf; a failure ready with a stop wins, and is answered by `halt` before the leaf
+/// is retired. The exit code is 0 for a stop alone.
 pub async fn until_ended(
     client: Arc<PlaneClient>,
     serving: impl Future<Output = String>,
@@ -199,26 +211,14 @@ pub async fn until_ended(
     retired(&client, failed, journal).await
 }
 
-/// Retires the leaf, revokes its token and journals why the proxy ended.
+/// Retires the leaf and journals why the proxy ended.
 async fn retired(client: &PlaneClient, failed: Option<String>, journal: &Journal) -> i32 {
-    let say = |line: String| journal(format!("maknae-proxy: {line}"));
-    let unrevoked = client.shutdown().await.err();
-    match (&failed, unrevoked) {
-        (None, None) => {
-            say("stopped by SIGTERM or SIGINT; the leaf is retired and its Vault token revoked".into())
-        }
-        (None, Some(f)) => say(format!(
-            "stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked ({f}) and may stay valid until its TTL"
-        )),
-        (Some(why), unrevoked) => {
-            say(why.clone());
-            if let Some(f) = unrevoked {
-                say(format!(
-                    "its Vault token was not revoked ({f}) and may stay valid until its TTL"
-                ));
-            }
-        }
-    }
+    client.retire();
+    let line = match &failed {
+        None => "stopped by SIGTERM or SIGINT; the leaf is retired",
+        Some(why) => why,
+    };
+    journal(format!("maknae-proxy: {line}"));
     i32::from(failed.is_some())
 }
 

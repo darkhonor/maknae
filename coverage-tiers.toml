@@ -80,6 +80,11 @@ files = [
   # #772: the component socket's admission; a wrong arm admits a peer outside the helpers'
   # domains, or seats one uid's helper as another's.
   "crates/maknae-kernel/src/component_socket.rs",
+  # The issue socket's decision; a wrong arm issues one component's leaf to another's peer.
+  "crates/maknae-kernel/src/issue_socket.rs",
+  # The kernel's issuer and the leaves it holds; a wrong arm leaves an unenrolled agent's leaf
+  # unlisted.
+  "crates/maknae-kernel/src/issuer.rs",
   # #772: the signed launches, by invocation; a wrong arm answers for another uid's launch.
   "crates/maknae-kernel/src/launch_ledger.rs",
   # #874: the ordered launch and its reattach; a wrong arm relays one uid's held output to another
@@ -126,6 +131,9 @@ files = [
   # drops a link that still owes a cut, or reports a silent member as answering.
   "crates/maknae-kernel/src/desired/link.rs",
   "crates/maknae-kernel/src/desired/status.rs",
+  # #775: the stop notices and containment incidents; a wrong arm leaves work that did not stop
+  # unreported, or clears a report whose opening was never recorded.
+  "crates/maknae-kernel/src/desired/notice.rs",
   # #875: the check every kernel start makes on an earlier decision; a wrong arm starts work
   # under a stopped run, containment or site stop, or names the wrong cause.
   "crates/maknae-kernel/src/desired/guard.rs",
@@ -254,8 +262,14 @@ files = [
   "crates/maknae-vault/src/standing.rs",
   # #881: the CA's CRL and its parts; a wrong arm admits a listed leaf or drops a list unrefused.
   "crates/maknae-vault/src/crl.rs",
+  # The component's side of the issue socket: a wrong arm verifies a proof for another
+  # connection, name or key, or installs a leaf for a key or name it did not ask for.
+  "crates/maknae-vault/src/issue.rs",
   # maknae-crypto (ADR-0030, ADR-0031, #589): the plane signature key subset.
   "crates/maknae-crypto/src/plane_key.rs",
+  # The internal CA: a wrong arm signs a leaf past its issuer, a CA that may sign CAs, or the key
+  # of a request whose signature does not verify.
+  "crates/maknae-crypto/src/ca.rs",
   # PR-J1 Task 4: per-plane SecretID credential-SOURCE resolution (spec §5.1) —
   # pure decision logic, no I/O. A swapped precedence arm or a missing fail-closed
   # default here is exactly the T1 line-drawing rule (silently prefers a weaker
@@ -327,6 +341,8 @@ files = [
   # #874: the order and relay wire; a defect puts data-plane bytes on the control plane, admits an
   # oversized frame or lets a ticket compare in variable time or print.
   "crates/maknae-proto/src/run_order.rs",
+  # The issue socket's frames; their bounds are the refusal control.
+  "crates/maknae-proto/src/issue.rs",
   # #806: the launch helper's gate. Every check a signed launch passes, the seen ids and
   # every cut; a defect runs a launch the kernel never signed, a replay, or a launch a stop
   # must cut.
@@ -960,11 +976,11 @@ why = "#629: thin main: arg parse + runtime + signal listener + config, enrollme
 
 [[t3]]
 path = "bins/maknae-agentd/src/plane_impl.rs"
-why = "#629: the production assembly over a live Vault and kernel: the AgentLogin, the AgentPlane, the mint retry, the leaf supervisor loop and run_minted, the one teardown every post-mint exit takes. login, driver_config, persona_mode, describe, next_backoff, task_trust and agent_id are table-tested; mint_until_held, keep_leaf and run_minted are tested over a fake Credential with paused time (the supervisor reaped before revoke, revoke after a failure, the revoke bound, the stop ending the backoff). connect and the PlaneClient Credential impl need Vault. Amended 2026-11-28 (#746): connect also builds the state poller's ControlLink over control.sock beside the agent socket, and agent_transport refuses an agent socket named control.sock (the_control_socket_is_beside_the_agent_socket_and_never_is_it)"
+why = "#629: the production assembly over a live Vault and kernel: the AgentLogin, the AgentPlane, the mint retry, the leaf supervisor loop and run_minted, the one teardown every post-mint exit takes. login, driver_config, persona_mode, describe, task_trust and agent_id are table-tested, and the mint retry's wait is maknae-vault's next_leaf_wait (T1 in issue.rs); mint_until_held, keep_leaf and run_minted are tested over a fake Credential with paused time (the supervisor reaped before revoke, revoke after a failure, the revoke bound, the stop ending the backoff). connect and the PlaneClient Credential impl need Vault. Amended 2026-11-28 (#746): connect also builds the state poller's ControlLink over control.sock beside the agent socket, and agent_transport refuses an agent socket named control.sock (the_control_socket_is_beside_the_agent_socket_and_never_is_it). Amended 2026-12-31: mint_until_held, keep_leaf and run_minted are now hold, keep and run_held, tested the same way over a fake Credential; the PlaneClient Credential impl needs the kernel's issue socket, not Vault, and the SecretsLogin impl is the one that needs Vault"
 
 [[t3]]
 path = "bins/maknae-proxy/src/main.rs"
-why = "#566: thin main: arg parse + proxy.yaml and proxy/plane.yaml load + the _maknae uid and gid resolve + runtime + listener bind + the control socket + signal-driven drain; every refusal is exit 1, and both files must be root-owned, which no unit test can create. The assembly and the bounds and capacity mapping are T1 in boot.rs, exercised end to end against a fake maknaed there; the plane login, the leaf, the control endpoint and the retirement are T1 in control.rs. #875: the order (crypto installed and the plane loaded before anything listens, the leaf minted before the endpoint serves) is pinned by a source-order test in its own test module"
+why = "#566: thin main: arg parse + proxy.yaml and proxy/plane.yaml load + the _maknae uid and gid resolve + runtime + listener bind + the control socket + signal-driven drain; every refusal is exit 1, and both files must be root-owned, which no unit test can create. The assembly and the bounds and capacity mapping are T1 in boot.rs, exercised end to end against a fake maknaed there; the plane client, the issuer pin, the leaf, the control endpoint and the retirement are T1 in control.rs. #875: the order (crypto installed and the plane loaded before anything listens, the TCP listeners bound before the leaf is awaited, the leaf issued before the endpoint serves) is pinned by a source-order test in its own test module"
 
 [[t3]]
 path = "bins/maknaed/src/main.rs"
@@ -1184,11 +1200,15 @@ why = "calls maknae_crypto::tls::CertificateKey::generate (non-deterministic key
 
 [[t3]]
 path = "crates/maknae-vault/src/auth.rs"
-why = "AppRole login (standing SecretID) — live-Vault I/O; exercised by the gated live-smoke, mutation-excluded"
+why = "AppRole login (standing SecretID) — live-Vault I/O; exercised through SecretsLogin against the in-process stub Vault, mutation-excluded"
 
 [[t3]]
 path = "crates/maknae-vault/src/client.rs"
-why = "PlaneClient mint/renew/shutdown — network + keygen orchestration; exercised by the gated live-smoke, mutation-excluded"
+why = "PlaneClient mint/rotate over the kernel's issue socket — keygen and socket orchestration; exercised against the test issuer"
+
+[[t3]]
+path = "crates/maknae-vault/src/secrets_login.rs"
+why = "SecretsLogin — the agent's AppRole login, renewal, re-login and revoke-self, network I/O; exercised against the in-process stub Vault"
 
 [[t3]]
 path = "crates/maknae-vault/src/http.rs"
@@ -1196,7 +1216,7 @@ why = "#240b: builds the hardened reqwest client every Vault client sends throug
 
 [[t3]]
 path = "crates/maknae-vault/src/secret_io.rs"
-why = "PR-J1 Task 4: reads an already-resolved DaemonSecretSource — file I/O and the System-keychain read; the fail-closed precedence decisions it consumes live in secret_source.rs (T1). Unit-tested (permission-gate + no-fallthrough coverage), mutation-excluded (mutants.toml, matching the other I/O files in this crate)."
+why = "PR-J1 Task 4: reads the agent's standing SecretID from the source secret_source.rs resolves — the credentials-directory file on Linux, the System-keychain item on macOS; the fail-closed resolution and shape checks it consumes live in secret_source.rs (T1). Unit-tested (permission-gate + no-fallthrough coverage), mutation-excluded (mutants.toml, matching the other I/O files in this crate)."
 
 [[t3]]
 path = "crates/maknae-vault/src/keychain.rs"
@@ -1204,7 +1224,7 @@ why = "#76: the System-keychain read through Security.framework — the ACL, the
 
 [[t3]]
 path = "crates/maknae-vault/src/operator.rs"
-why = "OperatorClient — token-authed role-id/secret-id/accessor/CA-chain I/O adapter for enroll (Task 3); thin pass-throughs to verified vaultrs calls + one hand-rolled rustify Endpoint, exercised by a gated live test. The one pure helper (join_ca_chain) has real unit tests."
+why = "OperatorClient — token-authed role-id/secret-id/accessor and entity I/O adapter for enroll; thin pass-throughs to verified vaultrs calls, exercised by a gated live test. Its pure helpers (agent_entity_name, bound_secret_id_request) have unit tests."
 
 [[t3]]
 path = "crates/maknae-vault/src/api_request.rs"
@@ -1220,7 +1240,7 @@ why = "#153: the user token's custody I/O only — the default keychain (usually
 
 [[t3]]
 path = "crates/maknae-vault/src/seal_pub_io.rs"
-why = "#153: reads the host-wide seal.pub through maknae-io (open_anchor, then read) at each candidate location and returns the one present; the locations, the per-OS candidate list, the exactly-one choice, the maknae-io requirements (root owner, no group/other write, one link, 215 bytes) and the refusal mapping are T1 in seal_pub_store.rs. Unit-tested against a scratch layout owned by the test user; mutation-excluded like token_store.rs"
+why = "#153: reads the host-wide seal.pub through maknae-io (open_anchor, then read) at each candidate location and returns the one present; the locations, the per-OS candidate list, the exactly-one choice, the maknae-io requirements (root owner, no group/other write, one link, 215 bytes) and the refusal mapping are T1 in seal_pub_store.rs. Unit-tested against a scratch layout owned by the test user; mutation-excluded like token_store.rs Amended 2026-12-30: the public issuer is read from the same public home by the same choice, bounded by MAX_PUBLIC_ISSUER_BYTES (16384)."
 
 [[t3]]
 path = "crates/maknae-vault/src/seal_key_io.rs"
@@ -1375,7 +1395,7 @@ why = "credential-supervisor I/O driver; the decisions it drives (retry_action/r
 
 [[t3]]
 path = "bins/maknae/src/cli.rs"
-why = "clap arg parsing + the CLI's connect/mint/request/response I/O orchestration; no fail-closed decision logic of its own (delegates to maknae-vault/maknae-proto) Amended 2026-11-03 (#470): send_verb, SentOutcome and the frame helpers moved to maknae-loop (send.rs T3, outcome.rs T2); this file keeps argument parsing and the CLI own verbs. Amended 2026-11-08 (#170): maknae session list and close; the paging and the --cwd filter are T1 in maknae-agent::conversations, the id rule is ConversationId::parse in maknae-proto, and session_verb's parsing is tested here. Amended 2026-11-24 (#713): maknae board settings and clear; which settings a change touches, when a result is done, the clear loop and the confirmation are T1 in maknae::board; this file maps the confirmation and the flow's result to output and exit codes, tested here, and that the confirmation runs before any request is checked by running the commands against a daemon. Amended 2026-11-26 (#715): maknae board seen, --new, --before and watch; the seen flow, the walk above the mark, each watch poll (what it prints, when it marks, when it ends) and the summary line are T1 in maknae::board and maknae::tasking::text, and when the leaf is reminted is T1 in maknae-agent::plane's leaf_step; this file parses the flags (board_new_conflicts_with_all_and_last, the_board_flag_matrix_is_complete), readies the leaf before each watch request (the_watch_readies_its_leaf_as_a_session_does, an_expired_login_ends_the_watch_with_the_login_line) and maps each flow's result to output and exit codes, tested here; the watch is not run against a daemon."
+why = "clap arg parsing + the CLI's connect/mint/request/response I/O orchestration; no fail-closed decision logic of its own (delegates to maknae-vault/maknae-proto) Amended 2026-11-03 (#470): send_verb, SentOutcome and the frame helpers moved to maknae-loop (send.rs T3, outcome.rs T2); this file keeps argument parsing and the CLI own verbs. Amended 2026-11-08 (#170): maknae session list and close; the paging and the --cwd filter are T1 in maknae-agent::conversations, the id rule is ConversationId::parse in maknae-proto, and session_verb's parsing is tested here. Amended 2026-11-24 (#713): maknae board settings and clear; which settings a change touches, when a result is done, the clear loop and the confirmation are T1 in maknae::board; this file maps the confirmation and the flow's result to output and exit codes, tested here, and that the confirmation runs before any request is checked by running the commands against a daemon. Amended 2026-11-26 (#715): maknae board seen, --new, --before and watch; the seen flow, the walk above the mark, each watch poll (what it prints, when it marks, when it ends) and the summary line are T1 in maknae::board and maknae::tasking::text, and when the leaf is reminted is T1 in maknae-agent::plane's leaf_step; this file parses the flags (board_new_conflicts_with_all_and_last, the_board_flag_matrix_is_complete), readies the leaf before each watch request (the_watch_readies_its_leaf_as_a_session_does, an_expired_login_ends_the_watch_with_the_login_line) and maps each flow's result to output and exit codes, tested here; the watch is not run against a daemon. Amended 2026-12-30: the CLI holds no leaf and needs no Vault login to reach the kernel; kernel_trust pairs the host published issuer with the kernel name (a_command_reaches_the_kernel_with_no_vault_login_stored), and the leaf readying the watch clause above names is gone."
 
 [[t3]]
 path = "bins/maknae/src/tools.rs"
@@ -1391,7 +1411,7 @@ why = "#594: the CLI's one best-effort stderr writer; bin code, T3 per the tieri
 
 [[t3]]
 path = "bins/maknae/src/agent.rs"
-why = "#241: the loop's I/O wiring — config, one plane client, stdout — T3 on the bins/maknaed precedent. It is NOT a pure shell: read_outcome, write_outcome and prompt_outcome live here, and all three are controls (a BadRequest or an UNARMED refusal must never render as a final refusal to the model; an uncertain write must never render as certainty; a BadRequest on the prompt leg is a shape fault the subject can fix and must not be reported as a refusal that may have landed). All three are pure functions, deliberately, and carry discriminating table tests plus hand-mutation evidence recorded in #241's pull request (#341). The rest of the file — run, RealPlane — needs a live daemon, Vault and certificates, so it stays report-only. Amended 2026-09-22 (#241): the earlier why said the decision code was all in maknae-agent, which stopped being true when the mappers landed here. (Corrected 2026-09-22, #344: that amendment named only read_outcome and write_outcome and called them 'the two mappers'; prompt_outcome is a third control in the same file and was unlisted, so the tier's justification did not cover it.) Amended 2026-09-28 (#372): user_budget_from_section, loop_prompt_cap, warning_line and stop_line are table-tested here, and the bounds and prompt_cap they call are T1 in maknae-agent::budget. Amended 2026-09-28 (#388): write_outcome now also maps a client-decided stale refusal to Stale (certain, not guessed), and check_for — the loop's read basis as the client's write check — is a fourth control here, table-tested; the check itself is T1 in maknae-io. Amended 2026-10-02 (#153): user_budget_from_section is gone (the budget is per providers.yaml entry, parsed in maknae-config); key_location, choose_entry, login_expired, key_read_failure, seal_key_from, token_copy and turn_choice (each turn: an expired login refused locally, then the wrapped read, then the seal to exactly this request, then the choice, driven by a scripted reader and opened with a test key) are tested here; the seal is T1 in maknae-seal and the path rules T1 in maknae-config and maknae-vault. Amended 2026-11-03 (#470): read_outcome, write_outcome, prompt_outcome and check_for moved to maknae-agent::wire (T1, mutation-tested); the conversion into their input type is From<SentOutcome>, tested field for field. Amended 2026-11-03 (#470): RealPlane moved to maknae-loop as LoopPlane (T3); this file is the user host: config, login, UserLoginKeys over turn_choice, and the printer that the_agent_printer_is_byte_identical pins byte for byte. Amended 2026-11-08 (#170): the session is opened by the kernel before the first turn and closed on every ending through maknae-agent::session's open and converse (T1); converse_to, open_failure, close_line and interrupted_status are tested here, and the SIGINT/SIGTERM listener is the I/O; exit_on_next_signal (armed when the close begins, so a signal during the close or shutdown exits at once) is tested with a real self-sent signal. Amended 2026-11-24 (#168): the tasker's forge logins. forge_tokens refuses an expired login before any read and returns no token for no server (an_expired_login_reads_no_forge_token); forge_read_failure names the server and the remedy for a 403, a 404 and any other Vault failure (forge_read_failures_name_the_server_and_the_remedy); ForgePlace::of resolves the KV mount, user prefix, account and seal key once, and an unusable place refuses only a task that needs a token; ForgeLogins::tokens reads nothing for no server and otherwise delegates to forge_tokens with one wrapped read per server. The sealing and path rules they call are T1 in maknae-vault and maknae-seal. Amended 2026-11-26 (#715): finish prints, after the answer, the board's unseen count the one-shot's session.new reply carried as one stderr line (board_unseen_line, T1 in maknae::tasking::text); pinned by a_one_shot_prints_the_count_on_stderr_after_the_answer. Amended 2026-11-30 (#768): UserLoginKeys is the launch's OwnCredentials; own_forge_token reads the person's wrapped forge login and unwraps it against its expected path, a 404 or an absent field is NoLogin naming the path to store it at, a 403 is LoginRejected naming `maknae login`, and anything else, an IPv6 server included, is Unavailable; pinned by a_persons_own_forge_token_is_their_wrapped_read_unwrapped, a_missing_forge_login_names_the_path_to_store_it_at, a_refused_login_has_a_remedy_and_any_other_failure_is_unavailable and each_own_forge_refusal_prints_exactly_one_line."
+why = "#241: the loop's I/O wiring — config, one plane client, stdout — T3 on the bins/maknaed precedent. It is NOT a pure shell: read_outcome, write_outcome and prompt_outcome live here, and all three are controls (a BadRequest or an UNARMED refusal must never render as a final refusal to the model; an uncertain write must never render as certainty; a BadRequest on the prompt leg is a shape fault the subject can fix and must not be reported as a refusal that may have landed). All three are pure functions, deliberately, and carry discriminating table tests plus hand-mutation evidence recorded in #241's pull request (#341). The rest of the file — run, RealPlane — needs a live daemon, Vault and certificates, so it stays report-only. Amended 2026-09-22 (#241): the earlier why said the decision code was all in maknae-agent, which stopped being true when the mappers landed here. (Corrected 2026-09-22, #344: that amendment named only read_outcome and write_outcome and called them 'the two mappers'; prompt_outcome is a third control in the same file and was unlisted, so the tier's justification did not cover it.) Amended 2026-09-28 (#372): user_budget_from_section, loop_prompt_cap, warning_line and stop_line are table-tested here, and the bounds and prompt_cap they call are T1 in maknae-agent::budget. Amended 2026-09-28 (#388): write_outcome now also maps a client-decided stale refusal to Stale (certain, not guessed), and check_for — the loop's read basis as the client's write check — is a fourth control here, table-tested; the check itself is T1 in maknae-io. Amended 2026-10-02 (#153): user_budget_from_section is gone (the budget is per providers.yaml entry, parsed in maknae-config); key_location, choose_entry, login_expired, key_read_failure, seal_key_from, token_copy and turn_choice (each turn: an expired login refused locally, then the wrapped read, then the seal to exactly this request, then the choice, driven by a scripted reader and opened with a test key) are tested here; the seal is T1 in maknae-seal and the path rules T1 in maknae-config and maknae-vault. Amended 2026-11-03 (#470): read_outcome, write_outcome, prompt_outcome and check_for moved to maknae-agent::wire (T1, mutation-tested); the conversion into their input type is From<SentOutcome>, tested field for field. Amended 2026-11-03 (#470): RealPlane moved to maknae-loop as LoopPlane (T3); this file is the user host: config, login, UserLoginKeys over turn_choice, and the printer that the_agent_printer_is_byte_identical pins byte for byte. Amended 2026-11-08 (#170): the session is opened by the kernel before the first turn and closed on every ending through maknae-agent::session's open and converse (T1); converse_to, open_failure, close_line and interrupted_status are tested here, and the SIGINT/SIGTERM listener is the I/O; exit_on_next_signal (armed when the close begins, so a signal during the close or shutdown exits at once) is tested with a real self-sent signal. Amended 2026-11-24 (#168): the tasker's forge logins. forge_tokens refuses an expired login before any read and returns no token for no server (an_expired_login_reads_no_forge_token); forge_read_failure names the server and the remedy for a 403, a 404 and any other Vault failure (forge_read_failures_name_the_server_and_the_remedy); ForgePlace::of resolves the KV mount, user prefix, account and seal key once, and an unusable place refuses only a task that needs a token; ForgeLogins::tokens reads nothing for no server and otherwise delegates to forge_tokens with one wrapped read per server. The sealing and path rules they call are T1 in maknae-vault and maknae-seal. Amended 2026-11-26 (#715): finish prints, after the answer, the board's unseen count the one-shot's session.new reply carried as one stderr line (board_unseen_line, T1 in maknae::tasking::text); pinned by a_one_shot_prints_the_count_on_stderr_after_the_answer. Amended 2026-11-30 (#768): UserLoginKeys is the launch's OwnCredentials; own_forge_token reads the person's wrapped forge login and unwraps it against its expected path, a 404 or an absent field is NoLogin naming the path to store it at, a 403 is LoginRejected naming `maknae login`, and anything else, an IPv6 server included, is Unavailable; pinned by a_persons_own_forge_token_is_their_wrapped_read_unwrapped, a_missing_forge_login_names_the_path_to_store_it_at, a_refused_login_has_a_remedy_and_any_other_failure_is_unavailable and each_own_forge_refusal_prints_exactly_one_line. Amended 2026-12-30: there is no plane client; the kernel is reached certless over the host published issuer."
 
 [[t3]]
 path = "bins/maknae/src/tty.rs"
@@ -1415,7 +1435,7 @@ why = "#630: the session screen's run loop — stdin bytes through the fixed rea
 
 [[t3]]
 path = "bins/maknae/src/agent_session.rs"
-why = "#630: maknae agent list and maknae agent <name> wired to the kernel: the CLI's plane client and leaf, one tasker verb in flight at a time, the full-screen driver or the plain-line loop, and the exit status. Every decision it feeds is T1 in maknae-client (the book, the command parser) or maknae::tasking (the text). Tested with a fake tasker and leaf: a name off the list is refused with nothing submitted, an invalid banner opens no session, a leaf within 60 s of its NotAfter is reminted and an expired login is said as such, the plain session exits once its requests are acknowledged and with --wait once its reports are shown and acknowledged, and on a real pseudo-terminal a request is submitted and /bye leaves. Amended (fix round 1): a failed remint keeps a leaf that is still valid and says no plane identity only once it has expired, --wait ends after a /drop because the plain loop reads the next line only once the last one is answered, and the printed entry buffer never grows. #168: it reads the working directory once and sends the prompt-and-remote bindings that maknae-agent::hints chooses; a refused catalog and an unreadable checkout are reported, not bound. Amended 2026-11-24 (#168): a submit or add asks the session's TokenSupply (ForgeLogins::tokens) for one sealed token per bound GitHub server before it sends, and a failed read refuses with nothing sent; same() drops from an add the links its task already binds, by server, base and change. Pinned by submit_seals_one_token_per_github_server_and_none_for_gitlab, a_missing_login_refuses_before_submitting_and_names_the_command and add_binds_links_in_its_text_and_seals_their_tokens (an already-bound change is neither re-added nor read a token for). Amended 2026-11-26 (#715): a typed command's reply may carry the board's unseen count; this file passes the count taken after the command to the book, whose placement of the line after the command's own lines is T1 in maknae-client's book and whose text is T1 in maknae::tasking::text. Pinned by a_status_reply_with_a_count_says_the_line. Amended 2026-12-31 (#887): the full-screen session opens the Ratatui screen with facts read once at its start, the agents the person may task (the roster's enrolled entries, and no count while any agent is undecided), the working directory with the home as ~, and the base of each repository a request sent now would bind, and the colour depth from COLORTERM and TERM; pinned by facts_count_the_agents_a_person_may_task_and_name_what_a_request_would_bind and facts_count_no_agents_while_any_agent_is_undecided."
+why = "#630: maknae agent list and maknae agent <name> wired to the kernel: the CLI's plane client and leaf, one tasker verb in flight at a time, the full-screen driver or the plain-line loop, and the exit status. Every decision it feeds is T1 in maknae-client (the book, the command parser) or maknae::tasking (the text). Tested with a fake tasker and leaf: a name off the list is refused with nothing submitted, an invalid banner opens no session, a leaf within 60 s of its NotAfter is reminted and an expired login is said as such, the plain session exits once its requests are acknowledged and with --wait once its reports are shown and acknowledged, and on a real pseudo-terminal a request is submitted and /bye leaves. Amended (fix round 1): a failed remint keeps a leaf that is still valid and says no plane identity only once it has expired, --wait ends after a /drop because the plain loop reads the next line only once the last one is answered, and the printed entry buffer never grows. #168: it reads the working directory once and sends the prompt-and-remote bindings that maknae-agent::hints chooses; a refused catalog and an unreadable checkout are reported, not bound. Amended 2026-11-24 (#168): a submit or add asks the session's TokenSupply (ForgeLogins::tokens) for one sealed token per bound GitHub server before it sends, and a failed read refuses with nothing sent; same() drops from an add the links its task already binds, by server, base and change. Pinned by submit_seals_one_token_per_github_server_and_none_for_gitlab, a_missing_login_refuses_before_submitting_and_names_the_command and add_binds_links_in_its_text_and_seals_their_tokens (an already-bound change is neither re-added nor read a token for). Amended 2026-11-26 (#715): a typed command's reply may carry the board's unseen count; this file passes the count taken after the command to the book, whose placement of the line after the command's own lines is T1 in maknae-client's book and whose text is T1 in maknae::tasking::text. Pinned by a_status_reply_with_a_count_says_the_line. Amended 2026-12-30: the session holds no leaf, so the leaf clauses above no longer apply; the Vault login expiry, judged before each send, ends it (an_expired_login_sends_nothing, the_sessions_login_ends_when_its_vault_token_does). Amended 2026-12-31 (#887): the full-screen session opens the Ratatui screen with facts read once at its start, the agents the person may task (the roster's enrolled entries, and no count while any agent is undecided), the working directory with the home as ~, and the base of each repository a request sent now would bind, and the colour depth from COLORTERM and TERM; pinned by facts_count_the_agents_a_person_may_task_and_name_what_a_request_would_bind and facts_count_no_agents_while_any_agent_is_undecided."
 
 [[t3]]
 path = "bins/maknae/src/screen/plain.rs"
@@ -1423,7 +1443,7 @@ why = "#630: the plain-line session's reader and writer: lines in through one fi
 
 [[t3]]
 path = "bins/maknae/src/forge.rs"
-why = "#168: maknae forge login and logout — config, the user's Vault login, the kernel's tool catalog over a minted plane client, the hidden prompt, then one wrapped KV write or one metadata delete; it needs a live daemon, Vault and a terminal. Its decisions are tested here against a recording store: login_path (a server the catalog does not name, a forge whose provider observes no reach per maknae-forge observes_reach, and a host with no forge_token_subpath are refused before the prompt, and the path equals the one the submission's wrapped read uses), login and logout (one write_wrapped at FORGE_TOKEN_FIELD with USER_KEY_WRAP_TTL, or one delete_metadata), and TokenLine (one zeroizing buffer sized once to MAX_TOKEN_BYTES that refuses rather than grows, and refuses any byte outside the token alphabet). The path rules are T1 in maknae-vault and maknae-config."
+why = "#168: maknae forge login and logout — config, the user's Vault login, the kernel's tool catalog over a minted plane client, the hidden prompt, then one wrapped KV write or one metadata delete; it needs a live daemon, Vault and a terminal. Its decisions are tested here against a recording store: login_path (a server the catalog does not name, a forge whose provider observes no reach per maknae-forge observes_reach, and a host with no forge_token_subpath are refused before the prompt, and the path equals the one the submission's wrapped read uses), login and logout (one write_wrapped at FORGE_TOKEN_FIELD with USER_KEY_WRAP_TTL, or one delete_metadata), and TokenLine (one zeroizing buffer sized once to MAX_TOKEN_BYTES that refuses rather than grows, and refuses any byte outside the token alphabet). The path rules are T1 in maknae-vault and maknae-config. Amended 2026-12-30: the catalog is read certless over the host published issuer, not over a minted plane client."
 
 [[t3]]
 path = "bins/maknae/src/login.rs"
@@ -1433,7 +1453,7 @@ why = "#153: maknae login/logout orchestration — terminal check, account name,
 # constraint (decision logic that needed 0-missed lives in the library crates
 # already — secret_source.rs, config.rs, principal.rs, etc., all T1 above).
 # `enroll/`'s own real decision points (preflight_check's euid/$SUDO_UID/
-# $SUDO_USER refusal ladder, artifact_table's pure row manifest, split_ca_chain,
+# $SUDO_USER refusal ladder, artifact_table's pure row manifest,
 # parse_host_port, ProvisionJob's round trip) all carry discriminating unit
 # tests even though the tier is T3 — see each file's module doc.
 [[t3]]
@@ -1447,10 +1467,6 @@ why = "the pure §4.6 artifact row manifest — exhaustively unit-tested (exact-
 [[t3]]
 path = "bins/maknae/src/enroll/artifact_write.rs"
 why = "applies the artifact table to disk — chown/chmod/restorecon + yaml_rust2 YAML emission I/O; unit-tested (mkdir/write/chmod round trips, YAML round-trips through maknae_config::load_str), mutation not required at this tier"
-
-[[t3]]
-path = "bins/maknae/src/enroll/vault_ops.rs"
-why = "thin OperatorClient call wrappers; the pure pieces (split_ca_chain, still_provisioned) carry real unit tests, the async Vault I/O is exercised by the same gated-live-test pattern as crates/maknae-vault/src/operator.rs"
 
 [[t3]]
 path = "bins/maknae/src/enroll/agent.rs"
@@ -1539,10 +1555,6 @@ why = "#674: renders the packaged gh template into one tools.d drop-in per entry
 [[t3]]
 path = "bins/maknae/src/audit_readers.rs"
 why = "#500: sudo maknae audit-readers — bin code, T3 per the tiering constraint. It loads maknae.yaml and config.d through maknae-config's root-owned loader and validates audit.readers through resolve_readers (both T1 in maknae-config) over maknae-vault's NssAccounts. The pieces carry unit tests: the root preflight, the validation over a fake account database, the one-name-per-line output contract, a refused non-root-owned file, and the --stopped check against a real held directory lock"
-
-[[t3]]
-path = "bins/maknae/src/vault_port.rs"
-why = "#839: sudo maknae vault-port — bin code, T3 per the tiering constraint. It loads maknae.yaml through maknae-config's root-owned loader (T1) and reads vault.addr's port through maknae-vault's vault_host_port (T1). Unit tests cover the root preflight, an explicit port, the 443 default, an http address refused, a missing vault.addr, and the shipped skeleton's REPLACE_ME deployment_id still naming its port; the RPM's use of the output is the vault-port-label gate"
 
 [[t3]]
 path = "bins/maknae/src/enroll/keychain_write.rs"
@@ -2106,8 +2118,8 @@ why = "#566: method_of returns None only for a RequestKind beyond Tunnel and For
 [[exception]]
 path = "bins/maknae-launch/src/ordered.rs"
 anchor = "pub fn serve_from_systemd("
-end_anchor = "ended(served, revoked, &say)"
-why = "#874: a member serving the kernel's orders under systemd, the one entry point the rootful runner and a rootless agent's helper share: maknaed's passwd entry, the CA pin, the sockets systemd passes and the member's leaf minted from Vault are the host's. Each decision it feeds is made and tested elsewhere: kernel_only, host_uid, control_trust, inherited, order_server, order_listener, serve, stopped (SIGTERM or SIGINT ends the work) and then_retire (the leaf is retired on every path after login, a signal's included) and ended (a stop by signal is a clean end) in this file, the order and relay serving in maknae-launch-gate's ordered.rs, and the plane login in maknae-vault; serve_from_systemd only reads and passes values"
+end_anchor = "ended(served, &say)"
+why = "#874: a member serving the kernel's orders under systemd, the one entry point the rootful runner and a rootless agent's helper share: maknaed's passwd entry, the unit's credentials directory, the sockets systemd passes, its notify socket and the kernel's issue socket are the host's. Each decision it feeds is made and tested elsewhere: kernel_only, host_uid, inherited, issued_client (the identity key, refused by name), serve_member (the leaf asked for until it is issued, a stop while it waits, systemd told only once it is held), order_server, order_listener, serve, first_end, stopped (SIGTERM or SIGINT ends the work) and ended (a stop by signal is a clean end) in this file, the order and relay serving in maknae-launch-gate's ordered.rs, and the leaf's issue in maknae-vault's SocketIssuer; serve_from_systemd only reads and passes values"
 
 [[exception]]
 path = "bins/maknae-launch/src/relay.rs"
@@ -2126,15 +2138,15 @@ why = "maknae_crypto::init fails only when the module is not in FIPS mode or a p
 
 [[exception]]
 path = "bins/maknae-tool-run/src/run.rs"
-anchor = "let (trust, document) = crate::trust::host_config(etc)?;"
-end_anchor = "start(audience, trust, document)"
-why = "host_config succeeds only on a host whose maknaed configuration is root-owned, and start then runs the runner; host_config's reading and refusals are tested in trust.rs, and start's own refusals in this file"
+anchor = "let trust = crate::trust::host_trust(etc)?;"
+end_anchor = "start(audience, trust)"
+why = "host_trust succeeds only on a host whose maknaed configuration is root-owned, and start then runs the runner; host_trust's reading and refusals are tested in trust.rs, and start's own refusals in this file"
 
 [[exception]]
 path = "bins/maknae-tool-run/src/run.rs"
 anchor = "return Err(RuntimeRefusal::RunnerNotRoot.to_string().into());"
-end_anchor = "maknae_launch::ordered::serve_from_systemd(&runtime, member, client)"
-why = "the production assembly, reached only as root under systemd with a live Vault: launch.yaml, the CA pin and maknaed's configuration are root-owned host files, the member's leaf is minted from Vault, and SELinux, the unit's own cgroup, the host's Podman, the passwd entries and the sockets systemd passes are the host's. Each decision it feeds is made and tested elsewhere: the root refusal by the_runner_refuses_to_start_unless_it_is_root, prepare, trust_bundle, proxy_uid, held_store, socket_label and targets in this file, serve_from_systemd in maknae-launch's ordered.rs, the order and relay serving in maknae-launch-gate's ordered.rs, and the plane login in maknae-vault; start only reads and passes values"
+end_anchor = "maknae_launch::ordered::serve_from_systemd(&runtime, member, subject)"
+why = "the production assembly, reached only as root under systemd: launch.yaml, the CA pin and maknaed's configuration are root-owned host files, the member's leaf is issued by the kernel's issue socket, and SELinux, the unit's own cgroup, the host's Podman, the passwd entries and the sockets systemd passes are the host's. Each decision it feeds is made and tested elsewhere: the root refusal by the_runner_refuses_to_start_unless_it_is_root, prepare, trust_bundle, proxy_uid, held_store, socket_label and targets in this file, serve_from_systemd in maknae-launch's ordered.rs, the order and relay serving in maknae-launch-gate's ordered.rs, and the leaf's issue in maknae-vault's SocketIssuer; start only reads and passes values"
 
 [[exception]]
 path = "bins/maknae-launch/src/start.rs"

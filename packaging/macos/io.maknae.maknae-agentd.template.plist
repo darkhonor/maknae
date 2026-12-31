@@ -31,7 +31,7 @@
   <!-- maknae-agent@.service TimeoutStopSec; both are held to the shutdown chain
        by bins/maknae-agentd/src/shutdown.rs. -->
   <key>ExitTimeOut</key>
-  <integer>181</integer>
+  <integer>131</integer>
   <key>RunAtLoad</key>
   <true/>
 

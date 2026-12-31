@@ -90,7 +90,7 @@ Two capabilities are first-class *by design* from the start (design intent, not 
 ├── crates/                  # trust-plane kernel, authz, audit, secure I/O, SPIF, MCP, vault, subject-context
 ├── ci/gates/                # CI gate scripts (unsafe confinement, drift, coverage, package tests)
 ├── packaging/               # STIG-baselined deb / rpm / macos / oci packaging
-├── deploy/                  # deployment assets (Vault PKI, …)
+├── deploy/                  # deployment assets (the Vault module, …)
 ├── docs/                    # configuration, operator runbook, first-provider walkthrough, verification walkthrough
 └── design/
     ├── knowledge-lifecycle-contract.md   # the governance spec — read first

@@ -10,6 +10,7 @@ mod board;
 mod cli;
 mod conversation_scope;
 mod enroll;
+mod first_start;
 mod forge;
 mod login;
 mod policy_sync;
@@ -20,7 +21,6 @@ mod tasking;
 mod tools;
 mod tools_admin;
 mod tty;
-mod vault_port;
 
 use crate::stderr::errln;
 use std::process::ExitCode;

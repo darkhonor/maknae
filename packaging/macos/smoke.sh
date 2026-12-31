@@ -133,6 +133,30 @@ phase1() {
         && ok "preinstall refuses a symlinked proxy control dir" || fail "preinstall does not symlink-check /usr/local/var/run/maknae-proxy-control"
     grep -qx 'rm -rf /usr/local/var/run/maknae-proxy /usr/local/var/run/maknae-proxy-control /usr/local/var/log/maknae-proxy' "$HERE/uninstall.sh" \
         && ok "uninstall.sh removes the proxy control dir" || fail "uninstall.sh leaves /usr/local/var/run/maknae-proxy-control"
+    irt_line="$(grep -E '^install -d .*/usr/local/var/run/maknae-issue$' "$HERE/scripts/preinstall" || true)"
+    case "$irt_line" in
+        *'-m 0751 -o "$MAKNAE_UID" -g "$MAKNAE_GID"'*) ok "issue socket dir is _maknae:_maknae 0751" ;;
+        '')  fail "no issue socket dir install line found in preinstall" ;;
+        *)   fail "issue socket dir not -m 0751 -o \"\$MAKNAE_UID\" -g \"\$MAKNAE_GID\": $irt_line" ;;
+    esac
+    grep -qF '"/usr/local/var/run/maknae-issue:$MAKNAE_UID $MAKNAE_GID 751"' "$HERE/scripts/preinstall" \
+        && ok "preinstall verifies the issue socket dir's owner and mode" || fail "preinstall does not verify /usr/local/var/run/maknae-issue"
+    grep -Eq '^ +/usr/local/var/run/maknae-issue; do$' "$HERE/scripts/preinstall" \
+        && ok "preinstall refuses a symlinked issue socket dir" || fail "preinstall does not symlink-check /usr/local/var/run/maknae-issue"
+    grep -qx 'rm -rf /usr/local/var/run/maknae-issue' "$HERE/uninstall.sh" \
+        && ok "uninstall.sh removes the issue socket dir" || fail "uninstall.sh leaves /usr/local/var/run/maknae-issue"
+    grep -qxF 'rm -f "$PKI_DIR/seal.pub" "$PKI_DIR/maknae-root-ca.crt" "$PKI_DIR/maknae-int-ca.crt" "$PKI_DIR/maknae-client-ca.crt" 2>/dev/null || :' "$HERE/uninstall.sh" \
+        && grep -qx '\[ ! -e "\$PKI_DIR" \] || pki_left=true' "$HERE/uninstall.sh" \
+        && ok "uninstall.sh removes the published CA certificates and seal.pub, and fails loudly on a pki dir left" \
+        || fail "uninstall.sh leaves the published CA certificates in /Library/Application Support/Maknae/pki"
+    [ "$(plutil -extract ProgramArguments json -o - "$HERE/io.maknae.first-start.plist" 2>/dev/null)" = '["\/usr\/local\/bin\/maknae","first-start"]' ] \
+        && [ "$(plutil -extract RunAtLoad raw -o - "$HERE/io.maknae.first-start.plist" 2>/dev/null)" = true ] \
+        && ok "io.maknae.first-start runs maknae first-start at load" || fail "io.maknae.first-start.plist does not run /usr/local/bin/maknae first-start at load"
+    grep -qF 'launchctl bootstrap system "/Library/LaunchDaemons/$FIRST_LABEL.plist"' "$HERE/scripts/postinstall" \
+        && ok "postinstall loads io.maknae.first-start" || fail "postinstall does not load io.maknae.first-start"
+    grep -qx 'launchctl bootout system/io.maknae.first-start 2>/dev/null || :' "$HERE/uninstall.sh" \
+        && grep -qx 'rm -f /Library/LaunchDaemons/io.maknae.first-start.plist' "$HERE/uninstall.sh" \
+        && ok "uninstall.sh boots out and removes io.maknae.first-start" || fail "uninstall.sh leaves io.maknae.first-start"
     art_line="$(grep -E '^install -d .*/usr/local/var/run/maknae-agent$' "$HERE/scripts/preinstall" || true)"
     case "$art_line" in
         *'-m 0750 -o "$MAKNAE_UID" -g "$AGENTS_GID"'*) ok "agent runtime dir is _maknae:maknae-agents 0750 (D1 for the agent socket)" ;;
@@ -406,6 +430,7 @@ phase1() {
                 "./Library/LaunchDaemons/io.maknae.maknae-egress.plist" \
                 "./Library/LaunchDaemons/io.maknae.maknae-proxy.plist" \
                 "./Library/LaunchDaemons/io.maknae.policy-sync.plist" \
+                "./Library/LaunchDaemons/io.maknae.first-start.plist" \
                 "./usr" "./usr/local" "./usr/local/bin" "./usr/local/bin/maknaed" \
                 "./usr/local/bin/maknae-egress" \
                 "./usr/local/bin/maknae-proxy" \
@@ -617,6 +642,7 @@ REFUSE
     check_mode "drwxr-x--- _maknae-egress _maknae" /usr/local/var/run/maknae-egress
     check_mode "drwxr-x--- _maknae _maknae-proxy" /usr/local/var/run/maknae-proxy
     check_mode "drwxr-x--- _maknae-proxy _maknae" /usr/local/var/run/maknae-proxy-control
+    check_mode "drwxr-x--x _maknae _maknae" /usr/local/var/run/maknae-issue
     check_mode "drwxr-x--- _maknae-proxy _maknae-proxy" /usr/local/var/log/maknae-proxy
     check_mode "drwxr-x--- _maknae maknae-agents" /usr/local/var/run/maknae-agent
     check_mode "drwxr-x--- _maknae _maknae"  /usr/local/var/log/maknae
@@ -758,9 +784,14 @@ PROBE
     # --- uninstall, asserted --------------------------------------------------
     # Planted: phase 2 never enrolls, so an absence check would pass on nothing.
     local svc app
-    for svc in io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-egress.secret-id io.maknae.maknae-proxy.secret-id; do
+    for svc in io.maknae.maknae-egress io.maknae.maknae-egress.identity-key io.maknae.maknae-proxy.identity-key io.maknae.maknaed.issuer io.maknae.maknae.root-ca-key io.maknae.maknae.client-issuer-key; do
         app="${svc#io.maknae.}"
-        security add-generic-password -U -a secret-id -s "$svc" -T "/usr/local/bin/${app%.secret-id}" \
+        security add-generic-password -U -a secret-id -s "$svc" -T "/usr/local/bin/${app%%.*}" \
+            -w smoke-sentinel /Library/Keychains/System.keychain \
+            && ok "planted $svc keychain item" || fail "could not plant $svc keychain item"
+    done
+    for svc in io.maknae.maknae-agentd io.maknae.maknae-agentd.identity-key; do
+        security add-generic-password -U -a smoke-agent -s "$svc" -T /usr/local/bin/maknae-agentd \
             -w smoke-sentinel /Library/Keychains/System.keychain \
             && ok "planted $svc keychain item" || fail "could not plant $svc keychain item"
     done
@@ -781,9 +812,21 @@ PROBE
     [ ! -e "/Library/LaunchDaemons/${LABEL}.plist" ] && ok "plist removed" || fail "plist still present"
     [ ! -e /usr/local/lib/maknae ] && ok "FIPS dylib removed" || fail "FIPS dylib still present"
     local src
-    for svc in io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-egress.secret-id io.maknae.maknae-proxy.secret-id; do
+    for svc in io.maknae.maknae-egress io.maknae.maknae-egress.identity-key io.maknae.maknae-proxy.identity-key io.maknae.maknaed.issuer io.maknae.maknae.root-ca-key io.maknae.maknae.client-issuer-key; do
         src=0
         security find-generic-password -a secret-id -s "$svc" /Library/Keychains/System.keychain \
+            >/dev/null 2>&1 || src=$?
+        if [ ! -f /Library/Keychains/System.keychain ]; then
+            fail "no System keychain file, so exit $src proves nothing about $svc"
+        elif [ "$src" -eq 44 ]; then
+            ok "$svc keychain item removed"
+        else
+            fail "$svc keychain item: find exited $src (want 44)"
+        fi
+    done
+    for svc in io.maknae.maknae-agentd io.maknae.maknae-agentd.identity-key; do
+        src=0
+        security find-generic-password -a smoke-agent -s "$svc" /Library/Keychains/System.keychain \
             >/dev/null 2>&1 || src=$?
         if [ ! -f /Library/Keychains/System.keychain ]; then
             fail "no System keychain file, so exit $src proves nothing about $svc"
@@ -808,6 +851,7 @@ PROBE
     for gone in /usr/local/bin/maknae-egress /usr/local/bin/maknae-proxy /usr/local/bin/maknae-agentd /Library/LaunchDaemons/io.maknae.maknae-egress.plist /Library/LaunchDaemons/io.maknae.maknae-proxy.plist \
                 /usr/local/var/run/maknae-proxy /usr/local/var/run/maknae-proxy-control /usr/local/var/log/maknae-proxy \
                 /Library/LaunchDaemons/io.maknae.policy-sync.plist /Library/Logs/maknae-policy-sync.log \
+                /Library/LaunchDaemons/io.maknae.first-start.plist /Library/Logs/maknae-first-start.log /usr/local/var/run/maknae-issue \
                 /usr/local/var/run/maknae-egress /usr/local/var/log/maknae-egress \
                 /usr/local/var/run/maknae /usr/local/var/log/maknae /usr/local/var/run/maknae-agent \
                 "/Library/Application Support/Maknae/pki"; do

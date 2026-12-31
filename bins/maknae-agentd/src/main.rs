@@ -1,7 +1,7 @@
-//! `maknae-agentd <id>` (#629): the enrolled agent's daemon. It logs in as the
-//! agent, mints its plane leaf, and runs the task driver against the kernel's
-//! agent socket until SIGTERM. Untrusted, as the CLI is: the kernel decides
-//! every request it makes.
+//! `maknae-agentd <id>` (#629): the enrolled agent's daemon. It asks the kernel for
+//! its plane leaf, logs in to Vault as the agent for its own secrets, and runs the
+//! task driver against the kernel's agent socket until SIGTERM. Untrusted, as the CLI
+//! is: the kernel decides every request it makes.
 mod plane_impl;
 mod shutdown;
 
@@ -81,34 +81,50 @@ async fn run(id: maknae_config::AgentId) -> Result<(), String> {
         .to_string();
     let driver_config = plane_impl::driver_config(&cfg, &home_text)?;
     let secret = maknae_vault::read_agent_secret(&id, enrollment.uid).map_err(|e| e.to_string())?;
-    let login = plane_impl::login(&config_dir, &cfg)?;
-    let client =
-        Arc::new(maknae_vault::PlaneClient::for_agent(&login, secret).map_err(|e| e.to_string())?);
-    let ca = maknae_vault::load_ca_pin(&config_dir).map_err(|e| e.to_string())?;
-    let crl = maknae_vault::Crl::none();
-    let trust = maknae_vault::TrustBundle::from_pins(&[&ca], Arc::clone(&crl))
-        .map_err(|e| e.to_string())?;
-    let control_trust =
-        maknae_vault::ControlTrust::from_pin(&ca, Arc::clone(&crl)).map_err(|e| e.to_string())?;
+    let login = Arc::new(
+        maknae_vault::SecretsLogin::for_agent(
+            &maknae_vault::AgentLogin::from_client(&config_dir, &cfg),
+            secret,
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    let (trust, crl) = plane_impl::issuer_trust(&config_dir, 0, std::path::Path::new("/"))?;
+    let key = maknae_vault::read_agent_identity_key(&id, enrollment.uid)
+        .map_err(|e| format!("the agent's identity key: {e}"))?;
+    let subject = maknae_vault::PlaneSubject::Agent(id.clone());
+    let issuer = maknae_vault::SocketIssuer::new(
+        PathBuf::from(maknae_config::ISSUE_SOCKET),
+        subject.clone(),
+        key,
+        Arc::clone(&trust),
+        &cfg.trust_domain,
+    );
+    let client = Arc::new(
+        maknae_vault::PlaneClient::with_source(subject, &cfg.trust_domain, Arc::new(issuer))
+            .map_err(|e| format!("the plane client: {e}"))?,
+    );
     let seal_key = maknae_seal::SealPublicKey::from_pem(
         &maknae_vault::read_seal_pub_pem().map_err(|e| e.to_string())?,
     )
     .map_err(|e| format!("the Egress Daemon public key on this host is not usable: {e}"))?;
-    if !plane_impl::mint_until_held(&*client, &stop_rx).await {
-        return Ok(());
-    }
     let assembly = plane_impl::Assembly {
         config_dir: &config_dir,
         cfg: &cfg,
         client: Arc::clone(&client),
+        login: Arc::clone(&login),
         trust,
-        control_trust,
         crl,
         seal_key,
         home,
         owner: enrollment.uid,
     };
-    plane_impl::run_minted(client, serve(assembly, driver_config, serve_stop)).await
+    plane_impl::run_held(
+        client,
+        login,
+        &stop_rx,
+        serve(assembly, driver_config, serve_stop),
+    )
+    .await
 }
 
 async fn serve(

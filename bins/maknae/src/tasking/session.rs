@@ -48,7 +48,6 @@ impl Session {
             (true, _, _) => HeaderState::LoginEnded,
             (_, Link::Unreachable, _) => HeaderState::Unreachable,
             (_, Link::Unreadable, _) => HeaderState::Unreadable,
-            (_, Link::Unauthenticated, _) => HeaderState::NoIdentity,
             (_, Link::Clock, _) => HeaderState::Clock,
             (_, _, Standing::Removed) => HeaderState::Removed,
             (_, _, Standing::Contained) => HeaderState::Contained,
@@ -78,7 +77,6 @@ impl Session {
             Link::Connected => text::CONNECTED,
             Link::Unreachable => text::UNREACHABLE,
             Link::Unreadable => text::UNREADABLE,
-            Link::Unauthenticated => text::NO_IDENTITY,
             Link::Clock => text::CLOCK,
         }
     }

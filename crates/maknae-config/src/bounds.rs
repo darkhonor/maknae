@@ -212,22 +212,13 @@ pub fn prefixes_overlap(a: &str, b: &str) -> bool {
     a == b || path_is_within_prefix(a, b) || path_is_within_prefix(b, a)
 }
 
-pub(crate) const VAULT_KEYS: [&str; 5] = [
-    "addr",
-    "trust_domain",
-    "pki_int_mount",
-    "plane_key",
-    "approle_mount",
-];
+const VAULT_KEYS: [&str; 2] = ["addr", "trust_domain"];
 
-/// The Egress Daemon's plane facts (#874): its trust domain, the PKI mount it signs its leaf on,
-/// the leaf's key algorithm and the AppRole mount it logs in on, as `maknae enroll` writes them.
+/// The Egress Daemon's plane facts (#874): the trust domain its leaf names, as `maknae enroll`
+/// writes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EgressPlane {
     pub trust_domain: String,
-    pub pki_int_mount: String,
-    pub plane_key: String,
-    pub approle_mount: String,
 }
 
 /// The `vault` block's plane facts, each required.
@@ -239,38 +230,29 @@ pub fn plane_from_document(v: &Value) -> Result<EgressPlane, ConfigError> {
     let Some(Value::Map(vm)) = vault else {
         return Err(err("'vault' is required and must be a mapping"));
     };
-    plane_in(vm, ConfigError::InvalidEgressBounds)
+    Ok(EgressPlane {
+        trust_domain: trust_domain_in(vm, "vault.", ConfigError::InvalidEgressBounds)?,
+    })
 }
 
-/// The plane facts of the `vault` mapping `vm`, each refusal raised through `refuse`.
-pub(crate) fn plane_in(
-    vm: &[(String, Value)],
+/// `trust_domain` of the mapping `m`, named `<prefix>trust_domain` in each refusal raised
+/// through `refuse`.
+pub(crate) fn trust_domain_in(
+    m: &[(String, Value)],
+    prefix: &str,
     refuse: fn(String) -> ConfigError,
-) -> Result<EgressPlane, ConfigError> {
-    let fact = |name: &str| -> Result<String, ConfigError> {
-        let Some((_, Value::Str(v))) = vm.iter().find(|(k, _)| k == name) else {
-            return Err(refuse(format!(
-                "'vault.{name}' is required and must be a string"
-            )));
-        };
-        if v.is_empty() || v.chars().any(char::is_whitespace) || v.len() > MAX_KEY_PREFIX_BYTES {
-            return Err(refuse(format!(
-                "'vault.{name}' must be non-empty, without whitespace, at most {MAX_KEY_PREFIX_BYTES} bytes"
-            )));
-        }
-        Ok(v.clone())
+) -> Result<String, ConfigError> {
+    let Some((_, Value::Str(v))) = m.iter().find(|(k, _)| k == "trust_domain") else {
+        return Err(refuse(format!(
+            "'{prefix}trust_domain' is required and must be a string"
+        )));
     };
-    let mount = |name: &str| -> Result<String, ConfigError> {
-        let m = fact(name)?;
-        mount_path_is_acceptable(&m).map_err(|why| refuse(format!("'vault.{name}' {why}")))?;
-        Ok(m)
-    };
-    Ok(EgressPlane {
-        trust_domain: fact("trust_domain")?,
-        pki_int_mount: mount("pki_int_mount")?,
-        plane_key: fact("plane_key")?,
-        approle_mount: mount("approle_mount")?,
-    })
+    if v.is_empty() || v.chars().any(char::is_whitespace) || v.len() > MAX_KEY_PREFIX_BYTES {
+        return Err(refuse(format!(
+            "'{prefix}trust_domain' must be non-empty, without whitespace, at most {MAX_KEY_PREFIX_BYTES} bytes"
+        )));
+    }
+    Ok(v.clone())
 }
 
 /// `vault.addr` of the `vault` mapping `vm`, each refusal raised through `refuse`.
@@ -454,85 +436,43 @@ mod tests {
         assert!(bounds_from_document(&with_vault(vec![("addr".into(), Value::Int(1))])).is_err());
     }
 
-    fn plane_vault(skip: &str, replace: Option<(&str, &str)>) -> Value {
+    fn plane_vault(trust_domain: Option<Value>) -> Value {
         let mut vault = vec![("addr".to_string(), Value::Str("https://v:8200".into()))];
-        for (k, v) in [
-            ("trust_domain", "dev-01"),
-            ("pki_int_mount", "maknae-pki-int"),
-            ("plane_key", "ml-dsa-87"),
-            ("approle_mount", "maknae-egress-approle"),
-        ] {
-            if k == skip {
-                continue;
-            }
-            let v = match replace {
-                Some((rk, rv)) if rk == k => rv,
-                _ => v,
-            };
-            vault.push((k.to_string(), Value::Str(v.into())));
+        if let Some(v) = trust_domain {
+            vault.push(("trust_domain".to_string(), v));
         }
         with_vault(vault)
     }
 
     #[test]
     fn the_egress_plane_facts_ride_the_vault_block_and_each_is_required() {
-        let v = plane_vault("", None);
+        let v = plane_vault(Some(Value::Str("dev-01".into())));
         assert_eq!(
             plane_from_document(&v).unwrap(),
             EgressPlane {
                 trust_domain: "dev-01".into(),
-                pki_int_mount: "maknae-pki-int".into(),
-                plane_key: "ml-dsa-87".into(),
-                approle_mount: "maknae-egress-approle".into(),
             }
         );
         assert!(bounds_from_document(&v).is_ok());
-        for key in [
-            "trust_domain",
-            "pki_int_mount",
-            "plane_key",
-            "approle_mount",
-        ] {
-            let e = plane_from_document(&plane_vault(key, None)).unwrap_err();
+        let e = plane_from_document(&plane_vault(None)).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("'vault.trust_domain' is required and must be a string"),
+            "{e}"
+        );
+        assert!(bounds_from_document(&plane_vault(None)).is_ok());
+        for bad in ["", "a b"] {
+            let e = plane_from_document(&plane_vault(Some(Value::Str(bad.into())))).unwrap_err();
             assert!(
-                e.to_string()
-                    .contains(&format!("'vault.{key}' is required")),
-                "{e}"
-            );
-            assert!(
-                bounds_from_document(&plane_vault(key, None)).is_ok(),
-                "{key}"
-            );
-            for bad in ["", "a b"] {
-                let e = plane_from_document(&plane_vault("", Some((key, bad)))).unwrap_err();
-                assert!(
-                    e.to_string().contains(&format!("'vault.{key}' must be")),
-                    "{e}"
-                );
-            }
-            let long = "a".repeat(MAX_KEY_PREFIX_BYTES + 1);
-            assert!(plane_from_document(&plane_vault("", Some((key, &long)))).is_err());
-            let edge = "a".repeat(MAX_KEY_PREFIX_BYTES);
-            assert!(
-                plane_from_document(&plane_vault("", Some((key, &edge)))).is_ok(),
-                "{key}"
-            );
-        }
-        for key in ["pki_int_mount", "approle_mount"] {
-            let e = plane_from_document(&plane_vault("", Some((key, "auth/")))).unwrap_err();
-            assert!(
-                e.to_string()
-                    .contains(&format!("'vault.{key}' must not end")),
+                e.to_string().contains("'vault.trust_domain' must be"),
                 "{e}"
             );
         }
-        let mut no_string = plane_vault("plane_key", None);
-        if let Value::Map(m) = &mut no_string {
-            if let Some((_, Value::Map(vm))) = m.iter_mut().find(|(k, _)| k == "vault") {
-                vm.push(("plane_key".into(), Value::Int(1)));
-            }
-        }
-        assert!(plane_from_document(&no_string).is_err());
+        let long = "a".repeat(MAX_KEY_PREFIX_BYTES + 1);
+        assert!(plane_from_document(&plane_vault(Some(Value::Str(long)))).is_err());
+        let edge = "a".repeat(MAX_KEY_PREFIX_BYTES);
+        assert!(plane_from_document(&plane_vault(Some(Value::Str(edge)))).is_ok());
+        assert!(plane_from_document(&plane_vault(Some(Value::Int(1)))).is_err());
         for no_vault in [
             Value::Str("x".into()),
             Value::Map(vec![("kv_mount".into(), Value::Str("k".into()))]),
@@ -540,6 +480,24 @@ mod tests {
         ] {
             let e = plane_from_document(&no_vault).unwrap_err();
             assert!(e.to_string().contains("'vault' is required"), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_bounds_file_refuses_a_pki_mount_or_plane_key() {
+        for key in ["pki_int_mount", "plane_key", "approle_mount"] {
+            let v = with_vault(vec![
+                ("addr".into(), Value::Str("https://v:8200".into())),
+                ("trust_domain".into(), Value::Str("dev-01".into())),
+                (key.into(), Value::Str("maknae-pki-int".into())),
+            ]);
+            match bounds_from_document(&v) {
+                Err(ConfigError::UnknownKey { section, key: k }) => {
+                    assert_eq!(section, "egress-bounds.yaml/vault");
+                    assert_eq!(k, key);
+                }
+                other => panic!("{key}: expected UnknownKey, got {other:?}"),
+            }
         }
     }
 

@@ -10,7 +10,7 @@ mod rootful;
 use maknae_io::credential::LaunchCredentials;
 use maknae_io::{MaknaeSecretBytes, Zeroizing};
 use maknae_launch::boot::{trust_inputs, TrustSource, LAUNCHES, LAUNCH_CGROUP};
-use maknae_launch_gate::suite::{credentials, rig_in, Rig};
+use maknae_launch_gate::suite::{credentials, rig_in, rig_with, Rig};
 use maknae_launch_gate::{person_helper_socket, LaunchExit, LaunchInputs, Launcher};
 use maknae_loop::helper::HelperLauncher;
 use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
@@ -20,6 +20,7 @@ use maknae_proto::{
     WireAttr, WireObligation, PROXY_FRAME_MAX,
 };
 use maknae_security::tool_launch;
+use maknae_vault::test_pki::{certificate_pem, TestCa};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
@@ -53,12 +54,9 @@ fn make_private_dir(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The rig's CA as the person's client trust, in the directory the helper reads for a person.
+/// The rig's trust domain as the person's client file, which the helper reads for a person.
 fn write_person_trust(home: &Path, rig: &Rig) -> Result<(), String> {
-    write_person_trust_pem(home, rig.trust_domain(), rig.ca_pem())
-}
-
-fn write_person_trust_pem(home: &Path, trust_domain: &str, ca_pem: &str) -> Result<(), String> {
+    let trust_domain = rig.trust_domain();
     let dir = home.join(maknae_launch::boot::PERSON_CONFIG_DIR);
     if dir.exists() && !dir.join(MARKER).exists() {
         return Err(format!(
@@ -66,7 +64,6 @@ fn write_person_trust_pem(home: &Path, trust_domain: &str, ca_pem: &str) -> Resu
             dir.display()
         ));
     }
-    make_private_dir(&dir.join("tls"))?;
     make_private_dir(&dir)?;
     write_private(&dir.join(MARKER), b"")?;
     write_private(
@@ -75,11 +72,14 @@ fn write_person_trust_pem(home: &Path, trust_domain: &str, ca_pem: &str) -> Resu
             "core:\n  deployment_id: {trust_domain}\nvault:\n  addr: https://vault.installed-live.invalid:8200\ntransport: {{}}\nagent: {{}}\n"
         )
         .as_bytes(),
-    )?;
-    for name in ["maknae-root-ca.crt", "maknae-int-ca.crt"] {
-        write_private(&dir.join("tls").join(name), ca_pem.as_bytes())?;
-    }
-    Ok(())
+    )
+}
+
+/// The test CA `installed_live.sh up` put in place of the host's internal issuer, with its key.
+fn host_issuer() -> TestCa {
+    let cert = maknae_vault::read_public_issuer().expect("the host's public issuer");
+    let key = fs::read_to_string(input("MAKNAE_828_ISSUER_KEY")).unwrap();
+    TestCa::root_from_pem(&certificate_pem(&cert.int_der), &key).unwrap()
 }
 
 struct Person {
@@ -122,7 +122,7 @@ fn own_context() -> String {
 fn person() -> &'static Person {
     static PERSON: OnceLock<Person> = OnceLock::new();
     PERSON.get_or_init(|| {
-        let rig = rig_in(common::scratch());
+        let rig = rig_with(common::scratch(), host_issuer());
         let home = maknae_io::session_home().expect("the person has a home");
         write_person_trust(&home, &rig).unwrap();
         let out = Command::new("/usr/bin/systemctl")
@@ -435,6 +435,20 @@ async fn a_stop_ends_the_launch_and_cleans_up() {
     assert!(!cgroup.exists(), "{} is left", cgroup.display());
 }
 
+/// Writes a test CA's certificate and key into the directory the runner names, as `issuer.pem`
+/// and `issuer.key`. It returns at once unless the runner names one.
+#[test]
+#[ignore = "the runner's test issuer"]
+fn write_the_test_issuer() {
+    let Some(dir) = std::env::var_os("MAKNAE_828_ISSUER_OUT") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let ca = TestCa::issuer();
+    write_private(&dir.join("issuer.key"), ca.key_pem().as_bytes()).unwrap();
+    write_private(&dir.join("issuer.pem"), ca.pem().as_bytes()).unwrap();
+}
+
 /// Stands in for `maknaed` on the proxy's kernel socket: every connection is admitted to the
 /// registry's address and every close recorded. It returns at once unless the runner names a
 /// socket.
@@ -571,25 +585,10 @@ fn a_client_config_this_suite_did_not_write_is_never_overwritten() {
 }
 
 #[test]
-fn the_written_trust_is_what_the_helper_reads_for_a_person() {
+fn the_written_trust_domain_is_what_the_helper_reads_for_a_person() {
     let (rig, home) = guard_dirs();
     write_person_trust(home.path(), &rig).unwrap();
-    let dir = home.path().join(".maknae");
-    let inputs = trust_inputs(
-        &TrustSource::Person(dir.clone()),
-        Path::new("/etc/maknae"),
-        |_, _| unreachable!(),
-    )
-    .unwrap();
+    let source = TrustSource::Person(home.path().join(".maknae"));
+    let inputs = trust_inputs(&source, Path::new("/etc/maknae"), |_, _| unreachable!()).unwrap();
     assert_eq!(inputs.trust_domain, rig.trust_domain());
-    let ca = maknae_vault::load_ca_pin(&inputs.ca_dir).unwrap();
-    let trust = maknae_vault::TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none()).unwrap();
-    let signed = rig.signed(1, None);
-    maknae_vault::launch_sig::verify_launch(
-        &trust,
-        rig.trust_domain(),
-        &signed,
-        Duration::from_millis(rig.now()),
-    )
-    .unwrap();
 }

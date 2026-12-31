@@ -1249,6 +1249,7 @@ dependencies = [
  "maknae-seal",
  "maknae-vault",
  "nix",
+ "tempfile",
  "tokio",
 ]
 
@@ -1330,6 +1331,10 @@ version = "0.0.0"
 dependencies = [
  "bindgen",
  "crypto-profile-awslc4",
+ "rcgen",
+ "time",
+ "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -1663,7 +1668,6 @@ dependencies = [
  "nix",
  "reqwest",
  "rustify",
- "rustify_derive",
  "security-framework",
  "serde",
  "serde_json",

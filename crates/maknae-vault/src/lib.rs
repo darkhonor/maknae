@@ -1,6 +1,6 @@
-//! maknae-vault — shared, NON-PRIVILEGED Vault plane-cert client (ADR-0005, amended
-//! by ADR-0018). Stage 1: config -> AppRole auth (standing raw SecretID) -> CSR (`vault.plane_key`) ->
-//! pki/sign -> memory-only leaf, plus the CA-pin loader + URI-SAN verifier.
+//! maknae-vault — shared, NON-PRIVILEGED plane and Vault client (ADR-0005, amended by
+//! ADR-0018): the plane leaf asked of the kernel's issue socket and held in memory only,
+//! the agent's own AppRole login for its secrets, the CA-pin loader and URI-SAN verifier.
 //! FIPS: the runtime `.fips()` assertion (`maknae_crypto::assert_fips_provider`) is
 //! authoritative; the load-bearing install-before-first-Vault-client ordering keeps
 //! vaultrs's reqwest on the FIPS provider (spec §6.1).
@@ -25,6 +25,9 @@ mod error;
 pub mod framed;
 mod graph_key_io;
 mod http;
+#[cfg(unix)]
+mod issue;
+mod issuer_key_io;
 mod keychain;
 mod keychain_policy;
 pub mod launch_sig;
@@ -41,6 +44,7 @@ mod seal_pub_io;
 mod seal_pub_store;
 mod secret_io;
 mod secret_source;
+mod secrets_login;
 #[cfg(unix)]
 mod socket;
 pub mod standing;
@@ -71,27 +75,36 @@ pub use admit::{KernelOnly, MemberDialError, MemberEnd};
 pub use api_request::{vault_host_port, VaultHost};
 pub use api_shape::{WrapMismatch, MAX_TOKEN_BYTES, MAX_VAULT_BODY_BYTES};
 pub use auth::{AppRoleAuth, AuthMethod, VaultToken};
-pub use ca::{load_ca_pin, load_ca_pin_in, CaBundle, INT_CA_FILE, ROOT_CA_FILE};
-pub use client::{
-    runner_role_id_credential, runner_secret_id_credential, AgentLogin, EgressLogin, Member,
-    PlaneClient, PlaneIdentity, RevokeFailure, PLANE_HTTP_TIMEOUT, PLANE_SHUTDOWN_BOUND,
+pub use ca::{
+    certificate_der_from_pem, certificate_pem, load_owned_ca_pin_in, CaBundle, CLIENT_CA_FILE,
+    INT_CA_FILE, ROOT_CA_FILE,
 };
+pub use client::{PlaneClient, PlaneIdentity};
 pub use config::{
-    error_chain, load_vault_config, sign_refusal_detail, user_auth_from_value,
-    validate_deployment_id, validate_vault_addr, vault_config_from_document, vault_error_text,
-    UserAuth, UserAuthConfig, UserAuthMethod, VaultConfig, DEFAULT_APPROLE_MOUNT,
-    DEFAULT_PKI_INT_MOUNT, DEFAULT_RUNNER_APPROLE_MOUNT, DEFAULT_USERPASS_MOUNT,
-    EGRESS_VAULT_CA_FILE, VAULT_SECTION,
+    deployment_id_of, error_chain, user_auth_from_value, validate_deployment_id,
+    validate_vault_addr, vault_config_from_document, vault_error_text, UserAuth, UserAuthConfig,
+    UserAuthMethod, VaultConfig, DEFAULT_USERPASS_MOUNT, EGRESS_VAULT_CA_FILE, VAULT_SECTION,
 };
-pub use crl::{vouch, Crl, CrlParts, Vouched, CRL_MAX_BYTES};
+pub use crl::{Crl, CrlParts, CRL_MAX_BYTES};
 pub use csr_gen::generate_plane_csr;
 pub use env::{scrub_with, NEVER_SCRUB_ENV, SCRUBBED_ENV};
 pub use error::VaultError;
 pub use graph_key_io::read_graph_key;
+#[cfg(unix)]
+pub use issue::{
+    identity_key_credential, identity_key_from_hex, identity_public_from_hex,
+    identity_registry_file, next_leaf_wait, proof_bytes, read_agent_identity_key,
+    read_identity_key, runner_identity_key_credential, verify_proof, IdentityKey, LeafSource,
+    SocketIssuer, BINDING_LEN, IDENTITY_REGISTRY_DIR, ISSUE_WITHIN, LEAF_WAIT_FIRST, LEAF_WAIT_MAX,
+};
+pub use issuer_key_io::read_issuer_key;
+#[cfg(target_os = "macos")]
+pub use keychain::read_plane_key;
 pub use keychain_policy::{
-    agent_keychain_item, daemon_keychain_pointer, gate, graph_keychain_pointer, parse_pointer,
-    pointer_document, read_agent_gated, read_gated, KeychainDelete, KeychainItem, KeychainPlane,
-    CLI_TOKEN_KEYCHAIN_ITEM, KEYCHAIN_ACCOUNT, SYSTEM_KEYCHAIN,
+    agent_identity_keychain_item, agent_keychain_item, gate, graph_keychain_pointer,
+    issuer_keychain_pointer, parse_pointer, pointer_document, read_agent_gated,
+    read_agent_identity_gated, read_gated, KeychainDelete, KeychainItem, KeychainPlane,
+    AGENT_IDENTITY_KEYCHAIN_SERVICE, CLI_TOKEN_KEYCHAIN_ITEM, KEYCHAIN_ACCOUNT, SYSTEM_KEYCHAIN,
 };
 pub use maknae_io::peer_identity::{
     creds_match_listener_uid, creds_match_uid, listener_uid_is, peer_uid_is,
@@ -106,25 +119,33 @@ pub use plane::{agent_uri_san, helper_uri_san, Audience, Plane, PlaneSubject, HE
 pub use refusal::crypto_refusal_message;
 pub use seal_key_io::{read_egress_seal_key, read_egress_secret_id};
 #[cfg(unix)]
-pub use seal_pub_io::read_seal_pub_pem;
+pub use seal_pub_io::{read_public_issuer, read_seal_pub_pem};
 #[cfg(unix)]
 pub use seal_pub_store::{
-    choose_present, linux_home_from_os_release, seal_pub_path, SealPubHome, MAX_SEAL_PUB_BYTES,
+    linux_home_from_os_release, public_home_dir, seal_pub_path, SealPubHome,
+    MAX_PUBLIC_ISSUER_BYTES, MAX_SEAL_PUB_BYTES,
 };
 pub use secret_io::read_agent_secret;
 pub use secret_source::{
-    credentials_directory_env, daemon_sealed_credential, generate_graph_key, graph_key_from_bytes,
-    graph_key_from_hex, resolve_agent_secret_source, resolve_daemon_secret_source,
-    resolve_egress_seal_key_source, resolve_graph_key_source, seal_key_from_hex, seal_key_to_hex,
-    CredentialSourceKind, DaemonSecretSource, EgressSealKeySource, GraphKeySource,
-    SecretSourceError, DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME, EGRESS_SEAL_KEY_CRED_NAME,
-    EGRESS_SECRET_ID_CRED_NAME, GRAPH_KEY_BYTES, GRAPH_KEY_CRED_NAME, MAX_AGENT_SECRET_BYTES,
-    MAX_SEAL_KEY_BYTES, PROXY_SECRET_ID_CRED_NAME,
+    credentials_directory_env, generate_graph_key, graph_key_from_bytes, graph_key_from_hex,
+    issuer_key_from_hex, issuer_sealed_credential, resolve_agent_secret_source,
+    resolve_egress_seal_key_source, resolve_graph_key_source, resolve_issuer_key_source,
+    seal_key_from_hex, seal_key_to_hex, EgressSealKeySource, GraphKeySource, IssuerKeySource,
+    SecretSourceError, AGENT_IDENTITY_KEY_CRED_NAME, CLIENT_ISSUER_KEY_CRED_NAME,
+    EGRESS_IDENTITY_KEY_CRED_NAME, EGRESS_SEAL_KEY_CRED_NAME, EGRESS_SECRET_ID_CRED_NAME,
+    GRAPH_KEY_BYTES, GRAPH_KEY_CRED_NAME, HELPER_IDENTITY_KEY_CRED_NAME, ISSUER_KEY_CRED_NAME,
+    MAX_AGENT_SECRET_BYTES, MAX_ISSUER_KEY_BYTES, MAX_SEAL_KEY_BYTES, PROXY_IDENTITY_KEY_CRED_NAME,
+    ROOT_CA_KEY_CRED_NAME,
+};
+pub use secrets_login::{
+    AgentLogin, RevokeFailure, SecretsLogin, PLANE_HTTP_TIMEOUT, PLANE_SHUTDOWN_BOUND,
 };
 #[cfg(unix)]
 pub use socket::bind_listener as bind_group_gated_uds;
 #[cfg(unix)]
 pub use socket::probe_bindable;
+#[cfg(unix)]
+pub use socket::SocketAccess;
 #[cfg(unix)]
 pub use stream::{
     AcceptRejection, AuthenticatedStream, PlaneConnector, PlaneListener, RawAcceptError,
@@ -137,11 +158,9 @@ pub use token_record::{
     TOKEN_RESIDUAL_FILE, USER_CREDS_MIN_SYSTEMD,
 };
 #[cfg(unix)]
-pub use token_store::{
-    erase_user_token, load_user_token, observe_systemd_creds, read_user_token, store_user_token,
-};
+pub use token_store::{erase_user_token, observe_systemd_creds, read_user_token, store_user_token};
 pub use transit::{parse_transit_signature, ServiceLogin, TRANSIT_SIGN_INPUT_MAX_BYTES};
-pub use trust_bundle::{ControlTrust, TrustBundle};
+pub use trust_bundle::ControlTrust;
 pub use user_login::{
     password, user_token, userpass_username_is_acceptable, UserLogin, MAX_PASSWORD_BYTES,
     MAX_USERNAME_BYTES,
@@ -157,11 +176,9 @@ pub use wrap::{
 #[used]
 pub static CRATE_MARKER: &[u8] = b"MAKNAE_VAULT";
 
-/// Read a non-sensitive regular file (CA pins, sealed-source artifacts, plaintext
-/// credential files after their own gate) through `maknae-io`'s anchor-relative
-/// checked read — `regular_file: true`, no owner/mode/nlink requirement of its own
-/// (callers that need a permission gate apply it separately, e.g.
-/// `client::read_secret_credential`'s `mode & 0o077` check). The target shape is
+/// Read a non-sensitive regular file (CA pins, sealed-source artifacts) through
+/// `maknae-io`'s anchor-relative checked read — `regular_file: true`, no
+/// owner/mode/nlink requirement of its own. The target shape is
 /// fixed and built internally so no `maknae_io` type crosses this function's
 /// signature — `#[cfg(unix)]` callers never need to name it, and the non-unix arm
 /// below never needs it to exist.

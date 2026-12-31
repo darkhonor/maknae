@@ -566,6 +566,10 @@ pub enum Verb {
     AdminNoticeAcknowledge {
         id: u64,
     },
+    /// Revoke the leaf whose serial is `serial`, 1 to [`CERT_SERIAL_MAX_BYTES`] bytes.
+    AdminCertRevoke {
+        serial: crate::Bytes,
+    },
     /// Rotate the daemon's own credentials.
     AdminCredentialRotate,
     /// Enumerate the model providers available to the agent runtime. A disclosure
@@ -1015,6 +1019,7 @@ pub enum Payload {
     Incidents(crate::IncidentPage),
     Notices(crate::NoticePage),
     NoticeAcknowledged(crate::NoticeAcknowledged),
+    CertRevoked(crate::CertRevoked),
     /// The requesting subject's catalog, released only on the `tool.catalog` Permit.
     ToolCatalog(ToolCatalogReply),
     /// A `tool_forms` listing or load (#764).
@@ -1174,6 +1179,19 @@ pub enum StatKind {
 pub const CONTAIN_REASON_MAX_BYTES: usize = 384;
 /// The user name's byte limit, measured after normalisation.
 pub const CONTAIN_NAME_MAX_BYTES: usize = 256;
+/// The longest serial a certificate may carry (RFC 5280 section 4.1.2.2).
+pub const CERT_SERIAL_MAX_BYTES: usize = 20;
+/// How long past its certificate's end a revoked serial stays listed: the longest a leaf
+/// lives, so a clock that is ahead erases no live revocation.
+pub const CERT_REVOKED_KEPT_SECS: u64 = 259_200;
+
+/// `serial` without its leading zero bytes, one listed value having one form, when 1 to
+/// [`CERT_SERIAL_MAX_BYTES`] bytes remain.
+pub fn cert_serial(serial: &[u8]) -> Option<&[u8]> {
+    let start = serial.iter().position(|b| *b != 0)?;
+    let serial = &serial[start..];
+    (serial.len() <= CERT_SERIAL_MAX_BYTES).then_some(serial)
+}
 /// Format (Cf) characters the operand rule admits; bidi overrides never are.
 pub const CONTAIN_ALLOWED_FORMAT: &[char] = &[];
 
@@ -1754,6 +1772,7 @@ pub fn takes_task_request_cap(verb: &Verb) -> bool {
         | Verb::AdminHeldRelease { .. }
         | Verb::AdminNoticeList { .. }
         | Verb::AdminNoticeAcknowledge { .. }
+        | Verb::AdminCertRevoke { .. }
         | Verb::AdminCredentialRotate
         | Verb::AdminProviderList
         | Verb::AdminProviderSet
@@ -1880,6 +1899,7 @@ pub fn class_of(verb: &Verb) -> FrameClass {
         | Verb::AdminHeldRelease { .. }
         | Verb::AdminNoticeList { .. }
         | Verb::AdminNoticeAcknowledge { .. }
+        | Verb::AdminCertRevoke { .. }
         | Verb::AdminCredentialRotate
         | Verb::AdminProviderList
         | Verb::AdminProviderSet
@@ -2024,6 +2044,7 @@ pub fn encode_response(r: &Response) -> Result<Vec<u8>, ProtoCodecError> {
             Payload::Incidents(v) => released(v),
             Payload::Notices(v) => released(v),
             Payload::NoticeAcknowledged(v) => released(v),
+            Payload::CertRevoked(v) => released(v),
             Payload::BoardSettings(v) => released(v),
             Payload::BoardCleared(v) => released(v),
             Payload::Pong | Payload::ListContinue | Payload::TaskIdle | Payload::BoardSeen => {}
@@ -4056,6 +4077,44 @@ mod tests {
             .unwrap();
             assert_eq!(decode_request(&b).unwrap().verb, verb);
         }
+    }
+
+    #[test]
+    fn a_serial_is_taken_without_its_leading_zero_bytes_and_held_to_twenty() {
+        let twenty = [0x7f; CERT_SERIAL_MAX_BYTES];
+        let mut padded = vec![0, 0];
+        padded.extend_from_slice(&twenty);
+        assert_eq!(cert_serial(&[]), None);
+        assert_eq!(cert_serial(&[0, 0]), None);
+        assert_eq!(cert_serial(&[0, 0, 5, 0xab]), Some(&[5, 0xab][..]));
+        assert_eq!(cert_serial(&[5, 0, 0xab]), Some(&[5, 0, 0xab][..]));
+        assert_eq!(cert_serial(&twenty), Some(&twenty[..]));
+        assert_eq!(cert_serial(&padded), Some(&twenty[..]));
+        assert_eq!(cert_serial(&[0x7f; CERT_SERIAL_MAX_BYTES + 1]), None);
+    }
+
+    #[test]
+    fn the_revoke_verb_and_its_answer_fit_a_control_frame() {
+        let verb = Verb::AdminCertRevoke {
+            serial: crate::Bytes::new(vec![0xff; CERT_SERIAL_MAX_BYTES].into()),
+        };
+        assert_eq!(class_of(&verb), FrameClass::Control);
+        let req = Request {
+            task: None,
+            protocol_version: crate::PROTOCOL_VERSION,
+            verb,
+        };
+        let b = encode_request(&req).unwrap();
+        assert!(b.len() <= crate::frame::CONTROL_REQUEST_MAX, "{}", b.len());
+        assert_eq!(decode_request(&b).unwrap(), req);
+        let resp = Response::new(
+            crate::PROTOCOL_VERSION,
+            RespResult::Ok(Payload::CertRevoked(crate::CertRevoked { until: u64::MAX })),
+            None,
+        );
+        let b = encode_response(&resp).unwrap();
+        assert!(b.len() <= crate::CONTROL_RESPONSE_MAX, "{}", b.len());
+        assert_eq!(decode_response(&b).unwrap(), resp);
     }
 
     #[test]

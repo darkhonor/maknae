@@ -1907,7 +1907,7 @@ mod tests {
             }
             if l.starts_with("%systemd_post ") {
                 assert_eq!(
-                    l, "%systemd_post maknaed.service maknae-egress.service maknae-egress.socket maknae-proxy.service",
+                    l, "%systemd_post maknae-first-start.service maknaed.service maknae-egress.service maknae-egress.socket maknae-proxy.service",
                     "maknae.spec {section}"
                 );
             }
@@ -1975,6 +1975,7 @@ mod tests {
                 .filter(|l| !l.starts_with('#') && !l.is_empty())
                 .collect::<Vec<_>>(),
             [
+                "enable maknae-first-start.service",
                 "disable maknae-policy-sync.path",
                 "disable maknae-policy-sync.service",
                 "disable maknae-agent@.service",

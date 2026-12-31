@@ -47,12 +47,8 @@ pub enum MsgId {
     EnrollVaultOpsStarted,
     /// Writing the daemon's `/etc/maknae` artifact set (spec §4.1 step 4).
     EnrollWritingDaemonConfig,
-    /// Sealing the daemon's SecretID (spec §4.1 step 5).
-    EnrollSealingDaemonCredential,
     /// A new Egress Daemon sealing key was placed and `seal.pub` published. Carries `{path}` and `{restart}`.
     EnrollSealKeyGenerated,
-    /// The existing Egress Daemon sealing key and `seal.pub` were kept.
-    EnrollSealKeyKept,
     /// The kernel graph key was absent and enroll created it. Carries `{path}`.
     EnrollGraphKeyCreated,
     /// The kernel graph key was present and kept (never rotated). Carries `{path}`.
@@ -74,20 +70,6 @@ pub enum MsgId {
     EnrollEnableDaemonHint,
     EnrollEgressBoundsHintMacos,
     EnrollEnableDaemonHintMacos,
-    /// A pre-existing `enroll-state.yaml` was found — rotating (spec §4.1,
-    /// unconditional-rotate semantics on re-enroll).
-    EnrollRotating,
-    /// Re-enroll destroyed the previous enrollment's accessors before minting.
-    EnrollRotatePreviousDestroyed,
-    /// A failure after minting destroyed the just-minted accessors (rollback).
-    EnrollRollbackDestroyed,
-    /// The post-mint rollback destroy (`destroy_and_report`) was attempted
-    /// but one or more accessors FAILED to destroy — distinct from
-    /// [`MsgId::EnrollRollbackDestroyed`] so the audit-facing line does not
-    /// misleadingly claim success when the per-failure detail underneath
-    /// says otherwise. Non-fatal (best-effort rollback stays non-fatal);
-    /// this only fixes the message's honesty.
-    EnrollRollbackDestroyPartial,
     /// Enroll wrote the enrolling user under `admin` in `bindings.yaml`. Carries `{user}`.
     EnrollBindingsWritten,
     /// The enrolling user already holds `admin` in `bindings.yaml`. Carries `{user}`.
@@ -112,11 +94,11 @@ pub enum MsgId {
     EnrollAgentRetired,
     /// `maknaed` must be reloaded to see the enrollment. Carries `{command}`.
     EnrollAgentReload,
-    /// A control-plane member's SecretID is sealed. Carries `{member}`, `{mount}` and `{count}`.
+    /// The Egress Daemon's minting SecretID is sealed. Carries `{member}`, `{mount}` and `{count}`.
     EnrollMintingEnrolled,
-    /// macOS: a member's launchd job may still hold the SecretID enroll replaced. Carries
-    /// `{member}` and `{restart}`.
-    EnrollMemberRestartMacos,
+    /// The Egress Daemon's minting login, no longer configured, was taken back, and none of its
+    /// SecretIDs remains in Vault. Carries `{count}`.
+    EnrollMintingWithdrawn,
     /// An enrolled agent's read access was granted again. Carries `{agent}` and `{account}`.
     EnrollAgentAccessRefreshed,
     /// `maknae enroll remove-agent` started. Carries `{agent}`.
@@ -155,9 +137,7 @@ pub const ALL: &[MsgId] = &[
     MsgId::EnrollTokenPrompt,
     MsgId::EnrollVaultOpsStarted,
     MsgId::EnrollWritingDaemonConfig,
-    MsgId::EnrollSealingDaemonCredential,
     MsgId::EnrollSealKeyGenerated,
-    MsgId::EnrollSealKeyKept,
     MsgId::EnrollGraphKeyCreated,
     MsgId::EnrollGraphKeyKept,
     MsgId::EnrollGraphStoreExists,
@@ -169,10 +149,6 @@ pub const ALL: &[MsgId] = &[
     MsgId::EnrollEnableDaemonHint,
     MsgId::EnrollEgressBoundsHintMacos,
     MsgId::EnrollEnableDaemonHintMacos,
-    MsgId::EnrollRotating,
-    MsgId::EnrollRotatePreviousDestroyed,
-    MsgId::EnrollRollbackDestroyed,
-    MsgId::EnrollRollbackDestroyPartial,
     MsgId::EnrollBindingsWritten,
     MsgId::EnrollBindingsAlreadyAdmin,
     MsgId::EnrollBindingsLost,
@@ -186,7 +162,7 @@ pub const ALL: &[MsgId] = &[
     MsgId::EnrollAgentRetired,
     MsgId::EnrollAgentReload,
     MsgId::EnrollMintingEnrolled,
-    MsgId::EnrollMemberRestartMacos,
+    MsgId::EnrollMintingWithdrawn,
     MsgId::EnrollAgentAccessRefreshed,
     MsgId::EnrollAgentRemoveStarted,
     MsgId::EnrollAgentRemoved,
@@ -349,9 +325,7 @@ mod tests {
                 | MsgId::EnrollTokenPrompt
                 | MsgId::EnrollVaultOpsStarted
                 | MsgId::EnrollWritingDaemonConfig
-                | MsgId::EnrollSealingDaemonCredential
                 | MsgId::EnrollSealKeyGenerated
-                | MsgId::EnrollSealKeyKept
                 | MsgId::EnrollGraphKeyCreated
                 | MsgId::EnrollGraphKeyKept
                 | MsgId::EnrollGraphStoreExists
@@ -363,10 +337,6 @@ mod tests {
                 | MsgId::EnrollEnableDaemonHint
                 | MsgId::EnrollEgressBoundsHintMacos
                 | MsgId::EnrollEnableDaemonHintMacos
-                | MsgId::EnrollRotating
-                | MsgId::EnrollRotatePreviousDestroyed
-                | MsgId::EnrollRollbackDestroyed
-                | MsgId::EnrollRollbackDestroyPartial
                 | MsgId::EnrollBindingsWritten
                 | MsgId::EnrollBindingsAlreadyAdmin
                 | MsgId::EnrollBindingsLost
@@ -380,7 +350,7 @@ mod tests {
                 | MsgId::EnrollAgentRetired
                 | MsgId::EnrollAgentReload
                 | MsgId::EnrollMintingEnrolled
-                | MsgId::EnrollMemberRestartMacos
+                | MsgId::EnrollMintingWithdrawn
                 | MsgId::EnrollAgentAccessRefreshed
                 | MsgId::EnrollAgentRemoveStarted
                 | MsgId::EnrollAgentRemoved
@@ -391,7 +361,7 @@ mod tests {
                 | MsgId::CryptoPolicyDrift => {}
             }
         }
-        const VARIANT_COUNT: usize = 56;
+        const VARIANT_COUNT: usize = 50;
         assert_eq!(ALL.len(), VARIANT_COUNT);
         for &id in ALL {
             assert_covered(id);
@@ -446,19 +416,6 @@ mod tests {
             let m = msg(locale, MsgId::EnrollAccountSourceNone);
             assert!(
                 m.contains("deployment.account_source: none") && m.contains("systemd-userdbd"),
-                "{locale:?}: {m}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_member_restart_note_carries_the_member_and_the_command() {
-        for locale in [Locale::EnUs, Locale::KoKr] {
-            let m = msg(locale, MsgId::EnrollMemberRestartMacos);
-            assert_eq!(placeholders(m), vec!["member", "restart"], "{locale:?}");
-            assert!(m.contains("`sudo {restart}`"), "{locale:?}: {m}");
-            assert!(
-                m.contains("SecretID") && m.contains("Vault"),
                 "{locale:?}: {m}"
             );
         }

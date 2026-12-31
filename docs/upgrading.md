@@ -75,7 +75,7 @@ Re-enrolling with `sudo maknae enroll` writes the same section; on Linux it choo
 
 `maknae contain` and `maknae release` contain and release a subject over the wire ([runbook](runbook.md#contain-a-subject-over-the-wire)).
 
-**Re-enroll to get a working `maknae contain`.** Enroll now writes `/etc/maknae/bindings.yaml` with the enrolling user under `admin`. Run `sudo maknae enroll` once more, with the same arguments ([runbook Chapter 4 step 3](runbook.md#3-enroll)), then reload `maknaed`. Like every re-enroll, it rotates `maknaed`'s SecretID and needs an administrator Vault token. Until then the host has no explicit bindings: a contain answers `no-explicit-bindings`, and the enrolled principal stays `admin` by the keyless fallback. Enroll refuses, before it changes anything, when your uid already holds another role or is contained, or when `maknaed` enforces explicit bindings and `bindings.yaml` is missing; the runbook lists each case. A re-enroll that changes `bindings.yaml` rewrites it in canonical form, which drops any comment root wrote in it.
+**Re-enroll to get a working `maknae contain`.** Enroll now writes `/etc/maknae/bindings.yaml` with the enrolling user under `admin`. Run `sudo maknae enroll` once more, with the same arguments ([runbook Chapter 4 step 3](runbook.md#3-enroll)), then reload `maknaed`. It needs no Vault token unless the Egress Daemon mints GitHub App tokens. Until then the host has no explicit bindings: a contain answers `no-explicit-bindings`, and the enrolled principal stays `admin` by the keyless fallback. Enroll refuses, before it changes anything, when your uid already holds another role or is contained, or when `maknaed` enforces explicit bindings and `bindings.yaml` is missing; the runbook lists each case. A re-enroll that changes `bindings.yaml` rewrites it in canonical form, which drops any comment root wrote in it.
 
 **The shipped `authz.yaml` now also grants `admin` the term `admin.release`.** `admin.contain` is not granted by default. What happens to an existing file depends on the package format:
 
@@ -231,7 +231,7 @@ The first start after this upgrade migrates the kernel graph store, with no acti
 
 `maknaed` now keeps its enforcement state in an encrypted store, and will not start without the key that encrypts it.
 
-**After upgrading, run `sudo maknae enroll` once**, with the same arguments you enrolled with ([runbook Chapter 4 step 3](runbook.md#3-enroll)). It creates the kernel graph key, and only when no key is present: it never rotates an existing one, because a new key cannot read the existing store. Like every re-enroll, it also rotates `maknaed`'s SecretID. Then restart the daemon:
+**After upgrading, run `sudo maknae enroll` once**, with the same arguments you enrolled with ([runbook Chapter 4 step 3](runbook.md#3-enroll)). It creates the kernel graph key, and only when no key is present: it never rotates an existing one, because a new key cannot read the existing store. Then restart the daemon:
 
 ```bash
 sudo systemctl restart maknaed                          # Linux

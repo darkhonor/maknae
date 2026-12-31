@@ -465,7 +465,7 @@ impl Launching {
     pub fn at_boot(
         runner: impl Fn(maknae_vault::Audience) -> Result<Arc<dyn LaunchTarget>, String>,
         helpers: HelperTargets,
-        trust: &Arc<maknae_vault::TrustBundle>,
+        trust: &Arc<maknae_vault::ControlTrust>,
         trust_domain: &str,
         transport: &maknae_config::TransportConfig,
     ) -> Result<Self, String> {
@@ -553,7 +553,7 @@ pub(crate) fn runners(
     ))
 }
 
-pub(crate) fn verifier(trust: Arc<maknae_vault::TrustBundle>, domain: String) -> LaunchVerify {
+pub(crate) fn verifier(trust: Arc<maknae_vault::ControlTrust>, domain: String) -> LaunchVerify {
     Arc::new(move |ob: &WireObligation| {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

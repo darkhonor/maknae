@@ -4,7 +4,7 @@ use maknae_vault::agent_enroll::AgentId;
 use std::path::{Path, PathBuf};
 
 const TLS_DIR: &str = "tls";
-const TLS_FILES: [&str; 3] = ["maknae-root-ca.crt", "maknae-int-ca.crt", "vault-ca.crt"];
+const TLS_FILES: [&str; 2] = ["maknae-int-ca.crt", "vault-ca.crt"];
 const OWN_FILES: [&str; 3] = [
     maknae_config::AGENT_CLIENT_FILE,
     maknae_config::ENROLLMENT_FILE,
@@ -599,14 +599,13 @@ pub(crate) mod tests {
                 ("/etc/maknae/agents/hobi/agent.yaml", false),
                 ("/etc/maknae/agents/hobi/enrollment.yaml", false),
                 ("/etc/maknae/agents/hobi/persona.md", false),
-                ("/etc/maknae/tls/maknae-root-ca.crt", false),
                 ("/etc/maknae/tls/maknae-int-ca.crt", false),
                 ("/etc/maknae/tls/vault-ca.crt", false),
             ]
             .map(|(p, d)| (p.to_string(), d))
         );
         let without = paths(&grant_entries(Path::new(ROOT), &hobi(), false));
-        assert_eq!(without.len(), 9);
+        assert_eq!(without.len(), 8);
         assert!(!without.iter().any(|(p, _)| p.ends_with("persona.md")));
         let elsewhere = grant_entries(Path::new("/srv/cfg"), &hobi(), true);
         assert!(elsewhere.iter().all(|e| e.path.starts_with("/srv/cfg")));
@@ -649,7 +648,7 @@ pub(crate) mod tests {
             ]
         );
         let none = paths(&revoke_entries(root, &hobi(), &[]));
-        assert_eq!(none.len(), 7);
+        assert_eq!(none.len(), 6);
         assert!(none.contains(&("/etc/maknae/agents/hobi".to_string(), true)));
     }
 

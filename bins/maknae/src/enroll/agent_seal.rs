@@ -3,7 +3,7 @@
 use super::agent::{io_error, is_not_found, ETC_DIR, PRIVATE_DIR};
 use super::artifact_table::{self, Artifact, ContentKind};
 use super::artifact_write::{self, OwnerResolver};
-use super::{seal_key_action, EnrollError, GenerateStep, SealKeyAction, GENERATE_STEPS};
+use super::{EnrollError, GenerateStep, GENERATE_STEPS};
 use maknae_io::{
     AnchorRequired, DescendantRequired, FileOwner, Mode, StrategyPref, TargetRequired,
 };
@@ -73,26 +73,62 @@ impl SealPair<'_> {
         }
     }
 
-    fn custody_present(&self, agent: &AgentId) -> bool {
-        super::sealed_custody_present(&self.custody_path(agent), self.root)
+    fn custody_present(&self, agent: &AgentId, rotate: bool) -> Result<bool, EnrollError> {
+        let path = self.custody_path(agent);
+        let read = |mode_mask| {
+            let target = TargetRequired {
+                owner: Some(self.root),
+                mode_mask,
+                nlink_exactly_one: true,
+                regular_file: true,
+                max_bytes: Some(super::MAX_SEALED_CRED_BYTES),
+            };
+            maknae_io::read_absolute(&path, target, StrategyPref::Auto).map(drop)
+        };
+        let what = super::agent_unit::seal_key_cred_name(agent);
+        Ok(super::read_custody(
+            &path,
+            &what,
+            "enroll",
+            Some(super::ROTATE_SEAL_KEY),
+            rotate,
+            0o077,
+            read,
+        )?
+        .is_some())
     }
 
-    fn pub_present(&self, agent: &AgentId) -> bool {
-        let Ok(Some(anchor)) = self.egress_anchor() else {
-            return false;
+    /// `Ok(false)` when it is absent or holds no key.
+    fn pub_present(&self, agent: &AgentId, rotate: bool) -> Result<bool, EnrollError> {
+        let Some(anchor) = self.egress_anchor()? else {
+            return Ok(false);
         };
-        let target = TargetRequired {
-            owner: Some(self.root),
-            mode_mask: Some(0o027),
-            nlink_exactly_one: true,
-            regular_file: true,
-            max_bytes: Some(maknae_seal::SEAL_PUB_PEM_LEN as u64),
+        let read = |mode_mask| {
+            let target = TargetRequired {
+                owner: Some(self.root),
+                mode_mask,
+                nlink_exactly_one: true,
+                regular_file: true,
+                max_bytes: Some(maknae_seal::SEAL_PUB_PEM_LEN as u64),
+            };
+            match anchor.read(&self.rel_pub(agent), Some(self.descendant()), target) {
+                Ok(out) => Ok(String::from_utf8(out.value.to_vec())
+                    .is_ok_and(|pem| maknae_seal::SealPublicKey::from_pem(&pem).is_ok())),
+                Err(maknae_io::IoError::TargetTooLarge { .. }) => Ok(false),
+                Err(e) => Err(e),
+            }
         };
-        anchor
-            .read(&self.rel_pub(agent), Some(self.descendant()), target)
-            .ok()
-            .and_then(|out| String::from_utf8(out.value.to_vec()).ok())
-            .is_some_and(|pem| maknae_seal::SealPublicKey::from_pem(&pem).is_ok())
+        let path = self.pub_path(agent);
+        Ok(super::read_custody(
+            &path,
+            "the agent's seal.pub",
+            "enroll",
+            Some(super::ROTATE_SEAL_KEY),
+            rotate,
+            0o027,
+            read,
+        )?
+        .unwrap_or(false))
     }
 
     fn retract_pub(&self, agent: &AgentId) -> Result<(), EnrollError> {
@@ -106,13 +142,17 @@ impl SealPair<'_> {
         }
     }
 
-    fn publish_pub(&self, agent: &AgentId, pem: &str) -> Result<(), EnrollError> {
-        let anchor = self.egress_anchor()?.ok_or_else(|| {
+    fn egress_present(&self) -> Result<maknae_io::Anchor, EnrollError> {
+        self.egress_anchor()?.ok_or_else(|| {
             EnrollError::HostNotEnrolled(format!(
                 "{} does not exist; run maknae enroll first",
                 self.egress.display()
             ))
-        })?;
+        })
+    }
+
+    fn publish_pub(&self, agent: &AgentId, pem: &str) -> Result<(), EnrollError> {
+        let anchor = self.egress_present()?;
         let dir = row(agent, ContentKind::Dir);
         artifact_write::ensure_dir(
             &Artifact {
@@ -208,14 +248,45 @@ impl Custody for SystemdCustody {
     }
 }
 
-/// Generates a pair when either half is missing or `rotate` is set; otherwise keeps both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SealKeyAction {
+    Keep,
+    Generate,
+}
+
+fn seal_key_action(custody_present: bool, pub_present: bool, rotate: bool) -> SealKeyAction {
+    if custody_present && pub_present && !rotate {
+        SealKeyAction::Keep
+    } else {
+        SealKeyAction::Generate
+    }
+}
+
+/// What [`place`] would do, reading only: a half that fails its custody check is refused,
+/// unless `rotate` replaces one that fails only its mode, and so is a host with no Egress
+/// directory to publish in.
+pub(crate) fn check(
+    pair: &SealPair<'_>,
+    agent: &AgentId,
+    rotate: bool,
+) -> Result<SealKeyAction, EnrollError> {
+    pair.egress_present()?;
+    Ok(seal_key_action(
+        pair.custody_present(agent, rotate)?,
+        pair.pub_present(agent, rotate)?,
+        rotate,
+    ))
+}
+
+/// Generates a pair when either half is missing or `rotate` is set; otherwise keeps both. A
+/// rotation removes the old key first, so the new one is never written into its file.
 pub(crate) async fn place(
     pair: &SealPair<'_>,
     custody: &impl Custody,
     agent: &AgentId,
     rotate: bool,
 ) -> Result<SealKeyAction, EnrollError> {
-    let action = seal_key_action(pair.custody_present(agent), pair.pub_present(agent), rotate);
+    let action = check(pair, agent, rotate)?;
     if action == SealKeyAction::Keep {
         return Ok(action);
     }
@@ -225,6 +296,9 @@ pub(crate) async fn place(
         match step {
             GenerateStep::RetractPub => pair.retract_pub(agent)?,
             GenerateStep::StoreCustody => {
+                if rotate {
+                    pair.remove_custody(agent)?;
+                }
                 custody
                     .store(
                         der.expose(),
@@ -250,7 +324,29 @@ mod tests {
     use super::super::agent::tests::{scratch_anchor, Scratch};
     use super::*;
     use std::cell::RefCell;
+    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn the_seal_key_is_generated_only_when_custody_or_seal_pub_is_missing_or_rotation_is_asked() {
+        use SealKeyAction::{Generate, Keep};
+        for (custody, published, rotate, want) in [
+            (true, true, false, Keep),
+            (true, true, true, Generate),
+            (true, false, false, Generate),
+            (true, false, true, Generate),
+            (false, true, false, Generate),
+            (false, true, true, Generate),
+            (false, false, false, Generate),
+            (false, false, true, Generate),
+        ] {
+            assert_eq!(
+                seal_key_action(custody, published, rotate),
+                want,
+                "custody={custody} published={published} rotate={rotate}"
+            );
+        }
+    }
 
     struct Mine;
     impl OwnerResolver for Mine {
@@ -322,6 +418,29 @@ mod tests {
         )
     }
 
+    fn snapshot(h: &Host) -> Vec<(PathBuf, Vec<u8>, u32)> {
+        let mut out = Vec::new();
+        for dir in [&h.egress, &h.egress.join("agents"), &h.private] {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let path = e.unwrap().path();
+                let m = std::fs::symlink_metadata(&path).unwrap();
+                if !m.is_dir() {
+                    let bytes = if m.file_type().is_symlink() {
+                        std::fs::read_link(&path)
+                            .unwrap()
+                            .into_os_string()
+                            .into_vec()
+                    } else {
+                        std::fs::read(&path).unwrap()
+                    };
+                    out.push((path, bytes, m.mode()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
     fn matched(der: &[u8], pem: &str) -> bool {
         maknae_seal::SealPrivateKey::from_pkcs8_der(der)
             .unwrap()
@@ -369,6 +488,136 @@ mod tests {
             assert!(matched(&d, &k));
             assert_ne!(k, pem);
         }
+    }
+
+    #[tokio::test]
+    async fn a_half_that_fails_only_its_mode_is_refused_naming_the_flag_and_replaced_under_it() {
+        for (why, loosen) in [("the key", 0o640), ("seal.pub", 0o644)] {
+            let h = host(&format!("loose-{loosen:o}"));
+            let p = pair(&h);
+            let custody = FileCustody::default();
+            place(&p, &custody, &hobi(), false).await.unwrap();
+            let before = halves(&p);
+            let file = match why {
+                "the key" => p.custody_path(&hobi()),
+                _ => p.pub_path(&hobi()),
+            };
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(loosen)).unwrap();
+
+            let e = check(&p, &hobi(), false).unwrap_err().to_string();
+            for want in [
+                file.display().to_string().as_str(),
+                "enroll does not replace it",
+                "--rotate-seal-key",
+                "store again every credential sealed to the old key",
+            ] {
+                assert!(e.contains(want), "{why}: {want}: {e}");
+            }
+            let e = place(&p, &custody, &hobi(), false).await.unwrap_err();
+            assert!(e.to_string().contains("--rotate-seal-key"), "{why}: {e}");
+            assert_eq!(halves(&p), before, "{why}");
+            assert_eq!(custody.stored.borrow().len(), 1, "{why}");
+
+            assert_eq!(check(&p, &hobi(), true).unwrap(), SealKeyAction::Generate);
+            assert_eq!(halves(&p), before, "{why}: check wrote");
+            let old = std::fs::File::open(p.custody_path(&hobi())).unwrap();
+            assert_eq!(
+                place(&p, &custody, &hobi(), true).await.unwrap(),
+                SealKeyAction::Generate
+            );
+            assert_ne!(
+                std::fs::metadata(p.custody_path(&hobi())).unwrap().ino(),
+                old.metadata().unwrap().ino(),
+                "{why}: written into the old file"
+            );
+            let (der, pem) = halves(&p);
+            assert!(matched(&der, &pem), "{why}");
+            assert_ne!((der, pem), before, "{why}");
+            assert_eq!(custody.stored.borrow().len(), 2, "{why}");
+            assert_eq!(
+                place(&p, &custody, &hobi(), false).await.unwrap(),
+                SealKeyAction::Keep,
+                "{why}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_linked_seal_key_or_seal_pub_is_refused_even_under_rotation() {
+        for (why, hard, of_pub) in [
+            ("a hard-linked key", true, false),
+            ("a symlinked key", false, false),
+            ("a hard-linked seal.pub", true, true),
+        ] {
+            let h = host(&format!("linked-{hard}-{of_pub}"));
+            let p = pair(&h);
+            let custody = FileCustody::default();
+            place(&p, &custody, &hobi(), false).await.unwrap();
+            let file = if of_pub {
+                p.pub_path(&hobi())
+            } else {
+                p.custody_path(&hobi())
+            };
+            let other = h.private.join("elsewhere");
+            if hard {
+                std::fs::hard_link(&file, &other).unwrap();
+            } else {
+                std::fs::rename(&file, &other).unwrap();
+                std::os::unix::fs::symlink(&other, &file).unwrap();
+            }
+            let before = (std::fs::read(&other).unwrap(), snapshot(&h));
+            for rotate in [false, true] {
+                let e = place(&p, &custody, &hobi(), rotate)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(e.contains(&file.display().to_string()), "{why}: {e}");
+                assert!(e.contains("enroll does not replace it"), "{why}: {e}");
+                assert!(!e.contains("--rotate-seal-key"), "{why}: {e}");
+                assert_eq!(
+                    (std::fs::read(&other).unwrap(), snapshot(&h)),
+                    before,
+                    "{why} rotate={rotate}"
+                );
+                assert_eq!(custody.stored.borrow().len(), 1, "{why} rotate={rotate}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_with_no_egress_directory_is_refused_by_the_check_and_writes_nothing() {
+        let h = host("no-egress");
+        let p = SealPair {
+            egress: h.egress.join("absent"),
+            ..pair(&h)
+        };
+        let custody = FileCustody::default();
+        for rotate in [false, true] {
+            let e = check(&p, &hobi(), rotate).unwrap_err().to_string();
+            assert!(e.contains(&p.egress.display().to_string()), "{e}");
+            assert!(e.contains("run maknae enroll first"), "{e}");
+            place(&p, &custody, &hobi(), rotate).await.unwrap_err();
+        }
+        assert!(custody.stored.borrow().is_empty());
+        assert_eq!(std::fs::read_dir(&h.private).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_seal_pub_one_byte_too_long_holds_no_key() {
+        let h = host("long-pub");
+        let p = pair(&h);
+        let custody = FileCustody::default();
+        place(&p, &custody, &hobi(), false).await.unwrap();
+        let (_, pem) = halves(&p);
+        std::fs::write(p.pub_path(&hobi()), format!("{pem}\n")).unwrap();
+        assert_eq!(check(&p, &hobi(), false).unwrap(), SealKeyAction::Generate);
+        assert_eq!(
+            place(&p, &custody, &hobi(), false).await.unwrap(),
+            SealKeyAction::Generate
+        );
+        let (der, pem2) = halves(&p);
+        assert!(matched(&der, &pem2));
+        assert_eq!(pem2.len(), maknae_seal::SEAL_PUB_PEM_LEN);
     }
 
     #[tokio::test]

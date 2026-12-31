@@ -101,7 +101,7 @@ pub(crate) const ETC_DIR: &str = "/etc/maknae";
 const AGENTS_ENTRY: &str = "agents";
 pub(crate) const AGENTS_DIR: &str = "/etc/maknae/agents";
 const HOST_CONFIG: &str = "/etc/maknae/maknae.yaml";
-const EGRESS_BOUNDS: &str = "/etc/maknae/egress-bounds.yaml";
+pub(crate) const EGRESS_BOUNDS: &str = "/etc/maknae/egress-bounds.yaml";
 pub(crate) const VAULT_CA: &str = "/etc/maknae/tls/vault-ca.crt";
 #[cfg(target_os = "macos")]
 pub(crate) const RELOAD_COMMAND: &str = "sudo launchctl kill SIGHUP system/io.maknae.maknaed";
@@ -113,6 +113,7 @@ pub(crate) fn state_file(agent: &AgentId) -> String {
     format!("agent-{}-enroll-state.yaml", agent.as_str())
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn cred_path(agent: &AgentId) -> PathBuf {
     Path::new(PRIVATE_DIR).join(format!("agent-{}-secret-id.cred", agent.as_str()))
 }
@@ -130,24 +131,22 @@ pub(crate) fn record_path(agent: &AgentId) -> PathBuf {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HostEnrollment {
     pub vault_addr: String,
-    pub approle_mount: String,
     pub principal_uid: u32,
     pub trust_domain: String,
-    pub pki_int_mount: String,
-    pub plane_key: String,
     pub agent_socket_path: PathBuf,
     pub prompt_max_bytes: usize,
 }
 
-pub(crate) fn parse_host_enrollment(text: &str) -> Result<HostEnrollment, EnrollError> {
+/// The host facts an agent's enrollment copies: `maknae.yaml`'s, and the Vault address from
+/// `egress-bounds.yaml`.
+pub(crate) fn parse_host_enrollment(
+    text: &str,
+    vault_addr: String,
+) -> Result<HostEnrollment, EnrollError> {
     let doc = maknae_config::load_str(text)
         .map_err(|e| EnrollError::State(format!("maknae.yaml: {e:?}")))?;
     let missing = |key: &str| EnrollError::HostNotEnrolled(format!("maknae.yaml has no {key}"));
-    let vault = field(&doc, "vault").ok_or_else(|| missing("vault"))?;
     let principal = field(&doc, "principal").ok_or_else(|| missing("principal"))?;
-    let vault_addr = str_field(vault, "addr").ok_or_else(|| missing("vault.addr"))?;
-    let approle_mount =
-        str_field(vault, "approle_mount").ok_or_else(|| missing("vault.approle_mount"))?;
     let principal_uid = match field(principal, "uid") {
         Some(Value::Int(n)) => u32::try_from(*n).ok(),
         _ => None,
@@ -155,30 +154,14 @@ pub(crate) fn parse_host_enrollment(text: &str) -> Result<HostEnrollment, Enroll
     .ok_or_else(|| missing("principal.uid"))?;
     let trust_domain = field(&doc, "core")
         .and_then(|c| str_field(c, "deployment_id"))
-        .or_else(|| str_field(vault, "deployment_id"))
         .ok_or_else(|| missing("core.deployment_id"))?;
     maknae_vault::validate_deployment_id(&trust_domain)?;
-    let pki_int_mount = str_field(vault, "pki_int_mount")
-        .unwrap_or_else(|| maknae_vault::DEFAULT_PKI_INT_MOUNT.to_string());
-    let plane_key = match str_field(vault, "plane_key") {
-        None => maknae_crypto::plane_key::PlaneKey::MlDsa87,
-        Some(k) => maknae_crypto::plane_key::PlaneKey::parse(&k).ok_or_else(|| {
-            EnrollError::State(format!(
-                "maknae.yaml: vault.plane_key {k:?} is not a plane key"
-            ))
-        })?,
-    }
-    .as_str()
-    .to_string();
     let transport = maknae_config::transport_from_section(field(&doc, "transport"))
         .map_err(|e| EnrollError::State(format!("maknae.yaml: {e}")))?;
     Ok(HostEnrollment {
         vault_addr,
-        approle_mount,
         principal_uid,
         trust_domain,
-        pki_int_mount,
-        plane_key,
         agent_socket_path: transport.agent_socket_path,
         prompt_max_bytes: transport.prompt_max_bytes,
     })
@@ -249,8 +232,6 @@ pub(crate) fn agent_client_yaml(c: &AgentClientConfig) -> String {
                 ("addr", s(&c.vault_addr)),
                 ("approle_mount", s(&c.approle_mount)),
                 ("role_id", s(&c.role_id)),
-                ("pki_int_mount", s(&c.pki_int_mount)),
-                ("plane_key", s(&c.plane_key)),
                 ("kv_mount", s(&c.kv_mount)),
                 ("agent_prefix", s(&c.agent_prefix)),
             ]),
@@ -510,7 +491,11 @@ pub(crate) trait AgentOps: AgentVaultOps {
         agent: &AgentId,
         account: &agent_access::Account,
     ) -> Result<(), EnrollError>;
+    /// Reads only: refuses each key and host file the later steps would refuse, before Vault is
+    /// changed.
+    async fn check_host(&self, agent: &AgentId, rotate_seal_key: bool) -> Result<(), EnrollError>;
     async fn place_seal_key(&self, agent: &AgentId, rotate: bool) -> Result<(), EnrollError>;
+    async fn place_identity(&self, agent: &AgentId) -> Result<(), EnrollError>;
     fn gather_fence(
         &self,
         agent: &AgentId,
@@ -570,9 +555,6 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
             recorded: recorded.to_string(),
             given: given.to_string(),
         };
-    if plan.mount == host.approle_mount {
-        return Err(EnrollError::AgentMountIsDaemons(plan.mount.clone()));
-    }
     if let Some(r) = prior_record {
         if !plan.rotate {
             return Err(EnrollError::AgentAlreadyEnrolled(id.to_string()));
@@ -600,8 +582,6 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
         vault_addr: host.vault_addr.clone(),
         approle_mount: plan.mount.clone(),
         role_id: role_id.clone(),
-        pki_int_mount: host.pki_int_mount.clone(),
-        plane_key: host.plane_key.clone(),
         kv_mount: plan.client.kv_mount.clone(),
         agent_prefix: plan.client.agent_prefix.clone(),
         trust_domain: host.trust_domain.clone(),
@@ -640,6 +620,7 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
         ..prior_state
     };
     let fence = ops.gather_fence(&plan.agent, &plan.account, plan.uid, &host.vault_addr)?;
+    ops.check_host(&plan.agent, plan.rotate_seal_key).await?;
     let slot = AgentSlot {
         ops,
         plan,
@@ -693,6 +674,7 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
     granted?;
     ops.place_seal_key(&plan.agent, plan.rotate_seal_key)
         .await?;
+    ops.place_identity(&plan.agent).await?;
     ops.start_agent(
         &plan.agent,
         &agent_unit::ServiceAccount {
@@ -718,6 +700,49 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
         |s| ops.write_state(&plan.agent, s),
     )?;
     Ok(AgentOutcome { record, retired })
+}
+
+/// The agent's identity key and, on Linux, its helper's, by first start's rule: the key decides.
+pub(crate) async fn place_identity_keys(
+    store: &impl crate::first_start::KeyStore,
+    layout: &crate::first_start::Layout<'_>,
+    agent: &AgentId,
+) -> Result<(), EnrollError> {
+    let holders = super::artifact_table::Component::of_agent(agent, layout.macos);
+    crate::first_start::place_identities(store, layout, &holders)
+        .await
+        .map_err(identity_error)
+}
+
+/// Refuses, writing nothing, an identity key or registry file [`place_identity_keys`] refuses.
+pub(crate) async fn check_identity_keys(
+    store: &impl crate::first_start::KeyStore,
+    layout: &crate::first_start::Layout<'_>,
+    agent: &AgentId,
+) -> Result<(), EnrollError> {
+    let holders = super::artifact_table::Component::of_agent(agent, layout.macos);
+    crate::first_start::survey_identities(store, layout, &holders)
+        .await
+        .map(drop)
+        .map_err(identity_error)
+}
+
+fn identity_error(e: crate::first_start::Error) -> EnrollError {
+    match e {
+        crate::first_start::Error::Enroll(e) => e,
+        e => EnrollError::State(e.to_string()),
+    }
+}
+
+static ROOT_OWNED: artifact_write::RealOwnerResolver = artifact_write::RealOwnerResolver {
+    operator_uid: 0,
+    operator_gid: 0,
+};
+
+/// Where this host keeps identity keys; every one is root's, so no operator is resolved.
+fn host_keys() -> Result<crate::first_start::Layout<'static>, EnrollError> {
+    let home = super::seal_pub_home(cfg!(target_os = "macos"), super::read_os_release)?;
+    Ok(crate::first_start::Layout::host(home, &ROOT_OWNED))
 }
 
 /// Each uid leaves the state file only once what it held is gone, so a failure is retried by
@@ -967,6 +992,7 @@ struct RealAgentOps {
     facts: Box<dyn agent_fence::HostFacts>,
     daemon_gid: u32,
     resolver: artifact_write::RealOwnerResolver,
+    keys: crate::first_start::Layout<'static>,
     #[cfg(not(target_os = "macos"))]
     verbose: bool,
     #[cfg(target_os = "macos")]
@@ -980,6 +1006,14 @@ impl HasVault for RealAgentOps {
 }
 
 impl RealAgentOps {
+    fn identity_store(&self) -> crate::first_start::HostStore<'_> {
+        crate::first_start::HostStore::new(
+            &self.keys,
+            #[cfg(target_os = "macos")]
+            self.team.clone(),
+        )
+    }
+
     #[cfg(not(target_os = "macos"))]
     async fn seal_platform(
         &self,
@@ -1111,6 +1145,16 @@ impl AgentOps for RealAgentOps {
             self.verbose,
         )
         .await
+    }
+
+    async fn check_host(&self, agent: &AgentId, rotate_seal_key: bool) -> Result<(), EnrollError> {
+        check_units()?;
+        check_seal_key(&self.resolver, agent, rotate_seal_key)?;
+        check_identity_keys(&self.identity_store(), &self.keys, agent).await
+    }
+
+    async fn place_identity(&self, agent: &AgentId) -> Result<(), EnrollError> {
+        place_identity_keys(&self.identity_store(), &self.keys, agent).await
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1289,6 +1333,25 @@ fn retire_old_uid(
 }
 
 #[cfg(not(target_os = "macos"))]
+fn check_seal_key(
+    resolver: &artifact_write::RealOwnerResolver,
+    agent: &AgentId,
+    rotate: bool,
+) -> Result<(), EnrollError> {
+    use super::agent_seal;
+    agent_seal::check(&agent_seal::host_pair(resolver)?, agent, rotate).map(drop)
+}
+
+#[cfg(target_os = "macos")]
+fn check_seal_key(
+    _resolver: &artifact_write::RealOwnerResolver,
+    _agent: &AgentId,
+    _rotate: bool,
+) -> Result<(), EnrollError> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
 async fn place_seal_key(
     resolver: &artifact_write::RealOwnerResolver,
     agent: &AgentId,
@@ -1323,27 +1386,55 @@ fn start_instance(
     account: &agent_unit::ServiceAccount,
     fence: &agent_fence::Fence,
 ) -> Result<(), EnrollError> {
-    let tunables = agent_apparmor::open_tunables(Path::new(agent_apparmor::TUNABLES_DIR))?;
+    let inputs = unit_inputs()?;
     start_instance_in(
         r,
         agent,
         account,
         fence,
         UnitHost {
-            units: &open_dir(agent_unit::UNIT_DIR, 0o022)?,
+            units: &inputs.units,
             units_owner: 0,
-            helper: agent_unit::helper_unit(
-                agent_unit::launch_installed(maknae_io::presence(Path::new(
-                    agent_unit::LAUNCH_TEMPLATE,
-                ))),
-                super::read_runtime_mode(&crate::login::launch_path())?,
-            ),
-            tunables: tunables.as_ref(),
+            helper: inputs.helper,
+            tunables: inputs.tunables.as_ref(),
             write: &mut |dir, file, text| {
                 write_unit_drop_in(Path::new(agent_unit::UNIT_DIR), dir, file, text)
             },
         },
     )
+}
+
+#[cfg(not(target_os = "macos"))]
+struct UnitInputs {
+    tunables: Option<maknae_io::Anchor>,
+    units: maknae_io::Anchor,
+    helper: agent_unit::HelperUnit,
+}
+
+/// What starting an instance reads from the host, read again by [`check_units`] before Vault
+/// changes.
+#[cfg(not(target_os = "macos"))]
+fn unit_inputs() -> Result<UnitInputs, EnrollError> {
+    Ok(UnitInputs {
+        tunables: agent_apparmor::open_tunables(Path::new(agent_apparmor::TUNABLES_DIR))?,
+        units: open_dir(agent_unit::UNIT_DIR, 0o022)?,
+        helper: agent_unit::helper_unit(
+            agent_unit::launch_installed(maknae_io::presence(Path::new(
+                agent_unit::LAUNCH_TEMPLATE,
+            ))),
+            super::read_runtime_mode(&crate::login::launch_path())?,
+        ),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn check_units() -> Result<(), EnrollError> {
+    unit_inputs().map(drop)
+}
+
+#[cfg(target_os = "macos")]
+fn check_units() -> Result<(), EnrollError> {
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1438,6 +1529,27 @@ fn start_instance(
 
 #[cfg(not(target_os = "macos"))]
 fn write_unit_drop_in(units: &Path, dir: &str, file: &str, text: &str) -> Result<(), EnrollError> {
+    write_drop_in_as(
+        units,
+        dir,
+        file,
+        text,
+        FileOwner { uid: 0, gid: 0 },
+        &RootOnly,
+    )
+}
+
+/// Writes `units/dir/file`, the directory and the file owned by `owner`, whom `resolver`
+/// answers for `Owner::RootRoot`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn write_drop_in_as(
+    units: &Path,
+    dir: &str,
+    file: &str,
+    text: &str,
+    owner: FileOwner,
+    resolver: &dyn OwnerResolver,
+) -> Result<(), EnrollError> {
     let dir = units.join(dir);
     artifact_write::ensure_dir(
         &Artifact {
@@ -1446,17 +1558,19 @@ fn write_unit_drop_in(units: &Path, dir: &str, file: &str, text: &str) -> Result
             mode: 0o755,
             content: ContentKind::Dir,
         },
-        &RootOnly,
+        resolver,
     )?;
-    open_dir(&dir.to_string_lossy(), 0o022)?
-        .publish_owned(
-            Path::new(file),
-            None,
-            text.as_bytes(),
-            Mode(0o644),
-            FileOwner { uid: 0, gid: 0 },
-        )
-        .map_err(|e| io_error(&dir.join(file), e))?;
+    maknae_io::open_anchor(
+        &dir,
+        AnchorRequired {
+            owner: Some(owner.uid),
+            mode_mask: Some(0o022),
+        },
+        StrategyPref::Auto,
+    )
+    .map_err(|e| io_error(&dir, e))?
+    .publish_owned(Path::new(file), None, text.as_bytes(), Mode(0o644), owner)
+    .map_err(|e| io_error(&dir.join(file), e))?;
     artifact_write::RELABEL.restorecon(&dir.join(file));
     Ok(())
 }
@@ -1610,6 +1724,27 @@ pub(crate) fn present_own_files(
                 .any(|e| e.name == *f && e.kind == maknae_io::Kind::File)
         })
         .collect())
+}
+
+/// A first enroll cut before `agent.yaml` was written is finished by enrolling again; a refresh
+/// grants access to a file that is not there.
+pub(crate) fn refreshable(
+    agents: &maknae_io::Anchor,
+    agent: &AgentId,
+    record: Option<&AgentRecord>,
+) -> Result<(), EnrollError> {
+    if present_own_files(agents, agent)?.contains(&maknae_config::AGENT_CLIENT_FILE) {
+        return Ok(());
+    }
+    let id = agent.as_str();
+    let (account, cidrs) = record
+        .map(|r| (r.account.clone(), r.bind_cidrs.clone()))
+        .unwrap_or_default();
+    let cidrs: String = cidrs.iter().map(|c| format!(" --bind-cidr {c}")).collect();
+    Err(EnrollError::State(format!(
+        "agent {id} has no {AGENTS_DIR}/{id}/{}: its enrollment did not finish, and a refresh cannot finish it. Enroll it again: `sudo maknae enroll agent {id} --account {account}{cidrs} --rotate`, with the --provider, --model, --key-subpath, --key-field and --context-tokens it was enrolled with",
+        maknae_config::AGENT_CLIENT_FILE
+    )))
 }
 
 pub(crate) fn persona_present(
@@ -1938,7 +2073,9 @@ pub(crate) fn read_host() -> Result<HostEnrollment, EnrollError> {
             io_error(path, e)
         }
     })?;
-    parse_host_enrollment(&utf8(path, &out.value)?)
+    let bounds = maknae_config::load_egress_bounds(Path::new(EGRESS_BOUNDS))
+        .map_err(|e| EnrollError::State(format!("{EGRESS_BOUNDS}: {e}")))?;
+    parse_host_enrollment(&utf8(path, &out.value)?, bounds.vault_addr)
 }
 
 pub(crate) fn check_mount(what: &str, mount: &str) -> Result<(), EnrollError> {
@@ -2059,6 +2196,7 @@ async fn run_refresh_access(
     })?;
     let (record, others) = read_records(&agents, agent)?;
     let enrolled = enrolled_account(agent, record.as_ref())?;
+    refreshable(&agents, agent, record.as_ref())?;
     let host = read_host()?;
     let (admitted, service) = match check_account(&enrolled.name, agent, &host, &others) {
         Ok(s) => (Ok(s.uid), Some(s)),
@@ -2068,14 +2206,25 @@ async fn run_refresh_access(
     let service =
         service.ok_or_else(|| EnrollError::State("the account was not admitted".into()))?;
     let fence = refresh_fence(&agent_fence::RealHostFacts, agent, &account, &host)?;
-    let private = open_dir(PRIVATE_DIR, 0o027)?;
-    keep_fence_uid(read_state(&private, agent)?, account.uid, |s| {
-        write_state_file(&private, agent, s)
-    })?;
     let resolver = artifact_write::RealOwnerResolver {
         operator_uid: 0,
         operator_gid: 0,
     };
+    let keys = host_keys()?;
+    #[cfg(target_os = "macos")]
+    let team = platform_gate().await?;
+    let store = crate::first_start::HostStore::new(
+        &keys,
+        #[cfg(target_os = "macos")]
+        team,
+    );
+    check_units()?;
+    check_seal_key(&resolver, agent, rotate_seal_key)?;
+    check_identity_keys(&store, &keys, agent).await?;
+    let private = open_dir(PRIVATE_DIR, 0o027)?;
+    keep_fence_uid(read_state(&private, agent)?, account.uid, |s| {
+        write_state_file(&private, agent, s)
+    })?;
     let daemon_gid = daemon_gid(&resolver)?;
     write_starter_policy(&agents, agent, daemon_gid)?;
     place_seal_key(
@@ -2086,6 +2235,7 @@ async fn run_refresh_access(
         verbose,
     )
     .await?;
+    place_identity_keys(&store, &keys, agent).await?;
     refresh_and_restart(
         &agent_access::Host,
         agent_access::Platform::HOST,
@@ -2150,8 +2300,6 @@ pub(crate) async fn run_enroll_agent(
     check_mount("--approle-mount", &args.approle_mount)?;
 
     let host = read_host()?;
-    check_mount("maknae.yaml vault.approle_mount", &host.approle_mount)?;
-    check_mount("maknae.yaml vault.pki_int_mount", &host.pki_int_mount)?;
     let bounds = maknae_config::load_egress_bounds(Path::new(EGRESS_BOUNDS))
         .map_err(|e| EnrollError::State(format!("{EGRESS_BOUNDS}: {e}")))?;
     let client = client_plan(&bounds, args)?;
@@ -2219,6 +2367,7 @@ pub(crate) async fn run_enroll_agent(
                 facts: Box::new(agent_fence::RealHostFacts),
                 daemon_gid,
                 resolver,
+                keys: host_keys()?,
                 #[cfg(not(target_os = "macos"))]
                 verbose: args.verbose,
                 #[cfg(target_os = "macos")]
@@ -2499,6 +2648,20 @@ pub(crate) mod tests {
             self.check("seal_key")
         }
 
+        async fn check_host(&self, agent: &AgentId, rotate: bool) -> Result<(), EnrollError> {
+            self.log
+                .borrow_mut()
+                .push(format!("check_host {} {rotate}", agent.as_str()));
+            self.check("check_host")
+        }
+
+        async fn place_identity(&self, agent: &AgentId) -> Result<(), EnrollError> {
+            self.log
+                .borrow_mut()
+                .push(format!("identity {}", agent.as_str()));
+            self.check("identity")
+        }
+
         fn gather_fence(
             &self,
             agent: &AgentId,
@@ -2610,11 +2773,8 @@ pub(crate) mod tests {
     fn host() -> HostEnrollment {
         HostEnrollment {
             vault_addr: "https://vault.example:8200".into(),
-            approle_mount: "maknae-approle".into(),
             principal_uid: 1000,
             trust_domain: "dev-01".into(),
-            pki_int_mount: "maknae-pki-int".into(),
-            plane_key: "ml-dsa-87".into(),
             agent_socket_path: PathBuf::from("/run/maknae-agent/maknaed.sock"),
             prompt_max_bytes: 524_288,
         }
@@ -2626,8 +2786,6 @@ pub(crate) mod tests {
             vault_addr: "https://vault.example:8200".into(),
             approle_mount: MOUNT.into(),
             role_id: ROLE_ID.into(),
-            pki_int_mount: "maknae-pki-int".into(),
-            plane_key: "ml-dsa-87".into(),
             kv_mount: "maknae-kv".into(),
             agent_prefix: "maknae/agents".into(),
             trust_domain: "dev-01".into(),
@@ -2745,6 +2903,7 @@ pub(crate) mod tests {
                 "read_role_id",
                 "entity maknae-agent-hobi",
                 "fence",
+                "check_host hobi false",
                 "mint:maknae-agent-approle:agent-hobi:10.0.0.5/32",
                 "state",
                 "seal",
@@ -2756,6 +2915,7 @@ pub(crate) mod tests {
                 "state",
                 "grant hobi hobi-svc:990",
                 "seal_key hobi false",
+                "identity hobi",
                 "start hobi 990:991 /home/hobi-svc",
             ])
         );
@@ -2783,21 +2943,6 @@ pub(crate) mod tests {
                 ..record()
             }
         );
-    }
-
-    #[tokio::test]
-    async fn mount_equal_to_maknaeds_is_refused_before_any_call() {
-        let fake = Fake::default();
-        let mut p = plan(false);
-        p.mount = "maknae-approle".into();
-        let e = enroll_agent(&fake, &p, &host(), None, AgentState::default())
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&e, EnrollError::AgentMountIsDaemons(m) if m == "maknae-approle"),
-            "{e:?}"
-        );
-        assert!(fake.log().is_empty());
     }
 
     #[tokio::test]
@@ -2881,6 +3026,7 @@ pub(crate) mod tests {
                 "read_role_id",
                 "entity maknae-agent-hobi",
                 "fence",
+                "check_host hobi false",
                 "mint:maknae-agent-approle:agent-hobi:10.0.0.5/32",
                 "state",
                 "seal",
@@ -2895,6 +3041,7 @@ pub(crate) mod tests {
                 "state",
                 "grant hobi hobi-svc:990",
                 "seal_key hobi false",
+                "identity hobi",
                 "start hobi 990:991 /home/hobi-svc",
             ])
         );
@@ -3065,13 +3212,14 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(
-            fake.log()[11..],
+            fake.log()[12..],
             strings(&[
                 "destroy:acc-stale",
                 "destroy:gone",
                 "state",
                 "grant hobi hobi-svc:990",
                 "seal_key hobi false",
+                "identity hobi",
                 "start hobi 990:991 /home/hobi-svc",
             ])[..]
         );
@@ -3089,7 +3237,7 @@ pub(crate) mod tests {
             "{e:?}"
         );
         assert_eq!(
-            fake.log()[8..],
+            fake.log()[9..],
             strings(&[
                 "client",
                 "policy",
@@ -3120,6 +3268,7 @@ pub(crate) mod tests {
                 "read_role_id",
                 "entity maknae-agent-hobi",
                 "fence",
+                "check_host hobi false",
                 "mint:maknae-agent-approle:agent-hobi:10.0.0.5/32",
                 "state",
                 "destroy:acc-new",
@@ -3164,6 +3313,7 @@ pub(crate) mod tests {
                 "read_role_id",
                 "entity maknae-agent-hobi",
                 "fence",
+                "check_host hobi false",
                 "mint:maknae-agent-approle:agent-hobi:10.0.0.5/32",
                 "state",
                 "seal",
@@ -3282,8 +3432,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(
-            fake.log()[fake.log().len() - 2..],
-            strings(&["seal_key hobi true", "start hobi 990:991 /home/hobi-svc"])[..]
+            fake.log()[fake.log().len() - 3..],
+            strings(&[
+                "seal_key hobi true",
+                "identity hobi",
+                "start hobi 990:991 /home/hobi-svc"
+            ])[..]
         );
 
         let fake = Fake::failing(&["seal_key"]);
@@ -3297,6 +3451,37 @@ pub(crate) mod tests {
             Some("seal_key hobi false")
         );
         assert_eq!(fake.states().last(), Some(&state(&["acc-new"], &[], &[])));
+    }
+
+    #[tokio::test]
+    async fn a_refused_host_check_changes_nothing_in_vault_or_on_disk() {
+        for (rotate_seal_key, held) in [(false, &[][..]), (true, &["a"][..])] {
+            let fake = Fake::failing(&["check_host"]);
+            let p = AgentPlan {
+                rotate_seal_key,
+                ..plan(!held.is_empty())
+            };
+            let (record, state) = prior(held, &[], &[]);
+            let record = (!held.is_empty()).then_some(record);
+            let e = enroll_agent(&fake, &p, &host(), record.as_ref(), state)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&e, EnrollError::State(m) if m == "check_host failed"),
+                "{e:?}"
+            );
+            assert_eq!(
+                fake.log(),
+                strings(&[
+                    "read_role_id",
+                    "entity maknae-agent-hobi",
+                    "fence",
+                    &format!("check_host hobi {rotate_seal_key}"),
+                ])
+            );
+            assert!(fake.states().is_empty());
+            assert!(fake.written.borrow().is_empty());
+        }
     }
 
     fn nothing_minted_or_written(fake: &Fake) {
@@ -3496,7 +3681,7 @@ pub(crate) mod tests {
         let fake = Fake::default().listing(&["stray", "acc-new"]);
         let out = first(&fake).await.unwrap();
         assert_eq!(
-            fake.log()[6..],
+            fake.log()[7..],
             strings(&[
                 "list",
                 "record",
@@ -3507,6 +3692,7 @@ pub(crate) mod tests {
                 "state",
                 "grant hobi hobi-svc:990",
                 "seal_key hobi false",
+                "identity hobi",
                 "start hobi 990:991 /home/hobi-svc",
             ])[..]
         );
@@ -3741,7 +3927,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn host_enrollment_parses_build_daemon_yaml_output() {
+    fn host_enrollment_parses_build_daemon_yaml_output_and_takes_vault_from_the_bounds() {
         let op = crate::enroll::Operator {
             uid: 1000,
             gid: 1000,
@@ -3750,28 +3936,19 @@ pub(crate) mod tests {
         };
         let text = crate::enroll::build_daemon_yaml(
             "dev-01",
-            "https://v.example:8200",
-            "maknae-approle",
-            "maknae-runner-approle",
-            "pki_int",
-            "userpass",
-            None,
             "/var/log/maknae/audit.jsonl",
             false,
             true,
             None,
             &op,
-            "ml-dsa-87",
         );
+        let vault = || "https://v.example:8200".to_string();
         assert_eq!(
-            parse_host_enrollment(&text).unwrap(),
+            parse_host_enrollment(&text, vault()).unwrap(),
             HostEnrollment {
                 vault_addr: "https://v.example:8200".into(),
-                approle_mount: "maknae-approle".into(),
                 principal_uid: 1000,
                 trust_domain: "dev-01".into(),
-                pki_int_mount: "pki_int".into(),
-                plane_key: "ml-dsa-87".into(),
                 agent_socket_path: PathBuf::from(if cfg!(target_os = "macos") {
                     "/usr/local/var/run/maknae-agent/maknaed.sock"
                 } else {
@@ -3783,39 +3960,31 @@ pub(crate) mod tests {
         let moved = format!(
             "{text}transport:\n  agent_socket_path: /run/agents/a.sock\n  prompt_max_bytes: 262144\n"
         );
-        let got = parse_host_enrollment(&moved).unwrap();
+        let got = parse_host_enrollment(&moved, vault()).unwrap();
         assert_eq!(
             (got.agent_socket_path, got.prompt_max_bytes),
             (PathBuf::from("/run/agents/a.sock"), 262_144)
         );
-        let defaults = text
-            .replace("  pki_int_mount: pki_int\n", "")
-            .replace("  plane_key: ml-dsa-87\n", "");
-        let got = parse_host_enrollment(&defaults).unwrap();
-        assert_eq!(
-            (got.pki_int_mount.as_str(), got.plane_key.as_str()),
-            ("maknae-pki-int", "ml-dsa-87")
-        );
         for bad in [
-            text.replace("plane_key: ml-dsa-87", "plane_key: ecdsa-p384-sha384"),
-            text.replace("plane_key: ml-dsa-87", "plane_key: p256"),
             text.replace("deployment_id: dev-01", "deployment_id: Dev 01"),
-            text.replace("deployment_id:", "deployment_idx:"),
             format!("{text}transport:\n  agent_socket_path: relative.sock\n"),
         ] {
-            assert!(parse_host_enrollment(&bad).is_err(), "{bad}");
+            assert!(parse_host_enrollment(&bad, vault()).is_err(), "{bad}");
         }
         let no_principal = text.split("principal:").next().unwrap().to_string();
         assert!(!no_principal.contains("uid"));
-        assert!(matches!(
-            parse_host_enrollment(&no_principal),
-            Err(EnrollError::HostNotEnrolled(_))
-        ));
-        let no_mount = text.replace("approle_mount:", "approle_mountx:");
-        assert!(matches!(
-            parse_host_enrollment(&no_mount),
-            Err(EnrollError::HostNotEnrolled(_))
-        ));
+        for missing in [
+            no_principal,
+            text.replace("deployment_id:", "deployment_idx:"),
+        ] {
+            assert!(
+                matches!(
+                    parse_host_enrollment(&missing, vault()),
+                    Err(EnrollError::HostNotEnrolled(_))
+                ),
+                "{missing}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -4236,11 +4405,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(
-            fake.log()[fake.log().len() - 4..],
+            fake.log()[fake.log().len() - 5..],
             strings(&[
                 "set_entity_disabled maknae-agent-hobi false",
                 "grant hobi hobi-svc:990",
                 "seal_key hobi false",
+                "identity hobi",
                 "start hobi 990:991 /home/hobi-svc",
             ])[..]
         );
@@ -4520,6 +4690,13 @@ pub(crate) mod tests {
             resolver: artifact_write::RealOwnerResolver {
                 operator_uid: nix::unistd::geteuid().as_raw(),
                 operator_gid: nix::unistd::getegid().as_raw(),
+            },
+            keys: crate::first_start::Layout {
+                prefix: d.join("host"),
+                home: maknae_vault::SealPubHome::RedHat,
+                macos: false,
+                owner: nix::unistd::geteuid().as_raw(),
+                resolver: &crate::first_start::tests::Noop,
             },
             #[cfg(not(target_os = "macos"))]
             verbose: false,
@@ -4879,13 +5056,59 @@ pub(crate) mod tests {
         let body = &body[..body.find("\n}\n").unwrap()];
         let gather = body.find("refresh_fence(").unwrap();
         for later in [
+            "check_units(",
+            "check_seal_key(",
+            "check_identity_keys(",
+            "keep_fence_uid(",
             "write_starter_policy(",
             "place_seal_key(",
+            "place_identity_keys(",
             "refresh_and_restart(",
         ] {
             assert!(gather < body.find(later).unwrap(), "{later}");
         }
         assert_eq!(body.matches("refresh_fence(").count(), 1);
+    }
+
+    #[test]
+    fn the_real_host_check_reads_what_the_start_reads() {
+        let src = include_str!("agent.rs");
+        let ops = &src[src.find("impl AgentOps for RealAgentOps {").unwrap()..];
+        let body = &ops[ops.find("async fn check_host(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        for check in ["check_units()?", "check_seal_key(", "check_identity_keys("] {
+            assert_eq!(body.matches(check).count(), 1, "{check}: {body}");
+        }
+        let units = &src[src
+            .find("fn check_units() -> Result<(), EnrollError> {")
+            .unwrap()..];
+        assert!(units.starts_with(
+            "fn check_units() -> Result<(), EnrollError> {\n    unit_inputs().map(drop)\n}"
+        ));
+        let start = &src[src.find("fn start_instance(").unwrap()..];
+        let start = &start[..start.find("\n}\n").unwrap()];
+        assert_eq!(start.matches("unit_inputs()?").count(), 1, "{start}");
+    }
+
+    #[test]
+    fn refresh_access_checks_every_key_before_it_writes_and_places_both_before_the_restart() {
+        let src = include_str!("agent.rs");
+        let body = &src[src.find("async fn run_refresh_access(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let at = |call: &str| {
+            assert_eq!(body.matches(call).count(), 1, "{call}");
+            body.find(call).unwrap()
+        };
+        for check in [
+            "refreshable(",
+            "check_units(",
+            "check_seal_key(",
+            "check_identity_keys(",
+        ] {
+            assert!(at(check) < at("keep_fence_uid("), "{check}");
+        }
+        assert!(at("place_seal_key(") < at("place_identity_keys("));
+        assert!(at("place_identity_keys(") < at("refresh_and_restart("));
     }
 
     #[test]
@@ -4992,7 +5215,7 @@ pub(crate) mod tests {
         };
         ops.grant_access(&hobi_id(), &account).unwrap();
         let calls = host.calls();
-        assert_eq!(calls.len(), 2 * 9, "{calls:?}");
+        assert_eq!(calls.len(), 2 * 8, "{calls:?}");
         let root = d.display().to_string();
         for c in &calls {
             assert!(c.ends_with(&root) || c.contains(&format!("{root}/")), "{c}");
@@ -5004,7 +5227,7 @@ pub(crate) mod tests {
             "You are hobi.",
         );
         ops.grant_access(&hobi_id(), &account).unwrap();
-        assert_eq!(host.calls().len(), 2 * 9 + 2 * 10);
+        assert_eq!(host.calls().len(), 2 * 8 + 2 * 9);
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -5298,6 +5521,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_refresh_of_an_enrollment_cut_before_agent_yaml_names_enroll_again_not_a_refresh() {
+        let (d, agents) = scratch_anchor("refreshable");
+        std::fs::create_dir(d.join("hobi")).unwrap();
+        let r = record();
+        write_0640(
+            &d.join("hobi").join(maknae_config::ENROLLMENT_FILE),
+            &r.to_yaml(),
+        );
+        let e = refreshable(&agents, &hobi_id(), Some(&r))
+            .unwrap_err()
+            .to_string();
+        for want in [
+            "/etc/maknae/agents/hobi/agent.yaml",
+            "`sudo maknae enroll agent hobi --account hobi-svc --bind-cidr 10.0.0.5/32 --rotate`",
+        ] {
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        assert!(!e.contains("--refresh-access"), "{e}");
+        write_0640(
+            &d.join("hobi").join(maknae_config::AGENT_CLIENT_FILE),
+            "agent_id: hobi\n",
+        );
+        refreshable(&agents, &hobi_id(), Some(&r)).unwrap();
+    }
+
+    #[test]
     fn refresh_regrants_then_restarts_and_a_refused_grant_starts_nothing() {
         let r = record();
         let (d, agents) = scratch_anchor("refresh-restart");
@@ -5563,5 +5812,265 @@ pub(crate) mod tests {
         let args = parse_args(&[]).unwrap();
         let got = run_enroll_agent(&args, Locale::EnUs).await;
         assert!(matches!(got, Err(EnrollError::NotRoot)), "{got:?}");
+    }
+
+    mod identity {
+        use super::super::super::artifact_table::{agent_identity_rows, Component, SealedKey};
+        use super::*;
+        use crate::first_start::tests::{layout, snapshot, Prefix, Recording};
+        use crate::first_start::KeyWrite;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        fn hobi() -> AgentId {
+            AgentId::parse("hobi").unwrap()
+        }
+
+        fn key(c: &Component) -> SealedKey {
+            SealedKey::Identity(c.clone())
+        }
+
+        fn registry(l: &crate::first_start::Layout<'_>, name: &str) -> PathBuf {
+            l.at(Path::new("/etc/maknae/identity"))
+                .join(format!("{name}.pub"))
+        }
+
+        fn public_of(store: &Recording, c: &Component) -> String {
+            maknae_vault::IdentityKey::from_pkcs8(&store.key(key(c)).unwrap())
+                .unwrap()
+                .public_hex()
+        }
+
+        #[tokio::test]
+        async fn an_enrolled_agent_and_its_helper_each_have_a_sealed_key_and_a_registry_entry() {
+            maknae_crypto::init().unwrap();
+            let agent = Component::Agent(hobi());
+            let helper = Component::Helper(hobi());
+            for (macos, holders) in [
+                (
+                    false,
+                    vec![
+                        (&agent, "maknae-agent-hobi"),
+                        (&helper, "maknae-helper-hobi"),
+                    ],
+                ),
+                (true, vec![(&agent, "maknae-agent-hobi")]),
+            ] {
+                let p = Prefix::new("agent-identity");
+                let l = layout(&p, macos);
+                let store = if macos {
+                    Recording::keychain()
+                } else {
+                    Recording::default()
+                };
+                place_identity_keys(&store, &l, &hobi()).await.unwrap();
+
+                let made: Vec<SealedKey> = holders.iter().map(|(c, _)| key(c)).collect();
+                assert_eq!(
+                    store.writes(),
+                    made.iter()
+                        .map(|k| (k.clone(), KeyWrite::Add))
+                        .collect::<Vec<_>>(),
+                    "macos {macos}"
+                );
+                for (c, name) in &holders {
+                    let file = registry(&l, name);
+                    let text = std::fs::read_to_string(&file).unwrap();
+                    assert_eq!(text, public_of(&store, c), "macos {macos} {name}");
+                    maknae_vault::identity_public_from_hex(&text).unwrap();
+                    let m = std::fs::symlink_metadata(&file).unwrap();
+                    assert_eq!(m.mode() & 0o7777, 0o644, "{name}");
+                }
+                let names = std::fs::read_dir(l.at(Path::new("/etc/maknae/identity")))
+                    .unwrap()
+                    .count();
+                assert_eq!(names, holders.len(), "macos {macos}");
+            }
+
+            let rows = agent_identity_rows(&hobi(), false);
+            let sealed: Vec<_> = rows
+                .iter()
+                .filter_map(|r| match &r.content {
+                    ContentKind::SealedKey(k) => {
+                        Some((r.path.clone(), k.cred_name().into_owned(), r.owner, r.mode))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                sealed,
+                [
+                    (
+                        PathBuf::from("/etc/maknae/private/agent-hobi-identity-key.cred"),
+                        maknae_vault::AGENT_IDENTITY_KEY_CRED_NAME.to_string(),
+                        Owner::RootRoot,
+                        0o400
+                    ),
+                    (
+                        PathBuf::from("/etc/maknae/private/helper-hobi-identity-key.cred"),
+                        maknae_vault::HELPER_IDENTITY_KEY_CRED_NAME.to_string(),
+                        Owner::RootRoot,
+                        0o400
+                    ),
+                ]
+            );
+            assert!(agent_identity_rows(&hobi(), true)
+                .iter()
+                .all(|r| matches!(r.content, ContentKind::IdentityPublic(_))));
+
+            let fake = Fake::default();
+            first(&fake).await.unwrap();
+            let log = fake.log();
+            let at = |l: &str| log.iter().position(|x| x == l).unwrap();
+            assert!(
+                at("identity hobi") < at("start hobi 990:991 /home/hobi-svc"),
+                "{log:?}"
+            );
+            let fake = Fake::failing(&["identity"]);
+            first(&fake).await.unwrap_err();
+            assert!(!fake.log().iter().any(|l| l.starts_with("start")));
+        }
+
+        #[tokio::test]
+        async fn re_enrolling_an_agent_keeps_its_identity_keys() {
+            maknae_crypto::init().unwrap();
+            let p = Prefix::new("agent-identity-again");
+            let l = layout(&p, false);
+            let store = Recording::default();
+            place_identity_keys(&store, &l, &hobi()).await.unwrap();
+            let agent = Component::Agent(hobi());
+            let helper = Component::Helper(hobi());
+            let keys = [store.key(key(&agent)), store.key(key(&helper))];
+            let before = snapshot(&p.0);
+            store.clear_calls();
+
+            place_identity_keys(&store, &l, &hobi()).await.unwrap();
+            assert_eq!(store.stored(), []);
+            assert_eq!(store.loaded(), []);
+            assert_eq!(snapshot(&p.0), before);
+            assert_eq!([store.key(key(&agent)), store.key(key(&helper))], keys);
+
+            let file = registry(&l, "maknae-helper-hobi");
+            std::fs::write(&file, b"not a key").unwrap();
+            store.clear_calls();
+            place_identity_keys(&store, &l, &hobi()).await.unwrap();
+            assert_eq!(store.writes(), [(key(&helper), KeyWrite::Replace)]);
+            assert_eq!(store.key(key(&agent)), keys[0]);
+            assert_ne!(store.key(key(&helper)), keys[1]);
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                public_of(&store, &helper)
+            );
+
+            let file = registry(&l, "maknae-agent-hobi");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o664)).unwrap();
+            let before = snapshot(&p.0);
+            store.clear_calls();
+            let e = place_identity_keys(&store, &l, &hobi())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(&file.display().to_string()), "{e}");
+            assert_eq!(store.stored(), []);
+            assert_eq!(snapshot(&p.0), before);
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            let creds = crate::first_start::HostStore::Creds(&l);
+            let cred = l.at(&key(&agent).credential_path());
+            std::fs::create_dir_all(cred.parent().unwrap()).unwrap();
+            std::fs::write(&cred, b"ciphertext").unwrap();
+            std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let before = snapshot(&p.0);
+            let e = place_identity_keys(&creds, &l, &hobi())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(&cred.display().to_string()), "{e}");
+            assert!(
+                e.contains("is present but unusable, and enroll does not replace it"),
+                "{e}"
+            );
+            assert_eq!(snapshot(&p.0), before);
+        }
+
+        #[tokio::test]
+        async fn the_real_ops_check_and_keep_held_identity_keys_and_refuse_a_loosened_one() {
+            maknae_crypto::init().unwrap();
+            let (_scratch, ops, _host) = real_ops_with("identity-real");
+            let l = &ops.keys;
+            for (c, name) in [
+                (Component::Agent(hobi()), "maknae-agent-hobi"),
+                (Component::Helper(hobi()), "maknae-helper-hobi"),
+            ] {
+                let cred = l.at(&key(&c).credential_path());
+                std::fs::create_dir_all(cred.parent().unwrap()).unwrap();
+                std::fs::write(&cred, b"ciphertext").unwrap();
+                std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o400)).unwrap();
+                let file = registry(l, name);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                let public = maknae_vault::IdentityKey::generate().unwrap().public_hex();
+                std::fs::write(&file, public).unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let before = snapshot(&l.prefix);
+            check_identity_keys(&ops.identity_store(), l, &hobi())
+                .await
+                .unwrap();
+            ops.place_identity(&hobi()).await.unwrap();
+            assert_eq!(snapshot(&l.prefix), before);
+
+            let cred = l.at(&key(&Component::Helper(hobi())).credential_path());
+            std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o440)).unwrap();
+            let before = snapshot(&l.prefix);
+            for e in [
+                check_identity_keys(&ops.identity_store(), l, &hobi())
+                    .await
+                    .unwrap_err(),
+                ops.place_identity(&hobi()).await.unwrap_err(),
+            ] {
+                let e = e.to_string();
+                assert!(e.contains(&cred.display().to_string()), "{e}");
+                assert!(e.contains("enroll does not replace it"), "{e}");
+            }
+            assert_eq!(snapshot(&l.prefix), before);
+        }
+
+        #[test]
+        fn the_helpers_drop_in_loads_its_own_key_and_not_the_agents_secret_id() {
+            let helper = agent_unit::launch_binds_agent(&hobi(), "/home/hobi-svc");
+            let loads = |text: &str| -> Vec<String> {
+                text.lines()
+                    .filter_map(|l| l.strip_prefix("LoadCredentialEncrypted="))
+                    .map(str::to_string)
+                    .collect()
+            };
+            let sealed = |name: &str| {
+                agent_identity_rows(&hobi(), false)
+                    .into_iter()
+                    .find_map(|r| match &r.content {
+                        ContentKind::SealedKey(k) if k.cred_name() == name => {
+                            Some(format!("{name}:{}", r.path.display()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert_eq!(
+                loads(&helper),
+                [sealed(maknae_vault::HELPER_IDENTITY_KEY_CRED_NAME)]
+            );
+            assert!(!helper.contains("secret-id"), "{helper}");
+            assert!(!helper.contains(maknae_vault::agent_enroll::AGENT_CREDENTIAL_NAME));
+
+            let agent = agent_unit::drop_in(
+                &hobi(),
+                &agent_unit::ServiceAccount {
+                    name: "hobi-svc".into(),
+                    uid: 990,
+                    gid: 991,
+                    home: "/home/hobi-svc".into(),
+                },
+            );
+            assert!(loads(&agent).contains(&sealed(maknae_vault::AGENT_IDENTITY_KEY_CRED_NAME)));
+        }
     }
 }

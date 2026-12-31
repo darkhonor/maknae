@@ -1,10 +1,15 @@
 //! A test CA and the plane identities it issues (#609).
 use crate::agent_enroll::AgentId;
-use crate::{agent_uri_san, CaBundle, Plane, PlaneIdentity, TrustBundle};
+use crate::framed::{read_framed, write_framed};
+use crate::{
+    agent_uri_san, CaBundle, ControlTrust, Plane, PlaneIdentity, PlaneSubject, BINDING_LEN,
+};
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rcgen;
 use maknae_crypto::rustls::pki_types::pem::PemObject;
 use maknae_crypto::rustls::pki_types::CertificateDer;
+use maknae_proto::issue::{IssueReply, IssueUp};
+use std::path::Path;
 use std::sync::Arc;
 
 pub const TRUST_DOMAIN: &str = "d";
@@ -27,8 +32,24 @@ impl TestCa {
 
     /// A self-signed root on any algorithm, plane key or not.
     pub fn root_on(alg: &'static rcgen::SignatureAlgorithm) -> Self {
-        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
-        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        Self::self_signed(alg, root_params())
+    }
+
+    /// A self-signed certificate `maknaed` accepts as its internal issuer.
+    pub fn issuer() -> Self {
+        let mut params = root_params();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        Self::self_signed(&rcgen::PKCS_ML_DSA_87, params)
+    }
+
+    fn self_signed(
+        alg: &'static rcgen::SignatureAlgorithm,
+        params: rcgen::CertificateParams,
+    ) -> Self {
         let kp = rcgen::KeyPair::generate_for(alg).unwrap();
         let cert = params.self_signed(&kp).unwrap();
         TestCa {
@@ -56,13 +77,6 @@ impl TestCa {
         self.issued(params, Arc::new(kp))
     }
 
-    /// This intermediate's subject and key, reissued by `parent` for signing certificates only.
-    pub fn reissued_without_crl_sign(&self, parent: &TestCa) -> Self {
-        let mut params = self.params.clone();
-        params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
-        parent.issued(params, Arc::clone(&self.kp))
-    }
-
     fn issued(&self, params: rcgen::CertificateParams, kp: Arc<rcgen::KeyPair>) -> Self {
         let cert = params
             .signed_by(&*kp, &rcgen::Issuer::from_params(&self.params, &*self.kp))
@@ -75,15 +89,35 @@ impl TestCa {
         }
     }
 
+    /// A root `root_on` made, from its certificate and `key_pem`'s PKCS#8 key.
+    pub fn root_from_pem(cert_pem: &str, key_pem: &str) -> Result<Self, String> {
+        let der = CertificateDer::from_pem_slice(cert_pem.as_bytes())
+            .map_err(|e| e.to_string())?
+            .to_vec();
+        let kp = rcgen::KeyPair::from_pem(key_pem).map_err(|e| e.to_string())?;
+        if public_key(&der) != kp.public_key_raw() {
+            return Err("the key is not the certificate's".into());
+        }
+        Ok(TestCa {
+            pem: cert_pem.to_owned(),
+            der,
+            kp: Arc::new(kp),
+            params: root_params(),
+        })
+    }
+
+    pub fn key_pem(&self) -> zeroize::Zeroizing<String> {
+        zeroize::Zeroizing::new(self.kp.serialize_pem())
+    }
+
     pub fn der(&self) -> &[u8] {
         &self.der
     }
 
-    /// The pin a host holds when `self` is the root and `int` the Maknae intermediate.
-    pub fn pin_over(&self, int: &TestCa) -> CaBundle {
+    /// The pin a host holds when `self` is the Maknae issuer.
+    pub fn pin(&self) -> CaBundle {
         CaBundle {
-            root_der: self.der.clone(),
-            int_der: int.der.clone(),
+            int_der: self.der.clone(),
         }
     }
 
@@ -91,15 +125,9 @@ impl TestCa {
         &self.pem
     }
 
-    pub fn trust(&self) -> Arc<TrustBundle> {
-        TrustBundle::from_pins(
-            &[&CaBundle {
-                root_der: self.der.clone(),
-                int_der: self.der.clone(),
-            }],
-            crate::Crl::none(),
-        )
-        .unwrap()
+    /// The trust that anchors `self` as the issuer, with no list installed.
+    pub fn trust(&self) -> Arc<ControlTrust> {
+        ControlTrust::from_pin(&self.pin(), crate::Crl::none()).unwrap()
     }
 
     pub fn leaf(&self, uri: &str, alg: PlaneKey, years: Option<Years>) -> PlaneIdentity {
@@ -170,12 +198,111 @@ impl TestCa {
         self.leaf(&Plane::Kernel.uri_san(TRUST_DOMAIN), alg, years)
     }
 
-    pub fn cli(&self, alg: PlaneKey) -> PlaneIdentity {
-        self.leaf(&Plane::Cli.uri_san(TRUST_DOMAIN), alg, None)
-    }
-
     pub fn agent(&self, agent: &AgentId, alg: PlaneKey) -> PlaneIdentity {
         self.leaf(&agent_uri_san(TRUST_DOMAIN, agent), alg, None)
+    }
+
+    /// A leaf for `uri` over the raw ML-DSA-87 public key `public_key`, as DER.
+    pub fn leaf_for_key(&self, public_key: &[u8], uri: &str, years: Option<Years>) -> Vec<u8> {
+        let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
+        p.distinguished_name = rcgen::DistinguishedName::new();
+        p.subject_alt_names = vec![rcgen::SanType::URI(uri.try_into().unwrap())];
+        if let Some((from, to)) = years {
+            p.not_before = rcgen::date_time_ymd(from, 1, 1);
+            p.not_after = rcgen::date_time_ymd(to, 1, 1);
+        }
+        let issuer = rcgen::Issuer::from_params(&self.params, &*self.kp);
+        p.signed_by(&RawKey(public_key), &issuer)
+            .unwrap()
+            .der()
+            .to_vec()
+    }
+
+    /// The kernel's issue socket at `socket`, presenting `kernel` to dials anchored on this CA.
+    /// It gives `answers` in order and then repeats the last; an issued leaf names the request's
+    /// subject and key.
+    pub fn serve_issue(
+        &self,
+        socket: &Path,
+        kernel: PlaneIdentity,
+        answers: Vec<IssueAnswer>,
+    ) -> tokio::task::JoinHandle<()> {
+        assert!(!answers.is_empty(), "serve_issue needs an answer to give");
+        let ca = self.clone();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        self.serve_issue_with(socket, kernel, move |up, _| {
+            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let IssueUp::Request { name, csr, .. } = up;
+            let subject = PlaneSubject::from_identity_name(name);
+            let key = maknae_crypto::ca::csr_public_key(&csr.0).ok();
+            match (&answers[at.min(answers.len() - 1)], subject, key) {
+                (IssueAnswer::Issue, Some(subject), Some(key)) => IssueReply::Issued {
+                    leaf: maknae_proto::Bytes::new(
+                        ca.leaf_for_key(&key, &subject.san(TRUST_DOMAIN), None)
+                            .into(),
+                    ),
+                },
+                (IssueAnswer::Issue | IssueAnswer::Refuse, _, _) => IssueReply::Refused,
+            }
+        })
+    }
+
+    /// An issue socket whose every request is answered by `answer`, given the request and the
+    /// connection's channel binding. One connection at a time.
+    pub fn serve_issue_with(
+        &self,
+        socket: &Path,
+        kernel: PlaneIdentity,
+        answer: impl Fn(&IssueUp, &[u8; BINDING_LEN]) -> IssueReply + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        maknae_crypto::init().unwrap();
+        let chain = crate::tls::pem_chain_to_der(&kernel).unwrap();
+        let identity = crate::ServerIdentity::from_leaf_for_test(chain, kernel.key_der().to_vec());
+        let listener = crate::PlaneListener::bind(
+            socket,
+            identity,
+            self.trust(),
+            &crate::PeerAuth::Certless,
+            crate::SocketAccess::AnyLocalPeer,
+        )
+        .unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((raw, creds)) = listener.accept_raw().await else {
+                    continue;
+                };
+                let Ok(mut stream) = listener
+                    .finish_handshake(raw, creds, std::time::Duration::from_secs(60))
+                    .await
+                else {
+                    continue;
+                };
+                let Ok(up) = read_framed::<IssueUp, _>(&mut stream).await else {
+                    continue;
+                };
+                let binding = stream.channel_binding().unwrap();
+                let _ = write_framed(&mut stream, &answer(&up, &binding)).await;
+            }
+        })
+    }
+}
+
+/// What [`TestCa::serve_issue`] answers a request with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IssueAnswer {
+    Issue,
+    Refuse,
+}
+
+struct RawKey<'a>(&'a [u8]);
+
+impl rcgen::PublicKeyData for RawKey<'_> {
+    fn der_bytes(&self) -> &[u8] {
+        self.0
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ML_DSA_87
     }
 }
 
@@ -199,11 +326,94 @@ pub fn crl_params(serials: &[&[u8]], (from, to): Years) -> rcgen::CertificateRev
     }
 }
 
+fn root_params() -> rcgen::CertificateParams {
+    let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params
+}
+
+/// `der` as a `CERTIFICATE` PEM block, as the files under `tls/` hold it.
+pub fn certificate_pem(der: &[u8]) -> String {
+    crate::ca::certificate_pem(der)
+}
+
 /// The serial number of a certificate, as its DER encodes it.
 pub fn serial(der: &[u8]) -> Vec<u8> {
     use x509_parser::prelude::FromDer;
     let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der).unwrap();
     cert.tbs_certificate.raw_serial().to_vec()
+}
+
+/// The raw public key a certificate certifies.
+pub fn public_key(der: &[u8]) -> Vec<u8> {
+    use x509_parser::prelude::FromDer;
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der).unwrap();
+    cert.tbs_certificate
+        .subject_pki
+        .subject_public_key
+        .data
+        .to_vec()
+}
+
+/// An identity's leaf, DER.
+pub fn identity_leaf_der(identity: &PlaneIdentity) -> Vec<u8> {
+    CertificateDer::from_pem_slice(identity.leaf_pem().as_bytes())
+        .unwrap()
+        .to_vec()
+}
+
+/// A certificate's URI subject alternative names.
+pub fn uri_sans(der: &[u8]) -> Vec<String> {
+    use x509_parser::extensions::GeneralName;
+    use x509_parser::prelude::FromDer;
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der).unwrap();
+    cert.subject_alternative_name()
+        .unwrap()
+        .map(|san| {
+            san.value
+                .general_names
+                .iter()
+                .filter_map(|name| match name {
+                    GeneralName::URI(uri) => Some(uri.to_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A certificate's validity, (not before, not after), in unix seconds.
+pub fn validity(der: &[u8]) -> (u64, u64) {
+    use x509_parser::prelude::FromDer;
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der).unwrap();
+    let v = cert.validity();
+    (
+        v.not_before.timestamp() as u64,
+        v.not_after.timestamp() as u64,
+    )
+}
+
+/// A revocation list's contents.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub this_update: i64,
+    pub next_update: Option<i64>,
+    /// Each serial and its revocation time.
+    pub revoked: Vec<(Vec<u8>, i64)>,
+}
+
+pub fn listed(crl_der: &[u8]) -> Listed {
+    use x509_parser::prelude::FromDer;
+    let (_, crl) =
+        x509_parser::revocation_list::CertificateRevocationList::from_der(crl_der).unwrap();
+    Listed {
+        this_update: crl.last_update().timestamp(),
+        next_update: crl.next_update().map(|t| t.timestamp()),
+        revoked: crl
+            .iter_revoked_certificates()
+            .map(|r| (r.raw_serial().to_vec(), r.revocation_date.timestamp()))
+            .collect(),
+    }
 }
 
 /// The serial number of an identity's leaf.

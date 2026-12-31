@@ -10,7 +10,7 @@ use maknae_graph::identity::hex;
 use maknae_proto::BaselineView;
 
 pub const ROOT_FILE: &str = "root-file";
-pub const FOLLOWED_AT_BOOT: [&str; 3] = ["audit", "deployment", "vault"];
+pub const FOLLOWED_AT_BOOT: [&str; 2] = ["audit", "deployment"];
 pub const SEEDED_EVENT: &str =
     "baseline seeded from maknae.yaml and config.d (no accepted baseline yet)";
 
@@ -313,7 +313,7 @@ pub fn at_boot(
         let cause = if mix == *acc {
             format!("the accepted baseline no longer validates: {cause}")
         } else {
-            format!("the file's vault, audit and deployment sections cannot start: {cause}")
+            format!("the file's audit and deployment sections cannot start: {cause}")
         };
         return Ok(Start {
             run: acc.clone(),
@@ -620,6 +620,8 @@ mod tests {
         r#"{"jsonl_path":"/var/log/maknae/audit.jsonl","readers":["vector"]}"#;
     const VAULT_A: &str = r#"{"addr":"https://a:8200"}"#;
     const VAULT_B: &str = r#"{"addr":"https://b:8200"}"#;
+    const DEPLOYMENT_A: &str = r#"{"mode":"linux-host"}"#;
+    const DEPLOYMENT_B: &str = r#"{"mode":"container"}"#;
     const PRINCIPAL_A: &str = r#"{"name":"op","uid":1000}"#;
     const PRINCIPAL_B: &str = r#"{"name":"op2","uid":1001}"#;
     const PROVIDERS_1: &str = r#"[{"name":"openai"}]"#;
@@ -815,27 +817,37 @@ mod tests {
     }
 
     #[test]
-    fn vault_and_audit_follow_the_file_at_boot_and_nothing_else_does() {
-        let acc = s(&[("core", CORE), ("audit", AUDIT_A), ("vault", VAULT_A)]);
+    fn audit_and_deployment_follow_the_file_at_boot_and_nothing_else_does() {
+        let acc = s(&[
+            ("core", CORE),
+            ("audit", AUDIT_A),
+            ("deployment", DEPLOYMENT_A),
+            ("vault", VAULT_A),
+        ]);
         let f = s(&[
             ("core", CORE_SECRET),
             ("audit", AUDIT_B),
-            ("vault", VAULT_B),
+            ("deployment", DEPLOYMENT_B),
         ]);
         let st = at_boot(Some(&acc), Ok(f.clone()), ok).unwrap();
         assert_eq!(
             st.run,
-            s(&[("core", CORE), ("audit", AUDIT_B), ("vault", VAULT_B)])
+            s(&[
+                ("core", CORE),
+                ("audit", AUDIT_B),
+                ("deployment", DEPLOYMENT_B),
+                ("vault", VAULT_A),
+            ])
         );
         assert_eq!(
             st.events,
             vec![
                 "audit follows maknae.yaml at start".to_string(),
-                "vault follows maknae.yaml at start".to_string()
+                "deployment follows maknae.yaml at start".to_string()
             ]
         );
         assert!(
-            matches!(st.pending.unwrap().state, PendingState::Valid { ref sections, .. } if sections == &vec!["core".to_string()])
+            matches!(st.pending.unwrap().state, PendingState::Valid { ref sections, .. } if sections == &vec!["core".to_string(), "vault".to_string()])
         );
     }
 
@@ -891,13 +903,21 @@ mod tests {
 
     #[test]
     fn a_file_differing_only_in_followed_sections_runs_it_with_nothing_pending() {
-        let acc = s(&[("core", CORE), ("audit", AUDIT_A), ("vault", VAULT_A)]);
-        let f = s(&[("core", CORE), ("audit", AUDIT_A), ("vault", VAULT_B)]);
+        let acc = s(&[
+            ("core", CORE),
+            ("audit", AUDIT_A),
+            ("deployment", DEPLOYMENT_A),
+        ]);
+        let f = s(&[
+            ("core", CORE),
+            ("audit", AUDIT_A),
+            ("deployment", DEPLOYMENT_B),
+        ]);
         let st = at_boot(Some(&acc), Ok(f.clone()), ok).unwrap();
         assert_eq!(st.run, f);
         assert_eq!(
             st.events,
-            vec!["vault follows maknae.yaml at start".to_string()]
+            vec!["deployment follows maknae.yaml at start".to_string()]
         );
         assert_eq!(st.pending, None);
     }
@@ -905,32 +925,44 @@ mod tests {
     #[test]
     fn a_followed_section_added_by_the_file_is_added_to_the_run() {
         let acc = s(&[("core", CORE), ("audit", AUDIT_A)]);
-        let f = s(&[("core", CORE), ("audit", AUDIT_A), ("vault", VAULT_A)]);
+        let f = s(&[
+            ("core", CORE),
+            ("audit", AUDIT_A),
+            ("deployment", DEPLOYMENT_A),
+        ]);
         let st = at_boot(Some(&acc), Ok(f.clone()), ok).unwrap();
         assert_eq!(st.run, f);
         assert_eq!(
             st.events,
-            vec!["vault follows maknae.yaml at start".to_string()]
+            vec!["deployment follows maknae.yaml at start".to_string()]
         );
         assert_eq!(st.pending, None);
     }
 
     #[test]
     fn a_followed_section_removed_from_the_file_is_removed_from_the_run() {
-        let acc = s(&[("core", CORE), ("audit", AUDIT_A), ("vault", VAULT_A)]);
+        let acc = s(&[
+            ("core", CORE),
+            ("audit", AUDIT_A),
+            ("deployment", DEPLOYMENT_A),
+        ]);
         let f = s(&[("core", CORE), ("audit", AUDIT_A)]);
         let st = at_boot(Some(&acc), Ok(f), ok).unwrap();
-        assert!(!st.run.contains_key("vault"));
+        assert!(!st.run.contains_key("deployment"));
         assert_eq!(
             st.events,
-            vec!["vault follows maknae.yaml at start".to_string()]
+            vec!["deployment follows maknae.yaml at start".to_string()]
         );
         assert_eq!(st.pending, None);
     }
 
     #[test]
     fn the_mix_validated_is_the_accepted_baseline_with_the_files_followed_sections() {
-        let acc = s(&[("core", CORE), ("audit", AUDIT_A), ("vault", VAULT_A)]);
+        let acc = s(&[
+            ("core", CORE),
+            ("audit", AUDIT_A),
+            ("deployment", DEPLOYMENT_A),
+        ]);
         let f = s(&[("core", CORE_SECRET), ("audit", AUDIT_B)]);
         let seen = std::cell::RefCell::new(None);
         at_boot(Some(&acc), Ok(f), |m| {
@@ -968,8 +1000,7 @@ mod tests {
         assert_eq!(
             p.state,
             PendingState::Invalid {
-                cause: "the file's vault, audit and deployment sections cannot start: not prepared"
-                    .into(),
+                cause: "the file's audit and deployment sections cannot start: not prepared".into(),
                 proposed: Some(s(&[("core", CORE), ("audit", AUDIT_B)]))
             }
         );
@@ -1363,19 +1394,19 @@ mod tests {
 
     #[test]
     fn a_shown_set_cannot_be_replayed_after_the_baseline_moves() {
-        let a = s(&[("core", CORE), ("vault", VAULT_A)]);
-        let f = s(&[("core", CORE_SECRET), ("vault", VAULT_B)]);
+        let a = s(&[("core", CORE), ("deployment", DEPLOYMENT_A)]);
+        let f = s(&[("core", CORE_SECRET), ("deployment", DEPLOYMENT_B)]);
         let shown = at_boot(Some(&a), Ok(f.clone()), ok)
             .unwrap()
             .pending
             .unwrap();
-        let moved = s(&[("core", CORE), ("vault", VAULT_B)]);
+        let moved = s(&[("core", CORE), ("deployment", DEPLOYMENT_B)]);
         let replayed = pending(&moved, &Ok(f.clone())).unwrap();
         assert_eq!(shown, replayed);
         let moved_again = s(&[
             ("core", CORE),
             ("principal", PRINCIPAL_A),
-            ("vault", VAULT_B),
+            ("deployment", DEPLOYMENT_B),
         ]);
         let now = pending(&moved_again, &Ok(f)).unwrap();
         assert_eq!(
@@ -1579,7 +1610,7 @@ mod tests {
 
     #[test]
     fn show_view_renders_through_the_classifier() {
-        let acc = s(&[("core", CORE), ("vault", VAULT_A)]);
+        let acc = s(&[("core", CORE), ("deployment", DEPLOYMENT_A)]);
         let none = show_view(None, &acc).unwrap();
         assert_eq!(
             (none.state.as_str(), none.hash.as_str(), none.apply.as_str()),
@@ -1587,7 +1618,11 @@ mod tests {
         );
         assert!(none.source.is_empty() && none.changes.is_empty());
 
-        let ceiling = pending(&acc, &Ok(s(&[("core", CORE_SECRET), ("vault", VAULT_A)]))).unwrap();
+        let ceiling = pending(
+            &acc,
+            &Ok(s(&[("core", CORE_SECRET), ("deployment", DEPLOYMENT_A)])),
+        )
+        .unwrap();
         let v = show_view(Some(&ceiling), &acc).unwrap();
         assert_eq!(
             (
@@ -1604,13 +1639,17 @@ mod tests {
             .iter()
             .any(|l| l.starts_with("core.handling") || l.contains("SECRET")));
 
-        let vault = pending(&acc, &Ok(s(&[("core", CORE), ("vault", VAULT_B)]))).unwrap();
-        let v = show_view(Some(&vault), &acc).unwrap();
+        let deployment = pending(
+            &acc,
+            &Ok(s(&[("core", CORE), ("deployment", DEPLOYMENT_B)])),
+        )
+        .unwrap();
+        let v = show_view(Some(&deployment), &acc).unwrap();
         assert_eq!(v.apply, "restart");
         assert!(
             v.changes
                 .iter()
-                .any(|l| l.starts_with("vault.addr: ") && l.contains("https://b:8200")),
+                .any(|l| l.starts_with("deployment.mode: ") && l.contains("container")),
             "{:?}",
             v.changes
         );

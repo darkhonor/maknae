@@ -14,19 +14,18 @@ use crate::stderr::errln;
 use crate::tasking::session;
 use crate::tasking::text::{self, Words};
 use maknae_agent::hints::{choose, token_servers, ChooseBound, Forge, Links, RemoteUrl, Remotes};
-use maknae_agent::plane::{leaf_step, LeafStep};
 use maknae_client::{
     alloc_of, Alloc, Answer, Body, Conversation, Entered, EntryId, Failure, Flow, Op, Standing,
     Untrusted,
 };
-use maknae_config::AgentId;
+use maknae_config::{AgentId, Document, TransportConfig};
 use maknae_loop::tasker::{AgentRoster, TaskerClient, TaskerError};
 use maknae_loop::workdir::Unreadable;
 use maknae_proto::{
     AgentStanding, Binding, BindingRequest, BoardUnseen, ForgeTokens, SecretText, StoppedAllView,
     TaskCursor, TaskPage, TaskRef, TaskReportPage, TaskView,
 };
-use maknae_vault::PlaneClient;
+use maknae_vault::{ControlTrust, SanRule};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -136,41 +135,20 @@ impl Tasker for TaskerClient {
     }
 }
 
-/// The tasker's forge tokens for the servers a request binds, so tests can stand in for Vault.
+/// The person's Vault login as the session uses it: its expiry, and the tasker's forge tokens
+/// for the servers a request binds. A trait so tests can stand in for Vault.
 pub(crate) trait TokenSupply {
+    /// Unix seconds.
+    fn login_expires_at(&self) -> u64;
     async fn tokens(&self, servers: &[&str], now: u64) -> Result<ForgeTokens, String>;
 }
 
 impl TokenSupply for crate::agent::ForgeLogins {
+    fn login_expires_at(&self) -> u64 {
+        self.expires_at
+    }
     async fn tokens(&self, servers: &[&str], now: u64) -> Result<ForgeTokens, String> {
         crate::agent::ForgeLogins::tokens(self, servers, now).await
-    }
-}
-
-/// The session's plane leaf, minted once and again only near its NotAfter.
-pub(crate) trait Leaf {
-    /// Unix seconds; `None` before a mint.
-    fn not_after(&self) -> Option<u64>;
-    async fn remint(&self) -> Result<(), String>;
-}
-
-struct PlaneLeaf(Arc<PlaneClient>);
-
-impl Leaf for PlaneClient {
-    fn not_after(&self) -> Option<u64> {
-        self.leaf_not_after_secs()
-    }
-    async fn remint(&self) -> Result<(), String> {
-        self.mint().await.map(|_| ()).map_err(|e| e.to_string())
-    }
-}
-
-impl Leaf for PlaneLeaf {
-    fn not_after(&self) -> Option<u64> {
-        self.0.as_ref().not_after()
-    }
-    async fn remint(&self) -> Result<(), String> {
-        self.0.as_ref().remint().await
     }
 }
 
@@ -180,12 +158,10 @@ pub(crate) enum Event {
     LoginExpired,
 }
 
-/// One agent's verbs over one tasker client and leaf.
-pub(crate) struct Kernel<T, L, S> {
+/// One agent's verbs over one tasker client.
+pub(crate) struct Kernel<T, S> {
     tasker: T,
-    leaf: L,
     logins: S,
-    login_expires_at: u64,
     agent: AgentId,
     hints: Hints,
 }
@@ -234,17 +210,10 @@ impl Workdir {
     }
 }
 
-impl<T: Tasker, L: Leaf, S: TokenSupply> Kernel<T, L, S> {
+impl<T: Tasker, S: TokenSupply> Kernel<T, S> {
     async fn send(&self, op: Op, now: u64) -> Event {
-        let login_expired = crate::agent::login_expired(self.login_expires_at, now);
-        match leaf_step(self.leaf.not_after(), now, login_expired) {
-            LeafStep::Fresh => {}
-            LeafStep::LoginExpired => return Event::LoginExpired,
-            LeafStep::Remint { valid } => {
-                if self.leaf.remint().await.is_err() && !valid {
-                    return Event::Done(Err(Failure::Unauthenticated), None);
-                }
-            }
+        if crate::agent::login_expired(self.logins.login_expires_at(), now) {
+            return Event::LoginExpired;
         }
         let answer = self.perform(op, now).await;
         Event::Done(answer, self.tasker.board_unseen())
@@ -312,7 +281,7 @@ impl<T: Tasker, L: Leaf, S: TokenSupply> Kernel<T, L, S> {
     }
 
     /// Sends each op in turn until the session drops its sender. Without a clock
-    /// the leaf cannot be judged, so nothing is sent.
+    /// the login cannot be judged, so nothing is sent.
     async fn serve(&self, mut ops: mpsc::UnboundedReceiver<Op>, events: mpsc::Sender<Event>) {
         while let Some(op) = ops.recv().await {
             let event = match maknae_io::now_unix() {
@@ -395,24 +364,20 @@ fn roster_failure(e: &TaskerError) -> String {
     }
 }
 
-/// The CLI's plane client, minted, and the session's input bound.
+/// The session's tasker client, its login and its input bound.
 struct Plane {
-    client: Arc<PlaneClient>,
     tasker: TaskerClient,
     logins: crate::agent::ForgeLogins,
     input_cap: usize,
-    login_expires_at: u64,
 }
 
 async fn connect() -> Result<Plane, String> {
     let (dir, document, transport) = crate::cli::cli_config()?;
     let session = crate::login::user_session(&document, &dir)?;
-    let (client, trust) = crate::cli::minted_plane(&document, &dir, &session.token).await?;
-    let client = Arc::new(client);
+    let (trust, kernel) = crate::cli::kernel_trust(&document)?;
     let input_cap = transport.prompt_max_bytes;
     Ok(Plane {
-        tasker: TaskerClient::new(transport, Arc::clone(&client), trust),
-        client,
+        tasker: TaskerClient::new(transport, trust, kernel),
         logins: crate::agent::ForgeLogins {
             api: session.api,
             token: session.token,
@@ -420,26 +385,35 @@ async fn connect() -> Result<Plane, String> {
             place: crate::agent::ForgePlace::of(&document),
         },
         input_cap,
-        login_expires_at: session.expires_at,
     })
 }
 
-async fn retire(client: &PlaneClient) {
-    if let Err(e) = client.shutdown().await {
-        errln!("maknae-vault: {e}");
-    }
+/// The tasker client of a command that needs no Vault login.
+fn command_tasker(
+    config: impl FnOnce() -> Result<(PathBuf, Document, TransportConfig), String>,
+    trust: impl FnOnce(&Document) -> Result<(Arc<ControlTrust>, SanRule), String>,
+) -> Result<TaskerClient, String> {
+    let (_, document, transport) = config()?;
+    let (trust, kernel) = trust(&document)?;
+    Ok(TaskerClient::new(transport, trust, kernel))
 }
 
 pub(crate) async fn run_list() -> ExitCode {
-    let plane = match connect().await {
-        Ok(plane) => plane,
+    run_list_in(crate::cli::cli_config, crate::cli::kernel_trust).await
+}
+
+pub(crate) async fn run_list_in(
+    config: impl FnOnce() -> Result<(PathBuf, Document, TransportConfig), String>,
+    trust: impl FnOnce(&Document) -> Result<(Arc<ControlTrust>, SanRule), String>,
+) -> ExitCode {
+    let tasker = match command_tasker(config, trust) {
+        Ok(tasker) => tasker,
         Err(e) => {
             errln!("maknae: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let roster = plane.tasker.all_agents().await;
-    retire(&plane.client).await;
+    let roster = tasker.all_agents().await;
     match roster {
         Ok(roster) => print_list(&mut std::io::stdout().lock(), &roster),
         Err(e) => {
@@ -449,17 +423,23 @@ pub(crate) async fn run_list() -> ExitCode {
     }
 }
 
-/// `maknae stop-all`: the stop `/stop all` sends, on a session of its own.
+/// `maknae stop-all`: the stop `/stop all` sends, with no agent session open.
 pub(crate) async fn run_stop_all() -> ExitCode {
-    let plane = match connect().await {
-        Ok(plane) => plane,
+    run_stop_all_in(crate::cli::cli_config, crate::cli::kernel_trust).await
+}
+
+pub(crate) async fn run_stop_all_in(
+    config: impl FnOnce() -> Result<(PathBuf, Document, TransportConfig), String>,
+    trust: impl FnOnce(&Document) -> Result<(Arc<ControlTrust>, SanRule), String>,
+) -> ExitCode {
+    let tasker = match command_tasker(config, trust) {
+        Ok(tasker) => tasker,
         Err(e) => {
             errln!("maknae: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let stopped = plane.tasker.stop_all().await;
-    retire(&plane.client).await;
+    let stopped = tasker.stop_all().await;
     print_stopped_all(
         &mut std::io::stdout().lock(),
         &mut std::io::stderr(),
@@ -525,22 +505,18 @@ pub(crate) async fn run_session(name: &str, wait: bool) -> ExitCode {
         match Lines::stdio(plane.input_cap) {
             Ok(lines) => Io::Plain(lines),
             Err(e) => {
-                retire(&plane.client).await;
                 errln!("maknae: {e}");
                 return ExitCode::FAILURE;
             }
         }
     };
-    let leaf = PlaneLeaf(Arc::clone(&plane.client));
     let workdir = match std::env::current_dir() {
         Ok(cwd) => Workdir::read(&cwd, nix::unistd::geteuid().as_raw()),
         Err(_) => Workdir::of(Ok(None)),
     };
     let (end, left) = open(
         plane.tasker,
-        leaf,
         plane.logins,
-        plane.login_expires_at,
         name,
         Opening {
             wait,
@@ -554,23 +530,7 @@ pub(crate) async fn run_session(name: &str, wait: bool) -> ExitCode {
     for line in left.lines(name) {
         errln!("maknae: {line}");
     }
-    let end = match end {
-        End::Signal(_) => end,
-        end => retire_unless_signalled(retire(&plane.client), end).await,
-    };
     end.exit_code()
-}
-
-/// `end`, unless a signal arrives while the plane client retires.
-async fn retire_unless_signalled(retiring: impl std::future::Future<Output = ()>, end: End) -> End {
-    let Ok(mut ending) = Ending::register() else {
-        retiring.await;
-        return end;
-    };
-    tokio::select! {
-        () = retiring => end,
-        signal = ending.next() => End::Signal(signal),
-    }
 }
 
 pub(crate) type Enter = Box<dyn FnOnce() -> Result<Session, TermError>>;
@@ -639,11 +599,9 @@ impl Left {
 }
 
 /// Checks `name` against the agent list and runs the session with it.
-pub(crate) async fn open<T: Tasker, L: Leaf, S: TokenSupply>(
+pub(crate) async fn open<T: Tasker, S: TokenSupply>(
     tasker: T,
-    leaf: L,
     logins: S,
-    login_expires_at: u64,
     name: &str,
     opening: Opening,
     io: Io,
@@ -679,9 +637,7 @@ pub(crate) async fn open<T: Tasker, L: Leaf, S: TokenSupply>(
     }
     let kernel = Kernel {
         tasker,
-        leaf,
         logins,
-        login_expires_at,
         agent,
         hints: Hints {
             forges,
@@ -798,8 +754,8 @@ impl Caller for Screen {
     }
 }
 
-async fn full_screen<T: Tasker, L: Leaf, S: TokenSupply>(
-    kernel: &Kernel<T, L, S>,
+async fn full_screen<T: Tasker, S: TokenSupply>(
+    kernel: &Kernel<T, S>,
     standing: Standing,
     banner: Option<maknae_proto::BannerSpec>,
     input_cap: usize,
@@ -947,8 +903,8 @@ fn entry_text(conv: &Conversation, words: &Words, id: EntryId) -> (Zeroizing<Str
     (text, at)
 }
 
-async fn plain<T: Tasker, L: Leaf, S: TokenSupply>(
-    kernel: &Kernel<T, L, S>,
+async fn plain<T: Tasker, S: TokenSupply>(
+    kernel: &Kernel<T, S>,
     standing: Standing,
     wait: bool,
     lines: &mut Lines,
@@ -1003,8 +959,8 @@ impl Said {
     }
 }
 
-async fn plain_lines<T: Tasker, L: Leaf, S: TokenSupply>(
-    kernel: &Kernel<T, L, S>,
+async fn plain_lines<T: Tasker, S: TokenSupply>(
+    kernel: &Kernel<T, S>,
     book: &mut session::Session,
     wait: bool,
     lines: &mut Lines,
@@ -1067,9 +1023,10 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_proto::{AgentEntry, AgentStanding, BannerSpec, TaskId, TaskReportView, TaskState};
+    use maknae_vault::VaultApi;
     use std::os::fd::OwnedFd;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
     const BOUND: Duration = Duration::from_secs(20);
 
@@ -1339,48 +1296,33 @@ mod tests {
         }
     }
 
-    struct FakeLeaf {
-        not_after: Mutex<Option<u64>>,
-        mints: AtomicU32,
-    }
-
-    impl FakeLeaf {
-        fn expiring_at(at: u64) -> FakeLeaf {
-            FakeLeaf {
-                not_after: Mutex::new(Some(at)),
-                mints: AtomicU32::new(0),
-            }
-        }
-    }
-
-    impl Leaf for FakeLeaf {
-        fn not_after(&self) -> Option<u64> {
-            *self.not_after.lock().unwrap()
-        }
-        async fn remint(&self) -> Result<(), String> {
-            self.mints.fetch_add(1, Ordering::SeqCst);
-            *self.not_after.lock().unwrap() = Some(now() + 3600);
-            Ok(())
-        }
-    }
-
-    impl Leaf for Arc<FakeLeaf> {
-        fn not_after(&self) -> Option<u64> {
-            FakeLeaf::not_after(self)
-        }
-        async fn remint(&self) -> Result<(), String> {
-            FakeLeaf::remint(self).await
-        }
-    }
-
     fn now() -> u64 {
         maknae_io::now_unix().unwrap()
     }
 
-    /// No forge logins: a request that needs a token is refused.
-    struct NoLogins;
+    /// A login with no forge tokens behind it, expiring when the test says.
+    #[derive(Clone)]
+    struct NoLogins(Arc<AtomicU64>);
+
+    impl NoLogins {
+        fn until(expires_at: u64) -> NoLogins {
+            NoLogins(Arc::new(AtomicU64::new(expires_at)))
+        }
+
+        fn lasting() -> NoLogins {
+            NoLogins::until(u64::MAX)
+        }
+
+        fn expire(&self) {
+            self.0.store(0, Ordering::SeqCst);
+        }
+    }
 
     impl TokenSupply for NoLogins {
+        fn login_expires_at(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+
         async fn tokens(&self, servers: &[&str], _: u64) -> Result<ForgeTokens, String> {
             match servers {
                 [] => Ok(ForgeTokens::default()),
@@ -1426,6 +1368,10 @@ mod tests {
     }
 
     impl TokenSupply for Logins {
+        fn login_expires_at(&self) -> u64 {
+            u64::MAX
+        }
+
         async fn tokens(&self, servers: &[&str], now: u64) -> Result<ForgeTokens, String> {
             let key = crate::agent::ForgeKeyContext {
                 kv_mount: "maknae-kv",
@@ -1458,10 +1404,6 @@ mod tests {
             })
             .await
         }
-    }
-
-    fn fresh_leaf() -> FakeLeaf {
-        FakeLeaf::expiring_at(now() + 3600)
     }
 
     fn no_hints() -> Hints {
@@ -1569,9 +1511,7 @@ mod tests {
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         let kernel = Kernel {
             tasker: fake.clone(),
-            leaf: fresh_leaf(),
             logins: Logins::new(None),
-            login_expires_at: u64::MAX,
             agent: agent(),
             hints: Hints {
                 forges: Some(vec![github()]),
@@ -1601,13 +1541,11 @@ mod tests {
         }
     }
 
-    fn bound_kernel<S: TokenSupply>(fake: &Fake, logins: S) -> Kernel<Fake, FakeLeaf, S> {
+    fn bound_kernel<S: TokenSupply>(fake: &Fake, logins: S) -> Kernel<Fake, S> {
         use maknae_config::ForgeProvider::{Github, Gitlab};
         Kernel {
             tasker: fake.clone(),
-            leaf: fresh_leaf(),
             logins,
-            login_expires_at: u64::MAX,
             agent: agent(),
             hints: Hints {
                 forges: Some(vec![
@@ -1774,9 +1712,7 @@ mod tests {
         let mut io = pipes("see https://github.com/o/r\n");
         let (end, _) = bounded(open(
             fake.clone(),
-            fresh_leaf(),
-            NoLogins,
-            u64::MAX,
+            NoLogins::lasting(),
             "hobi",
             Opening {
                 wait: false,
@@ -1836,9 +1772,7 @@ mod tests {
         let notes = Captured::default();
         let (end, _) = bounded(open(
             fake.clone(),
-            fresh_leaf(),
-            NoLogins,
-            u64::MAX,
+            NoLogins::lasting(),
             "hobi",
             Opening {
                 wait: false,
@@ -1972,8 +1906,7 @@ mod tests {
     /// whole process.
     fn spawn_session(
         fake: &Fake,
-        leaf: Arc<FakeLeaf>,
-        login_expires_at: u64,
+        logins: NoLogins,
         wait: bool,
         io: impl FnOnce() -> Io + Send + 'static,
     ) -> std::sync::mpsc::Receiver<(End, Left)> {
@@ -1986,9 +1919,7 @@ mod tests {
                 .unwrap();
             let ended = rt.block_on(open(
                 session,
-                leaf,
-                NoLogins,
-                login_expires_at,
+                logins,
                 "hobi",
                 Opening {
                     wait,
@@ -2003,19 +1934,11 @@ mod tests {
         done
     }
 
-    fn in_turn(
-        fake: &Fake,
-        leaf: FakeLeaf,
-        login_expires_at: u64,
-        wait: bool,
-        lines: Lines,
-    ) -> (End, Left) {
+    fn in_turn(fake: &Fake, logins: NoLogins, wait: bool, lines: Lines) -> (End, Left) {
         let _one = crate::screen::testing::one_session();
-        spawn_session(fake, Arc::new(leaf), login_expires_at, wait, move || {
-            Io::Plain(lines)
-        })
-        .recv_timeout(BOUND)
-        .expect("the session did not end in time")
+        spawn_session(fake, logins, wait, move || Io::Plain(lines))
+            .recv_timeout(BOUND)
+            .expect("the session did not end in time")
     }
 
     #[test]
@@ -2057,9 +1980,7 @@ mod tests {
         let mut io = pipes("");
         let ended = bounded(open(
             fake.clone(),
-            fresh_leaf(),
-            NoLogins,
-            u64::MAX,
+            NoLogins::lasting(),
             "summarize my files",
             Opening {
                 wait: false,
@@ -2092,9 +2013,7 @@ mod tests {
         let mut io = pipes("hello\n");
         let (end, _) = bounded(open(
             fake.clone(),
-            fresh_leaf(),
-            NoLogins,
-            u64::MAX,
+            NoLogins::lasting(),
             "hobi",
             Opening {
                 wait: false,
@@ -2113,7 +2032,7 @@ mod tests {
     fn plain_mode_exits_after_acknowledgement_and_wait_waits_for_reports() {
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         let mut io = pipes("tidy my downloads\n");
-        let ended = in_turn(&fake, fresh_leaf(), u64::MAX, false, io.lines());
+        let ended = in_turn(&fake, NoLogins::lasting(), false, io.lines());
         assert_eq!(ended, (End::Left, Left::default()));
         let out = io.output();
         assert!(out.contains("#1 submitted\n"), "{out}");
@@ -2126,7 +2045,7 @@ mod tests {
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         fake.state.lock().unwrap().report_with = Some("moved 3 files\u{1b}[2J");
         let mut io = pipes("tidy my downloads\n");
-        let (end, _) = in_turn(&fake, fresh_leaf(), u64::MAX, true, io.lines());
+        let (end, _) = in_turn(&fake, NoLogins::lasting(), true, io.lines());
         assert_eq!(end, End::Left);
         let out = io.output();
         assert!(
@@ -2141,14 +2060,31 @@ mod tests {
         assert_eq!(state.calls.iter().filter(|c| **c == "submit").count(), 1);
     }
 
+    #[test]
+    fn the_sessions_login_ends_when_its_vault_token_does() {
+        maknae_crypto::init().unwrap();
+        let ca = std::env::temp_dir().join(format!("maknae-forge-ca-{}.crt", std::process::id()));
+        let issuer =
+            maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        std::fs::write(&ca, issuer.pem()).unwrap();
+        let api = VaultApi::new("https://127.0.0.1:1", &ca);
+        std::fs::remove_file(&ca).unwrap();
+        let logins = crate::agent::ForgeLogins {
+            api: api.unwrap(),
+            token: maknae_vault::user_token(Zeroizing::new("hvs.sentinel".into())).unwrap(),
+            expires_at: 4_242,
+            place: Err("no place".into()),
+        };
+        assert_eq!(TokenSupply::login_expires_at(&logins), 4_242);
+    }
+
     #[tokio::test]
-    async fn an_expiring_leaf_is_reminted_and_an_expired_login_sends_nothing() {
+    async fn an_expired_login_sends_nothing() {
         let now = now();
+        let logins = NoLogins::until(now + 7200);
         let kernel = Kernel {
             tasker: Fake::new(&[], 0),
-            leaf: FakeLeaf::expiring_at(now + 3600),
-            logins: NoLogins,
-            login_expires_at: now + 7200,
+            logins: logins.clone(),
             agent: agent(),
             hints: no_hints(),
         };
@@ -2156,41 +2092,16 @@ mod tests {
             kernel.send(Op::Collect { after: None }, now).await,
             Event::Done(Ok(Answer::Reports(_)), _)
         ));
-        assert_eq!(
-            kernel.leaf.mints.load(Ordering::SeqCst),
-            0,
-            "a fresh leaf is reused"
-        );
-
-        *kernel.leaf.not_after.lock().unwrap() =
-            Some(now + maknae_agent::plane::REMINT_WITHIN_SECS);
+        logins.expire();
         assert!(matches!(
             kernel.send(Op::Collect { after: None }, now).await,
-            Event::Done(Ok(_), _)
-        ));
-        assert_eq!(
-            kernel.leaf.mints.load(Ordering::SeqCst),
-            1,
-            "a leaf within 60 s is reminted"
-        );
-
-        let expired = Kernel {
-            tasker: Fake::new(&[], 0),
-            leaf: FakeLeaf::expiring_at(now + 10),
-            logins: NoLogins,
-            login_expires_at: now,
-            agent: agent(),
-            hints: no_hints(),
-        };
-        assert!(matches!(
-            expired.send(Op::Collect { after: None }, now).await,
             Event::LoginExpired
         ));
-        assert!(
-            expired.tasker.calls().is_empty(),
+        assert_eq!(
+            kernel.tasker.calls(),
+            ["collect"],
             "nothing is sent on an expired login"
         );
-        assert_eq!(expired.leaf.mints.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -2198,7 +2109,7 @@ mod tests {
         let now = now();
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         let mut io = pipes("tidy my downloads\n");
-        let (end, _) = in_turn(&fake, FakeLeaf::expiring_at(now), now, true, io.lines());
+        let (end, _) = in_turn(&fake, NoLogins::until(now), true, io.lines());
         assert_eq!(end, End::Failed);
         let out = io.output();
         assert!(out.contains(crate::agent::LOGIN_EXPIRED), "{out}");
@@ -2237,12 +2148,11 @@ mod tests {
     /// Opens a full-screen session on a pty with `fake`.
     fn full_screen(
         fake: &Fake,
-        leaf: Arc<FakeLeaf>,
-        login_expires_at: u64,
+        logins: NoLogins,
     ) -> (OnPty, std::sync::mpsc::Receiver<(End, Left)>) {
         let pty = OnPty::new();
         let (input, output) = (pty.pty.slave(), pty.pty.slave());
-        let done = spawn_session(fake, leaf, login_expires_at, false, move || {
+        let done = spawn_session(fake, logins, false, move || {
             Io::Screen(Box::new(move || Session::enter_on(input, output)))
         });
         (pty, done)
@@ -2286,7 +2196,7 @@ mod tests {
     fn a_request_queued_behind_a_collect_holds_the_first_bye_and_is_named_on_the_second() {
         let _one = crate::screen::testing::one_session();
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
-        let (mut pty, done) = full_screen(&fake, Arc::new(fresh_leaf()), u64::MAX);
+        let (mut pty, done) = full_screen(&fake, NoLogins::lasting());
         type_one_then_two(&mut pty, &fake);
         pty.type_keys(b"/bye\r");
         assert!(
@@ -2318,7 +2228,7 @@ mod tests {
         use nix::sys::signal::{kill, Signal};
         let _one = crate::screen::testing::one_session();
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
-        let (mut pty, done) = full_screen(&fake, Arc::new(fresh_leaf()), u64::MAX);
+        let (mut pty, done) = full_screen(&fake, NoLogins::lasting());
         type_one_then_two(&mut pty, &fake);
         kill(nix::unistd::Pid::this(), Signal::SIGTERM).unwrap();
         assert_eq!(
@@ -2338,10 +2248,10 @@ mod tests {
     fn a_request_queued_when_the_login_expires_is_named() {
         let _one = crate::screen::testing::one_session();
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
-        let leaf = Arc::new(fresh_leaf());
-        let (mut pty, done) = full_screen(&fake, Arc::clone(&leaf), now());
+        let logins = NoLogins::lasting();
+        let (mut pty, done) = full_screen(&fake, logins.clone());
         type_one_then_two(&mut pty, &fake);
-        *leaf.not_after.lock().unwrap() = Some(0);
+        logins.expire();
         fake.set(|s| s.hold = false);
         assert!(pty.shows("login expired"), "the login never ended");
         pty.type_keys(b"/bye\r");
@@ -2365,7 +2275,7 @@ mod tests {
         let _one = crate::screen::testing::one_session();
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         let mut io = open_pipes("one\n");
-        let done = spawn_session(&fake, Arc::new(fresh_leaf()), u64::MAX, false, {
+        let done = spawn_session(&fake, NoLogins::lasting(), false, {
             let lines = io.lines();
             move || Io::Plain(lines)
         });
@@ -2392,9 +2302,9 @@ mod tests {
     fn a_plain_session_names_a_request_queued_when_the_login_expires() {
         let _one = crate::screen::testing::one_session();
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
-        let leaf = Arc::new(fresh_leaf());
+        let logins = NoLogins::lasting();
         let mut io = open_pipes("one\n");
-        let done = spawn_session(&fake, Arc::clone(&leaf), now(), false, {
+        let done = spawn_session(&fake, logins.clone(), false, {
             let lines = io.lines();
             move || Io::Plain(lines)
         });
@@ -2403,7 +2313,7 @@ mod tests {
         fake.held_collect();
         io.type_line("two\n");
         std::thread::sleep(Duration::from_millis(500));
-        *leaf.not_after.lock().unwrap() = Some(0);
+        logins.expire();
         fake.set(|s| s.hold = false);
         let deadline = std::time::Instant::now() + BOUND;
         while !io.output().contains(crate::agent::LOGIN_EXPIRED) {
@@ -2432,7 +2342,7 @@ mod tests {
         let _one = crate::screen::testing::one_session();
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         let mut io = open_pipes("one\n");
-        let done = spawn_session(&fake, Arc::new(fresh_leaf()), u64::MAX, false, {
+        let done = spawn_session(&fake, NoLogins::lasting(), false, {
             let lines = io.lines();
             move || Io::Plain(lines)
         });
@@ -2479,7 +2389,7 @@ mod tests {
             color: None,
         });
         let (input, output) = (pty.pty.slave(), pty.pty.slave());
-        let done = spawn_session(&fake, Arc::new(fresh_leaf()), u64::MAX, false, move || {
+        let done = spawn_session(&fake, NoLogins::lasting(), false, move || {
             Io::Screen(Box::new(move || Session::enter_on(input, output)))
         });
         assert!(pty.shows("TEST BANNER 630"), "no banner");
@@ -2566,7 +2476,7 @@ mod tests {
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         fake.set(|s| s.count = Some(BoardUnseen::Exact(2)));
         let mut io = pipes("tidy my downloads\n/status 1\n");
-        let (end, _) = in_turn(&fake, fresh_leaf(), u64::MAX, false, io.lines());
+        let (end, _) = in_turn(&fake, NoLogins::lasting(), false, io.lines());
         assert_eq!(end, End::Left);
         let out = io.output();
         let lines: Vec<&str> = out.lines().collect();
@@ -2583,7 +2493,7 @@ mod tests {
     fn wait_ends_once_a_dropped_task_is_closed() {
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         let mut io = pipes("tidy my downloads\n/drop\n");
-        let (end, _) = in_turn(&fake, fresh_leaf(), u64::MAX, true, io.lines());
+        let (end, _) = in_turn(&fake, NoLogins::lasting(), true, io.lines());
         assert_eq!(end, End::Left);
         let out = io.output();
         assert!(out.contains("dropped #1\n"), "{out}");
@@ -2594,7 +2504,7 @@ mod tests {
     fn stop_all_sends_the_verb_and_says_what_stopped_and_that_a_component_has_not_confirmed() {
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         let mut io = pipes("tidy my downloads\n/stop all\n");
-        let (end, _) = in_turn(&fake, fresh_leaf(), u64::MAX, false, io.lines());
+        let (end, _) = in_turn(&fake, NoLogins::lasting(), false, io.lines());
         assert_eq!(end, End::Left);
         let out = io.output();
         assert!(
@@ -2651,53 +2561,6 @@ mod tests {
         let (entry, at) = entry_text(&conv, &Words::new("hobi"), id);
         assert_eq!(maknae_client::alloc_of(&entry, entry.capacity()), at);
         assert_eq!(entry.as_str(), "report text ✓ ".repeat(20));
-    }
-
-    #[tokio::test]
-    async fn a_failed_remint_keeps_a_valid_leaf_and_says_no_identity_once_it_expires() {
-        struct Refusing(Mutex<Option<u64>>, AtomicU32);
-        impl Leaf for Refusing {
-            fn not_after(&self) -> Option<u64> {
-                *self.0.lock().unwrap()
-            }
-            async fn remint(&self) -> Result<(), String> {
-                self.1.fetch_add(1, Ordering::SeqCst);
-                Err("vault refused".into())
-            }
-        }
-        let now = now();
-        let kernel = Kernel {
-            tasker: Fake::new(&[], 0),
-            leaf: Refusing(Mutex::new(Some(now + 30)), AtomicU32::new(0)),
-            logins: NoLogins,
-            login_expires_at: now + 7200,
-            agent: agent(),
-            hints: no_hints(),
-        };
-        assert!(matches!(
-            kernel.send(Op::Collect { after: None }, now).await,
-            Event::Done(Ok(_), _)
-        ));
-        assert_eq!(kernel.tasker.calls(), ["collect"], "the valid leaf is used");
-        assert!(matches!(
-            kernel.send(Op::Collect { after: None }, now).await,
-            Event::Done(Ok(_), _)
-        ));
-        assert_eq!(
-            kernel.leaf.1.load(Ordering::SeqCst),
-            2,
-            "the mint is retried each time"
-        );
-        *kernel.leaf.0.lock().unwrap() = Some(now);
-        assert!(matches!(
-            kernel.send(Op::Collect { after: None }, now).await,
-            Event::Done(Err(Failure::Unauthenticated), None)
-        ));
-        assert_eq!(
-            kernel.tasker.calls().len(),
-            2,
-            "nothing is sent without a leaf"
-        );
     }
 
     #[test]
@@ -2800,7 +2663,7 @@ mod tests {
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         fake.set(|s| s.refuse_submit = true);
         let mut io = pipes("tidy my downloads\n");
-        let ended = in_turn(&fake, fresh_leaf(), u64::MAX, true, io.lines());
+        let ended = in_turn(&fake, NoLogins::lasting(), true, io.lines());
         assert_eq!(
             ended,
             (
@@ -2822,7 +2685,7 @@ mod tests {
     fn a_plain_wait_session_against_a_contained_agent_exits_1() {
         let fake = Fake::new(&[("hobi", AgentStanding::Contained)], 0);
         let mut io = pipes("tidy my downloads\n");
-        let ended = in_turn(&fake, fresh_leaf(), u64::MAX, true, io.lines());
+        let ended = in_turn(&fake, NoLogins::lasting(), true, io.lines());
         assert_eq!(
             ended,
             (
@@ -2846,7 +2709,7 @@ mod tests {
     fn a_queued_read_on_leaving_names_nothing_and_exits_0() {
         let _one = crate::screen::testing::one_session();
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
-        let (mut pty, done) = full_screen(&fake, Arc::new(fresh_leaf()), u64::MAX);
+        let (mut pty, done) = full_screen(&fake, NoLogins::lasting());
         submit_one_behind_a_collect(&mut pty, &fake);
         leave_with_one_unsent(&mut pty, &done);
     }
@@ -2856,7 +2719,7 @@ mod tests {
         use maknae_client::{COLLECT_IDLE_MS, COLLECT_OPEN_MS};
         let _one = crate::screen::testing::one_session();
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
-        let (mut pty, done) = full_screen(&fake, Arc::new(fresh_leaf()), u64::MAX);
+        let (mut pty, done) = full_screen(&fake, NoLogins::lasting());
         assert!(pty.shows("connected"), "never connected");
         std::thread::sleep(Duration::from_millis(COLLECT_IDLE_MS + COLLECT_OPEN_MS));
         pty.type_keys(b"one\r");
@@ -2864,33 +2727,6 @@ mod tests {
         fake.hold_collects();
         fake.held_collect();
         leave_with_one_unsent(&mut pty, &done);
-    }
-
-    #[test]
-    fn a_signal_while_retiring_still_ends_with_its_status() {
-        use nix::sys::signal::{kill, Signal};
-        let _one = crate::screen::testing::one_session();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        assert_eq!(
-            rt.block_on(retire_unless_signalled(async {}, End::Left)),
-            End::Left
-        );
-        let end = rt.block_on(async {
-            let retiring = retire_unless_signalled(std::future::pending(), End::Left);
-            tokio::pin!(retiring);
-            tokio::select! {
-                end = &mut retiring => end,
-                () = async {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    kill(nix::unistd::Pid::this(), Signal::SIGINT).unwrap();
-                    std::future::pending::<()>().await;
-                } => unreachable!(),
-            }
-        });
-        assert_eq!(end, End::Signal(Signal::SIGINT as i32));
     }
 
     #[test]

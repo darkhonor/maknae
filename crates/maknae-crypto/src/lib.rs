@@ -1,5 +1,5 @@
 //! Maknae's single door to its cryptography (ADR-0030, ADR-0031): the `crypto-profile-awslc4`
-//! API, the `preferred` profile resolved once, and the plane signature keys. `rustls` is
+//! API, the service and client policies, and the plane signature keys. `rustls` is
 //! re-exported because its types are API; `rcgen` only under `test-support`.
 #![deny(missing_docs)]
 
@@ -13,9 +13,11 @@ pub use crypto_profile_awslc4::{
     TlsError, TlsSignatureScheme, TlsVersion,
 };
 
+pub mod ca;
 pub mod plane_key;
 mod policy;
 
 pub use policy::{
     admitted, assert_fips_provider, control_policy, init, policy, sha256, sha256_hasher,
+    signature_policy,
 };

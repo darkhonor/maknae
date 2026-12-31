@@ -67,38 +67,4 @@ mod tests {
         assert_eq!(End::from("why"), End::Refused("why".into()));
         assert_eq!(End::Refused("why".into()).to_string(), "why");
     }
-
-    #[test]
-    fn every_member_units_stop_timeout_covers_its_leafs_retire() {
-        const SLACK: std::time::Duration = std::time::Duration::from_secs(15);
-        let chain = maknae_vault::PLANE_SHUTDOWN_BOUND;
-        for (name, unit) in [
-            (
-                "maknae-tool-run.service",
-                include_str!("../../../packaging/launch/maknae-tool-run.service"),
-            ),
-            (
-                "maknae-tool-run-agent.service",
-                include_str!("../../../packaging/launch/maknae-tool-run-agent.service"),
-            ),
-            (
-                "maknae-launch@.service",
-                include_str!("../../../packaging/launch/maknae-launch@.service"),
-            ),
-        ] {
-            let stops: Vec<&str> = unit
-                .lines()
-                .filter_map(|l| l.strip_prefix("TimeoutStopSec="))
-                .collect();
-            let [stop] = stops[..] else {
-                panic!("{name} states TimeoutStopSec= once: {stops:?}");
-            };
-            let stop = std::time::Duration::from_secs(stop.parse().unwrap());
-            assert!(stop > chain, "{name}: {stop:?} does not cover {chain:?}");
-            assert!(
-                stop <= chain + SLACK,
-                "{name}: {stop:?} is past {chain:?} + {SLACK:?}"
-            );
-        }
-    }
 }

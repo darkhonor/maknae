@@ -23,11 +23,10 @@ const CONSOLE: Look = Look {
     depth: Depth::Indexed,
     console: true,
 };
-const STATES: [HeaderState; 10] = [
+const STATES: [HeaderState; 9] = [
     HeaderState::LoginEnded,
     HeaderState::Unreachable,
     HeaderState::Unreadable,
-    HeaderState::NoIdentity,
     HeaderState::Clock,
     HeaderState::Removed,
     HeaderState::Contained,
@@ -664,7 +663,6 @@ fn a_stale_state_marks_the_counts_last_known_and_never_says_nothing_waiting() {
             HeaderState::LoginEnded
                 | HeaderState::Unreachable
                 | HeaderState::Unreadable
-                | HeaderState::NoIdentity
                 | HeaderState::Clock
         );
         let known = !matches!(state, HeaderState::Connecting | HeaderState::LoginEnded);

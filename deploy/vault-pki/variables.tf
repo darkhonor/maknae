@@ -1,99 +1,3 @@
-variable "deployment_id" {
-  type        = string
-  description = "SPIFFE trust domain of the deployment, branded into every plane leaf SAN (spiffe://<deployment_id>/plane/*). No default: an explicit value is REQUIRED so a prod apply cannot silently emit 'dev'-branded certs. At most 255 bytes of [a-z0-9._-] with at least one [a-z0-9]; the charset keeps a Vault glob out of allowed_uri_sans."
-
-  validation {
-    condition     = can(regex("^[a-z0-9._-]+$", var.deployment_id))
-    error_message = "deployment_id may contain only [a-z0-9._-]: no glob metacharacters (notably '*'), slashes, spaces or upper case."
-  }
-  validation {
-    condition     = can(regex("[a-z0-9]", var.deployment_id))
-    error_message = "deployment_id must contain at least one [a-z0-9]."
-  }
-  validation {
-    condition     = length(var.deployment_id) <= 255
-    error_message = "deployment_id is at most 255 bytes."
-  }
-}
-
-variable "root_ttl_seconds" {
-  type        = number
-  description = "Root CA cert validity AND root mount max_lease, in seconds. Default ~10y."
-  default     = 315360000
-}
-
-variable "int_ttl_seconds" {
-  type        = number
-  description = "Intermediate CA cert validity AND intermediate mount max_lease, in seconds. MUST be >= leaf_ttl_seconds, else a raised leaf ttl is silently capped at Vault's 768h system default. Default ~5y."
-  default     = 157680000
-}
-
-variable "plane_key_algorithm" {
-  type        = string
-  description = "Key algorithm of the Maknae root, intermediate and plane leaves (#573): ml-dsa-87 only (needs Vault >= 2.2.0). Must equal vault.plane_key in maknae.yaml."
-  default     = "ml-dsa-87"
-  validation {
-    condition     = contains(["ml-dsa-87"], var.plane_key_algorithm)
-    error_message = "plane_key_algorithm must be ml-dsa-87."
-  }
-}
-
-variable "leaf_ttl_seconds" {
-  type        = number
-  description = "Plane leaf cert ttl/max_ttl, in seconds. Default 72h."
-  default     = 259200
-}
-
-variable "agent_leaf_ttl_seconds" {
-  type        = number
-  description = "Agent plane leaf cert ttl/max_ttl, in seconds. Default 1h. Must not exceed leaf_ttl_seconds."
-  default     = 3600
-
-  validation {
-    condition     = var.agent_leaf_ttl_seconds > 0 && var.agent_leaf_ttl_seconds <= var.leaf_ttl_seconds
-    error_message = "agent_leaf_ttl_seconds must be > 0 and <= leaf_ttl_seconds: the intermediate mount caps leaf TTLs and an agent leaf never outlives a plane leaf."
-  }
-}
-
-variable "token_period" {
-  type        = number
-  description = "Period for the `maknaed` daemon's PERIODIC token (ADR-0018): the token renews indefinitely as long as it is renewed within each period and is never force-expired by a max-TTL ceiling — only genuine Vault failure or revocation fails it closed. A shorter period tightens custody (a leaked/orphaned token dies sooner after the last renewal) at the cost of transient-outage tolerance; longer favors availability. Mirrors the retired 24h operational cadence as a renewable floor. Seconds. Default 24h."
-  default     = 86400
-
-  # Fail closed on the one invariant-breaking value: token_period = 0 makes the daemon
-  # token NON-periodic, silently reinstating the token_max_ttl self-expiry that ADR-0018
-  # removes (a scheduled daemon self-outage — the exact Availability vector ADR-0018 rejects).
-  # The period is tunable across any positive duration; it may never be disabled.
-  validation {
-    condition     = var.token_period > 0
-    error_message = "token_period must be > 0: a period of 0 disables the daemon's periodic token and reintroduces the ADR-0018-removed scheduled self-outage. Tune the duration, never zero it."
-  }
-}
-
-# NOTE: there is deliberately NO `secret_id_ttl` variable. A standing SecretID (ttl=0) is an
-# ADR-0018 invariant for the `maknaed` role, so it is HARD-CODED to 0 in main.tf rather than exposed
-# as a variable — an advisory default would let a stale `terraform.tfvars` / `TF_VAR_secret_id_ttl`
-# override silently reintroduce a time-expiring SecretID and break hands-free reboot.
-# secret_id_num_uses=0 is likewise hard-coded. (Fail closed, not advisory.)
-
-variable "root_mount_path" {
-  type        = string
-  description = "Vault mount path for the Maknae dev Root PKI."
-  default     = "maknae-pki-root"
-}
-
-variable "int_mount_path" {
-  type        = string
-  description = "Vault mount path for the Maknae Intermediate PKI."
-  default     = "maknae-pki-int"
-}
-
-variable "approle_path" {
-  type        = string
-  description = "Dedicated AppRole auth mount path. NOT the shared default 'approle', which commonly already exists and would hard-fail apply with 'path is already in use'."
-  default     = "maknae-approle"
-}
-
 variable "user_prefix" {
   description = "KV v2 path prefix, relative to kv_mount_path, under which each Vault user owns <user_prefix>/<username>/*. Must equal user_prefix in /etc/maknae/egress-bounds.yaml."
   type        = string
@@ -168,7 +72,7 @@ variable "agent_prefix" {
 }
 
 variable "agent_approle_path" {
-  description = "AppRole auth mount for Agent Daemons. Must differ from approle_path (maknaed's)."
+  description = "AppRole auth mount for Agent Daemons. Must differ from egress_approle_path."
   type        = string
   default     = "maknae-agent-approle"
 
@@ -179,7 +83,7 @@ variable "agent_approle_path" {
 }
 
 variable "agent_token_ttl" {
-  description = "Agent and runner token TTL, in seconds. Default 1h."
+  description = "Agent token TTL, in seconds. Default 1h."
   type        = number
   default     = 3600
 
@@ -190,7 +94,7 @@ variable "agent_token_ttl" {
 }
 
 variable "agent_token_max_ttl" {
-  description = "Hard ceiling on an agent or runner token's life, in seconds. Never 0: an agent token is bounded, unlike maknaed's periodic token (ADR-0006 decision 9). Default 24h."
+  description = "Hard ceiling on an agent token's life, in seconds. Never 0: an agent token is bounded (ADR-0006 decision 9). Default 24h."
   type        = number
   default     = 86400
 
@@ -201,7 +105,7 @@ variable "agent_token_max_ttl" {
 }
 
 variable "github_apps" {
-  description = "GitHub Apps maknae-egress may sign with, keyed by App name. Each transit_key names a Transit key that is imported by CLI (never through Terraform: a key resource would put the private key in state). Empty disables minting: no Transit mount or minting policy is created; the egress AppRole and PKI role exist either way."
+  description = "GitHub Apps maknae-egress may sign with, keyed by App name. Each transit_key names a Transit key that is imported by CLI (never through Terraform: a key resource would put the private key in state). Empty disables minting: no Transit mount or minting policy is created; the egress AppRole and its policy exist either way."
   type = map(object({
     transit_key = string
   }))
@@ -225,7 +129,7 @@ variable "transit_mount_path" {
 }
 
 variable "egress_approle_path" {
-  description = "AppRole auth mount for maknae-egress. Must differ from approle_path (maknaed's), agent_approle_path, runner_approle_path and proxy_approle_path."
+  description = "AppRole auth mount for maknae-egress. Must differ from agent_approle_path."
   type        = string
   default     = "maknae-egress-approle"
 
@@ -234,23 +138,8 @@ variable "egress_approle_path" {
     error_message = "egress_approle_path must be 1-64 bytes of [A-Za-z0-9_-], the grammar minting.yaml accepts for vault.approle_mount."
   }
   validation {
-    condition     = var.egress_approle_path != var.approle_path && var.egress_approle_path != var.agent_approle_path
-    error_message = "egress_approle_path must differ from approle_path and agent_approle_path (runner_approle_path's own check covers the runner mount): egress, maknaed and agent logins must not share a lease prefix."
-  }
-}
-
-variable "runner_approle_path" {
-  description = "AppRole auth mount for the tool runners. Must differ from approle_path (maknaed's), agent_approle_path, egress_approle_path and proxy_approle_path, and equal vault.runner_approle_path in maknae.yaml."
-  type        = string
-  default     = "maknae-runner-approle"
-
-  validation {
-    condition     = can(regex("^[A-Za-z0-9_-]{1,64}$", var.runner_approle_path))
-    error_message = "runner_approle_path must be 1-64 bytes of [A-Za-z0-9_-], a bare mount name."
-  }
-  validation {
-    condition     = var.runner_approle_path != var.approle_path && var.runner_approle_path != var.agent_approle_path && var.runner_approle_path != var.egress_approle_path
-    error_message = "runner_approle_path must differ from approle_path, agent_approle_path and egress_approle_path: runner, maknaed, agent and egress logins must not share a lease prefix."
+    condition     = var.egress_approle_path != var.agent_approle_path
+    error_message = "egress_approle_path must differ from agent_approle_path: egress and agent logins must not share a lease prefix."
   }
 }
 
@@ -261,16 +150,6 @@ variable "egress_bind_cidrs" {
   validation {
     condition     = length(var.egress_bind_cidrs) > 0 && alltrue([for c in var.egress_bind_cidrs : can(cidrhost(c, 0))])
     error_message = "egress_bind_cidrs must name at least one CIDR, each such as 10.0.0.5/32."
-  }
-}
-
-variable "runner_bind_cidrs" {
-  description = "Addresses the tool runners may log in from: binds both their SecretIDs and their tokens. Required and never empty: a runner login is never unbound."
-  type        = list(string)
-
-  validation {
-    condition     = length(var.runner_bind_cidrs) > 0 && alltrue([for c in var.runner_bind_cidrs : can(cidrhost(c, 0))])
-    error_message = "runner_bind_cidrs must name at least one CIDR, each such as 10.0.0.5/32."
   }
 }
 
@@ -293,52 +172,5 @@ variable "egress_token_max_ttl" {
   validation {
     condition     = var.egress_token_max_ttl > 0
     error_message = "egress_token_max_ttl must be > 0: an egress token is never unbounded."
-  }
-}
-
-variable "proxy_approle_path" {
-  description = "AppRole auth mount for maknae-proxy. Must differ from approle_path (maknaed's), agent_approle_path, runner_approle_path and egress_approle_path."
-  type        = string
-  default     = "maknae-proxy-approle"
-
-  validation {
-    condition     = can(regex("^[A-Za-z0-9_-]{1,64}$", var.proxy_approle_path))
-    error_message = "proxy_approle_path must be 1-64 bytes of [A-Za-z0-9_-], a bare mount name."
-  }
-  validation {
-    condition     = !contains([var.approle_path, var.agent_approle_path, var.runner_approle_path, var.egress_approle_path], var.proxy_approle_path)
-    error_message = "proxy_approle_path must differ from approle_path, agent_approle_path, runner_approle_path and egress_approle_path: no two login classes share a lease prefix."
-  }
-}
-
-variable "proxy_bind_cidrs" {
-  description = "Addresses maknae-proxy may log in from: binds both its SecretID and its token. Required and never empty: the proxy login is never unbound."
-  type        = list(string)
-
-  validation {
-    condition     = length(var.proxy_bind_cidrs) > 0 && alltrue([for c in var.proxy_bind_cidrs : can(cidrhost(c, 0))])
-    error_message = "proxy_bind_cidrs must name at least one CIDR, each such as 10.0.0.5/32."
-  }
-}
-
-variable "proxy_token_ttl" {
-  description = "maknae-proxy token TTL, in seconds. Default 15m."
-  type        = number
-  default     = 900
-
-  validation {
-    condition     = var.proxy_token_ttl > 0 && var.proxy_token_ttl <= var.proxy_token_max_ttl
-    error_message = "proxy_token_ttl must be > 0 and <= proxy_token_max_ttl."
-  }
-}
-
-variable "proxy_token_max_ttl" {
-  description = "Hard ceiling on a maknae-proxy token's life, in seconds. Never 0. Default 1h."
-  type        = number
-  default     = 3600
-
-  validation {
-    condition     = var.proxy_token_max_ttl > 0
-    error_message = "proxy_token_max_ttl must be > 0: a proxy token is never unbounded."
   }
 }

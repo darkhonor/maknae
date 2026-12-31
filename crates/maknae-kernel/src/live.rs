@@ -122,18 +122,11 @@ impl LiveConfig {
 
 /// The redacted view `admin.config.show` serves for a validated baseline.
 pub fn config_view_of(v: &Validated) -> ConfigView {
-    let vc = maknae_vault::vault_config_from_document(v.boot.document()).ok();
     maknae_config::effective_view(
         v.boot.document(),
         &maknae_config::ResolvedSettings {
             transport: &v.transport,
             audit: &v.audit,
-            vault_approle_mount: vc.as_ref().map(|c| c.approle_mount.clone()),
-            vault_pki_int_mount: vc.as_ref().map(|c| c.pki_int_mount.clone()),
-            vault_runner_approle_path: vc.as_ref().map(|c| c.runner_approle_path.clone()),
-            vault_user_auth_type: vc.as_ref().map(|c| c.user_auth.r#type.clone()),
-            vault_user_auth_mount: vc.as_ref().map(|c| c.user_auth.mount.clone()),
-            vault_plane_key: vc.as_ref().map(|c| c.plane_key.as_str().to_string()),
             egress: &v.egress,
             proxy: &v.proxy,
         },

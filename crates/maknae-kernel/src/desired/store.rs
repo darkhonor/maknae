@@ -6,12 +6,12 @@ use std::sync::Weak;
 
 use maknae_config::AgentId;
 use maknae_graph::control::{
-    AckedEntry, Cause, ComponentState, ControlLayer, CutEntry, IncidentEntry, NoticeEntry,
-    PersonStop,
+    AckedEntry, Cause, ComponentState, ControlLayer, CutEntry, IncidentEntry, Issued, NoticeEntry,
+    PersonStop, Revoked,
 };
 use maknae_proto::desired::{AgentResource, Resource, TaskRun};
 use maknae_proto::{TaskClose, TaskId};
-use maknae_vault::Audience;
+use maknae_vault::{Audience, PlaneSubject};
 
 use super::notice::{Incident, Notice};
 use super::project::Projection;
@@ -80,6 +80,9 @@ pub(crate) struct Loaded {
     pub(crate) acked: BTreeMap<AgentId, Vec<StoredRun>>,
     pub(crate) notices: BTreeMap<u64, Notice>,
     pub(crate) incidents: BTreeMap<u64, Incident>,
+    pub(crate) revoked: BTreeMap<Vec<u8>, Revoked>,
+    /// The leaves held for agents and their helpers, by serial.
+    pub(crate) issued: BTreeMap<Vec<u8>, Issued>,
     /// The store's revision at open; not part of the layer.
     pub(crate) revision: u64,
 }
@@ -367,6 +370,8 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
                 ((i.agent.as_str().to_owned(), i.contained.clone()), entry)
             })
             .collect(),
+        revoked: loaded.revoked.clone(),
+        issued: loaded.issued.clone(),
     }
 }
 
@@ -404,8 +409,21 @@ fn refused(why: String) -> StoreError {
 pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
     let mut loaded = Loaded {
         ordinal: layer.ordinal,
+        revoked: layer.revoked.clone(),
+        issued: layer.issued.clone(),
         ..Loaded::default()
     };
+    for issued in layer.issued.values() {
+        match PlaneSubject::from_identity_name(&issued.name) {
+            Some(PlaneSubject::Agent(_) | PlaneSubject::Helper(_)) => {}
+            Some(PlaneSubject::Fixed(_)) | None => {
+                return Err(refused(format!(
+                    "a leaf is issued to {}, which is no agent's or helper's name",
+                    issued.name
+                )))
+            }
+        }
+    }
     for (name, s) in &layer.components {
         let c = component_named(name).map_err(refused)?;
         let content = projection(&c, &s.published).map_err(refused)?;
@@ -815,6 +833,23 @@ mod tests {
             backlog: Backlog([(Component::Egress, hobi.clone())].into()),
             ordinal: 9,
             generations: 11,
+            revoked: [(
+                vec![0x5a; 16],
+                Revoked {
+                    at: 1_766_000_000,
+                    until: 1_767_000_000,
+                },
+            )]
+            .into(),
+            issued: [(
+                vec![0x5b; 16],
+                Issued {
+                    name: "maknae-helper-hobi".into(),
+                    until: 1_767_000_000,
+                    identity: [0x5c; 32],
+                },
+            )]
+            .into(),
             work: [(
                 1000,
                 PersonEntry {
@@ -924,7 +959,9 @@ mod tests {
                 &a.work,
                 &a.acked,
                 &a.notices,
-                &a.incidents
+                &a.incidents,
+                &a.revoked,
+                &a.issued
             ),
             (
                 &b.components,
@@ -936,7 +973,9 @@ mod tests {
                 &b.work,
                 &b.acked,
                 &b.notices,
-                &b.incidents
+                &b.incidents,
+                &b.revoked,
+                &b.issued
             )
         );
     }

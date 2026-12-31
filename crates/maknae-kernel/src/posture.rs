@@ -1,44 +1,49 @@
-//! Boot credential-posture determination (spec §5.2) — PURE decision logic, no
-//! I/O. `maknaed` emits an AU-3 record at every boot stating whether the SecretID
-//! credential it just used was HRoT-sealed, code-bound, degraded plaintext, or
-//! unverifiable.
+//! Boot custody posture of the internal issuer key (spec §5.2) — PURE decision logic, no
+//! I/O. `maknaed` emits an AU-3 record at every boot stating whether the issuer key it is about
+//! to read is HRoT-sealed, code-bound, or unverifiable.
 //! This module owns ONLY the closed `(source, marker) -> posture` map; reading the
 //! marker file (`<config_dir>/private/posture.yaml`) and building/emitting the
 //! AU-3 record are `run.rs`'s job (T3, I/O).
 //!
 //! T1 (`coverage-tiers.toml`): a wrong cell in this map would silently claim a
-//! STRONGER posture than what actually protected the SecretID (e.g. reporting a
-//! plaintext secret as `hrot_sealed`) — exactly the "emit false assurance" T1
-//! line-drawing rule.
+//! STRONGER posture than what actually protects the issuer key — exactly the "emit false
+//! assurance" T1 line-drawing rule.
 
 pub use maknae_config::{PostureMarker, MECHANISM_KEYCHAIN, MECHANISM_TPM2};
-use maknae_vault::CredentialSourceKind;
+use maknae_vault::IssuerKeySource;
+use std::path::{Path, PathBuf};
 
-/// Mirrors [`maknae_vault::CredentialSourceKind`] (named `CredentialSource`, NOT
-/// `Source` — `run.rs` already imports `maknae_audit_append::Source`).
+/// Where the issuer key comes from (named `CredentialSource`, NOT `Source` — `run.rs` already
+/// imports `maknae_audit_append::Source`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialSource {
     CredentialsDirectory,
     Keychain,
-    PlaintextPath,
 }
 
-impl From<CredentialSourceKind> for CredentialSource {
-    fn from(kind: CredentialSourceKind) -> Self {
-        match kind {
-            CredentialSourceKind::CredentialsDirectory => CredentialSource::CredentialsDirectory,
-            CredentialSourceKind::Keychain => CredentialSource::Keychain,
-            CredentialSourceKind::PlaintextPath => CredentialSource::PlaintextPath,
+impl From<&IssuerKeySource> for CredentialSource {
+    fn from(source: &IssuerKeySource) -> Self {
+        match source {
+            IssuerKeySource::CredentialsDirectory(_) => CredentialSource::CredentialsDirectory,
+            IssuerKeySource::Keychain(_) => CredentialSource::Keychain,
         }
     }
 }
 
-/// The daemon's honestly-stated boot credential posture (spec §5.2).
+impl CredentialSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CredentialSource::CredentialsDirectory => "systemd credential",
+            CredentialSource::Keychain => "keychain item",
+        }
+    }
+}
+
+/// The daemon's honestly-stated boot custody posture (spec §5.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Posture {
     HrotSealed,
     CodeBound,
-    PlaintextDegraded,
     Unverified,
 }
 
@@ -48,45 +53,51 @@ impl Posture {
         match self {
             Posture::HrotSealed => "hrot_sealed",
             Posture::CodeBound => "code_bound",
-            Posture::PlaintextDegraded => "plaintext_degraded",
             Posture::Unverified => "unverified",
         }
     }
 }
 
-/// The boot posture record's reason: the posture is the outcome; the reason names the
-/// plane identity's key algorithm (#573).
-pub fn boot_reason(plane_key: &str) -> String {
-    format!("boot credential posture recorded; plane key: {plane_key}")
+/// The boot posture record's reason: the posture is the outcome; the reason names where the
+/// issuer key is held and the plane identity's key algorithm (#573).
+pub fn boot_reason(plane_key: &str, source: CredentialSource) -> String {
+    format!(
+        "internal issuer key custody recorded: {}; plane key: {plane_key}",
+        source.as_str()
+    )
+}
+
+/// The file a posture marker must name for `source`: the sealed issuer key first start writes,
+/// or the keychain pointer.
+pub fn expected_target(source: &IssuerKeySource, config_dir: &Path) -> PathBuf {
+    match source {
+        IssuerKeySource::CredentialsDirectory(_) => {
+            maknae_vault::issuer_sealed_credential(config_dir)
+        }
+        IssuerKeySource::Keychain(pointer) => pointer.clone(),
+    }
 }
 
 /// The pure `(source, marker) -> posture` decision (spec §5.2) — a CLOSED map over
 /// every combination:
 ///
-/// - [`CredentialSource::PlaintextPath`] → [`Posture::PlaintextDegraded`] ALWAYS,
-///   regardless of any marker (the plaintext branch is loud by construction — a
-///   marker that happens to look valid must never launder a plaintext secret into
-///   a sealed posture).
 /// - A sealed source ([`CredentialSource::CredentialsDirectory`]) with a marker
 ///   whose `mechanism` matches the sealed kind AND whose `target` matches
-///   `expected_target` (the deterministic sealed-credential path this boot's
-///   config implies — computed by the caller, `run.rs`) → [`Posture::HrotSealed`].
+///   `expected_target` → [`Posture::HrotSealed`].
 /// - The keychain source with a matching marker → [`Posture::CodeBound`] (#76:
 ///   bound to the signed binary, not to hardware).
-/// - The tpm2 or keychain source with a MISSING marker, one whose `mechanism` does not match,
-///   OR one whose `target` does not match `expected_target` →
-///   [`Posture::Unverified`] (covers a missing attestation, a contradicting
-///   mechanism, AND a stale/foreign target — e.g. a marker copied from another
-///   host or left over from a prior config, per spec §5.2).
+/// - Either source with a MISSING marker, one whose `mechanism` does not match, OR one whose
+///   `target` does not match `expected_target` → [`Posture::Unverified`] (a missing
+///   attestation, a contradicting mechanism, or a stale/foreign target — e.g. a marker copied
+///   from another host or left over from a prior config, per spec §5.2).
 ///
 /// **Honest limit, stated (spec §5.2):** the daemon cannot cryptographically
 /// prove at runtime that systemd's decryption was TPM-bound — the marker
 /// attests provisioning-time posture; a root-privileged actor who swaps the
 /// unit to plain `LoadCredential=` *and* forges the marker (mechanism AND
 /// target both) defeats the record (§4.6 makes the marker unmodifiable by
-/// `_maknae`, not by root). This `target` check strengthens the *accidental*
-/// / cross-host / config-drift case (a stale or copied marker whose target
-/// doesn't match this host's path) — it does not close the same-host,
+/// `_maknae`, not by root). The `target` check strengthens the *accidental*
+/// / cross-host / config-drift case; it does not close the same-host,
 /// root-forges-both gap; a root-level adversary remains outside this
 /// control's threat model.
 pub fn determine(
@@ -95,7 +106,6 @@ pub fn determine(
     expected_target: &str,
 ) -> Posture {
     match source {
-        CredentialSource::PlaintextPath => Posture::PlaintextDegraded,
         CredentialSource::CredentialsDirectory => {
             sealed_posture(marker, MECHANISM_TPM2, expected_target, Posture::HrotSealed)
         }
@@ -124,7 +134,7 @@ fn sealed_posture(
 mod tests {
     use super::*;
 
-    const EXPECTED_TARGET: &str = "/etc/maknae/private/maknaed-secret-id.cred";
+    const EXPECTED_TARGET: &str = "/etc/maknae/private/maknae-internal-issuer-key.cred";
 
     fn marker(mechanism: &str) -> PostureMarker {
         PostureMarker {
@@ -134,7 +144,7 @@ mod tests {
         }
     }
 
-    // ---- the full 3 x 3 matrix (spec §10.5): every (source, marker) combination
+    // ---- the full 2 x 3 matrix (spec §10.5): every (source, marker) combination
     // maps to exactly one Posture ----
 
     #[test]
@@ -237,40 +247,6 @@ mod tests {
         assert_eq!(Posture::CodeBound.as_str(), "code_bound");
     }
 
-    #[test]
-    fn plaintext_path_with_matching_marker_is_still_degraded() {
-        // A marker that WOULD satisfy a sealed source must not launder a plaintext
-        // secret into a sealed posture — the plaintext branch is loud regardless.
-        assert_eq!(
-            determine(
-                CredentialSource::PlaintextPath,
-                Some(&marker(MECHANISM_TPM2)),
-                EXPECTED_TARGET
-            ),
-            Posture::PlaintextDegraded
-        );
-    }
-
-    #[test]
-    fn plaintext_path_with_missing_marker_is_degraded() {
-        assert_eq!(
-            determine(CredentialSource::PlaintextPath, None, EXPECTED_TARGET),
-            Posture::PlaintextDegraded
-        );
-    }
-
-    #[test]
-    fn plaintext_path_with_mismatched_marker_is_still_degraded() {
-        assert_eq!(
-            determine(
-                CredentialSource::PlaintextPath,
-                Some(&marker("bogus")),
-                EXPECTED_TARGET
-            ),
-            Posture::PlaintextDegraded
-        );
-    }
-
     fn rendered(mechanism: &str, target: &str) -> Option<PostureMarker> {
         let text = PostureMarker {
             mechanism: mechanism.to_string(),
@@ -317,41 +293,16 @@ mod tests {
         );
     }
 
-    // ---- CredentialSourceKind mirror ----
-
-    #[test]
-    fn credential_source_mirrors_vault_kind() {
-        assert_eq!(
-            CredentialSource::from(CredentialSourceKind::CredentialsDirectory),
-            CredentialSource::CredentialsDirectory
-        );
-        assert_eq!(
-            CredentialSource::from(CredentialSourceKind::Keychain),
-            CredentialSource::Keychain
-        );
-        assert_eq!(
-            CredentialSource::from(CredentialSourceKind::PlaintextPath),
-            CredentialSource::PlaintextPath
-        );
-    }
-
-    // ---- Posture::as_str ----
-
     #[test]
     fn posture_as_str_matches_spec_tokens() {
         assert_eq!(Posture::HrotSealed.as_str(), "hrot_sealed");
-        assert_eq!(Posture::PlaintextDegraded.as_str(), "plaintext_degraded");
         assert_eq!(Posture::Unverified.as_str(), "unverified");
     }
 
     #[test]
     fn as_str_values_are_distinct() {
         // A mutant collapsing two match arms to the same literal must fail this.
-        let all = [
-            Posture::HrotSealed,
-            Posture::PlaintextDegraded,
-            Posture::Unverified,
-        ];
+        let all = [Posture::HrotSealed, Posture::CodeBound, Posture::Unverified];
         let strs: Vec<&str> = all.iter().map(Posture::as_str).collect();
         let mut sorted = strs.clone();
         sorted.sort_unstable();
@@ -360,10 +311,45 @@ mod tests {
     }
 
     #[test]
-    fn the_boot_reason_names_the_plane_key() {
+    fn the_boot_reason_names_where_the_issuer_key_is_held_and_the_plane_key() {
         assert_eq!(
-            boot_reason("ml-dsa-87"),
-            "boot credential posture recorded; plane key: ml-dsa-87"
+            boot_reason("ml-dsa-87", CredentialSource::CredentialsDirectory),
+            "internal issuer key custody recorded: systemd credential; plane key: ml-dsa-87"
+        );
+        assert_eq!(
+            boot_reason("ml-dsa-87", CredentialSource::Keychain),
+            "internal issuer key custody recorded: keychain item; plane key: ml-dsa-87"
+        );
+    }
+
+    #[test]
+    fn the_target_is_the_sealed_issuer_key_or_the_keychain_pointer() {
+        let etc = Path::new("/etc/maknae");
+        let sealed =
+            maknae_vault::resolve_issuer_key_source(Some(Path::new("/run/c")), etc).unwrap();
+        assert_eq!(
+            CredentialSource::from(&sealed),
+            CredentialSource::CredentialsDirectory
+        );
+        assert_eq!(expected_target(&sealed, etc), Path::new(EXPECTED_TARGET));
+        let keychain =
+            maknae_vault::IssuerKeySource::Keychain(maknae_vault::issuer_keychain_pointer(etc));
+        assert_eq!(
+            CredentialSource::from(&keychain),
+            CredentialSource::Keychain
+        );
+        assert_eq!(
+            expected_target(&keychain, etc),
+            Path::new("/etc/maknae/private/maknaed-issuer-key.keychain")
+        );
+        let target = expected_target(&sealed, etc);
+        assert_eq!(
+            determine(
+                CredentialSource::from(&sealed),
+                Some(&marker(MECHANISM_TPM2)),
+                &target.to_string_lossy()
+            ),
+            Posture::HrotSealed
         );
     }
 }

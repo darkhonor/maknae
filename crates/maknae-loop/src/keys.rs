@@ -5,7 +5,7 @@ use maknae_config::{AgentId, AgentProvider};
 use maknae_proto::{ProviderChoice, SealedForgeToken, SealedKey};
 use maknae_seal::{ForgePurpose, ForgeSealContext, SealAad, SealContext, SealPublicKey};
 use maknae_vault::{
-    aad_parts, forge_token_subpath, PlaneClient, VaultError, WrapExpectation, WrappedSecret,
+    aad_parts, forge_token_subpath, SecretsLogin, VaultError, WrapExpectation, WrappedSecret,
     FORGE_TOKEN_FIELD, USER_KEY_WRAP_TTL,
 };
 use std::future::Future;
@@ -201,9 +201,11 @@ pub trait WrappedRead: Send + Sync {
         kv_mount: &str,
         secret_path: &str,
     ) -> impl Future<Output = Result<WrappedSecret, VaultError>> + Send;
+
+    fn live(&self) -> bool;
 }
 
-impl WrappedRead for PlaneClient {
+impl WrappedRead for SecretsLogin {
     fn read_wrapped(
         &self,
         kv_mount: &str,
@@ -211,11 +213,15 @@ impl WrappedRead for PlaneClient {
     ) -> impl Future<Output = Result<WrappedSecret, VaultError>> + Send {
         self.read_wrapped_as_self(kv_mount, secret_path, USER_KEY_WRAP_TTL)
     }
+
+    fn live(&self) -> bool {
+        SecretsLogin::live(self)
+    }
 }
 
 /// The agent host's key supply: each turn reads the agent's own wrapped key as
-/// the agent's plane client and seals it to exactly that request.
-pub struct AgentKeys<R: WrappedRead = PlaneClient> {
+/// the agent's Vault login and seals it to exactly that request.
+pub struct AgentKeys<R: WrappedRead = SecretsLogin> {
     reader: Arc<R>,
     provider: AgentProvider,
     kv_mount: String,
@@ -241,10 +247,6 @@ impl<R: WrappedRead> AgentKeys<R> {
             agent,
             seal_key,
         }
-    }
-
-    pub fn reader(&self) -> &Arc<R> {
-        &self.reader
     }
 
     pub fn agent(&self) -> &AgentId {
@@ -277,6 +279,10 @@ impl<R: WrappedRead> crate::own_credentials::OwnCredentials for AgentKeys<R> {
         crate::own_credentials::NoOwnCredentials
             .forge_token(server)
             .await
+    }
+
+    fn live(&self) -> bool {
+        self.reader.live()
     }
 }
 
@@ -620,6 +626,10 @@ mod tests {
                 .unwrap()
                 .push((kv_mount.into(), secret_path.into()));
             Ok(wrapped(self.token, secret_path))
+        }
+
+        fn live(&self) -> bool {
+            true
         }
     }
 

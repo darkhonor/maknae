@@ -4,8 +4,7 @@
 use crate::peer_auth::{decide, PeerAuthRefusal};
 use crate::resolver::PlaneCertResolver;
 use crate::{
-    socket, tls, ChannelPeer, ControlTrust, Crl, PeerAuth, Plane, PlaneClient, SanRule,
-    TrustBundle, VaultError,
+    socket, tls, ChannelPeer, ControlTrust, Crl, PeerAuth, PlaneClient, SanRule, VaultError,
 };
 use maknae_io::peercred::{self, PeerCreds};
 use std::future::Future;
@@ -33,7 +32,7 @@ pub enum RejectReason {
     WrongPlane,
     /// The peer's leaf was expired / not yet valid.
     ExpiredOrInvalidCert,
-    /// The peer's chain did not validate against the pinned root (unknown issuer, bad
+    /// The peer's chain did not validate against the Maknae issuer (unknown issuer, bad
     /// signature, revoked).
     ChainOrCa,
     /// The peer presented a certificate on a channel class that requests none.
@@ -141,24 +140,6 @@ where
         .connect(name, io)
         .await
         .map_err(connect_error)
-}
-
-/// What a listener anchors and how it builds each handshake's acceptor.
-pub(crate) enum Anchor {
-    Data(Arc<TrustBundle>),
-    Control {
-        trust: Arc<ControlTrust>,
-        accept: SanRule,
-    },
-}
-
-impl Anchor {
-    fn crl(&self) -> Arc<Crl> {
-        match self {
-            Anchor::Data(trust) => trust.crl(),
-            Anchor::Control { trust, .. } => trust.crl(),
-        }
-    }
 }
 
 enum TlsStream {
@@ -297,6 +278,45 @@ impl AuthenticatedStream {
         self.sender_verdict.clone()
     }
 
+    /// This connection's RFC 8446 exporter value under the issue label: the same on both ends,
+    /// and on no other connection.
+    pub fn channel_binding(&self) -> Result<[u8; crate::BINDING_LEN], VaultError> {
+        let out = [0u8; crate::BINDING_LEN];
+        let exported = match &self.inner {
+            TlsStream::Server(s) => {
+                s.get_ref()
+                    .1
+                    .export_keying_material(out, crate::issue::BINDING_LABEL, None)
+            }
+            TlsStream::Client(s) => {
+                s.get_ref()
+                    .1
+                    .export_keying_material(out, crate::issue::BINDING_LABEL, None)
+            }
+        };
+        exported.map_err(|e| VaultError::Handshake(format!("channel binding: {e}")))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn negotiated_for_test(
+        &self,
+    ) -> (
+        Option<maknae_crypto::rustls::NamedGroup>,
+        Option<maknae_crypto::rustls::CipherSuite>,
+    ) {
+        let (group, suite) = match &self.inner {
+            TlsStream::Server(s) => (
+                s.get_ref().1.negotiated_key_exchange_group(),
+                s.get_ref().1.negotiated_cipher_suite(),
+            ),
+            TlsStream::Client(s) => (
+                s.get_ref().1.negotiated_key_exchange_group(),
+                s.get_ref().1.negotiated_cipher_suite(),
+            ),
+        };
+        (group.map(|g| g.name()), suite.map(|s| s.suite()))
+    }
+
     fn read_refused(&mut self, cx: &mut Context<'_>) -> bool {
         wake_on(&mut self.revocation.read, cx);
         self.revocation.refuses(&self.peer)
@@ -377,7 +397,9 @@ impl ServerIdentity {
         key: Vec<u8>,
     ) -> Arc<Self> {
         let key = maknae_crypto::tls::load_private_key(
-            &maknae_crypto::policy().expect("the crypto policy").tls,
+            &maknae_crypto::control_policy()
+                .expect("the crypto policy")
+                .tls,
             maknae_crypto::rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
         )
         .expect("a test key");
@@ -403,32 +425,25 @@ impl ServerIdentity {
 
     pub(crate) fn acceptor(
         &self,
-        anchor: &Anchor,
+        trust: &ControlTrust,
         auth: &PeerAuth,
     ) -> Result<TlsAcceptor, VaultError> {
-        acceptor_over(&self.resolver, anchor, auth)
+        acceptor_over(&self.resolver, trust, auth)
     }
 }
 
 fn acceptor_over(
     resolver: &Arc<PlaneCertResolver>,
-    anchor: &Anchor,
+    trust: &ControlTrust,
     auth: &PeerAuth,
 ) -> Result<TlsAcceptor, VaultError> {
-    let resolver = Arc::clone(resolver);
-    match anchor {
-        Anchor::Data(trust) => tls::server_config(trust, auth, resolver),
-        Anchor::Control { trust, accept } => {
-            tls::control_server_config(trust, accept.clone(), resolver)
-        }
-    }
-    .map(TlsAcceptor::from)
+    tls::server_config(trust, auth, Arc::clone(resolver)).map(TlsAcceptor::from)
 }
 
 /// Daemon (server) side.
 pub struct PlaneListener {
     listener: tokio::net::UnixListener,
-    anchor: Anchor,
+    trust: Arc<ControlTrust>,
     auth: PeerAuth,
     /// The bound pathname socket, unlinked on drop; `None` for a socket the init system owns.
     path: Option<std::path::PathBuf>,
@@ -450,46 +465,32 @@ impl Drop for PlaneListener {
 }
 
 impl PlaneListener {
-    /// Bind a group-gated listener presenting `identity`'s live leaf and authenticating
-    /// the peer as `auth` requires. Each handshake builds its acceptor from `trust` as it
-    /// stands then, so a `TrustBundle::replace` applies from the next handshake.
+    /// Bind a listener open to `access`, presenting `identity`'s live leaf and authenticating
+    /// the peer as `auth` requires, under `cnsa2` anchored on `trust`'s issuer.
     ///
-    /// `group`, when `Some`, group-owns the bound socket's pathname (codex round-7 P1) so
-    /// the 0660 mode actually gates on that group rather than the daemon process's PRIMARY
-    /// group — see `socket::bind_listener`. The caller is expected to resolve the `maknae`
-    /// gid and fail closed if it can't; `None` skips group-owning (tests / non-daemon binds).
+    /// `SocketAccess::Group(Some(gid))` group-owns the bound socket's pathname (codex round-7
+    /// P1) so the 0660 mode actually gates on that group rather than the daemon process's
+    /// PRIMARY group — see `socket::bind_listener`. The caller is expected to resolve the
+    /// `maknae` gid and fail closed if it can't; `Group(None)` skips group-owning.
     ///
     /// **Must be called from within a Tokio runtime** (it binds a `UnixListener`, which
     /// registers with the reactor and panics otherwise).
     pub fn bind(
         path: &Path,
         identity: Arc<ServerIdentity>,
-        trust: Arc<TrustBundle>,
-        auth: &PeerAuth,
-        group: Option<nix::unistd::Gid>,
-    ) -> Result<Self, VaultError> {
-        Self::bind_over(path, identity, Anchor::Data(trust), auth.clone(), group)
-    }
-
-    /// Bind the control plane's listener (#772): `cnsa2` with the chain rule, anchored at
-    /// `trust`'s intermediate, admitting a plane leaf `accept` names. Otherwise as [`Self::bind`].
-    pub fn bind_control(
-        path: &Path,
-        identity: Arc<ServerIdentity>,
         trust: Arc<ControlTrust>,
-        accept: SanRule,
-        group: Option<nix::unistd::Gid>,
+        auth: &PeerAuth,
+        access: socket::SocketAccess,
     ) -> Result<Self, VaultError> {
-        let auth = PeerAuth::PlaneLeaf {
-            accept: accept.clone(),
-        };
-        Self::bind_over(
-            path,
+        identity.acceptor(&trust, auth)?;
+        let listener = socket::bind_listener(path, access)?;
+        Ok(Self {
+            listener,
+            trust,
+            auth: auth.clone(),
+            path: Some(path.to_path_buf()),
             identity,
-            Anchor::Control { trust, accept },
-            auth,
-            group,
-        )
+        })
     }
 
     /// The control plane's listener over a socket the init system created and passed (`LISTEN_FDS`):
@@ -524,34 +525,13 @@ impl PlaneListener {
             .map_err(|e| refuse(e.to_string()))?;
         let listener =
             tokio::net::UnixListener::from_std(std_listener).map_err(|e| refuse(e.to_string()))?;
-        let auth = PeerAuth::PlaneLeaf {
-            accept: accept.clone(),
-        };
-        let anchor = Anchor::Control { trust, accept };
-        identity.acceptor(&anchor, &auth)?;
+        let auth = PeerAuth::PlaneLeaf { accept };
+        identity.acceptor(&trust, &auth)?;
         Ok(Self {
             listener,
-            anchor,
+            trust,
             auth,
             path: None,
-            identity,
-        })
-    }
-
-    fn bind_over(
-        path: &Path,
-        identity: Arc<ServerIdentity>,
-        anchor: Anchor,
-        auth: PeerAuth,
-        group: Option<nix::unistd::Gid>,
-    ) -> Result<Self, VaultError> {
-        identity.acceptor(&anchor, &auth)?;
-        let listener = socket::bind_listener(path, group)?;
-        Ok(Self {
-            listener,
-            anchor,
-            auth,
-            path: Some(path.to_path_buf()),
             identity,
         })
     }
@@ -587,7 +567,7 @@ impl PlaneListener {
     ) -> Result<AuthenticatedStream, AcceptRejection> {
         finish_handshake_on(
             &self.identity.resolver,
-            &self.anchor,
+            &self.trust,
             &self.auth,
             raw,
             peer_creds,
@@ -647,7 +627,7 @@ impl std::fmt::Display for RawAcceptError {
 /// authenticated stream (or an `AcceptRejection` carrying those creds).
 pub(crate) async fn finish_handshake_on(
     resolver: &Arc<PlaneCertResolver>,
-    anchor: &Anchor,
+    trust: &Arc<ControlTrust>,
     auth: &PeerAuth,
     raw: RawPlaneConn,
     peer_creds: PeerCreds,
@@ -657,7 +637,7 @@ pub(crate) async fn finish_handshake_on(
         peer_creds: Some(peer_creds),
         reason,
     };
-    let Ok(acceptor) = acceptor_over(resolver, anchor, auth) else {
+    let Ok(acceptor) = acceptor_over(resolver, trust, auth) else {
         return Err(refuse(peer_creds, RejectReason::Handshake));
     };
     let Ok(expected) = expected_sender(&peer_creds) else {
@@ -687,7 +667,7 @@ pub(crate) async fn finish_handshake_on(
             return Ok(AuthenticatedStream {
                 inner: TlsStream::Server(tls),
                 peer,
-                revocation: Revocation::of(anchor.crl()),
+                revocation: Revocation::of(trust.crl()),
                 peer_creds,
                 peer_context,
                 delegated,
@@ -720,23 +700,23 @@ fn expected_sender(_creds: &PeerCreds) -> Result<Option<maknae_plane::ExpectedSe
     Ok(None)
 }
 
-/// CLI (client) side.
+/// Client side.
 pub struct PlaneConnector;
 
 impl PlaneConnector {
-    /// Connect and authenticate the daemon's kernel-plane leaf; report it.
-    pub async fn connect(
+    /// Connect presenting no certificate: `cnsa2`, the server's leaf verified against `trust`'s
+    /// issuer alone and its plane SAN against `expect`.
+    pub async fn connect_certless(
         path: &Path,
-        client: &PlaneClient,
-        trust: &Arc<TrustBundle>,
+        trust: &Arc<ControlTrust>,
+        expect: SanRule,
     ) -> Result<AuthenticatedStream, VaultError> {
-        let accept = SanRule::for_plane(Plane::Kernel, client.deployment_id());
-        let cfg = tls::client_config(client, trust, accept.clone())?;
-        Self::connect_over(path, cfg, accept, trust.crl(), |_| Ok(None)).await
+        let cfg = tls::certless_client_config(trust, expect.clone())?;
+        Self::connect_over(path, cfg, expect, trust.crl(), |_| Ok(None)).await
     }
 
-    /// Connect to a control-plane listener (#772): `cnsa2` with the chain rule, the server's leaf
-    /// verified against `trust`'s intermediate alone and its plane SAN against `expect`.
+    /// Connect presenting `client`'s leaf: `cnsa2`, the server's leaf verified against `trust`'s
+    /// issuer alone and its plane SAN against `expect`.
     pub async fn connect_control(
         path: &Path,
         client: &PlaneClient,
@@ -805,26 +785,13 @@ pub(crate) fn read_peer_context(raw: &tokio::net::UnixStream) -> std::io::Result
     maknae_io::peer_identity::peer_security_context(raw)
 }
 
-/// Compose the two halves into a single accept — used by the in-crate transport test (and
-/// any caller that does not need the anti-DoS split). A raw-accept / peer-cred failure maps
-/// to `RejectReason::Io` (no creds captured yet).
+/// Compose the two halves into a single accept, for the in-crate transport tests. A raw-accept or
+/// peer-cred failure maps to `RejectReason::Io` (no creds captured yet).
 #[cfg(test)]
 pub(crate) async fn accept_on(
     listener: &tokio::net::UnixListener,
     resolver: &Arc<PlaneCertResolver>,
-    trust: &Arc<TrustBundle>,
-    auth: &PeerAuth,
-    handshake_timeout: Duration,
-) -> Result<AuthenticatedStream, AcceptRejection> {
-    let anchor = Anchor::Data(Arc::clone(trust));
-    accept_on_anchor(listener, resolver, &anchor, auth, handshake_timeout).await
-}
-
-#[cfg(test)]
-pub(crate) async fn accept_on_anchor(
-    listener: &tokio::net::UnixListener,
-    resolver: &Arc<PlaneCertResolver>,
-    anchor: &Anchor,
+    trust: &Arc<ControlTrust>,
     auth: &PeerAuth,
     handshake_timeout: Duration,
 ) -> Result<AuthenticatedStream, AcceptRejection> {
@@ -832,5 +799,5 @@ pub(crate) async fn accept_on_anchor(
         peer_creds: None,
         reason: RejectReason::Io,
     })?;
-    finish_handshake_on(resolver, anchor, auth, raw, peer_creds, handshake_timeout).await
+    finish_handshake_on(resolver, trust, auth, raw, peer_creds, handshake_timeout).await
 }

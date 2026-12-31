@@ -364,7 +364,6 @@ fn stale(state: HeaderState) -> bool {
         HeaderState::LoginEnded
         | HeaderState::Unreachable
         | HeaderState::Unreadable
-        | HeaderState::NoIdentity
         | HeaderState::Clock => true,
         HeaderState::Removed
         | HeaderState::Contained
@@ -482,7 +481,6 @@ impl Header {
             HeaderState::LoginEnded
             | HeaderState::Unreachable
             | HeaderState::Unreadable
-            | HeaderState::NoIdentity
             | HeaderState::Clock => (Glyph::LinkDown, Role::Bad, Role::Bad),
             HeaderState::Removed | HeaderState::Contained | HeaderState::Withdrawn => {
                 (Glyph::LinkUp, Role::Warn, Role::Warn)

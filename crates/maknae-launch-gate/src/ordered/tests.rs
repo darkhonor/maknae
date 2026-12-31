@@ -171,7 +171,7 @@ fn pki() -> Pki {
     maknae_crypto::init().unwrap();
     let root = TestCa::new(PlaneKey::MlDsa87);
     let int = root.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
-    let pin = root.pin_over(&int);
+    let pin = int.pin();
     pki_over(int, &pin)
 }
 

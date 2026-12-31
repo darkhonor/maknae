@@ -59,8 +59,8 @@ daemon spawns no subprocess).
 
 The Agent Daemon's profile (`apparmor/usr.bin.maknae-agentd`) is one profile for every
 enrolled agent. It reads its own configuration files under `/etc/maknae/agents/*/`, the
-three CA certificates in `/etc/maknae/tls/`, `/etc/ssl/maknae/seal.pub` and its decrypted
-credential, connects to `/run/maknae-agent/maknaed.sock` and over TCP to Vault, and writes
+internal issuer and the Vault CA in `/etc/maknae/tls/`, `/etc/ssl/maknae/seal.pub` and its decrypted
+credentials, connects to `/run/maknae-agent/maknaed.sock`, to the issue socket `/run/maknae-issue/issue.sock` and over TCP to Vault, and writes
 only in the enrolled agents' homes, through `owner` rules. The homes come from
 `/etc/apparmor.d/tunables/maknae-agents`, whose placeholder names no directory, so the profile
 loads with no agent enrolled; `maknae enroll agent` writes the agent's home to
@@ -149,10 +149,10 @@ maknae whoami   # -> uid=<n>
 
 The packaged `authz.yaml` grants the `admin` role `admin.status`,
 `admin.subject.list`, `admin.baseline.show`, `admin.baseline.accept`,
-`admin.release`, `admin.notice.list` and `admin.notice.acknowledge`, so the
+`admin.release`, `admin.notice.list`, `admin.notice.acknowledge` and `admin.cert.revoke`, so the
 enrolled administrator can run `maknae status`, `maknae subject-list`,
-`maknae baseline-show`, `maknae baseline-accept`, `maknae release` and
-`maknae notice-acknowledge`. `maknae config-show` and `maknae contain` ship **ungranted**
+`maknae baseline-show`, `maknae baseline-accept`, `maknae release`,
+`maknae notice-acknowledge` and `maknae cert-revoke`. `maknae config-show` and `maknae contain` ship **ungranted**
 and return `not authorized` until a site grants them (ADR-0010).
 
 On **upgrade**, re-run `maknae enroll` before restarting the daemon if the

@@ -1,7 +1,6 @@
 #!/bin/bash
-# Label the operator's Vault TCP port with maknae_vault_port_t so maknaed_t may
-# name_connect to it under SELinux enforcement. Without this the daemon's
-# connect to Vault is denied and it cannot AppRole-auth.
+# Label the operator's Vault TCP port with maknae_vault_port_t so the Egress Daemon and
+# the agent daemons may name_connect to it under SELinux enforcement.
 #
 # With `proxy` as the third argument it labels a maknae-proxy listen port with
 # maknae_proxy_port_t instead, so maknae_proxy_t may name_bind to it; with

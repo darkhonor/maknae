@@ -1880,6 +1880,28 @@ fn an_agent_that_opens_its_session_as_its_enrollment_lands_is_waited_for() {
 }
 
 #[test]
+fn a_stopped_agent_arriving_at_a_new_uid_does_not_ring_its_session_at_the_old_one() {
+    let view = Arc::new(FixedEnrollment([(id("hobi"), 2001)].into()));
+    let k = Kit::fixed(fresh(), Arc::clone(&view) as _, fixed(&[]));
+    k.desired.lock().removing.insert((id("hobi"), 2001));
+    k.links.follow();
+    let old = k
+        .links
+        .tasks
+        .subscribe(&id("hobi"), 2001, &*view)
+        .expect("enrolled at 2001");
+    let moved = Component::Agent {
+        agent: id("hobi"),
+        uid: 2002,
+    };
+    let (published, rung) = k.links.follow_install(&[(id("hobi"), 2002)], || {
+        (k.desired.generation(&moved), old.has_changed())
+    });
+    assert!(published > 0, "its stop is published at the new uid");
+    assert_eq!(rung.ok(), Some(false));
+}
+
+#[test]
 fn a_replaced_links_late_close_leaves_its_successors_session_open() {
     let desired = fresh();
     let egress = Component::Egress;

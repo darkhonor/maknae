@@ -46,7 +46,7 @@ pub fn rotate_now(leaf_age_secs: u64, leaf_ttl_secs: u64) -> bool {
     leaf_ttl_secs > 0 && leaf_age_secs.saturating_mul(3) >= leaf_ttl_secs.saturating_mul(2)
 }
 
-/// The absolute wall-clock second at which the CURRENT leaf reaches its 2/3-TTL
+/// The second, on the caller's clock, at which the CURRENT leaf reaches its 2/3-TTL
 /// rotation point, given `now_secs` and the leaf's age/TTL off its ACTUAL issued
 /// validity window (`SupervisorCtx::leaf_age_and_ttl_secs`).
 ///
@@ -65,7 +65,7 @@ pub fn leaf_rotate_deadline(now_secs: u64, leaf_age_secs: u64, leaf_ttl_secs: u6
     now_secs.saturating_add(secs_until)
 }
 
-/// The next wake instant (absolute wall-clock seconds): the EARLIER of the
+/// The next wake instant (seconds on the caller's clock): the EARLIER of the
 /// token-renewal deadline and the leaf-rotation deadline, but never in the past
 /// (clamped to `now_secs`, so the caller's `sleep(wake - now)` is non-negative and a
 /// deadline already reached wakes immediately to act). Extracted as a pure decision so
@@ -76,8 +76,18 @@ pub fn next_wake(now_secs: u64, token_deadline_secs: u64, leaf_deadline_secs: u6
     token_deadline_secs.min(leaf_deadline_secs).max(now_secs)
 }
 
-/// Translate a `retry_action` outcome into the next absolute wake deadline (wall-clock
-/// seconds) for the operation that just failed a SINGLE attempt.
+/// The longest the supervisor sleeps at once. Its clock stops while the host is suspended and
+/// the leaf's age does not, so each wake re-reads the age.
+pub const LONGEST_SLEEP_SECS: u64 = 60;
+
+/// How long to sleep from `now_secs` toward `wake_secs`: never past it, never over
+/// [`LONGEST_SLEEP_SECS`].
+pub fn sleep_secs(now_secs: u64, wake_secs: u64) -> u64 {
+    wake_secs.saturating_sub(now_secs).min(LONGEST_SLEEP_SECS)
+}
+
+/// Translate a `retry_action` outcome into the next wake deadline (seconds on the caller's
+/// clock) for the operation that just failed a SINGLE attempt.
 ///
 /// `None` means the retry budget is exhausted — the caller must fail closed (expire).
 /// `Some(secs)` schedules the operation's next single attempt: `Wait(d)` backs off to
@@ -328,5 +338,26 @@ mod tests {
         // No leaf minted yet (ttl == 0) → u64::MAX so only the token deadline governs.
         assert_eq!(leaf_rotate_deadline(1_000, 0, 0), u64::MAX);
         assert_eq!(leaf_rotate_deadline(1_000, 5, 0), u64::MAX);
+    }
+
+    #[test]
+    fn a_sleep_is_the_time_to_the_wake_up_to_the_cap() {
+        assert_eq!(sleep_secs(1_000, 1_000), 0);
+        assert_eq!(sleep_secs(1_000, 900), 0);
+        assert_eq!(sleep_secs(1_000, 1_001), 1);
+        assert_eq!(
+            sleep_secs(1_000, 1_000 + LONGEST_SLEEP_SECS - 1),
+            LONGEST_SLEEP_SECS - 1
+        );
+        assert_eq!(
+            sleep_secs(1_000, 1_000 + LONGEST_SLEEP_SECS),
+            LONGEST_SLEEP_SECS
+        );
+        assert_eq!(
+            sleep_secs(1_000, 1_000 + LONGEST_SLEEP_SECS + 1),
+            LONGEST_SLEEP_SECS
+        );
+        assert_eq!(sleep_secs(0, u64::MAX), LONGEST_SLEEP_SECS);
+        assert_eq!(sleep_secs(0, 48 * 3600), 60);
     }
 }

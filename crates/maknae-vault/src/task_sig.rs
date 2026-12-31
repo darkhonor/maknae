@@ -1,7 +1,7 @@
 //! Kernel-signed tasks (#609). A valid signature proves a task's origin, not that it is
 //! still live: the kernel's task store stays authoritative (ADR-0033).
 use crate::agent_enroll::AgentId;
-use crate::{Plane, PlaneIdentity, SanRule, TrustBundle, VaultError};
+use crate::{ControlTrust, Plane, PlaneIdentity, SanRule, VaultError};
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rustls::client::danger::ServerCertVerifier;
 use maknae_crypto::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -11,7 +11,6 @@ use maknae_proto::{
 };
 use std::time::Duration;
 use x509_parser::certificate::X509Certificate;
-use x509_parser::prelude::FromDer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskSignatureError {
@@ -102,13 +101,14 @@ pub fn identity_fingerprint(identity: &PlaneIdentity) -> Result<[u8; 32], VaultE
 }
 
 fn kernel_leaf<'a>(
-    trust: &TrustBundle,
+    trust: &ControlTrust,
     trust_domain: &str,
     sig: &'a TaskSignature,
     now: Duration,
 ) -> Option<X509Certificate<'a>> {
     let verifier =
-        crate::tls::server_verifier(trust, SanRule::for_plane(Plane::Kernel, trust_domain)).ok()?;
+        crate::tls::signature_verifier(trust, SanRule::for_plane(Plane::Kernel, trust_domain))
+            .ok()?;
     let chain: Vec<CertificateDer<'_>> = sig
         .chain
         .iter()
@@ -125,11 +125,11 @@ fn kernel_leaf<'a>(
             at,
         )
         .ok()?;
-    X509Certificate::from_der(&sig.leaf.0).ok().map(|(_, c)| c)
+    crate::verify::whole_certificate(&sig.leaf.0)
 }
 
 pub fn verify_task(
-    trust: &TrustBundle,
+    trust: &ControlTrust,
     trust_domain: &str,
     expected_agent: &AgentId,
     signed: &SignedTask,
@@ -144,7 +144,7 @@ pub fn verify_task(
 }
 
 pub fn verify_addendum(
-    trust: &TrustBundle,
+    trust: &ControlTrust,
     trust_domain: &str,
     expected_task: &TaskId,
     signed: &SignedAddendum,
@@ -158,7 +158,7 @@ pub fn verify_addendum(
 }
 
 pub(crate) fn verify_signed(
-    trust: &TrustBundle,
+    trust: &ControlTrust,
     trust_domain: &str,
     sig: &TaskSignature,
     msg: &[u8],
@@ -386,14 +386,38 @@ mod tests {
     }
 
     #[test]
+    fn a_task_signed_by_the_kernels_leaf_verifies_anchored_on_the_issuer() {
+        let k = PlaneKey::MlDsa87;
+        let root = TestCa::new(k);
+        let int = root.intermediate("int", k.rcgen_algorithm());
+        let signed = sign_task(&int.kernel(k, None), task("suga")).unwrap();
+        assert_eq!(verify(&int, "suga", &signed), Ok(()));
+        let mut leaf_alone = signed;
+        leaf_alone.signature.chain.clear();
+        assert_eq!(verify(&int, "suga", &leaf_alone), Ok(()));
+    }
+
+    #[test]
+    fn a_task_signed_by_a_leaf_of_another_issuer_does_not_verify() {
+        let k = PlaneKey::MlDsa87;
+        let root = TestCa::new(k);
+        let int = root.intermediate("int", k.rcgen_algorithm());
+        let other = root.intermediate("other", k.rcgen_algorithm());
+        let signed = sign_task(&other.kernel(k, None), task("suga")).unwrap();
+        assert_eq!(verify(&other, "suga", &signed), Ok(()));
+        assert_eq!(
+            verify(&int, "suga", &signed),
+            Err(TaskSignatureError::NotKernel)
+        );
+    }
+
+    #[test]
     fn a_task_signed_by_a_listed_leaf_does_not_verify() {
         for k in PlaneKey::ALL {
             let root = TestCa::new(k);
             let int = root.intermediate("int", k.rcgen_algorithm());
             let crl = crate::Crl::none();
-            let trust =
-                TrustBundle::from_pins(&[&root.pin_over(&int)], std::sync::Arc::clone(&crl))
-                    .unwrap();
+            let trust = ControlTrust::from_pin(&int.pin(), std::sync::Arc::clone(&crl)).unwrap();
             let (listed, unlisted) = (int.kernel(k, None), int.kernel(k, None));
             let check = |identity: &PlaneIdentity| {
                 let signed = sign_task(identity, task("suga")).unwrap();
@@ -455,7 +479,8 @@ mod tests {
     fn a_task_signed_by_a_non_kernel_leaf_fails() {
         for k in PlaneKey::ALL {
             let ca = TestCa::new(k);
-            for leaf in [ca.cli(k), ca.agent(&agent("suga"), k)] {
+            let egress = ca.leaf(&Plane::Egress.uri_san(TRUST_DOMAIN), k, None);
+            for leaf in [egress, ca.agent(&agent("suga"), k)] {
                 let signed = sign_task(&leaf, task("suga")).unwrap();
                 assert_eq!(
                     verify(&ca, "suga", &signed),
@@ -547,6 +572,21 @@ mod tests {
             verify(&ca, "suga", &signed),
             Err(TaskSignatureError::KeyMismatch)
         );
+    }
+
+    #[test]
+    fn a_leaf_issued_by_a_key_on_a_256_bit_curve_is_no_kernels() {
+        use maknae_crypto::rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384};
+        let k = PlaneKey::MlDsa87;
+        for (alg, want) in [
+            (&PKCS_ECDSA_P384_SHA384, Ok(())),
+            (&PKCS_ECDSA_P256_SHA256, Err(TaskSignatureError::NotKernel)),
+        ] {
+            let pinned = TestCa::new(k);
+            let below = pinned.intermediate("below", alg);
+            let signed = sign_task(&below.kernel(k, None), task("suga")).unwrap();
+            assert_eq!(verify(&pinned, "suga", &signed), want, "{alg:?}");
+        }
     }
 
     #[test]

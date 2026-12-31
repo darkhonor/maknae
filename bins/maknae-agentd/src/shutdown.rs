@@ -154,17 +154,16 @@ mod tests {
         Duration::from_secs(found[0])
     }
 
-    /// A SIGTERM inside the first mint waits out its login and leaf signing, then
-    /// the drain, the leaf supervisor's stop, the revoke and the runtime teardown.
+    /// A SIGTERM inside the first leaf request waits it out, and the driver then starts
+    /// stopped and drains nothing; one after it waits out the drain. Then the two
+    /// supervisors' stop (reaped together), the revoke and the runtime teardown.
     /// Two-sided, as the kernel's unit test is: a unit far above the chain means a
     /// term was dropped from this expression. The launchd job's `ExitTimeOut` is
     /// the same bound.
     #[test]
     fn the_agent_units_stop_timeout_covers_its_shutdown_chain() {
         const SLACK: Duration = Duration::from_secs(10);
-        const MINT_REQUESTS: u32 = 2;
-        let chain = maknae_vault::PLANE_HTTP_TIMEOUT * MINT_REQUESTS
-            + AGENTD_EXCHANGE_DRAIN
+        let chain = maknae_vault::ISSUE_WITHIN.max(AGENTD_EXCHANGE_DRAIN)
             + crate::plane_impl::LEAF_STOP_WAIT
             + maknae_vault::PLANE_SHUTDOWN_BOUND
             + RUNTIME_SHUTDOWN_TIMEOUT;
@@ -390,6 +389,26 @@ mod tests {
         )
         .await
         .expect("the driver outlived its control channel")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_sent_before_supervision_starts_signals_at_once_and_waits_no_drain() {
+        let (tx, _rx) = stop_signal();
+        tx.send(true).unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&flag);
+        let work = async move {
+            while !seen.load(Ordering::SeqCst) {
+                tokio::time::sleep(AGENTD_EXCHANGE_DRAIN).await;
+            }
+        };
+        let start = tokio::time::Instant::now();
+        let served = supervised(std::future::pending(), work, &tx, || {
+            flag.store(true, Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(served.ended, Ended::Drained);
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]

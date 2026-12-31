@@ -6,7 +6,8 @@ use maknae_crypto::rcgen::{self, PKCS_ML_DSA_87};
 use maknae_launch_gate::suite::rig_in;
 use maknae_proto::component::{ReportText, RuntimeStep};
 use maknae_proto::run_order::NotStartedStep;
-use maknae_vault::{Audience, Plane, PlaneConnector, SanRule};
+use maknae_vault::test_pki::{IssueAnswer, TestCa, TRUST_DOMAIN};
+use maknae_vault::{Audience, IdentityKey, Plane, PlaneConnector, SanRule};
 use std::os::unix::fs::PermissionsExt;
 
 const DOMAIN: &str = "sentinel-874-member";
@@ -139,7 +140,7 @@ fn serving(
     let order = PlaneListener::control_from_inherited(
         order,
         ServerIdentity::from_leaf_for_test(chain, key),
-        ControlTrust::from_pin(&root.pin_over(&int), maknae_vault::Crl::none()).unwrap(),
+        ControlTrust::from_pin(&int.pin(), maknae_vault::Crl::none()).unwrap(),
         SanRule::for_plane(Plane::Kernel, DOMAIN),
     )
     .unwrap();
@@ -200,7 +201,7 @@ async fn the_order_socket_serves_its_identity_to_the_kernel_alone() {
     maknae_crypto::init().unwrap();
     let root = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
     let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
-    let trust = ControlTrust::from_pin(&root.pin_over(&int), maknae_vault::Crl::none()).unwrap();
+    let trust = ControlTrust::from_pin(&int.pin(), maknae_vault::Crl::none()).unwrap();
     let (chain, key) = int.leaf_der(
         &Plane::Runner(Audience::People).uri_san(DOMAIN),
         &PKCS_ML_DSA_87,
@@ -401,42 +402,9 @@ fn a_host_uid_is_the_accounts_own() {
     assert_eq!(host_uid("sentinel-874-nobody").unwrap(), None);
 }
 
-#[test]
-fn the_control_trust_is_the_pin_in_the_ca_dir() {
-    let root = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
-    let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let missing = control_trust(dir.path(), &maknae_vault::Crl::none())
-        .err()
-        .unwrap();
-    assert!(!missing.is_empty());
-    std::fs::create_dir(dir.path().join("tls")).unwrap();
-    std::fs::write(dir.path().join("tls/maknae-root-ca.crt"), root.pem()).unwrap();
-    std::fs::write(dir.path().join("tls/maknae-int-ca.crt"), int.pem()).unwrap();
-    assert!(control_trust(dir.path(), &maknae_vault::Crl::none()).is_ok());
-}
-
-#[tokio::test]
-async fn the_leaf_is_retired_whatever_the_work_returns() {
-    for work in [Err("refused".to_string()), Ok("served".to_string())] {
-        let retired = std::sync::atomic::AtomicBool::new(false);
-        let got = then_retire(async { work.clone() }, async {
-            retired.store(true, std::sync::atomic::Ordering::SeqCst);
-            "sentinel-874-revoked"
-        })
-        .await;
-        assert_eq!(got, (work.clone(), "sentinel-874-revoked"));
-        assert!(
-            retired.load(std::sync::atomic::Ordering::SeqCst),
-            "{work:?}"
-        );
-    }
-}
-
 const SIGNALLED_CHILD: &str = "MAKNAE_TEST_SIGNALLED_MEMBER";
 
-/// A member's stop and retire, run as a child of the test below so its signal reaches no other
-/// test.
+/// A member's stop, run as a child of the test below so its signal reaches no other test.
 #[test]
 fn a_signalled_member_child() {
     if std::env::var_os(SIGNALLED_CHILD).is_none() {
@@ -449,24 +417,17 @@ fn a_signalled_member_child() {
     runtime.block_on(async {
         let stop = stopped().unwrap();
         println!("sentinel-874-ready");
-        let work = async {
-            Ok(tokio::select! {
-                () = tokio::time::sleep(Duration::from_secs(30)) => Served::Ended("no signal came".into()),
-                () = stop => Served::Stopped,
-            })
+        let served = tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(30)) => Served::Ended("no signal came".into()),
+            () = stop => Served::Stopped,
         };
         let said: Say = Arc::new(|line: &str| println!("{line}"));
-        let retire = async {
-            println!("retired");
-            Ok(())
-        };
-        let (served, revoked) = then_retire(work, retire).await;
-        assert_eq!(ended(served, revoked, &said), Ok(()));
+        assert_eq!(ended(Ok(served), &said), Ok(()));
     });
 }
 
 #[test]
-fn a_sigterm_or_sigint_stops_the_member_cleanly_and_its_leaf_is_retired() {
+fn a_sigterm_or_sigint_stops_the_member_cleanly() {
     use rustix::process::{kill_process, Pid, Signal};
     use std::io::BufRead;
     for signal in [Signal::TERM, Signal::INT] {
@@ -510,7 +471,7 @@ fn a_sigterm_or_sigint_stops_the_member_cleanly_and_its_leaf_is_retired() {
         std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
         assert!(status.success(), "{signal:?}: {status:?}\n{rest}");
         assert!(
-            rest.contains("retired\nstopped by SIGTERM or SIGINT; the leaf is retired and its Vault token revoked\n"),
+            rest.contains("stopped by SIGTERM or SIGINT\n"),
             "{signal:?}: {rest}"
         );
     }
@@ -521,52 +482,16 @@ fn a_stop_is_a_clean_end_an_end_after_the_start_ends_serving_and_any_other_a_ref
     let said: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let into = Arc::clone(&said);
     let say: Say = Arc::new(move |line: &str| into.lock().unwrap().push(line.to_owned()));
-    assert_eq!(ended(Ok(Served::Stopped), Ok(()), &say), Ok(()));
+    assert_eq!(ended(Ok(Served::Stopped), &say), Ok(()));
     assert_eq!(
-        ended(
-            Ok(Served::Ended("sentinel-874-lapsed".into())),
-            Ok(()),
-            &say
-        ),
+        ended(Ok(Served::Ended("sentinel-874-lapsed".into())), &say),
         Err(End::Ended("sentinel-874-lapsed".into()))
     );
     assert_eq!(
-        ended(Err("sentinel-874-refused".into()), Ok(()), &say),
+        ended(Err("sentinel-874-refused".into()), &say),
         Err(End::Refused("sentinel-874-refused".into()))
     );
-    assert_eq!(
-        *said.lock().unwrap(),
-        ["stopped by SIGTERM or SIGINT; the leaf is retired and its Vault token revoked"]
-    );
-}
-
-#[test]
-fn a_revoke_that_failed_is_journalled_as_a_token_left_to_its_ttl_and_never_as_revoked() {
-    let said: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-    let into = Arc::clone(&said);
-    let say: Say = Arc::new(move |line: &str| into.lock().unwrap().push(line.to_owned()));
-    let refused = || Err(RevokeFailure::Refused("sentinel-874-vault-text".into()));
-    assert_eq!(
-        ended(Ok(Served::Stopped), Err(RevokeFailure::Busy), &say),
-        Ok(())
-    );
-    assert_eq!(ended(Ok(Served::Stopped), refused(), &say), Ok(()));
-    assert_eq!(
-        ended(
-            Ok(Served::Ended("sentinel-874-after-mint".into())),
-            refused(),
-            &say
-        ),
-        Err(End::Ended("sentinel-874-after-mint".into()))
-    );
-    assert_eq!(
-        *said.lock().unwrap(),
-        [
-            "stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked (its Vault client stayed busy) and may stay valid until its TTL",
-            "stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked (Vault refused the revoke or did not answer it) and may stay valid until its TTL",
-            "its Vault token was not revoked (Vault refused the revoke or did not answer it) and may stay valid until its TTL",
-        ]
-    );
+    assert_eq!(*said.lock().unwrap(), ["stopped by SIGTERM or SIGINT"]);
 }
 
 #[tokio::test]
@@ -581,11 +506,8 @@ async fn a_failure_ready_with_a_stop_is_the_exit_and_is_journalled() {
         .await;
         assert_eq!(served, Served::Ended("sentinel-874-failed".into()));
         let mut err = Vec::new();
-        let status = maknae_launch_gate::exit::status(
-            "maknae-launch",
-            ended(Ok(served), Ok(()), &say),
-            &mut err,
-        );
+        let status =
+            maknae_launch_gate::exit::status("maknae-launch", ended(Ok(served), &say), &mut err);
         assert_eq!(status, 1);
         assert_eq!(
             err,
@@ -604,7 +526,7 @@ async fn the_supervisor_or_a_stop_ends_serving_alone() {
             pending()
         )
         .await,
-        Served::Ended("the member's Vault identity lapsed: sentinel-874-lapsed".into())
+        Served::Ended("the member's leaf lapsed: sentinel-874-lapsed".into())
     );
     assert_eq!(
         first_end(
@@ -613,7 +535,7 @@ async fn the_supervisor_or_a_stop_ends_serving_alone() {
             pending()
         )
         .await,
-        Served::Ended("the member's Vault supervisor ended: sentinel-874-panicked".into())
+        Served::Ended("the member's leaf supervisor ended: sentinel-874-panicked".into())
     );
     assert_eq!(
         first_end(pending(), pending::<Result<&str, &str>>(), ready(())).await,
@@ -643,7 +565,7 @@ fn an_order_socket_that_is_not_a_listening_unix_socket_is_refused() {
     maknae_crypto::init().unwrap();
     let root = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
     let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
-    let trust = ControlTrust::from_pin(&root.pin_over(&int), maknae_vault::Crl::none()).unwrap();
+    let trust = ControlTrust::from_pin(&int.pin(), maknae_vault::Crl::none()).unwrap();
     let (chain, key) = int.leaf_der(
         &Plane::Runner(Audience::People).uri_san(DOMAIN),
         &PKCS_ML_DSA_87,
@@ -679,4 +601,411 @@ async fn a_started_launch_is_killed_through_its_running_tool() {
     let mut started = OnRunning(Box::new(Tool(Arc::clone(&kills))));
     Started::kill(&mut started).await;
     assert_eq!(kills.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+const WAIT: Duration = Duration::from_secs(30);
+
+fn people() -> PlaneSubject {
+    PlaneSubject::Fixed(Plane::Runner(Audience::People))
+}
+
+fn kernel_here() -> KernelOnly {
+    KernelOnly::new(maknae_io::effective_uid(), false)
+}
+
+/// A people runner's sockets in a fresh directory, its held store, and every line it says.
+struct MemberRig {
+    ca: TestCa,
+    dir: tempfile::TempDir,
+    held: tempfile::TempDir,
+    said: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl MemberRig {
+    fn new() -> Self {
+        maknae_crypto::init().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        MemberRig {
+            ca: TestCa::new(PlaneKey::MlDsa87),
+            dir,
+            held: private_dir(),
+            said: Arc::default(),
+        }
+    }
+
+    fn issue_socket(&self) -> PathBuf {
+        self.dir.path().join("issue.sock")
+    }
+
+    fn order_socket(&self) -> PathBuf {
+        self.dir.path().join("order")
+    }
+
+    /// The member, and each line it says as it says it.
+    fn member(
+        &self,
+    ) -> (
+        Member<'static>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let (heard, hearing) = tokio::sync::mpsc::unbounded_channel();
+        let said = Arc::clone(&self.said);
+        let say: Say = Arc::new(move |line: &str| {
+            said.lock().unwrap().push(line.to_owned());
+            let _ = heard.send(line.to_owned());
+        });
+        let held = HeldStore::open(
+            anchor(self.held.path()),
+            crate::boot::system_clock(),
+            Arc::clone(&say),
+        )
+        .unwrap();
+        let member = Member {
+            orders: Arc::new(Nobody),
+            held: Arc::new(held),
+            say,
+            control: self.ca.trust(),
+            trust_domain: TRUST_DOMAIN,
+            tick: Arc::new(|| {}),
+        };
+        (member, hearing)
+    }
+
+    fn sockets(&self) -> (OwnedFd, std::os::unix::net::UnixListener) {
+        let order =
+            OwnedFd::from(std::os::unix::net::UnixListener::bind(self.order_socket()).unwrap());
+        let relay = std::os::unix::net::UnixListener::bind(self.dir.path().join("relay")).unwrap();
+        (order, relay)
+    }
+
+    /// The kernel's issue socket, giving `answers` in order and then the last again.
+    fn kernel_issuing(&self, answers: Vec<IssueAnswer>) -> tokio::task::JoinHandle<()> {
+        self.ca.serve_issue(
+            &self.issue_socket(),
+            self.ca.kernel(PlaneKey::MlDsa87, None),
+            answers,
+        )
+    }
+
+    fn client(&self) -> Result<PlaneClient, String> {
+        let source = SocketIssuer::new(
+            self.issue_socket(),
+            people(),
+            IdentityKey::generate().unwrap(),
+            self.ca.trust(),
+            TRUST_DOMAIN,
+        );
+        PlaneClient::with_source(people(), TRUST_DOMAIN, Arc::new(source))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Whether the kernel's dial to the order socket finds the people runner's leaf under this
+    /// CA.
+    async fn kernel_is_served(&self) -> bool {
+        let leaf = self
+            .ca
+            .leaf_der(&Plane::Kernel.uri_san(TRUST_DOMAIN), &PKCS_ML_DSA_87);
+        self.dial(leaf).await.is_ok()
+    }
+
+    async fn dial(
+        &self,
+        (chain, key): (
+            Vec<maknae_crypto::rustls::pki_types::CertificateDer<'static>>,
+            Vec<u8>,
+        ),
+    ) -> Result<maknae_vault::AuthenticatedStream, maknae_vault::VaultError> {
+        PlaneConnector::connect_control_as_for_test(
+            &self.order_socket(),
+            chain,
+            key,
+            &self.ca.trust(),
+            SanRule::for_plane(Plane::Runner(Audience::People), TRUST_DOMAIN),
+        )
+        .await
+    }
+}
+
+async fn standing(stream: &mut maknae_vault::AuthenticatedStream) -> Result<(), String> {
+    maknae_vault::framed::write_framed(stream, &maknae_proto::run_order::RunUp::Control)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Sends the kernel's state `generation` on a standing session and reads acks until it is
+/// applied, or returns the error that ended the session.
+async fn applied(
+    stream: &mut maknae_vault::AuthenticatedStream,
+    generation: u64,
+) -> Result<(), String> {
+    use maknae_proto::desired::{Applied, StandingDown, StandingUp, State};
+    use maknae_vault::framed::{read_framed, write_framed};
+    let state = StandingDown::State(State {
+        epoch: 7,
+        generation,
+        stopped: Vec::new(),
+    });
+    write_framed(stream, &state)
+        .await
+        .map_err(|e| e.to_string())?;
+    loop {
+        let StandingUp::Ack(ack) = read_framed::<StandingUp, _>(stream)
+            .await
+            .map_err(|e| e.to_string())?;
+        match ack.applied {
+            Applied::Through(g) if g == generation => return Ok(()),
+            Applied::Nothing | Applied::Through(_) => {}
+            Applied::Failed { .. } => return Err(format!("{ack:?}")),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_member_with_no_identity_key_does_not_start() {
+    let rig = MemberRig::new();
+    let (member, _hearing) = rig.member();
+    let credentials = private_dir();
+    let control = rig.ca.trust();
+    let client = || {
+        issued_client(
+            people(),
+            Some(credentials.path()),
+            rig.issue_socket(),
+            &control,
+            TRUST_DOMAIN,
+        )
+    };
+    let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let telling = Arc::clone(&told);
+    let refused = serve_member(
+        member,
+        kernel_here(),
+        rig.sockets(),
+        client,
+        move || {
+            telling.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(true)
+        },
+        std::future::pending(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused.starts_with("the identity key of maknae-tool-run-people cannot be read: "),
+        "{refused}"
+    );
+    assert!(!told.load(std::sync::atomic::Ordering::SeqCst));
+
+    let file = credentials
+        .path()
+        .join(maknae_vault::runner_identity_key_credential(
+            Audience::People,
+        ));
+    std::fs::write(
+        &file,
+        &*IdentityKey::generate().unwrap().to_pkcs8().unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        issued_client(
+            people(),
+            Some(credentials.path()),
+            rig.issue_socket(),
+            &control,
+            TRUST_DOMAIN,
+        )
+        .is_ok(),
+        "the key its unit's credential holds is read"
+    );
+}
+
+#[tokio::test]
+async fn a_member_serves_its_order_socket_on_the_leaf_it_was_issued() {
+    let rig = MemberRig::new();
+    let _kernel = rig.kernel_issuing(vec![IssueAnswer::Issue]);
+    let (member, _hearing) = rig.member();
+    let (told, was_told) = tokio::sync::oneshot::channel();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (served, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(
+            serve_member(
+                member,
+                kernel_here(),
+                rig.sockets(),
+                || rig.client(),
+                move || {
+                    let _ = told.send(());
+                    Ok(true)
+                },
+                async {
+                    let _ = stopped.await;
+                },
+            ),
+            async {
+                was_told
+                    .await
+                    .expect("the member tells systemd it is ready");
+                assert!(
+                    rig.kernel_is_served().await,
+                    "the kernel is served the leaf the member was issued"
+                );
+                stop.send(()).unwrap();
+            },
+        )
+    })
+    .await
+    .expect("the member is stopped");
+    assert_eq!(served, Ok(Served::Stopped));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_refused_its_leaf_asks_again_and_tells_systemd_it_is_ready_only_once_it_holds_one()
+{
+    let rig = MemberRig::new();
+    let _kernel = rig.kernel_issuing(vec![IssueAnswer::Refuse, IssueAnswer::Issue]);
+    let (member, _hearing) = rig.member();
+    let said = Arc::clone(&rig.said);
+    let (told, was_told) = tokio::sync::oneshot::channel();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (served, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(
+            serve_member(
+                member,
+                kernel_here(),
+                rig.sockets(),
+                || rig.client(),
+                move || {
+                    let _ = told.send(said.lock().unwrap().clone());
+                    Ok(true)
+                },
+                async {
+                    let _ = stopped.await;
+                },
+            ),
+            async {
+                let at_ready = was_told
+                    .await
+                    .expect("the member tells systemd it is ready");
+                tokio::time::resume();
+                assert_eq!(at_ready.len(), 1, "{at_ready:?}");
+                assert!(
+                    at_ready[0].starts_with("asking for the plane leaf failed (")
+                        && at_ready[0].ends_with("; asking again in 1s"),
+                    "{at_ready:?}"
+                );
+                assert!(rig.kernel_is_served().await);
+                stop.send(()).unwrap();
+            },
+        )
+    })
+    .await
+    .expect("the member is stopped");
+    assert_eq!(served, Ok(Served::Stopped));
+}
+
+#[tokio::test]
+async fn a_stop_while_a_member_waits_for_its_leaf_ends_it_cleanly() {
+    let rig = MemberRig::new();
+    let _kernel = rig.kernel_issuing(vec![IssueAnswer::Refuse]);
+    let (member, mut hearing) = rig.member();
+    let say = Arc::clone(&member.say);
+    let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let telling = Arc::clone(&told);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (served, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(
+            serve_member(
+                member,
+                kernel_here(),
+                rig.sockets(),
+                || rig.client(),
+                move || {
+                    telling.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(true)
+                },
+                async {
+                    let _ = stopped.await;
+                },
+            ),
+            async {
+                let refused = hearing.recv().await.unwrap();
+                assert!(
+                    refused.starts_with("asking for the plane leaf failed ("),
+                    "{refused}"
+                );
+                stop.send(()).unwrap();
+            },
+        )
+    })
+    .await
+    .expect("the stop ends the wait");
+    assert_eq!(served, Ok(Served::Stopped));
+    assert!(
+        !told.load(std::sync::atomic::Ordering::SeqCst),
+        "systemd is never told a member with no leaf is ready"
+    );
+    assert_eq!(ended(served, &say), Ok(()));
+    assert_eq!(
+        rig.said.lock().unwrap().last().map(String::as_str),
+        Some("stopped by SIGTERM or SIGINT")
+    );
+}
+
+#[tokio::test]
+async fn a_kernel_leaf_the_kernel_lists_is_refused_at_the_members_order_socket() {
+    use maknae_proto::desired::{CrlPart, StandingDown};
+    use maknae_vault::framed::write_framed;
+    let rig = MemberRig::new();
+    let _kernel = rig.kernel_issuing(vec![IssueAnswer::Issue]);
+    let (member, _hearing) = rig.member();
+    let (told, was_told) = tokio::sync::oneshot::channel();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (served, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(
+            serve_member(
+                member,
+                kernel_here(),
+                rig.sockets(),
+                || rig.client(),
+                move || {
+                    let _ = told.send(());
+                    Ok(true)
+                },
+                async {
+                    let _ = stopped.await;
+                },
+            ),
+            async {
+                was_told
+                    .await
+                    .expect("the member tells systemd it is ready");
+                let listed = rig
+                    .ca
+                    .leaf_der(&Plane::Kernel.uri_san(TRUST_DOMAIN), &PKCS_ML_DSA_87);
+                let serial = maknae_vault::test_pki::serial(listed.0[0].as_ref());
+                let mut session = rig.dial(listed.clone()).await.unwrap();
+                standing(&mut session).await.unwrap();
+                applied(&mut session, 1).await.unwrap();
+                let der = rig.ca.crl(&[&serial]);
+                for part in (0..).map_while(|i| CrlPart::of(&der, i)) {
+                    write_framed(&mut session, &StandingDown::CrlPart(part))
+                        .await
+                        .unwrap();
+                }
+                let _ = applied(&mut session, 2).await;
+                if let Ok(mut again) = rig.dial(listed).await {
+                    let _ = standing(&mut again).await;
+                    let refused = applied(&mut again, 3).await;
+                    assert!(refused.is_err(), "the listed kernel leaf is served");
+                }
+                assert!(rig.kernel_is_served().await, "an unlisted kernel leaf is");
+                stop.send(()).unwrap();
+            },
+        )
+    })
+    .await
+    .expect("the member is stopped");
+    assert_eq!(served, Ok(Served::Stopped));
 }

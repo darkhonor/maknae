@@ -1558,6 +1558,24 @@ impl maknae_kernel::BaselineOps for NoBaseline {
     }
 }
 
+impl maknae_kernel::CertOps for NoBaseline {
+    fn revoke<'a>(
+        &'a self,
+        _: &'a [u8],
+        _: u32,
+    ) -> maknae_kernel::BoxFuture<'a, maknae_kernel::RevokeAnswer> {
+        Box::pin(async {
+            maknae_kernel::RevokeAnswer {
+                until: 0,
+                unsaved: Some("no revocation service".into()),
+                unlisted: Some("no revocation service".into()),
+                unrenewed: None,
+                unrecorded: None,
+            }
+        })
+    }
+}
+
 impl maknae_kernel::ContainmentOps for NoBaseline {
     fn contain<'a>(
         &'a self,
@@ -1689,6 +1707,24 @@ impl maknae_kernel::BaselineOps for ScriptedContainment {
             maknae_kernel::AcceptAnswer::Unavailable {
                 reply: "no baseline service",
                 why: "no baseline service".into(),
+            }
+        })
+    }
+}
+
+impl maknae_kernel::CertOps for ScriptedContainment {
+    fn revoke<'a>(
+        &'a self,
+        _: &'a [u8],
+        _: u32,
+    ) -> maknae_kernel::BoxFuture<'a, maknae_kernel::RevokeAnswer> {
+        Box::pin(async {
+            maknae_kernel::RevokeAnswer {
+                until: 0,
+                unsaved: Some("no revocation service".into()),
+                unlisted: Some("no revocation service".into()),
+                unrenewed: None,
+                unrecorded: None,
             }
         })
     }
@@ -2714,7 +2750,7 @@ pub async fn tls_pair(
     maknae_crypto::init().unwrap();
     let td = maknae_vault::test_pki::TRUST_DOMAIN;
     let int = ca.intermediate("maknae-int-front", &rcgen::PKCS_ML_DSA_87);
-    let trust = ControlTrust::from_pin(&ca.pin_over(&int), maknae_vault::Crl::none()).unwrap();
+    let trust = ControlTrust::from_pin(&int.pin(), maknae_vault::Crl::none()).unwrap();
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let path = dir.path().join("front.sock");
     let (chain, key) = int.leaf_der(&Plane::Kernel.uri_san(td), &rcgen::PKCS_ML_DSA_87);

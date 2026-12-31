@@ -98,6 +98,8 @@ for b in $BINS; do
 done
 
 # --- systemd unit ---------------------------------------------------------------
+install -D -m 0644 "$COMMON/maknae-first-start.service" \
+    "$PKG_ROOT/usr/lib/systemd/system/maknae-first-start.service"
 install -D -m 0644 "$COMMON/maknaed.service" \
     "$PKG_ROOT/usr/lib/systemd/system/maknaed.service"
 # #240a: the deputy's unit AND its socket. The socket unit is what lets the

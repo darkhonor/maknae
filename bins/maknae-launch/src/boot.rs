@@ -13,7 +13,7 @@ use maknae_io::cgroup::CgroupOps;
 use maknae_io::placement::{Placement, PlacementError};
 use maknae_io::{Anchor, AnchorRequired, HostAccount, IoError, StrategyPref, SwapDevice, SwapKind};
 use maknae_launch_gate::{Clock, Gate, GateError, StopFeed};
-use maknae_vault::TrustBundle;
+use maknae_vault::{CaBundle, ControlTrust, VaultError};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
@@ -26,7 +26,7 @@ pub const SOCKET: &str = "launch.sock";
 const BACKLOG: i32 = 64;
 
 pub struct GateInputs {
-    pub trust: Arc<TrustBundle>,
+    pub trust: Arc<ControlTrust>,
     pub trust_domain: String,
     pub uid: u32,
     pub is_agent: bool,
@@ -631,12 +631,10 @@ pub enum TrustSource {
 #[derive(Debug, PartialEq, Eq)]
 pub struct TrustInputs {
     pub trust_domain: String,
-    pub ca_dir: PathBuf,
-    /// An agent's client file, which also names its Vault login.
     pub agent: Option<AgentClientConfig>,
 }
 
-/// The helper trusts what its subject's own client trusts: an agent its client file, a
+/// The helper takes its trust domain from its subject's own client: an agent its client file, a
 /// person the directory the `maknae` CLI reads by default.
 pub fn trust_source(
     is_agent: bool,
@@ -667,7 +665,6 @@ pub fn trust_inputs(
             let client = agent_client(etc, id).map_err(BootError::AgentClient)?;
             Ok(TrustInputs {
                 trust_domain: client.trust_domain.clone(),
-                ca_dir: etc.to_path_buf(),
                 agent: Some(client),
             })
         }
@@ -675,21 +672,35 @@ pub fn trust_inputs(
             let unreadable = |e: String| BootError::PersonConfig(dir.clone(), e);
             let document = maknae_config::load_config(dir, &person_specs())
                 .map_err(|e| unreadable(e.to_string()))?;
-            let vault = maknae_vault::vault_config_from_document(&document)
-                .map_err(|e| unreadable(e.to_string()))?;
+            let trust_domain =
+                maknae_vault::deployment_id_of(&document).map_err(|e| unreadable(e.to_string()))?;
             Ok(TrustInputs {
-                trust_domain: vault.deployment_id,
-                ca_dir: dir.clone(),
+                trust_domain,
                 agent: None,
             })
         }
     }
 }
 
+/// The internal issuer the helper anchors on: an agent's under `etc`, `owner`'s from `from` down,
+/// a person's the host's public copy, which `public` reads.
+pub fn issuer_pin(
+    source: &TrustSource,
+    etc: &Path,
+    owner: u32,
+    from: &Path,
+    public: impl FnOnce() -> Result<CaBundle, VaultError>,
+) -> Result<CaBundle, VaultError> {
+    match source {
+        TrustSource::Agent(_) => maknae_vault::load_owned_ca_pin_in(&etc.join("tls"), owner, from),
+        TrustSource::Person(_) => public(),
+    }
+}
+
 /// The registry `maknae`'s `cli_config_specs` loads under, so a file the CLI accepts loads here.
 fn person_specs() -> [SectionSpec; 3] {
     [
-        (maknae_vault::VAULT_SECTION, true),
+        (maknae_vault::VAULT_SECTION, false),
         (maknae_config::TRANSPORT_SECTION, false),
         ("agent", false),
     ]
@@ -1212,7 +1223,7 @@ mod tests {
         assert!(before <= read && read <= after, "{before} {read} {after}");
     }
 
-    const CLIENT: &str = "agent_id: hobi\nvault:\n  addr: https://vault.example:8200\n  approle_mount: maknae-agent-approle\n  role_id: role-uuid-1\n  pki_int_mount: maknae-pki-int\n  plane_key: ml-dsa-87\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ntrust_domain: sentinel-806-agent\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 262144\nprovider:\n  provider: openai\n  model: gpt-5.6\n  key:\n    subpath: openai/hobi\n    field: api_key\n  context_tokens: 128000\n  output_tokens: 16000\npersona: self\n";
+    const CLIENT: &str = "agent_id: hobi\nvault:\n  addr: https://vault.example:8200\n  approle_mount: maknae-agent-approle\n  role_id: role-uuid-1\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ntrust_domain: sentinel-806-agent\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 262144\nprovider:\n  provider: openai\n  model: gpt-5.6\n  key:\n    subpath: openai/hobi\n    field: api_key\n  context_tokens: 128000\n  output_tokens: 16000\npersona: self\n";
 
     fn id(s: &str) -> AgentId {
         AgentId::parse(s).unwrap()
@@ -1238,7 +1249,6 @@ mod tests {
             inputs,
             TrustInputs {
                 trust_domain: "sentinel-806-agent".into(),
-                ca_dir: etc.to_path_buf(),
                 agent: Some(
                     maknae_config::parse_agent_client(&id("jin"), &CLIENT.replace("hobi", "jin"))
                         .unwrap()
@@ -1296,17 +1306,119 @@ mod tests {
             inputs,
             TrustInputs {
                 trust_domain: "sentinel-806-person".into(),
-                ca_dir: dir.clone(),
                 agent: None,
             }
         );
 
         std::fs::write(&file, "core:\n  deployment_id: d\n").unwrap();
-        let no_vault = trust_inputs(&source, Path::new("/etc/maknae"), |_, _| unreachable!());
-        assert!(
-            matches!(no_vault, Err(BootError::PersonConfig(..))),
-            "{no_vault:?}"
+        let no_vault =
+            trust_inputs(&source, Path::new("/etc/maknae"), |_, _| unreachable!()).unwrap();
+        assert_eq!(no_vault.trust_domain, "d");
+
+        for body in [
+            "core:\n  schema_version: 1\n",
+            "vault:\n  addr: https://v.example:8200\n  deployment_id: d\n",
+        ] {
+            std::fs::write(&file, body).unwrap();
+            let refused = trust_inputs(&source, Path::new("/etc/maknae"), |_, _| unreachable!());
+            assert!(
+                matches!(&refused, Err(BootError::PersonConfig(d, e))
+                    if *d == dir && e == "required config key absent: core.deployment_id"),
+                "{refused:?}"
+            );
+        }
+    }
+
+    fn issuer_file(tls: &Path, ca: &maknae_vault::test_pki::TestCa) {
+        std::fs::create_dir_all(tls).unwrap();
+        std::fs::set_permissions(tls, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pin = tls.join(maknae_vault::INT_CA_FILE);
+        std::fs::write(&pin, ca.pem()).unwrap();
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    fn test_ca() -> maknae_vault::test_pki::TestCa {
+        maknae_crypto::init().unwrap();
+        maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87)
+    }
+
+    #[test]
+    fn a_persons_helper_with_no_tls_directory_of_its_own_starts_on_the_hosts_public_issuer() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(PERSON_CONFIG_DIR);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.join("maknae.yaml");
+        std::fs::write(
+            &file,
+            "core:\n  deployment_id: sentinel-806-public\nvault:\n  addr: https://v.example:8200\n  user_auth:\n    type: userpass\n    mount: userpass\n  kv_mount: maknae-kv\n  user_prefix: maknae/users\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let unread = Err(ConfigError::InvalidLaunchFile("never read".into()));
+        let source = trust_source(false, 1000, &unread, Some(home.path().into())).unwrap();
+        let etc = tempfile::tempdir().unwrap();
+        let inputs = trust_inputs(&source, etc.path(), |_, _| unreachable!()).unwrap();
+        assert_eq!(
+            inputs,
+            TrustInputs {
+                trust_domain: "sentinel-806-public".into(),
+                agent: None,
+            }
         );
+        let public = test_ca();
+        let me = maknae_io::effective_uid();
+        let pin = issuer_pin(&source, etc.path(), me, etc.path(), || Ok(public.pin())).unwrap();
+        assert_eq!(pin.int_der, public.pin().int_der);
+
+        let own = test_ca();
+        issuer_file(&dir.join("tls"), &own);
+        issuer_file(&etc.path().join("tls"), &own);
+        let pin = issuer_pin(&source, etc.path(), me, etc.path(), || Ok(public.pin())).unwrap();
+        assert_eq!(
+            pin.int_der,
+            public.pin().int_der,
+            "a person's helper reads neither its own tls directory nor the one under etc"
+        );
+    }
+
+    #[test]
+    fn an_agents_helper_reads_the_issuer_under_etc_and_never_the_public_home() {
+        let etc = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(etc.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let me = maknae_io::effective_uid();
+        let source = TrustSource::Agent(id("jin"));
+        assert!(issuer_pin(&source, etc.path(), me, etc.path(), || unreachable!()).is_err());
+        let issuer = test_ca();
+        issuer_file(&etc.path().join("tls"), &issuer);
+        let pin = issuer_pin(&source, etc.path(), me, etc.path(), || {
+            panic!("an agent's helper read the public home")
+        })
+        .unwrap();
+        assert_eq!(pin.int_der, issuer.pin().int_der);
+    }
+
+    #[test]
+    fn an_agents_issuer_pin_is_refused_by_name_unless_its_owner_alone_can_change_it() {
+        let etc = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(etc.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let me = maknae_io::effective_uid();
+        let source = TrustSource::Agent(id("jin"));
+        let tls = etc.path().join("tls");
+        issuer_file(&tls, &test_ca());
+        let pin = tls.join(maknae_vault::INT_CA_FILE);
+        let refused = |owner: u32| {
+            issuer_pin(&source, etc.path(), owner, etc.path(), || unreachable!())
+                .err()
+                .expect("refused")
+                .to_string()
+        };
+        let named = format!("the CA pin {} cannot be trusted: ", pin.display());
+        let other = refused(me + 1);
+        assert!(other.starts_with(&named), "{other}");
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let writable = refused(me);
+        assert!(writable.starts_with(&named), "{writable}");
     }
 
     #[test]

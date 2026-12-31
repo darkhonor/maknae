@@ -123,12 +123,6 @@ fn seal_key_from(pem: &str) -> Result<SealPublicKey, String> {
     })
 }
 
-pub(crate) fn token_copy(token: &MaknaeSecret) -> Result<MaknaeSecret, String> {
-    let mut copy = zeroize::Zeroizing::new(String::with_capacity(token.expose().len()));
-    copy.push_str(token.expose());
-    maknae_vault::user_token(copy).map_err(|e| e.to_string())
-}
-
 pub fn forge_read_failure(server: &str, e: &VaultError) -> String {
     match e {
         VaultError::VaultStatus { status: 403, .. } => format!(
@@ -694,7 +688,6 @@ fn armed_deadline(
     }
 }
 
-/// Mirrors `execute()`'s setup (FIPS provider, config, user token, mint).
 const HOME_SNAPSHOT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(maknae_config::HOME_RESOLVE_TIMEOUT_MS);
 
@@ -744,7 +737,7 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
             )
         )
     })?;
-    let (client, trust) = crate::cli::minted_plane(&document, &dir, &session.token).await?;
+    let (trust, kernel) = crate::cli::kernel_trust(&document)?;
     let keys = UserLoginKeys {
         api: session.api,
         token: session.token,
@@ -761,8 +754,8 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
     let launcher = crate::login::run_launcher(euid, start);
     let mut plane = LoopPlane::new(
         transport,
-        client,
         trust,
+        kernel,
         context.output_tokens(),
         write_max,
         keys,
@@ -777,12 +770,7 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
     let remotes = maknae_loop::workdir::remotes(&cwd, euid);
     let built = match crate::conversation_scope::build(sensitive, remotes, site, &personal, &cwd) {
         Ok(built) => built,
-        Err(why) => {
-            if let Err(e) = plane.into_client().shutdown().await {
-                crate::stderr::line(&mut std::io::stderr(), format_args!("maknae-vault: {e}"));
-            }
-            return Err(why);
-        }
+        Err(why) => return Err(why),
     };
     for note in &built.notes {
         crate::stderr::line(&mut std::io::stderr(), format_args!("{note}"));
@@ -800,12 +788,7 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
     print_diagnostics(&mut plane);
     let mut session = match opened {
         Ok(session) => session,
-        Err(e) => {
-            if let Err(e) = plane.into_client().shutdown().await {
-                crate::stderr::line(&mut std::io::stderr(), format_args!("maknae-vault: {e}"));
-            }
-            return Err(open_failure(&e, &cwd));
-        }
+        Err(e) => return Err(open_failure(&e, &cwd)),
     };
     for line in crate::conversation_scope::echo(session.bindings()) {
         crate::stderr::line(&mut std::io::stderr(), format_args!("{line}"));
@@ -822,9 +805,6 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
     .await;
     print_diagnostics(&mut plane);
     let unseen = plane.take_board_unseen();
-    if let Err(e) = plane.into_client().shutdown().await {
-        crate::stderr::line(&mut std::io::stderr(), format_args!("maknae-vault: {e}"));
-    }
     let (ended, closed) = result.map_err(|e| e.to_string())?;
     if let Some(line) = close_line(&closed, session.conversation()) {
         crate::stderr::line(&mut std::io::stderr(), format_args!("{line}"));
@@ -1511,15 +1491,13 @@ mod tests {
     }
 
     #[test]
-    fn the_published_seal_key_must_parse_and_a_token_copy_is_the_same_token() {
+    fn the_published_seal_key_must_parse() {
         let k = maknae_seal::SealPrivateKey::generate().unwrap();
         assert!(seal_key_from(&k.public_key().to_pem()).unwrap() == *k.public_key());
         assert_eq!(
             seal_key_from("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n").unwrap_err(),
             "the Egress Daemon public key published on this host is not usable (the sealing public key is not a canonical P-384 SubjectPublicKeyInfo PEM): ask your administrator to run `sudo maknae enroll`"
         );
-        let t = MaknaeSecret::vault_token(zeroize::Zeroizing::new("hvs.copy-153".into())).unwrap();
-        assert!(token_copy(&t).unwrap().expose() == "hvs.copy-153");
     }
 
     #[test]

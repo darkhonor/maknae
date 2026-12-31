@@ -200,10 +200,10 @@ impl DestinationGrants {
 
 /// The terms `roles:` may grant or deny; a term absent here is refused at load. Only
 /// [`crate::USER_GRANTABLE`] may be granted to `user`; `admin.baseline.accept` changes state.
-pub(crate) const GRANTABLE_ACTIONS: [&str; 22] = maknae_config::View::Grantable.names();
+pub(crate) const GRANTABLE_ACTIONS: [&str; 23] = maknae_config::View::Grantable.names();
 
 /// The terms a `subjects:` action list or a family wildcard can name.
-pub(crate) const ACTION_VOCABULARY: [&str; 27] = maknae_config::View::Listed.names();
+pub(crate) const ACTION_VOCABULARY: [&str; 28] = maknae_config::View::Listed.names();
 
 /// Decided as `fs.read` wherever an action is limited, and never named by a list (#161 M15).
 pub(crate) const DECIDED_AS_READ: [&str; 2] = maknae_config::View::AsRead.names();
@@ -278,7 +278,7 @@ const fn str_eq(a: &str, b: &str) -> bool {
 /// demands the fourth assertion, which is the failure mode an unrolled check
 /// would otherwise have had.
 const _: () = {
-    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v] = GRANTABLE_ACTIONS;
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w] = GRANTABLE_ACTIONS;
     const WHY: &str = "admin.whoami is unconditional for admins and must not be grantable";
     assert!(!str_eq(a, "admin.whoami"), "{}", WHY);
     assert!(!str_eq(b, "admin.whoami"), "{}", WHY);
@@ -302,6 +302,7 @@ const _: () = {
     assert!(!str_eq(t, "admin.whoami"), "{}", WHY);
     assert!(!str_eq(u, "admin.whoami"), "{}", WHY);
     assert!(!str_eq(v, "admin.whoami"), "{}", WHY);
+    assert!(!str_eq(w, "admin.whoami"), "{}", WHY);
 };
 
 /// One expanded grant: the term and the entry it was written as.
@@ -3163,7 +3164,8 @@ mod tests {
                 "admin.contain",
                 "admin.release",
                 "admin.notice.list",
-                "admin.notice.acknowledge"
+                "admin.notice.acknowledge",
+                "admin.cert.revoke"
             ]
         );
         assert_eq!(

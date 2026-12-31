@@ -97,7 +97,7 @@ maknae -p "Reply with one word: hello."
 
 **Claim.** B's Vault login cannot read A's key, wrapped or not.
 
-**Control.** `cli_b × key_a`: the `maknae-user` policy grants each login only `<kv>/data/<prefix>/<its own userpass name>/*` (`deploy/vault-pki/main.tf:207`). Credential-path step: `wrapped read of <kv>/data/<prefix>/<user>/<subpath>, X-Vault-Wrap-TTL: 60s`.
+**Control.** `cli_b × key_a`: the `maknae-user` policy grants each login only `<kv>/data/<prefix>/<its own userpass name>/*` (`deploy/vault-pki/main.tf:31`). Credential-path step: `wrapped read of <kv>/data/<prefix>/<user>/<subpath>, X-Vault-Wrap-TTL: 60s`.
 
 **Command.** As B, with B's token in `VT`:
 
@@ -113,7 +113,7 @@ VAULT_TOKEN="$VT" vault read -wrap-ttl=60s <kv>/data/<prefix>/<A>/openai
 
 **Claim.** A direct, unwrapped KV read of A's own key is refused: Vault hands the key out only inside a wrapping token. This does not keep the key from A. A can make a wrapped read and redeem the token at `sys/wrapping/unwrap`, which returns the plaintext key, so any process running as A can read A's key. That is ADR-0028's accepted residual (#429), and this claim does not test it.
 
-**Control.** `cli_a × key_a`: the `maknae-user` policy sets `min_wrapping_ttl = "1s"` on the key path (`deploy/vault-pki/main.tf:209`). The CLI also refuses a reply that carries the key instead of a wrapping token (`crates/maknae-vault/src/wrap.rs::an_unwrapped_response_is_refused`). Credential-path step: `wrapping token (a reply carrying the key is refused)`.
+**Control.** `cli_a × key_a`: the `maknae-user` policy sets `min_wrapping_ttl = "1s"` on the key path (`deploy/vault-pki/main.tf:33`). The CLI also refuses a reply that carries the key instead of a wrapping token (`crates/maknae-vault/src/wrap.rs::an_unwrapped_response_is_refused`). Credential-path step: `wrapping token (a reply carrying the key is refused)`.
 
 **Command.** As A, with A's token in `VT`:
 
@@ -252,7 +252,7 @@ mv ~/.maknae/providers.yaml.orig ~/.maknae/providers.yaml
 
 **Claim.** Once the administrator revokes B's Vault token, B gets no more model calls, and A carries on.
 
-**Control.** No matrix cell is keyed to token validity, so the control is cited by credential-path step. Every turn makes its own wrapped read of the key with the stored token (`bins/maknae/src/agent.rs:248`), and Vault refuses that read once the token is revoked. The CLI also mints its plane leaf with the token first (`bins/maknae/src/agent.rs:568`); until #116 the CLI refuses to connect when that mint fails, so a revoked token also stops B's CLI there. The daemon requests no client certificate and admits B by its kernel-attested uid and `maknae`-group membership, which a token revocation does not touch. Credential-path steps: `load the user token; choose the providers.yaml entry` and `wrapped read of <kv>/data/<prefix>/<user>/<subpath>, X-Vault-Wrap-TTL: 60s`. A's unaffected run rests on `cli_a × key_a`, A's own identity.
+**Control.** No matrix cell is keyed to token validity, so the control is cited by credential-path step. Every turn makes its own wrapped read of the key with the stored token (`bins/maknae/src/agent.rs:248`), and Vault refuses that read once the token is revoked. The daemon requests no client certificate and admits B by its kernel-attested uid and `maknae`-group membership, which a token revocation does not touch. Credential-path steps: `load the user token; choose the providers.yaml entry` and `wrapped read of <kv>/data/<prefix>/<user>/<subpath>, X-Vault-Wrap-TTL: 60s`. A's unaffected run rests on `cli_a × key_a`, A's own identity.
 
 `maknae -p` runs one prompt per invocation (`bins/maknae/src/cli.rs`, the `-p` route). So "mid-conversation" means between the loop steps of one run. This claim therefore uses fresh runs.
 
@@ -273,15 +273,7 @@ mv ~/.maknae/providers.yaml.orig ~/.maknae/providers.yaml
 3. B runs a fresh `maknae -p "Reply with one word: hello."`.
 4. A runs `maknae -p "Reply with one word: hello."`.
 
-**Expected.** In step 3, B's run stops before it reaches the daemon, exit 1, with a line that begins:
-
-```
-maknae: pki/sign rejected: <Vault's answer>
-```
-
-where `<Vault's answer>` is Vault's own text (`crates/maknae-vault/src/error.rs:194`, printed at `bins/maknae/src/cli.rs:1254`). The CLI checks only the token's recorded expiry, not whether it was revoked (`bins/maknae/src/login.rs:83-99`), so the refusal comes from Vault at the certificate mint. In step 4, A gets a reply.
-
-A run that is already past its mint would stop at its next turn's key read. That read gets a 403, printed as `` maknae: stopped: Vault refused to read the key for provider entry <label> (HTTP 403): the key is outside your Vault policy, or your login was revoked: run `maknae login` `` (`agent.rs:99-104`). This is from the code path, not shown live.
+**Expected.** In step 3, B's run stops at its key read. Vault answers 403, and the CLI prints `` Vault refused to read the key for provider entry <label> (HTTP 403): the key is outside your Vault policy, or your login was revoked: run `maknae login` `` (`bins/maknae/src/agent.rs`, `key_read_failure`). The CLI checks only the token's recorded expiry, not whether it was revoked (`bins/maknae/src/login.rs`), so the refusal comes from Vault. This is from the code path, not shown live. In step 4, A gets a reply.
 
 After the claim, B runs `maknae login` again.
 
@@ -329,7 +321,7 @@ maknae: no model access: no providers are defined in <B's home>/.maknae/provider
 
 **Command.**
 
-1. The administrator runs the full enroll from [runbook](runbook.md) Chapter 4, step 3, with `--rotate-seal-key` added. It needs the administrator Vault token. It also rotates `maknaed`'s own SecretID and rewrites the root `maknae.yaml`, so set any raised `transport.prompt_max_bytes` again afterwards:
+1. The administrator runs the full enroll from [runbook](runbook.md) Chapter 4, step 3, with `--rotate-seal-key` added. It needs no Vault token unless the Egress Daemon mints GitHub App tokens. It also rewrites the root `maknae.yaml`, so set any raised `transport.prompt_max_bytes` again afterwards:
 
    ```bash
    sudo maknae enroll \

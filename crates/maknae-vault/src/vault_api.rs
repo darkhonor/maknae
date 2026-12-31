@@ -1,6 +1,6 @@
 use crate::api_request::{
-    approle_login_body, approle_login_request, crl_request, delete_metadata_request, kv_write_body,
-    login_body, login_request, lookup_body, lookup_request, revoke_self_request, transit_sign_body,
+    approle_login_body, approle_login_request, delete_metadata_request, kv_write_body, login_body,
+    login_request, lookup_body, lookup_request, revoke_self_request, transit_sign_body,
     transit_sign_request, unwrap_request, wrapped_read_request, wrapped_write_request, ApiBase,
 };
 use crate::api_shape::{admit_response, append_bounded, oversize, VaultOp, MAX_VAULT_BODY_BYTES};
@@ -142,15 +142,6 @@ impl VaultApi {
         let req = transit_sign_request(&self.http, &self.base, token, mount, key, body)?;
         let body = self.execute(VaultOp::TransitSign, req).await?;
         parse_sign_reply(&body)
-    }
-
-    /// The complete CRL of `pki_int_mount`, DER, read without a token.
-    pub async fn read_crl(&self, pki_int_mount: &str) -> Result<Vec<u8>, VaultError> {
-        let req = crl_request(&self.http, &self.base, pki_int_mount)?;
-        let mut body = self
-            .execute_within(VaultOp::CrlRead, req, crate::CRL_MAX_BYTES)
-            .await?;
-        Ok(std::mem::take(&mut *body))
     }
 
     async fn execute(

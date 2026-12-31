@@ -4848,6 +4848,8 @@ fn cut_layer() -> ControlLayer {
         acked: Default::default(),
         notices: Default::default(),
         incidents: Default::default(),
+        issued: Default::default(),
+        revoked: Default::default(),
     }
 }
 

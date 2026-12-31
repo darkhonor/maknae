@@ -165,14 +165,21 @@ pub fn unhex(s: &str) -> Option<[u8; 32]> {
 }
 
 pub(crate) fn unhex_n<const N: usize>(s: &str) -> Option<[u8; N]> {
-    if s.len() != 2 * N || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    unhex_bytes(s)?.try_into().ok()
+}
+
+/// Whole bytes of lowercase hex, as `hex` writes them.
+pub(crate) fn unhex_bytes(s: &str) -> Option<Vec<u8>> {
+    let (pairs, odd) = s.as_bytes().as_chunks::<2>();
+    if !odd.is_empty() || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
-    let mut out = [0u8; N];
-    for (o, [hi, lo]) in out.iter_mut().zip(s.as_bytes().as_chunks::<2>().0) {
-        *o = (nibble(*hi) << 4) + nibble(*lo);
-    }
-    Some(out)
+    Some(
+        pairs
+            .iter()
+            .map(|[hi, lo]| (nibble(*hi) << 4) + nibble(*lo))
+            .collect(),
+    )
 }
 
 fn nibble(b: u8) -> u8 {

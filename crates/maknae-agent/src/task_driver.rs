@@ -2136,6 +2136,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_driver_shut_down_before_it_runs_returns_asking_nothing() {
+        let (mut d, w) = driver(fake(), PersonaMode::Own);
+        d.shutdown_handle().shut_down();
+        settle(&mut d).await;
+        assert_eq!(w.lock().unwrap().log, strs(&["uncite"]));
+    }
+
+    #[tokio::test]
     async fn startup_sends_one_uncited_heartbeat_before_the_first_claim() {
         let (log, _) = run(fake()).await;
         assert_eq!(log, strs(&["beat 0", "claim", "sleep 5", "uncite"]));
