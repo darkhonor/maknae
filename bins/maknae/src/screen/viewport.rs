@@ -82,21 +82,35 @@ impl Viewport {
         true
     }
 
-    /// Scrolls by rows of the region last fitted.
+    /// Scrolls by rows of the region last fitted. A held view scrolled down
+    /// stays held, at most at the last page, until [`Viewport::top`] finds
+    /// the rest fits the region drawn.
     pub fn scroll(&mut self, conv: &mut Page, by: Scroll) {
         let (rows, height) = (self.rows(), u32::from(self.height));
+        let keep = self.anchor.is_some() && matches!(by, Scroll::Down(_) | Scroll::PageDown);
         let to = match by {
             Scroll::Bottom => None,
             Scroll::Top => conv.first_item().map(|item| Pos { item, row: 0 }),
             _ if height == 0 => return,
             Scroll::Up(n) => self.top(conv).map(|top| rows.up(conv, top, n)),
             Scroll::PageUp => self.top(conv).map(|top| rows.up(conv, top, height)),
-            Scroll::Down(n) => self.top(conv).map(|top| rows.down(conv, top, n)),
-            Scroll::PageDown => self.top(conv).map(|top| rows.down(conv, top, height)),
+            Scroll::Down(n) => self.down(conv, n),
+            Scroll::PageDown => self.down(conv, height),
         };
         self.anchor = to
-            .filter(|pos| rows.overflows(conv, *pos, height))
+            .filter(|pos| keep || rows.overflows(conv, *pos, height))
             .map(|pos| rows.hold(conv, pos));
+    }
+
+    fn down(&mut self, conv: &mut Page, n: u32) -> Option<Pos> {
+        let rows = self.rows();
+        let top = self.top(conv)?;
+        let to = rows.down(conv, top, n);
+        if rows.overflows(conv, to, u32::from(self.height)) {
+            Some(to)
+        } else {
+            self.bottom(conv)
+        }
     }
 
     /// The first row on screen: the held row, still valid, or the one that
@@ -118,12 +132,18 @@ impl Viewport {
             }
             self.anchor = None;
         }
+        self.bottom(conv)
+    }
+
+    /// The first row of the last page.
+    fn bottom(&self, conv: &mut Page) -> Option<Pos> {
+        let rows = self.rows();
         let last = conv.last_item()?;
         let bottom = Pos {
             item: last,
             row: rows.shown(conv, last).saturating_sub(1),
         };
-        Some(rows.up(conv, bottom, height.saturating_sub(1)))
+        Some(rows.up(conv, bottom, u32::from(self.height).saturating_sub(1)))
     }
 
     fn rows(&self) -> Rows {
@@ -295,6 +315,7 @@ mod tests {
         v.scroll(&mut conv, Scroll::Down(1));
         assert!(!v.following());
         v.scroll(&mut conv, Scroll::Down(1));
+        v.top(&mut conv);
         assert!(v.following());
         v.scroll(&mut conv, Scroll::Down(1));
         assert!(v.following());
@@ -306,6 +327,25 @@ mod tests {
         let mut v = fitted(40, 8);
         v.scroll(&mut short, Scroll::Up(1));
         v.scroll(&mut short, Scroll::Top);
+        assert!(v.following());
+    }
+
+    #[test]
+    fn paging_down_past_the_end_holds_the_last_page_for_the_next_region() {
+        let mut conv = lines(30);
+        let mut v = fitted(40, 8);
+        v.scroll(&mut conv, Scroll::Up(5));
+        assert_eq!(region(&mut v, &mut conv)[0], "line 17");
+        v.scroll(&mut conv, Scroll::PageDown);
+        v.scroll(&mut conv, Scroll::PageDown);
+        assert!(!v.following());
+        v.fit(40, 4);
+        assert_eq!(
+            region(&mut v, &mut conv),
+            ["line 22", "line 23", "line 24", "line 25"]
+        );
+        v.scroll(&mut conv, Scroll::PageDown);
+        assert_eq!(region(&mut v, &mut conv)[0], "line 26");
         assert!(v.following());
     }
 

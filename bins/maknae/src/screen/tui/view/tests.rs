@@ -1776,6 +1776,147 @@ fn rows_skipped_by_a_jump_leave_a_tall_report_unseen() {
     }
 }
 
+/// Draws frames from the top of `f`, scrolling with `by` and calling `between`
+/// before each next frame, until the view follows again.
+fn read_down(
+    f: &mut Fixture,
+    (w, h): (u16, u16),
+    mut by: impl FnMut() -> Scroll,
+    mut between: impl FnMut(&mut Fixture, &mut u16),
+) {
+    let mut h = h;
+    f.shown(w, h);
+    f.scroll(Scroll::Top);
+    for frame in 0.. {
+        let buf = f.shown(w, h);
+        if f.viewport.following() {
+            assert!(!all(&buf).contains("End to jump"), "{w}x{h}\n{}", all(&buf));
+            return;
+        }
+        assert!(frame < 2000, "{w}x{h}");
+        f.scroll(by());
+        between(f, &mut h);
+    }
+}
+
+#[test]
+fn a_report_paged_down_is_read_to_its_end_when_the_menu_takes_back_its_rows() {
+    for h in 10..26 {
+        for menu in [false, true] {
+            let (mut f, id) = tall();
+            f.shown(80, h);
+            f.scroll(Scroll::Top);
+            f.shown(80, h);
+            let late = push_report(&mut f.page.store, "late");
+            if menu {
+                f.typed("/st");
+                f.menu(&["/stop", "/status"]);
+            }
+            read_down(&mut f, (80, h), || Scroll::PageDown, |_, _| {});
+            assert_eq!(
+                (seen(&f, id), seen(&f, late)),
+                (Some(true), Some(true)),
+                "80x{h} menu {menu}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_report_that_lands_after_the_last_page_down_leaves_no_row_unread() {
+    let late_text = (0..30)
+        .map(|i| format!("late {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for at in 1..6 {
+        let (mut f, id) = tall();
+        let (mut pages, mut late) = (0, None);
+        read_down(
+            &mut f,
+            (80, 24),
+            || Scroll::PageDown,
+            |f, _| {
+                pages += 1;
+                if pages == at {
+                    late = Some(push_report(&mut f.page.store, &late_text));
+                }
+            },
+        );
+        assert_eq!(seen(&f, id), Some(true), "after page {at}");
+        assert!(
+            late.is_none_or(|late| seen(&f, late) == Some(true)),
+            "after page {at}"
+        );
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn n(&mut self, below: u16) -> u16 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        u16::try_from(self.0 % u64::from(below)).unwrap()
+    }
+
+    fn said(&mut self) -> String {
+        (0..=self.n(20))
+            .map(|i| format!("{i} {}", "word ".repeat(usize::from(self.n(12)))))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+#[test]
+fn reading_down_from_the_top_sees_every_report_whatever_changes_between_frames() {
+    let (mut r, mut step) = (Rng(0x2545_f491_4f6c_dd1d), Rng(0x9e37_79b9_7f4a_7c15));
+    for case in 0..60 {
+        let mut f = Fixture::new(if r.n(2) == 0 { TRUE } else { CONSOLE });
+        let w = 40 + r.n(120);
+        let h = 10 + r.n(20);
+        let mut reports = Vec::new();
+        for _ in 0..=r.n(3) {
+            match r.n(3) {
+                0 => {
+                    push_request(&mut f.page.store, "do it");
+                }
+                1 => {
+                    f.page.store.push_note("a note").unwrap();
+                }
+                _ => {}
+            }
+            let said = r.said();
+            reports.push(push_report(&mut f.page.store, &said));
+        }
+        let mut late = Vec::new();
+        read_down(
+            &mut f,
+            (w, h),
+            || {
+                if step.n(3) == 0 {
+                    Scroll::Down(1)
+                } else {
+                    Scroll::PageDown
+                }
+            },
+            |f, h| match r.n(8) {
+                0 if f.menu.is_empty() => f.menu(&["/stop", "/status", "/help"]),
+                0 => f.menu.clear(),
+                1 => *h = 10 + r.n(20),
+                2 if late.len() < 4 => late.push(push_report(&mut f.page.store, &r.said())),
+                3 => {
+                    f.page.store.push_note("late").unwrap();
+                }
+                _ => {}
+            },
+        );
+        for id in reports.iter().chain(&late) {
+            assert_eq!(seen(&f, *id), Some(true), "case {case} at {w} columns");
+        }
+    }
+}
+
 #[test]
 fn a_change_of_the_text_column_starts_the_count_over_and_a_wider_window_at_110_columns_does_not() {
     for (before, after, kept) in [(80, 100, false), (140, 200, true)] {
