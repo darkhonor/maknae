@@ -265,7 +265,15 @@ mod tests {
 
     #[test]
     fn digest_is_sha384_of_the_file() {
-        assert_eq!(ciphertext_digest(b"abc"), maknae_crypto::sha384(b"abc"));
+        let hex: String = ciphertext_digest(b"abc")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed\
+             8086072ba1e7cc2358baeca134c825a7"
+        );
     }
 
     #[test]

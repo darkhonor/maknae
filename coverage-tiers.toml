@@ -1188,7 +1188,7 @@ why = "re-exports of crypto-profile-awslc4's API, rustls (and rcgen under test-s
 
 [[t3]]
 path = "crates/maknae-crypto/src/policy.rs"
-why = "process-global wiring of the preferred profile: resolve and admit once, install, check the installed default, and the SHA-256 adapter over the admitted profile; the decisions are crypto-profile's assert_provider_matches, assert_fips_module and admission, and its error branches are unreachable on a FIPS build with the pinned crate. Mutation-tested (not excluded)"
+why = "process-global wiring of the two profiles: resolve and admit once, install, check the installed default, and the SHA-384 adapter over the admitted profile; the decisions are crypto-profile's assert_provider_matches, assert_fips_module and admission, and its error branches are unreachable on a FIPS build with the pinned crate. Mutation-tested (not excluded)"
 
 [[t3]]
 path = "crates/maknae-vault/src/ca.rs"

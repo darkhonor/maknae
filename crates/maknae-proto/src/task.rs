@@ -2961,7 +2961,7 @@ mod tests {
             last_active: u64::MAX,
             turns: u64::MAX,
             bytes: u64::MAX,
-            chain_head: "f".repeat(64),
+            chain_head: "f".repeat(96),
             bindings: Vec::new(),
         });
         for unseen in [crate::BoardUnseen::Exact(32), crate::BoardUnseen::Over] {

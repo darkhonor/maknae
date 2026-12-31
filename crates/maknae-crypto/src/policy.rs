@@ -1,14 +1,11 @@
-//! The `preferred` profile resolved once, and the process default built from it (#589). Service
-//! work, between Maknae's own components and outside TLS, refuses the 256-bit curves; client work,
-//! to services outside Maknae, keeps them.
+//! Client work, to services outside Maknae, is on `preferred`, which is also the process default.
+//! Service work, between Maknae's own components and outside TLS, is on `cnsa2`.
 use crate::{
     digest, fips, tls, Admitted, CryptoError, HashAlgorithm, Options, Profile, Resolved, TlsError,
 };
 use crypto_profile_awslc4::rustls::crypto::CryptoProvider;
 use std::sync::OnceLock;
 
-const SHA256_ADMITTED: &str =
-    "preferred admits SHA-256 (preferred_admits_every_family_maknae_uses)";
 const SHA384_ADMITTED: &str = "every profile admits SHA-384 (sha384_is_fips_180_4)";
 
 /// Client work: the profile of every connection to a service outside Maknae, resolved against
@@ -41,25 +38,10 @@ fn without_256_bit_curves() -> Options {
     options
 }
 
-/// Service work: the `preferred` profile's families outside TLS less the 256-bit curves,
-/// admitted once.
+/// Service work outside TLS: the `cnsa2` profile's families, admitted once.
 pub fn admitted() -> &'static Admitted {
     static ADMITTED: OnceLock<Admitted> = OnceLock::new();
-    ADMITTED
-        .get_or_init(|| crypto_profile_awslc4::admit(Profile::Preferred, without_256_bit_curves()))
-}
-
-/// SHA-256 of `data` under [`admitted`].
-pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let d = digest::digest(admitted(), HashAlgorithm::Sha256, data).expect(SHA256_ADMITTED);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&d);
-    out
-}
-
-/// A streaming SHA-256 under [`admitted`].
-pub fn sha256_hasher() -> digest::Hasher {
-    digest::Hasher::new(admitted(), HashAlgorithm::Sha256).expect(SHA256_ADMITTED)
+    ADMITTED.get_or_init(|| crypto_profile_awslc4::admit(Profile::Cnsa2, without_256_bit_curves()))
 }
 
 /// SHA-384 of `data` under [`admitted`]: the digest of everything Maknae names itself.
@@ -102,15 +84,9 @@ pub fn assert_fips_provider() -> Result<(), CryptoError> {
 mod tests {
     use super::*;
     use crate::{
-        AeadAlgorithm, Algorithm, KdfAlgorithm, KeyAgreementAlgorithm, SignatureAlgorithm,
+        AeadAlgorithm, Algorithm, KdfAlgorithm, KemAlgorithm, KeyAgreementAlgorithm,
+        SignatureAlgorithm,
     };
-
-    fn maknae_families(a: &Admitted) -> Result<(), CryptoError> {
-        a.admit_hash(HashAlgorithm::Sha256)?;
-        a.admit_aead(AeadAlgorithm::Aes256Gcm)?;
-        a.admit_key_agreement(KeyAgreementAlgorithm::EcdhP384)?;
-        a.admit_kdf(KdfAlgorithm::HkdfSha384)
-    }
 
     #[test]
     fn sha384_is_fips_180_4() {
@@ -131,60 +107,36 @@ mod tests {
     }
 
     #[test]
-    fn preferred_admits_every_family_maknae_uses() {
-        assert_eq!(maknae_families(admitted()), Ok(()));
-        assert_eq!(
-            maknae_families(&crypto_profile_awslc4::admit(
-                Profile::Cnsa2,
-                Options::default()
-            )),
+    fn cnsa2_admits_every_family_maknae_uses_inside() {
+        let a = admitted();
+        assert_eq!(a.admit_hash(HashAlgorithm::Sha384), Ok(()));
+        assert_eq!(a.admit_aead(AeadAlgorithm::Aes256Gcm), Ok(()));
+        assert_eq!(a.admit_kdf(KdfAlgorithm::HkdfSha384), Ok(()));
+        assert_eq!(a.admit_kem(KemAlgorithm::MlKem1024), Ok(()));
+        assert_eq!(a.admit_signature(SignatureAlgorithm::MlDsa87), Ok(()));
+    }
+
+    #[test]
+    fn the_inside_admission_refuses_sha256_p384_ecdh_and_ecdsa() {
+        let a = admitted();
+        let refused = |algorithm| {
             Err(CryptoError::NotInProfile {
                 profile: Profile::Cnsa2,
-                algorithm: Algorithm::Hash(HashAlgorithm::Sha256),
+                algorithm,
             })
-        );
-        assert_eq!(
-            maknae_families(&crypto_profile_awslc4::admit(
-                Profile::Bsi,
-                Options::default()
-            )),
-            Err(CryptoError::NotInProfile {
-                profile: Profile::Bsi,
-                algorithm: Algorithm::KeyAgreement(KeyAgreementAlgorithm::EcdhP384),
-            })
-        );
-    }
-
-    #[test]
-    fn service_work_outside_tls_refuses_p256_which_preferred_alone_admits() {
-        let p256 = |a: &Admitted| {
-            (
-                a.admit_key_agreement(KeyAgreementAlgorithm::EcdhP256)
-                    .is_ok(),
-                a.admit_signature(SignatureAlgorithm::EcdsaP256Sha256)
-                    .is_ok(),
-            )
         };
-        let preferred = crypto_profile_awslc4::admit(Profile::Preferred, Options::default());
-        assert_eq!(p256(&preferred), (true, true));
-        assert_eq!(p256(admitted()), (false, false));
-    }
-
-    #[test]
-    fn sha256_is_fips_180_4() {
-        let hex: String = sha256(b"abc").iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
-            hex,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            [
+                a.admit_hash(HashAlgorithm::Sha256),
+                a.admit_key_agreement(KeyAgreementAlgorithm::EcdhP384),
+                a.admit_signature(SignatureAlgorithm::EcdsaP384Sha384),
+            ],
+            [
+                refused(Algorithm::Hash(HashAlgorithm::Sha256)),
+                refused(Algorithm::KeyAgreement(KeyAgreementAlgorithm::EcdhP384)),
+                refused(Algorithm::Signature(SignatureAlgorithm::EcdsaP384Sha384)),
+            ]
         );
-    }
-
-    #[test]
-    fn sha256_hasher_matches_sha256() {
-        let mut h = sha256_hasher();
-        h.update(b"ab");
-        h.update(b"c");
-        assert_eq!(h.finish(), sha256(b"abc"));
     }
 
     #[test]

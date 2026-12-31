@@ -1302,6 +1302,7 @@ mod tests {
             "[0-9]",
             "sentinel-674-argv-lit",
             "sha256",
+            "sha384",
             "sentinel-674-app",
             "--state=",
             canonical.as_str(),

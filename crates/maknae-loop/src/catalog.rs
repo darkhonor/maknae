@@ -199,15 +199,6 @@ mod tests {
     }
 
     #[test]
-    fn a_catalog_whose_digest_is_sha256_of_its_bytes_is_refused() {
-        let mut reply = view("git");
-        let mut padded = [0; 48];
-        padded[..32].copy_from_slice(&maknae_crypto::sha256(&reply.graph.0));
-        reply.digest = CatalogDigest(padded);
-        assert_eq!(verify(&reply), Err(CatalogRejected::DigestMismatch));
-    }
-
-    #[test]
     fn no_catalog_module_reads_etc_maknae() {
         let src = include_str!("catalog.rs");
         let code = src.split("#[cfg(test)]").next().unwrap();

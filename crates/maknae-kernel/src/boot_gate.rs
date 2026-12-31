@@ -79,8 +79,7 @@ pub(crate) fn authz_policy_source_with(
 }
 
 /// Compile the boot-time PDP's first snapshot over the booted kernel graph, or
-/// refuse. Sections are digested with SHA-256, the digest the baseline keeps
-/// for every later reload.
+/// refuse.
 pub fn authz_boot_gate(
     source: PolicySource,
     graph: Arc<Graph>,

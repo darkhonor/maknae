@@ -1492,7 +1492,7 @@ impl Whole for BaselineView {
         {
             // Which source proposed the change set (#490): a fixed token.
             let _: &&String = &source;
-            // The change set's sha256 (#490): what an accept must name; derived from the values,
+            // The change set's digest (#490): what an accept must name; derived from the values,
             // discloses none of them.
             let _: &&String = &hash;
             // None, pending, invalid, accepted or stale (#490): fixed kernel vocabulary.
@@ -4612,7 +4612,7 @@ mod tests {
                 last_active: u64::MAX,
                 turns: u64::MAX,
                 bytes: u64::MAX,
-                chain_head: "f".repeat(64),
+                chain_head: "f".repeat(96),
                 bindings: Vec::new(),
             }
         }
