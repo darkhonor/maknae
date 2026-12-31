@@ -1647,6 +1647,38 @@ mod tests {
     }
 
     #[test]
+    fn a_task_read_by_the_inbox_before_a_lost_submit_is_no_candidate_and_one_read_after_is() {
+        let mut run = Run::opened(vec![]);
+        run.book.inbox();
+        assert_eq!(run.next(), Some(INBOX));
+        run.answer(reports(vec![report(9, 3, "older")], None));
+        run.draw_all();
+        assert_eq!(run.next(), Some(ack(9, 3)));
+        run.answer(reports(vec![], None));
+        run.lose_submit();
+        assert_eq!(run.next(), Some(Kind::Poll(None)));
+        run.answer(page(vec![
+            view(9, 3, TaskState::Reported),
+            view(6, 6, TaskState::Working),
+        ]));
+        assert!(here(&run, 6), "the lost one");
+        assert!(!here(&run, 9), "known before the submit");
+
+        let mut run = Run::opened(vec![]);
+        run.lose_submit();
+        run.book.inbox();
+        assert_eq!(run.next(), Some(INBOX));
+        run.answer(reports(vec![report(9, 3, "quick")], None));
+        assert_eq!(run.next(), Some(Kind::Poll(None)));
+        run.answer(page(vec![view(9, 3, TaskState::Reported)]));
+        assert!(
+            here(&run, 9),
+            "read after the submit: it may be the lost one"
+        );
+        assert!(run.task_of(9).mine);
+    }
+
+    #[test]
     fn polls_refused_after_a_refused_submit_are_asked_at_most_every_five_seconds() {
         for wrong in [false, true] {
             let mut run = Run::opened(vec![]);
