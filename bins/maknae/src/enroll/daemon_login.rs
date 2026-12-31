@@ -1662,7 +1662,7 @@ mod tests {
             });
             assert_eq!(got.unwrap(), (minting, true));
             assert_eq!(r.intakes.get(), u32::from(minting));
-            assert_eq!(*r.prompts.borrow(), [other.clone()]);
+            assert_eq!(*r.prompts.borrow(), std::slice::from_ref(&other));
             let reached = r.reached.borrow();
             let to_ca: Vec<_> = reached
                 .iter()
