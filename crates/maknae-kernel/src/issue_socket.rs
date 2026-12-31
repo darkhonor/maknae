@@ -16,7 +16,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 use crate::enrollment::EnrollmentView;
-use crate::issuer::{IssueTrail, Withheld, LEAVES_PER_NAME};
+use crate::issuer::{IssueTrail, Request, Withheld, LEAVES_PER_NAME};
 use crate::run::{WhereCtx, ATCAP_AUDIT_QUEUE_DEPTH};
 
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
@@ -194,13 +194,14 @@ impl Registry for NoKeys {
     }
 }
 
-/// Who a proved request is for, the SHA-384 of the registered key that proved it, and the key
-/// the leaf is for.
+/// Who a proved request is for, the SHA-384 of the registered key that proved it, the key the
+/// leaf is for, and the request.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Proved {
     pub subject: PlaneSubject,
     pub identity: [u8; 48],
     pub public: Vec<u8>,
+    pub csr: Vec<u8>,
 }
 
 /// What a request proves, when the request is within its bounds, names a
@@ -235,6 +236,7 @@ pub(crate) fn decide(
         subject,
         identity: maknae_crypto::sha384(&key),
         public,
+        csr: csr.0.to_vec(),
     })
 }
 
@@ -520,6 +522,7 @@ async fn issue<E: AuditEmit + Send + Sync>(
         subject,
         identity,
         public,
+        csr,
     } = proved;
     let (trail, revocation) = (&issuing.trail, &issuing.revocation);
     let now = crate::run::unix_now();
@@ -533,11 +536,24 @@ async fn issue<E: AuditEmit + Send + Sync>(
         }
         PlaneSubject::Fixed(_) => None,
     };
+    let unsigned = |why: &dyn std::fmt::Display| {
+        eprintln!(
+            "maknaed: issue socket: {name}'s leaf for uid {} could not be signed: {why}",
+            peer.uid
+        );
+        Some(Refusal::Issuer)
+    };
     let leaf = trail
         .issue_unless(
             &revocation.issuer,
             subject,
-            (stored, public),
+            (
+                stored,
+                &Request {
+                    csr_der: csr,
+                    public_key: public,
+                },
+            ),
             peer.uid,
             now,
             async || {
@@ -557,13 +573,8 @@ async fn issue<E: AuditEmit + Send + Sync>(
         Ok(Some(leaf)) => Ok(leaf),
         Ok(None) => Err(Some(Refusal::NotEnrolled)),
         Err(Withheld::LeafLimit) => Err(Some(Refusal::LeafLimit)),
-        Err(Withheld::Signing(e)) => {
-            eprintln!(
-                "maknaed: issue socket: {name}'s leaf for uid {} could not be signed: {e}",
-                peer.uid
-            );
-            Err(Some(Refusal::Issuer))
-        }
+        Err(Withheld::Signing(e)) => Err(unsigned(&e)),
+        Err(Withheld::Outside(why)) => Err(unsigned(&why)),
         Err(Withheld::Unsaved(why)) => {
             eprintln!(
                 "maknaed: issue socket: {name}'s leaf was not issued to uid {}: the kernel graph did not store it: {why}",
@@ -612,6 +623,7 @@ mod tests {
     use super::*;
     use crate::desired::{Desired, MemControl};
     use crate::enrollment::FixedEnrollment;
+    use crate::issuer::outside_ca::{Answer, Gate, TestCa};
     use crate::issuer::{IssueTrail, KernelIssuer, KernelLeaves, ISSUE_ACTION};
     use maknae_audit_append::{AuditError, AuditRecord, SessionIds};
     use maknae_config::AgentId;
@@ -759,6 +771,7 @@ mod tests {
                 subject: egress(),
                 identity: maknae_crypto::sha384(&keys.public_key("maknae-egress").unwrap()),
                 public: maknae_crypto::ca::csr_public_key(&csr.0).unwrap(),
+                csr: csr.0.to_vec(),
             })
         );
         let stranger = IdentityKey::generate().unwrap();
@@ -1507,7 +1520,7 @@ mod tests {
         let (from, to) = validity(&leaf);
         assert!((before..=after).contains(&(from + 30)), "{from} {before}");
         assert_eq!(to - from, 30 + 259_200);
-        usable_both_ways(s.issuer.certificate_der(), &leaf, &san);
+        usable_both_ways(s.issuer.certificate_der().unwrap(), &leaf, &san);
         assert_eq!(
             s.issuer
                 .held("maknae-egress", after)
@@ -1591,7 +1604,7 @@ mod tests {
             })
             .collect();
         let issued_reason = format!(
-            "issued: serial {}, not after {}",
+            "issued: serial {}, not after {}, by maknae",
             crate::run::lower_hex(&serial(&leaf)),
             validity(&leaf).1
         );
@@ -1816,6 +1829,71 @@ mod tests {
             dropped + crate::run::ATCAP_AUDIT_QUEUE_DEPTH + 1 >= peers,
             "{dropped}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_request_the_outside_ca_cannot_sign_is_refused_as_issuer_and_recorded() {
+        let trail = Trail::new();
+        let ca = TestCa::at(crate::run::unix_now());
+        ca.then(Answer::Away);
+        let s = serving_signing(
+            as_egress(),
+            nobody_enrolled(),
+            &trail,
+            uid_only,
+            Some(ca.issuer(TD)),
+            &MemControl::default(),
+        )
+        .await;
+        let client = component(&s, egress(), s.keys.register(&egress()));
+        assert!(client.mint().await.is_err());
+        until("one record", || trail.issues().len() == 1).await;
+        let rec = &trail.issues()[0];
+        assert_eq!(
+            (
+                rec.outcome.result.as_str(),
+                rec.object.as_deref(),
+                rec.outcome.reason.as_str()
+            ),
+            (
+                "deny",
+                Some("maknae-egress"),
+                "refused: issuer; no peer context"
+            )
+        );
+        assert_eq!(ca.asked.load(Ordering::SeqCst), 1);
+        assert!(s.issuer.names().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stop_never_waits_on_an_outside_signing() {
+        let trail = Trail::new();
+        let ca = TestCa::at(crate::run::unix_now());
+        let gate = Arc::new(Gate::default());
+        ca.then(Answer::Waits(Arc::clone(&gate)));
+        let mut s = serving_signing(
+            as_egress(),
+            nobody_enrolled(),
+            &trail,
+            uid_only,
+            Some(ca.issuer(TD)),
+            &MemControl::default(),
+        )
+        .await;
+        let client = component(&s, egress(), s.keys.register(&egress()));
+        let minting = tokio::spawn(async move { client.mint().await.map(drop) });
+        within(gate.entered.notified()).await;
+        s.stop.notify_one();
+        within(&mut s.task).await.unwrap();
+        assert!(
+            trail.issues().is_empty(),
+            "nothing is recorded while it signs"
+        );
+        assert!(s.issuer.names().is_empty());
+        gate.release.notify_one();
+        within(minting).await.unwrap().ok();
+        until("the signed leaf's record", || trail.issues().len() == 1).await;
+        assert_eq!(trail.issues()[0].outcome.result, "permit");
     }
 
     #[tokio::test]

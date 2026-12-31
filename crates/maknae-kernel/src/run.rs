@@ -14615,7 +14615,10 @@ async fn boot_after_sink(
     )
     .map_err(RunError::Other)?;
     let ca = maknae_vault::CaBundle {
-        int_der: issuer.certificate_der().to_vec(),
+        int_der: issuer
+            .certificate_der()
+            .ok_or_else(|| RunError::Other("the internal issuer has no certificate".into()))?
+            .to_vec(),
     };
     let trust = maknae_vault::ControlTrust::from_pin(
         &ca,
@@ -22111,7 +22114,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             .unwrap();
             let jin =
                 maknae_vault::PlaneSubject::Agent(maknae_config::AgentId::parse("jin").unwrap());
-            let leaf = issuer.sign_for(&jin, Some([7; 48]), &public, unix_now());
+            let leaf = issuer.sign_as(&jin, Some([7; 48]), &public, unix_now());
             let revocation = &fx.reloader.revocation;
             revocation
                 .save_leaves(Duration::from_secs(30))
@@ -35150,7 +35153,7 @@ mod revocation_tests {
         )
         .unwrap();
         let identity = Some(maknae_crypto::sha384(registered));
-        let leaf = r.issuer.sign_for(&subject, identity, &key, unix_now());
+        let leaf = r.issuer.sign_as(&subject, identity, &key, unix_now());
         desired.leaves_changed();
         desired.save().unwrap();
         leaf.unwrap().serial
@@ -38852,7 +38855,7 @@ mod agent_listener_tests {
                         )
                     })
                     .collect();
-            let revoked = |name: &str, leaf: &maknae_crypto::ca::Signed| {
+            let revoked = |name: &str, leaf: &crate::issuer::IssuedLeaf| {
                 (
                     "cert".to_string(),
                     "permit".to_string(),
