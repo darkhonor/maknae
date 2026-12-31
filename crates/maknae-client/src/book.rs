@@ -4,14 +4,18 @@ use crate::store::{Conversation, EntryId, Who, NOTICE_BYTES};
 use crate::{joined, Alloc, Repo, Unbound, Untrusted};
 use alloc::collections::{BTreeSet, VecDeque};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 use maknae_proto::{
     AgentStanding, Binding, BoardUnseen, ReachSummary, SecretText, TaskCursor, TaskPage, TaskRef,
     TaskReportPage, TaskReportView, TaskState, TaskView,
 };
 use zeroize::Zeroizing;
 
+mod named;
 pub(crate) mod unsaid;
+use named::Named;
 use unsaid::Unsaid;
 
 pub const POLL_EVERY_MS: u64 = 1_000;
@@ -158,12 +162,49 @@ pub enum Link {
     Clock,
 }
 
+/// Task numbers, one sequence however many books share it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Numbers(Arc<AtomicU32>);
+
+impl Numbers {
+    /// 1, 2, and so on; stays at `u32::MAX`.
+    pub(crate) fn take(&self) -> u32 {
+        match self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        {
+            Ok(n) => n + 1,
+            Err(n) => n,
+        }
+    }
+}
+
 /// What the verb in flight was, to read its answer.
 #[derive(Debug)]
 enum Asked {
-    Collect { after: Option<u64>, away: bool },
-    Poll { from: Option<u64>, pages: u32 },
-    ListAll { opening: bool },
+    Collect {
+        after: Option<u64>,
+        away: bool,
+    },
+    /// The acknowledgement of one placed report.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 5"))]
+    Ack {
+        task: TaskRef,
+        cursor: u64,
+    },
+    /// The report of one session task.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 5"))]
+    Read,
+    /// The oldest page of the agent's reports.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 5"))]
+    Inbox,
+    Poll {
+        from: Option<u64>,
+        pages: u32,
+    },
+    ListAll {
+        opening: bool,
+    },
     Submit,
     Add(u32),
     Stop(u32),
@@ -177,7 +218,12 @@ impl Asked {
     fn typed(&self) -> bool {
         !matches!(
             self,
-            Asked::Collect { .. } | Asked::Poll { .. } | Asked::ListAll { opening: true }
+            Asked::Collect { .. }
+                | Asked::Ack { .. }
+                | Asked::Read
+                | Asked::Inbox
+                | Asked::Poll { .. }
+                | Asked::ListAll { opening: true }
         )
     }
 
@@ -201,6 +247,8 @@ struct Task {
     gone: bool,
     /// Submitted in this session.
     mine: bool,
+    /// Its report is read for this session.
+    here: bool,
 }
 
 impl Task {
@@ -212,12 +260,11 @@ impl Task {
     fn shown(&self) -> bool {
         !self.placed
             && !self.gone
-            && matches!(
-                self.state(),
-                Some(
-                    TaskState::Queued | TaskState::Working | TaskState::Held | TaskState::Reported
-                )
-            )
+            && match self.state() {
+                Some(TaskState::Queued | TaskState::Working | TaskState::Held) => true,
+                Some(TaskState::Reported) => self.here,
+                Some(TaskState::Closed) | None => false,
+            }
     }
 
     /// What a command with no number may act on.
@@ -273,6 +320,23 @@ struct Held {
     away: bool,
 }
 
+/// The report plan of line mode and of a session with one agent: one collect
+/// with no task reads every report, and its cursor acknowledges them.
+struct Cursor {
+    acked: Option<u64>,
+    placed: VecDeque<(u64, EntryId)>,
+    high: Option<u64>,
+    collected_at: u64,
+    collect_soon: bool,
+    away: bool,
+}
+
+enum Plan {
+    Cursor(Cursor),
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 4"))]
+    Named(Named),
+}
+
 /// The session's tasks and the verbs that keep them current: numbering, the
 /// poll and collect plan, the acknowledgement cursor, and what the person is
 /// told. Sends nothing itself: the caller takes each [`Op`] from
@@ -289,17 +353,13 @@ pub struct Book {
     sweep: Option<(TaskCursor, Option<u64>, u32)>,
     swept: BTreeSet<TaskRef>,
     next_poll: u64,
-    collected_at: u64,
-    collect_soon: bool,
-    acked: Option<u64>,
-    placed: VecDeque<(u64, EntryId)>,
-    high: Option<u64>,
+    plan: Plan,
+    numbers: Numbers,
     held: VecDeque<Held>,
     collect_refusal_said: bool,
     stopped: bool,
     list_read: bool,
     lines: Vec<TaskLine>,
-    away: bool,
     adopt: bool,
     unsaid: Unsaid,
     warned: bool,
@@ -346,17 +406,20 @@ impl Book {
             sweep: None,
             swept: BTreeSet::new(),
             next_poll: 0,
-            collected_at: 0,
-            collect_soon: false,
-            acked: None,
-            placed: VecDeque::new(),
-            high: None,
+            plan: Plan::Cursor(Cursor {
+                acked: None,
+                placed: VecDeque::new(),
+                high: None,
+                collected_at: 0,
+                collect_soon: false,
+                away: true,
+            }),
+            numbers: Numbers::default(),
             held: VecDeque::new(),
             collect_refusal_said: false,
             stopped: false,
             list_read: false,
             lines: Vec::new(),
-            away: true,
             adopt: false,
             unsaid: Unsaid::new(),
             warned: false,
@@ -582,6 +645,9 @@ impl Book {
     }
 
     fn stop_all(&mut self) {
+        for task in self.tasks.iter_mut().filter(|t| t.open()) {
+            task.here = true;
+        }
         self.queue.push_back((Op::StopAll, Asked::StopAll));
     }
 
@@ -655,6 +721,7 @@ impl Book {
         if conv.push_request(self.who, Some(n), shown).is_err() {
             return self.refuse(conv, Notice::ConversationFull);
         }
+        self.make_here(&task);
         let (copy, _) = add_copy(add);
         let bound = self
             .index_of(&task)
@@ -684,6 +751,9 @@ impl Book {
         let Some((n, task)) = self.target(number, conv, steer) else {
             return;
         };
+        if steer == Steer::Stop {
+            self.make_here(&task);
+        }
         self.queue.push_back(op(task, n));
     }
 
@@ -722,8 +792,13 @@ impl Book {
     }
 
     fn task_index(&self, n: u32) -> Option<usize> {
-        let at = usize::try_from(n).ok()?.checked_sub(1)?;
-        (at < self.tasks.len()).then_some(at)
+        self.tasks.iter().position(|t| t.number == n)
+    }
+
+    fn make_here(&mut self, task: &TaskRef) {
+        if let Some(at) = self.index_of(task) {
+            self.tasks[at].here = true;
+        }
     }
 
     /// The next verb to send, or `None` while one is in flight or none is due.
@@ -735,27 +810,38 @@ impl Book {
             self.flight = Some(asked);
             return Some(op);
         }
-        if let Some((after, from, pages)) = self.sweep.take() {
-            self.flight = Some(Asked::Poll { from, pages });
-            return Some(Op::Poll { after: Some(after) });
-        }
         let shown = self.tasks.iter().any(Task::shown);
+        if self.sweep.is_some() {
+            return self.poll(now, shown);
+        }
         let every = if shown {
             COLLECT_OPEN_MS
         } else {
             COLLECT_IDLE_MS
         };
-        if self.held.is_empty() && (self.collect_soon || now >= self.collected_at + every) {
-            self.collect_soon = false;
-            let after = self.ack_upto(conv).filter(|upto| Some(*upto) != self.acked);
-            self.flight = Some(Asked::Collect {
-                after,
-                away: self.away,
-            });
-            return Some(Op::Collect {
-                after: after.map(TaskCursor::from_seq),
-                task: None,
-            });
+        let upto = self.ack_upto(conv);
+        if let Plan::Cursor(c) = &mut self.plan {
+            if self.held.is_empty() && (c.collect_soon || now >= c.collected_at + every) {
+                c.collect_soon = false;
+                let after = upto.filter(|upto| Some(*upto) != c.acked);
+                self.flight = Some(Asked::Collect {
+                    after,
+                    away: c.away,
+                });
+                return Some(Op::Collect {
+                    after: after.map(TaskCursor::from_seq),
+                    task: None,
+                });
+            }
+        }
+        self.poll(now, shown)
+    }
+
+    /// The sweep's next page, or a poll when one is due.
+    fn poll(&mut self, now: u64, shown: bool) -> Option<Op> {
+        if let Some((after, from, pages)) = self.sweep.take() {
+            self.flight = Some(Asked::Poll { from, pages });
+            return Some(Op::Poll { after: Some(after) });
         }
         if (self.reread || shown) && now >= self.next_poll {
             self.reread = false;
@@ -770,25 +856,30 @@ impl Book {
     }
 
     /// The submission ordinal a poll lists after: just before the oldest shown
-    /// task, or with none shown after the newest known one, so a task a lost
-    /// answer may have created is still found.
+    /// task, or with none shown after the newest known one (under the named
+    /// plan, the newest listed), so a task a lost answer may have created is
+    /// still found.
     fn poll_from(&self) -> Option<u64> {
-        match self
+        let oldest = self
             .tasks
             .iter()
             .filter(|t| t.shown())
             .filter_map(Task::cursor)
-            .min()
-        {
-            Some(oldest) => oldest.checked_sub(1),
-            None => self.tasks.iter().filter_map(Task::cursor).max(),
+            .min();
+        match (&self.plan, oldest) {
+            (Plan::Cursor(_), Some(oldest)) => oldest.checked_sub(1),
+            (Plan::Cursor(_), None) => self.tasks.iter().filter_map(Task::cursor).max(),
+            (Plan::Named(named), oldest) => named.poll_from(oldest),
         }
     }
 
     /// The newest report cursor every report up to which has been on screen.
     fn ack_upto(&self, conv: &Conversation) -> Option<u64> {
-        let mut upto = self.acked;
-        for (cursor, id) in &self.placed {
+        let Plan::Cursor(c) = &self.plan else {
+            return None;
+        };
+        let mut upto = c.acked;
+        for (cursor, id) in &c.placed {
             if !conv.was_seen(*id) {
                 break;
             }
@@ -802,9 +893,9 @@ impl Book {
         let Some(asked) = self.flight.take() else {
             return;
         };
-        match asked {
-            Asked::Collect { .. } => self.collected_at = now,
-            Asked::Poll { .. } => self.next_poll = now + POLL_EVERY_MS,
+        match (&asked, &mut self.plan) {
+            (Asked::Collect { .. }, Plan::Cursor(c)) => c.collected_at = now,
+            (Asked::Poll { .. }, _) => self.next_poll = now + POLL_EVERY_MS,
             _ => {}
         }
         match &answer {
@@ -832,7 +923,13 @@ impl Book {
             (Asked::ListAll { opening: false } | Asked::Status(_), Err(e)) => {
                 self.say(conv, Notice::ReadFailed(e))
             }
-            (Asked::ListAll { opening: true }, Err(_)) => self.reread = true,
+            (Asked::ListAll { opening: true }, Err(_)) => match &mut self.plan {
+                Plan::Cursor(_) => self.reread = true,
+                Plan::Named(named) => named.idle(now),
+            },
+            (asked @ (Asked::Ack { .. } | Asked::Read | Asked::Inbox), answer) => {
+                self.named_done(asked, answer, now, conv)
+            }
             (Asked::Submit, Ok(Answer::Submitted(view, unbound))) => {
                 self.submitted(view, unbound, now, conv)
             }
@@ -905,7 +1002,9 @@ impl Book {
         if e.unknown() {
             self.say(conv, Notice::OutcomeUnknown(sent));
             self.reread = true;
-            self.adopt |= sent == Sent::Submit;
+            if sent == Sent::Submit {
+                self.lost_submit();
+            }
             return;
         }
         let cause = match e {
@@ -927,25 +1026,28 @@ impl Book {
         now: u64,
         conv: &mut Conversation,
     ) {
+        let Plan::Cursor(c) = &mut self.plan else {
+            return;
+        };
         self.collect_refusal_said = false;
         if after.is_some() {
-            self.acked = after;
-            self.placed.retain(|(cursor, _)| Some(*cursor) > after);
+            c.acked = after;
+            c.placed.retain(|(cursor, _)| Some(*cursor) > after);
         }
         let more = page.next.is_some();
         let mut fresh = false;
         for report in page.entries {
             let seq = report.cursor.seq();
-            if self.high.is_some_and(|high| seq <= high) {
+            if c.high.is_some_and(|high| seq <= high) {
                 continue;
             }
-            self.high = Some(seq);
+            c.high = Some(seq);
             fresh = true;
             self.held.push_back(Held { report, away });
         }
-        self.collect_soon = more && fresh;
+        c.collect_soon = more && fresh;
         if !more {
-            self.away = false;
+            c.away = false;
         }
         self.place(now, conv);
     }
@@ -958,8 +1060,10 @@ impl Book {
             self.say(conv, Notice::OutcomeUnknown(Sent::Collect));
             self.collect_refusal_said = true;
         }
-        self.high = self.acked;
-        self.placed.clear();
+        if let Plan::Cursor(c) = &mut self.plan {
+            c.high = c.acked;
+            c.placed.clear();
+        }
     }
 
     /// Moves collected reports into the conversation, oldest first, stopping
@@ -988,7 +1092,10 @@ impl Book {
             let Some(Held { report, .. }) = self.held.pop_front() else {
                 return;
             };
-            self.placed.push_back((report.cursor.seq(), id));
+            match &mut self.plan {
+                Plan::Cursor(c) => c.placed.push_back((report.cursor.seq(), id)),
+                Plan::Named(named) => named.placed(&report, id),
+            }
             if let Some(at) = self.index_of(&report.task) {
                 let task = &mut self.tasks[at];
                 task.placed = true;
@@ -1013,7 +1120,7 @@ impl Book {
     }
 
     fn number(&mut self, task: TaskRef, view: Option<TaskView>, now: u64, mine: bool) -> u32 {
-        let number = u32::try_from(self.tasks.len() + 1).unwrap_or(u32::MAX);
+        let number = self.numbers.take();
         self.tasks.push(Task {
             number,
             task,
@@ -1022,6 +1129,7 @@ impl Book {
             placed: false,
             gone: false,
             mine,
+            here: mine || matches!(self.plan, Plan::Cursor(_)),
         });
         number
     }
@@ -1034,6 +1142,7 @@ impl Book {
         now: u64,
         conv: &mut Conversation,
     ) {
+        self.listing(&page.entries, pages == 1);
         for view in page.entries {
             self.swept.insert(view.task.clone());
             self.see(view, now, conv);
@@ -1041,6 +1150,12 @@ impl Book {
         match page.next {
             Some(next) if pages < SWEEP_PAGES => self.sweep = Some((next, from, pages + 1)),
             Some(_) => {}
+            None if matches!(self.plan, Plan::Named(_)) => {
+                self.list_read |= from.is_none();
+                let swept = core::mem::take(&mut self.swept);
+                self.listed_whole(from, &swept, now, conv);
+                self.swept = swept;
+            }
             None => {
                 self.list_read |= from.is_none();
                 self.adopt = false;
@@ -1059,10 +1174,12 @@ impl Book {
         if self.index_of(&view.task).is_some() {
             return self.update(view, now, conv);
         }
-        if matches!(
-            view.state,
-            TaskState::Queued | TaskState::Working | TaskState::Held | TaskState::Reported
-        ) {
+        let numbered = match view.state {
+            TaskState::Queued | TaskState::Working | TaskState::Held => true,
+            TaskState::Reported => matches!(self.plan, Plan::Cursor(_)),
+            TaskState::Closed => false,
+        };
+        if numbered {
             self.number(view.task.clone(), None, now, self.adopt);
             self.update(view, now, conv);
         }
@@ -1093,6 +1210,20 @@ impl Book {
 
     fn listed(&mut self, opening: bool, all: Vec<TaskView>, now: u64, conv: &mut Conversation) {
         self.list_read = true;
+        let whole = match self.plan {
+            Plan::Cursor(_) => None,
+            Plan::Named(_) => {
+                self.listing(&all, true);
+                Some(all.iter().map(|v| v.task.clone()).collect::<BTreeSet<_>>())
+            }
+        };
+        self.list_views(opening, all, now, conv);
+        if let Some(listed) = whole {
+            self.listed_whole(None, &listed, now, conv);
+        }
+    }
+
+    fn list_views(&mut self, opening: bool, all: Vec<TaskView>, now: u64, conv: &mut Conversation) {
         if opening {
             for view in all {
                 self.see(view, now, conv);
@@ -1129,6 +1260,7 @@ impl Book {
         let n = match self.index_of(&view.task) {
             Some(at) => {
                 self.tasks[at].mine = true;
+                self.tasks[at].here = true;
                 self.tasks[at].number
             }
             None => self.number(view.task.clone(), None, now, true),
@@ -1163,6 +1295,13 @@ impl Book {
     pub fn signed_out(&mut self, conv: &mut Conversation) {
         if !self.stopped {
             self.say(conv, Notice::SignedOut);
+        }
+        self.halt();
+    }
+
+    /// Polls no more and shows no task, as a sign-out does, saying nothing.
+    pub(crate) fn halt(&mut self) {
+        if !self.stopped {
             self.lost = self.count_queued(Asked::steering)
                 + usize::from(self.flight.as_ref().is_some_and(Asked::steering));
         }
@@ -1182,7 +1321,11 @@ impl Book {
         if self.flight.is_some() || !self.queue.is_empty() || self.sweep.is_some() {
             return false;
         }
-        let unacked = !self.placed.is_empty() && self.connection == Link::Connected;
+        let placed = match &self.plan {
+            Plan::Cursor(c) => !c.placed.is_empty(),
+            Plan::Named(named) => named.unacknowledged(),
+        };
+        let unacked = placed && self.connection == Link::Connected;
         if !wait {
             return !unacked;
         }
@@ -1192,8 +1335,10 @@ impl Book {
 
     /// Asks for the acknowledging collect now rather than at its time.
     pub fn hurry(&mut self) {
-        if !self.placed.is_empty() {
-            self.collect_soon = true;
+        if let Plan::Cursor(c) = &mut self.plan {
+            if !c.placed.is_empty() {
+                c.collect_soon = true;
+            }
         }
     }
 

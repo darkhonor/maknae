@@ -111,6 +111,7 @@ pub(crate) fn warns(notice: &Notice) -> bool {
         | Notice::NotSent { .. }
         | Notice::Refused
         | Notice::ReadFailed(_)
+        | Notice::InboxFailed(_)
         | Notice::Unanswered(_)
         | Notice::UnexpectedAnswer
         | Notice::SignedOut => true,
@@ -130,6 +131,7 @@ pub(crate) fn warns(notice: &Notice) -> bool {
         | Notice::State { .. }
         | Notice::NoSuchTask(_)
         | Notice::NoOpenTask(_)
+        | Notice::ReadElsewhere(_)
         | Notice::BoardUnseen(_)
         | Notice::MoreNotShown
         | Notice::Help
@@ -563,6 +565,17 @@ impl Words {
             Notice::NotSent { sent, cause } => out.not_sent(*sent, cause),
             Notice::Refused => out.put("the kernel refused it"),
             Notice::ReadFailed(failure) => out.read_failed(failure),
+            Notice::ReadElsewhere(n) => {
+                out.task(*n);
+                out.put(": its report was collected elsewhere");
+            }
+            Notice::InboxFailed(failure) => {
+                out.put("could not read ");
+                out.put(&self.agent);
+                out.put("'s reports: ");
+                out.read_failed(failure);
+                out.put("; enter /inbox again");
+            }
             Notice::Unanswered(n) => out.unanswered(*n),
             Notice::UnexpectedAnswer => {
                 out.put("the kernel answered with something other than what was asked");
@@ -1783,6 +1796,8 @@ mod tests {
             ),
             (Notice::Refused, true),
             (Notice::ReadFailed(Failure::Unreadable), true),
+            (Notice::InboxFailed(Failure::Unreadable), true),
+            (Notice::ReadElsewhere(3), false),
             (Notice::Unanswered(1), true),
             (Notice::UnexpectedAnswer, true),
             (Notice::BoardUnseen(BoardUnseen::Exact(1)), false),
@@ -2121,6 +2136,15 @@ mod tests {
             (
                 Notice::ReadFailed(Failure::NotSent(untrusted("why\tnot"))),
                 "why\\u{0009}not".into(),
+            ),
+            (Notice::ReadElsewhere(3), "#3: its report was collected elsewhere".into()),
+            (
+                Notice::InboxFailed(Failure::Unreachable { maybe_sent: false }),
+                "could not read h\\u{001b}obi's reports: the kernel could not be reached; try again; enter /inbox again".into(),
+            ),
+            (
+                Notice::InboxFailed(Failure::NotSent(untrusted("why\tnot"))),
+                "could not read h\\u{001b}obi's reports: why\\u{0009}not; enter /inbox again".into(),
             ),
             (
                 Notice::Unanswered(1),

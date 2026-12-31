@@ -616,6 +616,8 @@ files = [
   "crates/maknae-client/src/book.rs",
   # #887: notices waiting for room. One lost or said out of order leaves a refusal or a warning unsaid.
   "crates/maknae-client/src/book/unsaid.rs",
+  # #887: the report plan of a session over several agents. An acknowledgement that names no task, or goes out before its report was seen, removes reports nobody read; a refused read asked again at once floods the kernel.
+  "crates/maknae-client/src/book/named.rs",
   "crates/maknae-client/src/command.rs",
   # #885: what the session tells the person, as typed facts. An untrusted part left out of the count lets a notice store past the conversation's cap.
   "crates/maknae-client/src/notice.rs",

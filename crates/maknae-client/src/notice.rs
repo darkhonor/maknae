@@ -119,6 +119,10 @@ pub enum Notice {
     },
     Refused,
     ReadFailed(Failure),
+    /// A session task's report is gone from the kernel, read by another session.
+    ReadElsewhere(u32),
+    /// The agent's waiting reports could not be read.
+    InboxFailed(Failure),
     Unanswered(u32),
     UnexpectedAnswer,
     BoardUnseen(BoardUnseen),
@@ -145,7 +149,8 @@ impl Notice {
                 cause: Cause::Other(why),
                 ..
             }
-            | Notice::ReadFailed(Failure::NotSent(why)) => why.len(),
+            | Notice::ReadFailed(Failure::NotSent(why))
+            | Notice::InboxFailed(Failure::NotSent(why)) => why.len(),
             Notice::Submitted(_)
             | Notice::StartedBeside(_)
             | Notice::Added(_)
@@ -171,6 +176,8 @@ impl Notice {
             | Notice::NotSent { .. }
             | Notice::Refused
             | Notice::ReadFailed(_)
+            | Notice::ReadElsewhere(_)
+            | Notice::InboxFailed(_)
             | Notice::Unanswered(_)
             | Notice::UnexpectedAnswer
             | Notice::BoardUnseen(_)
@@ -243,6 +250,9 @@ mod tests {
             (Notice::ReadFailed(Failure::NotSent(text(12))), 12),
             (Notice::ReadFailed(Failure::Unreadable), 0),
             (Notice::Submitted(3), 0),
+            (Notice::InboxFailed(Failure::NotSent(text(13))), 13),
+            (Notice::InboxFailed(Failure::Clock), 0),
+            (Notice::ReadElsewhere(3), 0),
         ];
         for (notice, len) in rows {
             assert_eq!(notice.untrusted_len(), len, "{notice:?}");
