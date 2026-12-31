@@ -9,7 +9,7 @@ use maknae_config::AgentId;
 use maknae_proto::{AgentEntry, AgentStanding, TaskState};
 
 /// The widest a name stands in a list; the longest agent name has 32 bytes.
-const NAME_COLS_MAX: usize = 24;
+const NAME_COLS_MAX: usize = 18;
 
 /// The agent list as the core takes it: a name `AgentId::parse` refuses is
 /// left out and counted undecided.
@@ -573,6 +573,26 @@ mod tests {
         let agents = agent_listing(&desk);
         let first = &agents.rows[0].text;
         assert!(first.contains("…") && first.contains("1 open"), "{first}");
+    }
+
+    #[test]
+    fn beside_a_long_name_every_word_of_a_busy_agent_fits_the_list() {
+        let long = "a".repeat(32);
+        let mut jin = entry("jin", AgentStanding::Enrolled, 12);
+        jin.board = true;
+        let entries = [enrolled(&long), jin];
+        let open = (1..=12)
+            .map(|n| view("jin", n, TaskState::Working, 1))
+            .collect();
+        let (desk, _) = desk(&entries, 0, &[(long.as_str(), vec![]), ("jin", open)]);
+        let agents = agent_listing(&desk);
+        let rows = texts(&agents);
+        assert!(rows[0].ends_with('…'), "{rows:?}");
+        assert!(
+            rows[1].ends_with("12 open  board on  12 reports waiting"),
+            "{rows:?}"
+        );
+        assert!(rows.iter().all(|row| cols(row) <= 58), "{rows:?}");
     }
 
     #[test]
