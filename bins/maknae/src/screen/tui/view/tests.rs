@@ -1094,6 +1094,55 @@ fn input_rows_break_between_words_and_the_cursor_is_where_the_next_character_goe
 }
 
 #[test]
+fn every_command_help_fits_the_menu_and_a_short_menu_says_how_many_more() {
+    let mut f = Fixture::said(TRUE);
+    f.menu = crate::tasking::text::menu("");
+    f.typed("/");
+    let (buf, _) = f.draw(80, 40);
+    let (top, _) = input_top(&buf);
+    let n = f.menu.len();
+    assert_eq!(n, 7);
+    assert!(n <= MENU_ROWS_MAX);
+    let names = f.menu.iter().map(|i| i.name.chars().count()).max().unwrap();
+    let room = usize::from(MENU_COLS) - 4 - names - 2;
+    for (k, item) in f.menu.iter().enumerate() {
+        assert!(
+            item.help.chars().count() <= room,
+            "{} {}",
+            item.name,
+            item.help
+        );
+        let y = top - 1 - u16::try_from(n - k).unwrap();
+        let want = format!("{:names$}  {}", item.name, item.help);
+        assert_eq!(cells(&buf, 2, y, MENU_COLS - 4), want);
+    }
+    assert!(
+        row(&buf, top - 1).starts_with("╰──"),
+        "{}",
+        row(&buf, top - 1)
+    );
+    assert!(!row(&buf, top - 1).contains("more"));
+
+    let (buf, _) = f.draw(80, 16);
+    let (top, _) = input_top(&buf);
+    let bottom = row(&buf, top - 1);
+    assert_eq!(
+        &bottom[bottom.len() - " 4 more ─╯".len()..],
+        " 4 more ─╯",
+        "{bottom}"
+    );
+    let x = u16::try_from(bottom.chars().count()).unwrap() - 2 - " 4 more ".len() as u16;
+    for at in x..x + 8 {
+        assert_eq!(
+            Some(buf[(at, top - 1)].fg),
+            TRUE.style(Role::Dim).fg,
+            "{at}"
+        );
+    }
+    assert_eq!(buf[(x - 1, top - 1)].symbol(), "─");
+}
+
+#[test]
 fn the_input_is_wrapped_again_only_when_its_text_or_width_changes() {
     let mut f = Fixture::said(TRUE);
     f.typed("first");
@@ -1247,14 +1296,16 @@ fn the_menu_sits_above_the_input_and_gives_way_before_the_conversation() {
     f.menu(&names);
     let items = |buf: &Buffer| rows(buf).iter().filter(|r| r.starts_with("│ /c")).count();
     let (buf, _) = f.draw(80, 24);
-    assert_eq!(items(&buf), 5);
+    assert_eq!(items(&buf), 9);
     for (h, want, conversation) in [
         (10, 0, 3),
         (12, 0, 4),
         (14, 1, 3),
         (15, 2, 3),
         (16, 3, 3),
-        (19, 5, 4),
+        (19, 6, 3),
+        (22, 9, 3),
+        (23, 9, 4),
     ] {
         let (buf, _) = f.draw(80, h);
         assert_eq!(items(&buf), want, "{h}");

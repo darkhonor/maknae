@@ -31,11 +31,8 @@ pub const CONVERSATION_FULL: &str =
     "unread reports fill the conversation: scroll down to read them, then send this again";
 
 const COMMANDS: [(&str, &str); 7] = [
-    ("/add", "[n] <text>: add to task n, or the newest open task"),
-    (
-        "/stop",
-        "[n | all]: stop task n, or the newest open task; all: all of your work",
-    ),
+    ("/add", "[n] <text>: add to task n, or the newest one"),
+    ("/stop", "[n | all]: stop task n, the newest one, or all"),
     ("/drop", "[n]: drop task n, or the newest open task"),
     ("/status", "[n]: one task in full, or every open task"),
     ("/list", "every task you have with this agent"),
@@ -2142,8 +2139,8 @@ mod tests {
             (
                 Notice::Help,
                 [
-                    "/add [n] <text>: add to task n, or the newest open task",
-                    "/stop [n | all]: stop task n, or the newest open task; all: all of your work",
+                    "/add [n] <text>: add to task n, or the newest one",
+                    "/stop [n | all]: stop task n, the newest one, or all",
                     "/drop [n]: drop task n, or the newest open task",
                     "/status [n]: one task in full, or every open task",
                     "/list every task you have with this agent",

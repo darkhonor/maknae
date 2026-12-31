@@ -26,7 +26,7 @@ pub(crate) const TEXT_COLS_MAX: u16 = 110;
 /// The columns of an entry's mark, between the frame's edge and the text.
 const GUTTER: u16 = 2;
 const INPUT_ROWS_MAX: usize = 3;
-const MENU_ROWS_MAX: usize = 5;
+const MENU_ROWS_MAX: usize = 9;
 const MENU_COLS: u16 = 62;
 /// Above this width the conversation and the input are centred in [`CENTRED_COLS`].
 const WIDE_COLS: u16 = 130;
@@ -262,7 +262,8 @@ impl View {
             paint.task_line(cx + 1, menu_top - 1, col - 2, summary);
         }
         if items > 0 {
-            paint.menu(cx, menu_top, MENU_COLS.min(col), &scene.menu[..items]);
+            let more = scene.menu.len() - items;
+            paint.menu(cx, menu_top, MENU_COLS.min(col), &scene.menu[..items], more);
         }
         let area = Rect::new(cx, region, col, region_end - region);
         if let Some(top) = viewport.top(page) {
@@ -749,11 +750,16 @@ impl Paint<'_, '_> {
         self.parts(x, y, width, &parts);
     }
 
-    fn menu(&mut self, x: u16, y: u16, width: u16, items: &[MenuItem]) {
+    /// The menu's first `items`, and on its bottom border how many `more` there are.
+    fn menu(&mut self, x: u16, y: u16, width: u16, items: &[MenuItem], more: usize) {
         let height = u16::try_from(items.len()).unwrap_or(0) + 2;
         self.frame(Rect::new(x, y, width, height), Role::Accent);
         let inner = width - 4;
         self.parts(x + 2, y, inner, &[Part::new(" Commands ", Role::Accent)]);
+        if more > 0 {
+            let more = format!(" {more} more ");
+            self.right(x + 2, y + height - 1, inner, &[Part::new(&more, Role::Dim)]);
+        }
         let names = inner / 2;
         let name_cols = items
             .iter()
