@@ -30,7 +30,7 @@ fn control_roots(pin: &CaBundle, own_ca: bool) -> Result<RootCertStore, VaultErr
 }
 
 impl ControlTrust {
-    /// Every handshake it checks is checked against `crl` too. With Maknae's own CA the pinned
+    /// Every leaf it admits is checked against `crl` too. With Maknae's own CA the pinned
     /// issuer's key must be ML-DSA-87; an outside CA's may be any.
     pub fn from_pin(
         pin: &CaBundle,

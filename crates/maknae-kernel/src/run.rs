@@ -34949,7 +34949,7 @@ mod revocation_tests {
     const OWN_LEAF: &str = "maknaed: crl: the revocation list names the kernel's own leaf";
 
     #[test]
-    fn publish_lists_every_stored_revocation_and_needs_no_issuer() {
+    fn publish_lists_every_stored_revocation_in_order() {
         let mem = MemControl::default();
         let until = unix_now() + 3_600;
         let earlier = Desired::over(&mem, 1).unwrap();
