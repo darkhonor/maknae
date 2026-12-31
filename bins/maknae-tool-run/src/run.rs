@@ -1833,11 +1833,12 @@ mod tests {
     #[test]
     fn start_refuses_bad_arguments_and_an_untrusted_configuration() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let usage = main(args(&["--audience"]), dir.path())
+        let copy = dir.path().join("external.yaml");
+        let usage = main(args(&["--audience"]), dir.path(), &copy)
             .unwrap_err()
             .to_string();
         assert!(usage.starts_with("usage:"), "{usage}");
-        let untrusted = main(args(&["--audience", "agents"]), dir.path())
+        let untrusted = main(args(&["--audience", "agents"]), dir.path(), &copy)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1860,7 +1861,7 @@ mod tests {
             ca_dir: "/nonexistent-845".into(),
         };
         assert_eq!(
-            start(Audience::People, trust).err(),
+            start(Audience::People, trust, maknae_crypto::Internal::default()).err(),
             Some(End::Refused(RuntimeRefusal::RunnerNotRoot.to_string()))
         );
     }
