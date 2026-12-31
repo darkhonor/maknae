@@ -60,7 +60,7 @@ impl Fixture {
             banner: None,
             facts: Facts {
                 agent: "hobi".into(),
-                agents: 3,
+                agents: Some(3),
                 directory: "~/src/site".into(),
                 binds: vec!["example/site".into()],
             },
@@ -697,6 +697,42 @@ fn a_stale_state_marks_the_counts_last_known_and_never_says_nothing_waiting() {
                 !text.contains("tasks") && !text.contains("(last known)"),
                 "{text}"
             );
+        }
+    }
+}
+
+#[test]
+fn an_agent_count_not_known_is_not_shown_and_leaves_no_separator() {
+    for counted in [true, false] {
+        for (w, h) in [(200, 46), (80, 24), (40, 11)] {
+            let mut f = Fixture::said(TRUE);
+            f.facts.agents = None;
+            f.summary = Summary {
+                counts: counts(2, 0).filter(|_| counted),
+                ..summary(HeaderState::Connected)
+            };
+            let (buf, _) = f.draw(w, h);
+            let header: Vec<String> = (0..rule(&buf)).map(|y| row(&buf, y)).collect();
+            let text = header.join("\n");
+            let at = format!("{counted} {w}x{h}\n{text}");
+            assert!(!text.contains("agent"), "{at}");
+            assert_eq!(text.contains("2 tasks"), counted, "{at}");
+            if w == 200 {
+                let want = if counted {
+                    "● connected │ 2 tasks"
+                } else {
+                    "● connected"
+                };
+                assert!(header[0].ends_with(want), "{at}");
+                assert_eq!(text.matches('│').count(), usize::from(counted), "{at}");
+            } else {
+                assert!(!text.contains('│'), "{at}");
+                assert_eq!(
+                    header.iter().any(|r| r.ends_with(" 2 tasks")),
+                    counted,
+                    "{at}"
+                );
+            }
         }
     }
 }

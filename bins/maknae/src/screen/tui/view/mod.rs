@@ -75,8 +75,8 @@ const HINT_COLS: u16 = 7;
 /// What the session knows of where it runs, read once at its start.
 pub(crate) struct Facts {
     pub agent: String,
-    /// The agents the person may task.
-    pub agents: usize,
+    /// The agents the person may task, when every agent's standing was decided.
+    pub agents: Option<usize>,
     pub directory: String,
     /// What a request sent now would ask to bind.
     pub binds: Vec<String>,
@@ -176,7 +176,11 @@ impl View {
         let state = header.state();
         let counts = header.counts();
         let news = header.news();
-        let joined = [&state[..], &[Header::SEPARATOR], &counts[..]].concat();
+        let joined = if counts.is_empty() {
+            state.to_vec()
+        } else {
+            [&state[..], &[Header::SEPARATOR], &counts[..]].concat()
+        };
         let beside = w - BESIDE_LOGO - 1;
         let one_row = w >= FULL_COLS && paint.fit(&joined, beside).is_some();
         let news_beside = one_row && paint.fit(&news, beside).is_some();
@@ -389,8 +393,7 @@ struct Header {
     stale: bool,
     /// The task list was read, so the task counts are known.
     counted: bool,
-    agents: String,
-    agents_word: &'static str,
+    agents: Option<(String, &'static str)>,
     tasks: String,
     tasks_word: &'static str,
     held: String,
@@ -407,7 +410,7 @@ impl Header {
         role: Role::Line,
     };
 
-    fn new(summary: &Summary, agents: usize, look: Look) -> Header {
+    fn new(summary: &Summary, agents: Option<usize>, look: Look) -> Header {
         let state = summary.state;
         let stale = stale(state);
         let counts = summary.counts;
@@ -455,8 +458,7 @@ impl Header {
             state,
             stale,
             counted: counts.is_some(),
-            agents: agents.to_string(),
-            agents_word: if agents == 1 { " agent" } else { " agents" },
+            agents: agents.map(|n| (n.to_string(), if n == 1 { " agent" } else { " agents" })),
             tasks: tasks.to_string(),
             tasks_word: if tasks == 1 { " task" } else { " tasks" },
             held: if held > 0 {
@@ -491,16 +493,19 @@ impl Header {
         ]
     }
 
+    /// Empty when no count is known.
     fn counts(&self) -> Vec<Part<'_>> {
-        let mut parts = vec![
-            Part::new(&self.agents, Role::Agent),
-            Part::new(self.agents_word, Role::Text),
-        ];
+        let mut parts = Vec::new();
+        if let Some((n, word)) = &self.agents {
+            parts.extend([Part::new(n, Role::Agent), Part::new(word, Role::Text)]);
+        }
         if !self.counted {
             return parts;
         }
+        if !parts.is_empty() {
+            parts.push(Self::SEPARATOR);
+        }
         parts.extend([
-            Self::SEPARATOR,
             Part::new(&self.tasks, Role::Agent),
             Part::new(self.tasks_word, Role::Text),
         ]);

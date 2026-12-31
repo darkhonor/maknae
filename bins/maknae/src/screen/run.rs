@@ -665,7 +665,7 @@ mod tests {
     fn facts() -> Facts {
         Facts {
             agent: "hobi".into(),
-            agents: 1,
+            agents: Some(1),
             directory: String::new(),
             binds: Vec::new(),
         }

@@ -868,11 +868,18 @@ fn facts(
     home: Option<&Path>,
     hints: &Hints,
 ) -> Facts {
-    let agents = roster
-        .entries
-        .iter()
-        .filter(|e| e.standing == AgentStanding::Enrolled)
-        .count();
+    let decided = roster.undecided == 0
+        && roster
+            .entries
+            .iter()
+            .all(|e| e.standing != AgentStanding::Undecided);
+    let agents = decided.then(|| {
+        roster
+            .entries
+            .iter()
+            .filter(|e| e.standing == AgentStanding::Enrolled)
+            .count()
+    });
     let directory = cwd.map_or_else(String::new, |cwd| {
         match home.and_then(|home| cwd.strip_prefix(home).ok()) {
             Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
@@ -2507,7 +2514,7 @@ mod tests {
         let at = |cwd: Option<&str>| facts(&roster, "hobi", cwd.map(Path::new), Some(home), &hints);
         let got = at(Some("/home/alex/src/site"));
         assert_eq!(got.agent, "hobi");
-        assert_eq!(got.agents, 2);
+        assert_eq!(got.agents, Some(2));
         assert_eq!(got.directory, "~/src/site");
         assert_eq!(got.binds, ["example/site"]);
         for (cwd, shown) in [
@@ -2527,6 +2534,31 @@ mod tests {
             .is_empty());
         let homeless = facts(&roster, "hobi", Some(Path::new("/srv")), None, &hints);
         assert_eq!(homeless.directory, "/srv");
+    }
+
+    #[test]
+    fn facts_count_no_agents_while_any_agent_is_undecided() {
+        let hints = Hints {
+            forges: None,
+            remotes: Remotes(Vec::new()),
+        };
+        let decided = [
+            ("hobi", AgentStanding::Enrolled),
+            ("jin", AgentStanding::Contained),
+        ];
+        let undecided = [
+            ("hobi", AgentStanding::Enrolled),
+            ("jin", AgentStanding::Undecided),
+        ];
+        for (entries, unnamed, want) in [
+            (&decided[..], 0, Some(1)),
+            (&decided[..], 1, None),
+            (&undecided[..], 0, None),
+        ] {
+            let roster = Fake::new(entries, unnamed).roster;
+            let got = facts(&roster, "hobi", None, None, &hints);
+            assert_eq!(got.agents, want, "{entries:?} {unnamed}");
+        }
     }
 
     #[test]
