@@ -116,10 +116,11 @@ pub(crate) trait Commands {
     fn names(&self) -> &[String];
 }
 
-/// What Tab adds to `line`, the start of one of `names` with no white space
-/// typed yet: the rest and a space when one matches, else what every match shares.
+/// What Tab adds to `line`, a `/` command or an `@` name begun with no white
+/// space typed yet: the rest and a space when one of `names` matches, else
+/// what every match shares.
 pub(crate) fn complete<'n>(line: &str, names: impl IntoIterator<Item = &'n str>) -> Option<String> {
-    if line.contains(char::is_whitespace) {
+    if !line.starts_with(['/', '@']) || line.contains(char::is_whitespace) {
         return None;
     }
     let mut found = names.into_iter().filter(|name| name.starts_with(line));
@@ -140,6 +141,44 @@ pub(crate) fn complete<'n>(line: &str, names: impl IntoIterator<Item = &'n str>)
         return (!rest.is_empty()).then(|| rest.into());
     }
     Some(format!("{rest} "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::complete;
+
+    #[test]
+    fn tab_completes_only_a_command_or_a_name_begun_at_the_start_of_the_line() {
+        let commands = ["/help", "/tasks", "/stop", "/status"];
+        let agents = ["@jin", "@jimin", "@지민", "@지수"];
+        for (line, want) in [
+            ("", None),
+            ("h", None),
+            ("x/he", None),
+            ("/", None),
+            ("/he", Some("lp ")),
+            ("/s", Some("t")),
+            ("/st", None),
+            ("/sto", Some("p ")),
+            ("/help", Some(" ")),
+            ("/help x", None),
+            ("/nope", None),
+        ] {
+            assert_eq!(complete(line, commands), want.map(String::from), "{line:?}");
+        }
+        for (line, want) in [
+            ("", None),
+            ("@j", Some("i")),
+            ("@jin", Some(" ")),
+            ("@", None),
+            ("@지", None),
+            ("@지민", Some(" ")),
+            ("j", None),
+        ] {
+            assert_eq!(complete(line, agents), want.map(String::from), "{line:?}");
+        }
+        assert_eq!(complete("@", ["@지민", "@지수"]), Some("지".into()));
+    }
 }
 
 #[cfg(test)]
