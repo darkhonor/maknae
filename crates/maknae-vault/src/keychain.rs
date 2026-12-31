@@ -23,6 +23,23 @@ pub(crate) fn read_plane_secret(
     )
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn read_seal_key_items(
+    pointer: &Path,
+) -> Result<maknae_io::MaknaeSecretBytes, VaultError> {
+    let plane = KeychainPlane::Egress;
+    let expected_uid = maknae_io::user_by_name(plane.account_name())
+        .ok()
+        .flatten()
+        .map(|u| u.uid.as_raw());
+    crate::keychain_policy::read_egress_seal_key_gated(
+        nix::unistd::geteuid().as_raw(),
+        expected_uid,
+        || maknae_config::load_root_file(pointer).map_err(VaultError::from),
+        |item| read_item_from(Path::new(crate::SYSTEM_KEYCHAIN), item),
+    )
+}
+
 /// A plane's own item, read without a pointer, only when this process runs as its account.
 #[cfg(target_os = "macos")]
 pub(crate) fn read_plane_item(plane: KeychainPlane) -> Result<Zeroizing<String>, VaultError> {
@@ -214,6 +231,15 @@ pub(crate) fn read_plane_secret(
     _pointer: &Path,
     _plane: KeychainPlane,
 ) -> Result<Zeroizing<String>, VaultError> {
+    Err(VaultError::CredentialSource(
+        "the keychain source exists only on macOS".to_string(),
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn read_seal_key_items(
+    _pointer: &Path,
+) -> Result<maknae_io::MaknaeSecretBytes, VaultError> {
     Err(VaultError::CredentialSource(
         "the keychain source exists only on macOS".to_string(),
     ))

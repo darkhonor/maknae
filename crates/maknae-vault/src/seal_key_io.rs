@@ -1,7 +1,5 @@
-use crate::keychain::{observe_pointer, read_plane_secret};
-use crate::secret_source::{
-    resolve_egress_seal_key_source, seal_key_bytes, seal_key_from_hex, EgressSealKeySource,
-};
+use crate::keychain::{observe_pointer, read_seal_key_items};
+use crate::secret_source::{resolve_egress_seal_key_source, seal_key_bytes, EgressSealKeySource};
 use crate::{KeychainPlane, VaultError, SEAL_KEY_BYTES};
 use maknae_io::{MaknaeSecret, MaknaeSecretBytes};
 use std::path::Path;
@@ -19,9 +17,7 @@ pub fn read_egress_seal_key(
             let key = crate::read_storage_within(&path, Some(SEAL_KEY_BYTES as u64))?;
             seal_key_bytes(key)
         }
-        EgressSealKeySource::Keychain(pointer) => {
-            seal_key_from_hex(&read_plane_secret(&pointer, KeychainPlane::Egress)?)
-        }
+        EgressSealKeySource::Keychain(pointer) => read_seal_key_items(&pointer),
     }
 }
 

@@ -150,7 +150,7 @@ pub enum EnrollError {
     GraphKeyShape,
     /// A keychain operation (delete/add/verify) on a plane's System keychain
     /// item failed, or the add landed elsewhere.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(test, target_os = "macos"))]
     Keychain {
         op: &'static str,
         detail: String,
@@ -351,7 +351,7 @@ impl std::fmt::Display for EnrollError {
                 f,
                 "the kernel graph key's hex form is not 64 lower-case hex digits — refusing to hand it to the keychain"
             ),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(test, target_os = "macos"))]
             EnrollError::Keychain { op, detail } => write!(f, "keychain {op} failed: {detail}"),
             #[cfg(target_os = "macos")]
             EnrollError::NotDeveloperIdSigned { binary, reason } => write!(

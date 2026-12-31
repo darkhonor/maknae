@@ -1,5 +1,5 @@
 use super::EnrollError;
-use maknae_vault::{KeychainPlane, KEYCHAIN_ACCOUNT, SYSTEM_KEYCHAIN};
+use maknae_vault::{KeychainPlane, KEYCHAIN_ACCOUNT, KEYCHAIN_ACCOUNT_REST, SYSTEM_KEYCHAIN};
 use zeroize::Zeroizing;
 
 #[cfg(target_os = "macos")]
@@ -16,6 +16,9 @@ pub(crate) const MAKNAE_BINARY: &str = "/usr/local/bin/maknae";
 const MAKNAE_SIGNING_IDENTIFIER: &str = "io.maknae.maknae";
 const DEVELOPER_ID_CA_OID: &str = "1.2.840.113635.100.6.2.6";
 const DEVELOPER_ID_LEAF_OID: &str = "1.2.840.113635.100.6.1.13";
+/// The longest line `security -i` reads whole: Apple's `MAX_LINE_LEN` is 4096, its NUL included.
+pub(crate) const SECURITY_LINE_MAX: usize = 4095;
+const SEAL_KEY_HALF_HEX: usize = maknae_vault::SEAL_KEY_BYTES;
 
 pub(crate) fn validate_secret_id(s: &str) -> Result<(), EnrollError> {
     let b = s.as_bytes();
@@ -120,6 +123,43 @@ pub(crate) fn add_command(
     cmd
 }
 
+/// The add line, refused before any program runs when `security -i` would cut it: the cut-off
+/// tail would be read as another command.
+pub(crate) fn bounded_add_command(
+    secret: &str,
+    service: &str,
+    account: &str,
+    binary: &str,
+) -> Result<Zeroizing<String>, EnrollError> {
+    let cmd = add_command(secret, service, account, binary);
+    if cmd.len() > SECURITY_LINE_MAX {
+        return Err(EnrollError::Keychain {
+            op: "add",
+            detail: format!(
+                "the line that adds {service} account {account} is {} bytes, and security reads at most {SECURITY_LINE_MAX}",
+                cmd.len()
+            ),
+        });
+    }
+    Ok(cmd)
+}
+
+/// A failed add names the item and the exit status; its output may echo the secret it carried.
+pub(crate) fn add_failure(service: &str, account: &str, out: &std::process::Output) -> EnrollError {
+    EnrollError::Keychain {
+        op: "add",
+        detail: format!(
+            "adding {service} account {account}: security {}",
+            out.status
+        ),
+    }
+}
+
+/// The two items' contents of the Egress Daemon's seal key hex, already validated.
+pub(crate) fn seal_key_halves(hex: &str) -> (&str, &str) {
+    hex.split_at(hex.len().min(SEAL_KEY_HALF_HEX))
+}
+
 pub(crate) fn delete_args<'a>(service: &'a str, account: &'a str) -> [&'a str; 6] {
     [
         "delete-generic-password",
@@ -214,7 +254,9 @@ pub(crate) async fn seal_secret_macos(
     team: &str,
 ) -> Result<(), EnrollError> {
     validate_item_content(plane, secret)?;
-    delete_item(plane.service(), KEYCHAIN_ACCOUNT).await?;
+    for account in plane.accounts() {
+        delete_item(plane.service(), account).await?;
+    }
     add_secret_macos(secret, plane, binary, team).await
 }
 
@@ -331,15 +373,53 @@ pub(crate) async fn add_secret_macos(
     team: &str,
 ) -> Result<(), EnrollError> {
     validate_item_content(plane, secret)?;
-    add_verified_item(
-        secret,
-        plane.service(),
-        KEYCHAIN_ACCOUNT,
+    match plane {
+        KeychainPlane::Egress => add_seal_key_items(secret, binary, team).await,
+        KeychainPlane::Graph
+        | KeychainPlane::EgressIdentity
+        | KeychainPlane::ProxyIdentity
+        | KeychainPlane::Issuer
+        | KeychainPlane::RootCa
+        | KeychainPlane::ClientIssuer => {
+            add_verified_item(
+                secret,
+                plane.service(),
+                KEYCHAIN_ACCOUNT,
+                binary,
+                signing_identifier(plane),
+                team,
+            )
+            .await
+        }
+    }
+}
+
+/// Both items or neither: a failed second add removes the first.
+#[cfg(target_os = "macos")]
+async fn add_seal_key_items(hex: &str, binary: &str, team: &str) -> Result<(), EnrollError> {
+    let plane = KeychainPlane::Egress;
+    let (service, identifier) = (plane.service(), signing_identifier(plane));
+    let (first, rest) = seal_key_halves(hex);
+    add_verified_item(first, service, KEYCHAIN_ACCOUNT, binary, identifier, team).await?;
+    let Err(e) = add_verified_item(
+        rest,
+        service,
+        KEYCHAIN_ACCOUNT_REST,
         binary,
-        signing_identifier(plane),
+        identifier,
         team,
     )
     .await
+    else {
+        return Ok(());
+    };
+    Err(match delete_item(service, KEYCHAIN_ACCOUNT).await {
+        Ok(()) => e,
+        Err(left) => EnrollError::Keychain {
+            op: "add",
+            detail: format!("{e}; the first item was left in place: {left}"),
+        },
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -358,6 +438,7 @@ async fn add_verified_item(
         detail: e.to_string(),
     };
 
+    let cmd = bounded_add_command(secret, service, account, binary)?;
     check_install_path(std::path::Path::new(binary))?;
     verify_release(binary, identifier, team).await?;
     let mut child = tokio::process::Command::from(command(Program::Security))
@@ -369,7 +450,6 @@ async fn add_verified_item(
         .spawn()
         .map_err(io)?;
     {
-        let cmd = add_command(secret, service, account, binary);
         let mut stdin = child
             .stdin
             .take()
@@ -378,10 +458,7 @@ async fn add_verified_item(
     }
     let add = child.wait_with_output().await.map_err(io)?;
     if !add.status.success() {
-        return Err(EnrollError::Keychain {
-            op: "add",
-            detail: stderr(&add),
-        });
+        return Err(add_failure(service, account, &add));
     }
 
     let find = run(Program::Security, &find_args(service, account)).await?;
@@ -405,13 +482,13 @@ async fn add_verified_item(
 
 #[cfg(target_os = "macos")]
 pub(crate) async fn item_presence(plane: KeychainPlane) -> Result<bool, EnrollError> {
-    let find = run(
-        Program::Security,
-        &find_args(plane.service(), KEYCHAIN_ACCOUNT),
-    )
-    .await?;
-    classify_find(find.status.code(), &String::from_utf8_lossy(&find.stdout))
-        .map_err(|detail| EnrollError::Keychain { op: "find", detail })
+    let mut present = true;
+    for account in plane.accounts() {
+        let find = run(Program::Security, &find_args(plane.service(), account)).await?;
+        present &= classify_find(find.status.code(), &String::from_utf8_lossy(&find.stdout))
+            .map_err(|detail| EnrollError::Keychain { op: "find", detail })?;
+    }
+    Ok(present)
 }
 
 #[cfg(target_os = "macos")]
@@ -624,6 +701,61 @@ mod tests {
             "add-generic-password -a secret-id -s io.maknae.maknae-egress -T /usr/local/bin/maknae-egress -w 30818e020100 /Library/Keychains/System.keychain\n"
         );
         assert_eq!(c.capacity(), c.len());
+    }
+
+    #[test]
+    fn every_add_line_for_the_egress_seal_key_fits_one_security_line() {
+        let hex = "0a".repeat(maknae_vault::SEAL_KEY_BYTES);
+        assert_eq!(hex.len(), 6336);
+        let (first, rest) = seal_key_halves(&hex);
+        assert_eq!([first, rest].concat(), hex);
+        assert_eq!((first.len(), rest.len()), (3168, 3168));
+        let service = KeychainPlane::Egress.service();
+        for (account, half) in KeychainPlane::Egress.accounts().iter().zip([first, rest]) {
+            let line = bounded_add_command(half, service, account, EGRESS_BINARY).unwrap();
+            assert!(line.len() <= SECURITY_LINE_MAX, "{account}: {}", line.len());
+            assert_eq!(*line, *add_command(half, service, account, EGRESS_BINARY));
+        }
+        assert!(add_command(&hex, service, KEYCHAIN_ACCOUNT, EGRESS_BINARY).len() > 6400);
+        assert_eq!(SECURITY_LINE_MAX, 4095);
+    }
+
+    #[test]
+    fn an_add_line_over_one_security_line_is_refused_naming_the_item_not_the_secret() {
+        let service = KeychainPlane::Egress.service();
+        let at = |n: usize| "s".repeat(n);
+        let fixed = add_command("", service, KEYCHAIN_ACCOUNT, EGRESS_BINARY).len();
+        let fits = at(SECURITY_LINE_MAX - fixed);
+        assert_eq!(
+            bounded_add_command(&fits, service, KEYCHAIN_ACCOUNT, EGRESS_BINARY)
+                .unwrap()
+                .len(),
+            SECURITY_LINE_MAX
+        );
+        let over = at(SECURITY_LINE_MAX - fixed + 1);
+        let e = bounded_add_command(&over, service, KEYCHAIN_ACCOUNT, EGRESS_BINARY)
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("sss"), "{e}");
+        assert!(e.contains(service) && e.contains(KEYCHAIN_ACCOUNT), "{e}");
+        assert!(e.contains("4096") && e.contains("4095"), "{e}");
+    }
+
+    #[test]
+    fn a_failing_add_reports_its_status_and_item_not_its_output() {
+        use std::os::unix::process::ExitStatusExt;
+        let secret = "sentinel-secret-tail-0123456789abcdef";
+        let out = std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: format!("{secret}\n").into_bytes(),
+            stderr: format!("security: unknown command \"{secret}\"\n").into_bytes(),
+        };
+        let e =
+            add_failure(KeychainPlane::Egress.service(), KEYCHAIN_ACCOUNT_REST, &out).to_string();
+        assert!(!e.contains("sentinel"), "{e}");
+        assert!(e.contains("io.maknae.maknae-egress"), "{e}");
+        assert!(e.contains("secret-id-2"), "{e}");
+        assert!(e.contains(&out.status.to_string()), "{e}");
     }
 
     #[test]
@@ -867,6 +999,15 @@ mod tests {
             "the graph key, System-keychain item {}",
             KeychainPlane::Graph.service()
         )));
+        let egress = KeychainPlane::Egress.service();
+        for account in &KeychainPlane::Egress.accounts()[1..] {
+            assert!(
+                uninstall.contains(&format!(
+                    "security delete-generic-password -a {account} -s {egress} /Library/Keychains/System.keychain"
+                )),
+                "{account}"
+            );
+        }
         let id = maknae_vault::agent_enroll::AgentId::parse("hobi").unwrap();
         let agents = vec![
             maknae_vault::agent_keychain_item(&id).0,
@@ -881,6 +1022,14 @@ mod tests {
             for account in [KEYCHAIN_ACCOUNT, "smoke-agent"] {
                 assert!(
                     smoke.contains(&format!("security {call} -a {account} -s \"$svc\"")),
+                    "{call} {account}"
+                );
+            }
+        }
+        for call in ["add-generic-password -U", "find-generic-password"] {
+            for account in &KeychainPlane::Egress.accounts()[1..] {
+                assert!(
+                    smoke.contains(&format!("security {call} -a {account} -s {egress} ")),
                     "{call} {account}"
                 );
             }
@@ -1165,6 +1314,26 @@ mod darwin_tests {
         assert!(req.regular_file);
         assert_eq!(req.owner, Some(uid));
         assert_eq!(req.mode_mask, Some(0o022));
+    }
+
+    #[tokio::test]
+    async fn an_over_long_add_line_is_refused_before_any_program_runs() {
+        let over = "s".repeat(SECURITY_LINE_MAX);
+        let e = add_verified_item(
+            &over,
+            "io.maknae.test-over-long",
+            KEYCHAIN_ACCOUNT,
+            "/nonexistent/maknae-over-long",
+            "io.maknae.test-over-long",
+            "TEAM123456",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(e, EnrollError::Keychain { op: "add", .. }),
+            "{e:?}"
+        );
+        assert!(!e.to_string().contains("sss"), "{e}");
     }
 
     #[test]

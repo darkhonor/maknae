@@ -103,8 +103,9 @@ pub use keychain::read_plane_key;
 pub use keychain_policy::{
     agent_identity_keychain_item, agent_keychain_item, gate, graph_keychain_pointer,
     issuer_keychain_pointer, parse_pointer, pointer_document, read_agent_gated,
-    read_agent_identity_gated, read_gated, KeychainDelete, KeychainItem, KeychainPlane,
-    AGENT_IDENTITY_KEYCHAIN_SERVICE, CLI_TOKEN_KEYCHAIN_ITEM, KEYCHAIN_ACCOUNT, SYSTEM_KEYCHAIN,
+    read_agent_identity_gated, read_egress_seal_key_gated, read_gated, KeychainDelete,
+    KeychainItem, KeychainPlane, AGENT_IDENTITY_KEYCHAIN_SERVICE, CLI_TOKEN_KEYCHAIN_ITEM,
+    KEYCHAIN_ACCOUNT, KEYCHAIN_ACCOUNT_REST, SYSTEM_KEYCHAIN,
 };
 pub use maknae_io::peer_identity::{
     creds_match_listener_uid, creds_match_uid, listener_uid_is, peer_uid_is,

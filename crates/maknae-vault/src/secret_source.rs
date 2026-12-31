@@ -30,6 +30,7 @@ pub(crate) const GRAPH_KEY_LENGTH: &str = "not exactly 32 bytes";
 const GRAPH_KEY_NOT_HEX: &str = "not 64 lower-case hexadecimal characters";
 const SEAL_KEY_LENGTH: &str = "not exactly 3168 bytes";
 const SEAL_KEY_NOT_HEX: &str = "not lower-case hexadecimal of even length";
+const SEAL_KEY_HALF: &str = "one of its two keychain items is missing";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EgressSealKeySource {
@@ -249,6 +250,18 @@ pub fn seal_key_to_hex(key: &[u8]) -> Result<MaknaeSecret, VaultError> {
 pub(crate) fn seal_key_bytes(key: Zeroizing<Vec<u8>>) -> Result<MaknaeSecretBytes, VaultError> {
     check_seal_key_len(key.len())?;
     MaknaeSecretBytes::new(key).map_err(|e| secret_error("seal key", e))
+}
+
+/// The seal key from the hex of its two keychain items, joined into one buffer sized once.
+pub(crate) fn seal_key_from_halves(
+    first: &str,
+    rest: Option<&str>,
+) -> Result<MaknaeSecretBytes, VaultError> {
+    let rest = rest.ok_or(VaultError::SealKey(SEAL_KEY_HALF))?;
+    let mut hex = Zeroizing::new(String::with_capacity(first.len() + rest.len()));
+    hex.push_str(first);
+    hex.push_str(rest);
+    seal_key_from_hex(&hex)
 }
 
 pub fn seal_key_from_hex(text: &str) -> Result<MaknaeSecretBytes, VaultError> {
@@ -519,6 +532,50 @@ mod tests {
         let got = seal_key_from_hex(&mixed).unwrap();
         assert_eq!(got.expose().len(), SEAL_KEY_BYTES);
         assert_eq!(got.expose()[..4], [0x00, 0x0f, 0x09, 0xaf]);
+    }
+
+    #[test]
+    fn one_half_alone_is_no_key() {
+        let hex = "07".repeat(SEAL_KEY_BYTES);
+        let (first, rest) = hex.split_at(SEAL_KEY_BYTES);
+        let joined = seal_key_from_halves(first, Some(rest)).unwrap();
+        assert_eq!(joined.expose(), vec![7; SEAL_KEY_BYTES]);
+        assert_eq!(joined.expose().len(), SEAL_KEY_BYTES);
+        assert!(matches!(
+            seal_key_from_halves(first, None),
+            Err(VaultError::SealKey(
+                "one of its two keychain items is missing"
+            ))
+        ));
+        assert!(matches!(
+            seal_key_from_halves(first, Some(&rest[2..])),
+            Err(VaultError::SealKey("not exactly 3168 bytes"))
+        ));
+    }
+
+    #[test]
+    fn the_halves_of_two_keys_join_to_no_key() {
+        let hex = |k: &maknae_seal::SealPrivateKey| seal_key_to_hex(k.to_bytes().unwrap().expose());
+        let (old, new) = (
+            maknae_seal::SealPrivateKey::generate().unwrap(),
+            maknae_seal::SealPrivateKey::generate().unwrap(),
+        );
+        let (old, new) = (hex(&old).unwrap(), hex(&new).unwrap());
+        let mixed = seal_key_from_halves(
+            &new.expose()[..SEAL_KEY_BYTES],
+            Some(&old.expose()[SEAL_KEY_BYTES..]),
+        )
+        .unwrap();
+        assert_eq!(
+            maknae_seal::SealPrivateKey::from_bytes(mixed.expose()).unwrap_err(),
+            maknae_seal::SealError::PrivateKey
+        );
+        let whole = seal_key_from_halves(
+            &new.expose()[..SEAL_KEY_BYTES],
+            Some(&new.expose()[SEAL_KEY_BYTES..]),
+        )
+        .unwrap();
+        assert!(maknae_seal::SealPrivateKey::from_bytes(whole.expose()).is_ok());
     }
 
     #[test]

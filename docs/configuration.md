@@ -169,7 +169,7 @@ The host side, `<config-dir>` (`/etc/maknae` when packaged):
 │   ├── role-id           # Linux, only while minting: the deputy's AppRole role id, 0640 root:_maknae-egress
 │   ├── agents/           # Linux: 0750 root:_maknae-egress, created by `maknae enroll agent`
 │   │   └── <id>.seal.pub # an Agent Daemon's public seal key, 0640 root:_maknae-egress
-│   └── maknae-egress-secret-id.keychain   # macOS only: points at the System-keychain item holding the deputy's seal key
+│   └── maknae-egress-secret-id.keychain   # macOS only: points at the first of the two System-keychain items holding the deputy's seal key
 ├── proxy/                # 0750 root:_maknae-proxy, created by `maknae first-start`
 │   ├── plane.yaml        # the trust domain, written by `maknae enroll`, 0640 root:_maknae-proxy
 │   └── maknae-int-ca.crt # the internal issuer, written by `maknae first-start`, 0640 root:_maknae-proxy
@@ -193,6 +193,8 @@ The tree shows the files this reference covers; `private/` also holds `maknaed`'
 The launch helper's site settings are not in `<config-dir>`. The `maknae-launch` package installs them in `/etc/maknae-launch/` (`root:root 0755`), which every account that launches can read: `launch.yaml` (`root:root 0644`, §2.11) and `keys/` (`root:root 0755`), the public image keys `launch.yaml` names.
 
 The macOS pointer is named `maknae-egress-secret-id.keychain` although it now names the seal key, not a SecretID; the name is a named residual (`KeychainPlane::Egress.pointer_file()`).
+
+On macOS the deputy's seal key is two System-keychain items under the service `io.maknae.maknae-egress`, because its 6336 hex characters do not fit one line of `security -i`: the first 3168 characters under the account `secret-id`, the rest under `secret-id-2`. The key is present only when both items are, and the deputy refuses to start with one alone. `maknae first-start` and `maknae enroll --rotate-seal-key` write both, and remove the first when the second cannot be written; uninstall deletes both.
 
 The host-wide **`seal.pub`** — the Egress Daemon's public key, which each user's client seals to — is written by `maknae first-start`, beside the public copies of the host's three CA certificates, root-owned, file `0644` in a `0755` directory, at one of three paths (`crates/maknae-vault/src/seal_pub_store.rs`):
 
