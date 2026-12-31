@@ -2483,7 +2483,7 @@ maknae
 maknae agent hobi
 ```
 
-On a terminal (stdin and stdout both), plain `maknae` opens one session over every agent you may task, with nobody addressed: a line you type goes to the agent you name with `@`. `maknae agent hobi` opens the same session addressed to `hobi`, a shortcut for `maknae` and then `@hobi`. Without a terminal, plain `maknae` is refused with `maknae: give -p <PROMPT> or a command; see maknae --help`, exit `2`. When the agent list cannot be read, either form prints the same line as `maknae agent list` on stderr and exits `1`.
+On a terminal (stdin and stdout both), plain `maknae` opens one session over every agent you may task, with nobody addressed: a line you type goes to the agent you name with `@`. `maknae agent hobi` opens the same session addressed to `hobi`, a shortcut for `maknae` and then `@hobi`. Without a terminal, plain `maknae` prints its help on stderr and exits `2`. When the agent list cannot be read, either form prints the same line as `maknae agent list` on stderr and exits `1`.
 
 The name given to `maknae agent` must be on the list. Anything else is refused on stderr, exit `1`, and is never run as a prompt: `maknae: <name> is not an agent you can task; see maknae agent list`. When the kernel could not decide the name, `maknae: the kernel could not decide whether you can task <name>; try again`; when the name is missing and some agents could not be checked, `maknae: could not check every agent right now; try again`. The refusal never says whether the agent exists. `maknae agent` alone is an error, and `list` and `data` are reserved, so no agent can be enrolled under either name.
 

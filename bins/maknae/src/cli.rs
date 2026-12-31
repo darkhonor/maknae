@@ -2480,10 +2480,7 @@ mod tests {
     #[test]
     fn bare_is_only_the_program_name_on_a_terminal() {
         assert!(bare(1, true));
-        assert!(
-            !bare(1, false),
-            "off a terminal it asks for -p or a command"
-        );
+        assert!(!bare(1, false), "off a terminal clap prints the help");
         assert!(!bare(2, true));
         assert!(!bare(0, true));
     }
