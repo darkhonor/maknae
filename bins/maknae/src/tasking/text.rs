@@ -574,7 +574,6 @@ impl Words {
                 out.put(&self.agent);
                 out.put("'s reports: ");
                 out.read_failed(failure);
-                out.put("; enter /inbox again");
             }
             Notice::Unanswered(n) => out.unanswered(*n),
             Notice::UnexpectedAnswer => {
@@ -2140,11 +2139,11 @@ mod tests {
             (Notice::ReadElsewhere(3), "#3: its report was collected elsewhere".into()),
             (
                 Notice::InboxFailed(Failure::Unreachable { maybe_sent: false }),
-                "could not read h\\u{001b}obi's reports: the kernel could not be reached; try again; enter /inbox again".into(),
+                "could not read h\\u{001b}obi's reports: the kernel could not be reached; try again".into(),
             ),
             (
                 Notice::InboxFailed(Failure::NotSent(untrusted("why\tnot"))),
-                "could not read h\\u{001b}obi's reports: why\\u{0009}not; enter /inbox again".into(),
+                "could not read h\\u{001b}obi's reports: why\\u{0009}not".into(),
             ),
             (
                 Notice::Unanswered(1),
