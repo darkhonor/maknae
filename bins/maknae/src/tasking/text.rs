@@ -118,6 +118,7 @@ pub(crate) fn warns(notice: &Notice) -> bool {
         | Notice::Undecided
         | Notice::NoLongerListed
         | Notice::InboxIncomplete
+        | Notice::NoNumberYet
         | Notice::Unanswered(_)
         | Notice::UnexpectedAnswer
         | Notice::SignedOut => true,
@@ -615,6 +616,9 @@ impl Words {
                 out.put(" is no longer on your agent list; nobody is addressed");
             }
             Notice::NoReports => out.put("no reports are waiting"),
+            Notice::NoNumberYet => out.put(
+                "not done: your last request has no task number yet; try again, or give a number",
+            ),
             Notice::InboxIncomplete => {
                 out.put("could not check every agent for reports; enter /inbox again");
             }
@@ -1491,6 +1495,10 @@ mod tests {
             ),
             (Notice::NoReports, "no reports are waiting"),
             (
+                Notice::NoNumberYet,
+                "not done: your last request has no task number yet; try again, or give a number",
+            ),
+            (
                 Notice::InboxIncomplete,
                 "could not check every agent for reports; enter /inbox again",
             ),
@@ -1911,6 +1919,7 @@ mod tests {
             (Notice::Undecided, true),
             (Notice::NoLongerListed, true),
             (Notice::NoReports, false),
+            (Notice::NoNumberYet, true),
             (Notice::InboxIncomplete, true),
             (Notice::Unanswered(1), true),
             (Notice::UnexpectedAnswer, true),

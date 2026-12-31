@@ -768,6 +768,10 @@ impl Book {
         conv: &mut Conversation,
         steer: Steer,
     ) -> Option<(u32, TaskRef)> {
+        if number.is_none() && self.number_pending() {
+            self.refuse(conv, Notice::NoNumberYet);
+            return None;
+        }
         let found = match number {
             Some(n) => self.task_index(n).map(|at| &self.tasks[at]),
             None => self
@@ -793,6 +797,20 @@ impl Book {
     fn refuse(&mut self, conv: &mut Conversation, why: Notice) {
         self.not_taken += 1;
         self.say(conv, why);
+    }
+
+    /// Whether a submit is queued, in flight, or of unknown outcome and not yet
+    /// settled by its re-read, so the newest open task may not be the last one asked for.
+    fn number_pending(&self) -> bool {
+        let lost = match &self.plan {
+            Plan::Cursor(_) => self.adopt,
+            Plan::Named(named) => named.adopting(),
+        };
+        lost || matches!(self.flight, Some(Asked::Submit))
+            || self
+                .queue
+                .iter()
+                .any(|(_, asked)| matches!(asked, Asked::Submit))
     }
 
     fn task_index(&self, n: u32) -> Option<usize> {
@@ -2349,6 +2367,71 @@ mod tests {
         run.answer(reports(vec![]));
         assert!(run.book.settled(false));
         assert!(run.book.settled(true));
+    }
+
+    fn aimed_at(op: &Op) -> Option<TaskRef> {
+        match op {
+            Op::Stop { task } | Op::Drop { task } | Op::Add { task, .. } => Some(task.clone()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_command_without_a_number_waits_until_the_last_request_has_one() {
+        for (line, numbered) in [
+            ("/stop", "/stop 1"),
+            ("/drop", "/drop 1"),
+            ("/add more", "/add 1 more"),
+        ] {
+            let mut run = Run::with(
+                Standing::Enrolled,
+                false,
+                vec![],
+                vec![view(5, 5, TaskState::Working)],
+            );
+            let refused = |run: &mut Run, why: &str| {
+                let before = run.book.not_taken();
+                let queued = run.book.queued();
+                run.enter(line);
+                assert_eq!(run.book.queued(), queued, "{line} {why}: no op");
+                assert_eq!(run.book.not_taken(), before + 1, "{line} {why}");
+                assert_eq!(
+                    last_entry(&run.conv).0,
+                    Some(Body::Notice(Notice::NoNumberYet)),
+                    "{line} {why}"
+                );
+            };
+            run.enter("tidy");
+            refused(&mut run, "queued");
+            assert!(matches!(run.op(), Op::Submit { .. }));
+            refused(&mut run, "in flight");
+            run.enter(numbered);
+            assert_eq!(run.book.queued(), 1, "{numbered}: at once");
+            run.answer(Ok(Answer::Submitted(view(6, 6, TaskState::Queued), vec![])));
+            assert_eq!(aimed_at(&run.op()), Some(task(5)), "{numbered}");
+            run.answer(Ok(Answer::View(view(5, 5, TaskState::Working))));
+            run.enter(line);
+            assert_eq!(aimed_at(&run.op()), Some(task(6)), "{line}: the new task");
+            run.answer(Ok(Answer::View(view(6, 6, TaskState::Working))));
+
+            run.enter("again");
+            assert!(matches!(run.op(), Op::Submit { .. }));
+            run.answer(Err(REFUSED));
+            refused(&mut run, "of unknown outcome");
+            let Op::Poll { .. } = run.op() else {
+                panic!("{line}: no re-read");
+            };
+            run.answer(page(
+                vec![
+                    view(5, 5, TaskState::Working),
+                    view(6, 6, TaskState::Working),
+                    view(7, 7, TaskState::Working),
+                ],
+                None,
+            ));
+            run.enter(line);
+            assert_eq!(aimed_at(&run.op()), Some(task(7)), "{line}: settled");
+        }
     }
 
     #[test]

@@ -107,6 +107,8 @@ pub enum Notice {
     Held(u32),
     NoSuchTask(u32),
     NoOpenTask(Steer),
+    /// Not done: a command with no number while the last request has no task number yet.
+    NoNumberYet,
     Withdrawn,
     AgentRemoved,
     AgentContained,
@@ -182,6 +184,7 @@ impl Notice {
             | Notice::Held(_)
             | Notice::NoSuchTask(_)
             | Notice::NoOpenTask(_)
+            | Notice::NoNumberYet
             | Notice::Withdrawn
             | Notice::AgentRemoved
             | Notice::AgentContained

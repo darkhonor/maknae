@@ -75,6 +75,10 @@ impl Named {
         });
     }
 
+    pub(super) fn adopting(&self) -> bool {
+        self.adopting.is_some()
+    }
+
     pub(super) fn unacknowledged(&self) -> bool {
         !self.placed.is_empty()
     }
@@ -1697,6 +1701,74 @@ mod tests {
             );
             assert!((12..=13).contains(&polls.len()), "{wrong}: {}", polls.len());
             assert!(run.book.tasks().is_empty());
+        }
+    }
+
+    fn aimed_at(op: &Op) -> Option<TaskRef> {
+        match op {
+            Op::Stop { task } | Op::Drop { task } | Op::Add { task, .. } => Some(task.clone()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_command_without_a_number_waits_until_the_last_request_has_one() {
+        let steps: [fn(Option<u32>) -> Action; 3] = [
+            |task| Action::Stop { task },
+            |task| Action::Drop { task },
+            |task| Action::Add {
+                task,
+                text: Zeroizing::new("more".into()),
+            },
+        ];
+        for step in steps {
+            let mut run = Run::opened(vec![view(5, 5, TaskState::Working)]);
+            let five = run.number_of(5);
+            let refused = |run: &mut Run, why: &str| {
+                let before = run.book.not_taken();
+                let queued = run.book.queued();
+                run.act(step(None));
+                assert_eq!(run.book.queued(), queued, "{why}: no op");
+                assert_eq!(run.book.not_taken(), before + 1, "{why}");
+                assert_eq!(run.notices().last(), Some(&Notice::NoNumberYet), "{why}");
+            };
+            run.act(Action::Submit {
+                text: Zeroizing::new("tidy".into()),
+            });
+            refused(&mut run, "queued");
+            assert_eq!(run.next(), Some(Kind::Typed));
+            refused(&mut run, "in flight");
+            run.act(step(Some(five)));
+            assert_eq!(run.book.queued(), 1, "a number: at once");
+            run.answer(Ok(Answer::Submitted(view(6, 6, TaskState::Queued), vec![])));
+            assert_eq!(
+                run.book.next_typed().as_ref().and_then(aimed_at),
+                Some(task(5))
+            );
+            run.answer(Ok(Answer::View(view(5, 5, TaskState::Working))));
+            run.act(step(None));
+            assert_eq!(
+                run.book.next_typed().as_ref().and_then(aimed_at),
+                Some(task(6)),
+                "the new task"
+            );
+            run.answer(Ok(Answer::View(view(6, 6, TaskState::Working))));
+
+            run.lose_submit();
+            refused(&mut run, "of unknown outcome");
+            run.wait(1_000);
+            assert!(matches!(run.next(), Some(Kind::Poll(_))));
+            run.answer(page(vec![
+                view(5, 5, TaskState::Working),
+                view(6, 6, TaskState::Working),
+                view(7, 7, TaskState::Working),
+            ]));
+            run.act(step(None));
+            assert_eq!(
+                run.book.next_typed().as_ref().and_then(aimed_at),
+                Some(task(7)),
+                "settled"
+            );
         }
     }
 
