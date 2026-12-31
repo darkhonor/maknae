@@ -14766,10 +14766,11 @@ async fn boot_after_sink(
     let kernel_graph = Arc::new(Some(booted.status));
 
     let (owner, from) = (seams.issuer_owner)(config_dir);
-    let cas = crate::tls_start::issuing_cas(&tls, config_dir, owner, &from)
-        .map_err(|e| refused(e.into()))?;
+    let cas =
+        maknae_vault::issuing_cas(&tls, config_dir, owner, &from).map_err(|e| refused(e.into()))?;
     crate::tls_start::anchor_copy_matches(&cas, config_dir, owner, &from).map_err(refused)?;
-    crate::tls_start::distinct(&cas).map_err(|e| refused(e.into()))?;
+    maknae_vault::distinct_issuing_cas(&cas.internal, &cas.external)
+        .map_err(|e| refused(e.into()))?;
     let listeners =
         listener_groups(&deployment, &transport, &*seams.env).map_err(RunError::Other)?;
     let custody = match (tls.internal.ca, &tls.internal.vault) {
@@ -22555,15 +22556,15 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     #[test]
     fn a_listener_that_cannot_be_made_stops_maknaed_before_vault_is_reached() {
         let _g = env_lock();
-        let client = |d: &Dir| d.0.join("absent").join("maknaed.sock");
-        let cases: [(&str, TestEnv, &dyn Fn(&Dir) -> String); 2] = [
+        type Said = fn(&Dir) -> String;
+        let cases: [(&str, TestEnv, Said); 2] = [
             (
                 "listen-group",
                 TestEnv {
                     groups: Err("SENTINEL no group".into()),
                     ..TestEnv::default()
                 },
-                &|_| "resolving `maknae` group for the socket: SENTINEL no group".into(),
+                |_| "resolving `maknae` group for the socket: SENTINEL no group".into(),
             ),
             (
                 "listen-dir",
@@ -22571,7 +22572,10 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                     bindable: Err("SENTINEL cannot bind".into()),
                     ..TestEnv::default()
                 },
-                &|d| format!("{}: SENTINEL cannot bind", client(d).display()),
+                |d| {
+                    let client = d.0.join("absent").join("maknaed.sock");
+                    format!("{}: SENTINEL cannot bind", client.display())
+                },
             ),
         ];
         for (tag, env, said) in cases {
@@ -22859,22 +22863,26 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     #[test]
     fn with_another_section_refused_every_tls_refusal_names_the_refused_file() {
         let _g = env_lock();
-        let spoil_anchor = |d: &Dir| {
-            put(
-                &d.0.join("tls"),
-                maknae_vault::INT_CA_FILE,
-                site_ca().pem(),
-                0o644,
-            )
-        };
-        let drop_issuer = |d: &Dir| {
-            std::fs::remove_file(d.0.join("tls").join(maknae_vault::OWN_ISSUER_FILE)).unwrap()
-        };
-        let cases: [(&str, &dyn Fn(&Dir), &str); 2] = [
-            ("fell-back-anchor", &spoil_anchor, "the anchor copy "),
+        type Spoil = fn(&Dir);
+        let cases: [(&str, Spoil, &str); 2] = [
+            (
+                "fell-back-anchor",
+                |d| {
+                    put(
+                        &d.0.join("tls"),
+                        maknae_vault::INT_CA_FILE,
+                        site_ca().pem(),
+                        0o644,
+                    )
+                },
+                "the anchor copy ",
+            ),
             (
                 "fell-back-issuer",
-                &drop_issuer,
+                |d| {
+                    std::fs::remove_file(d.0.join("tls").join(maknae_vault::OWN_ISSUER_FILE))
+                        .unwrap()
+                },
                 "the internal issuer certificate: ",
             ),
         ];

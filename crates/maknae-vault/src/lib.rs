@@ -29,6 +29,7 @@ mod http;
 #[cfg(unix)]
 mod issue;
 mod issuer_key_io;
+mod issuing;
 mod keychain;
 mod keychain_policy;
 pub mod launch_sig;
@@ -106,6 +107,7 @@ pub use issue::{
     SocketIssuer, BINDING_LEN, IDENTITY_REGISTRY_DIR, ISSUE_WITHIN, LEAF_WAIT_FIRST, LEAF_WAIT_MAX,
 };
 pub use issuer_key_io::read_issuer_key;
+pub use issuing::{distinct_issuing_cas, issuing_cas, outside_issuing_ca, IssuingCas};
 #[cfg(target_os = "macos")]
 pub use keychain::read_plane_key;
 pub use keychain_policy::{
