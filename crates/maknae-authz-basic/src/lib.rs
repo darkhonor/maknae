@@ -200,7 +200,7 @@ fn tasks_right_action_list() -> String {
 pub struct BasicAuthorizer {
     principal: RwLock<Arc<maknae_config::Principal>>,
     paths: PolicyPaths,
-    digest: fn(&[u8]) -> [u8; 32],
+    digest: fn(&[u8]) -> [u8; 48],
     snapshot: RwLock<Arc<Snapshot>>,
     live_turn: LiveTurnLock,
     #[cfg(any(test, all(unix, feature = "hermetic-test-seam")))]
@@ -271,7 +271,7 @@ impl BasicAuthorizer {
     pub fn from_snapshot(
         principal: maknae_config::Principal,
         paths: PolicyPaths,
-        digest: fn(&[u8]) -> [u8; 32],
+        digest: fn(&[u8]) -> [u8; 48],
         snapshot: Arc<Snapshot>,
     ) -> Self {
         Self {
@@ -1008,13 +1008,13 @@ impl PolicySource {
             .collect()
     }
 
-    /// `bindings_sha256` is `None` iff `bindings.yaml` has no `bindings:` key. Subjects are
+    /// `bindings_sha384` is `None` iff `bindings.yaml` has no `bindings:` key. Subjects are
     /// in uid order, as `identity::extract` produces them, so an unchanged load compares
     /// equal to its persisted layer.
     pub fn identity_layer(
         &self,
         label: &str,
-        bindings_sha256: Option<[u8; 32]>,
+        bindings_sha384: Option<[u8; 48]>,
     ) -> maknae_graph::identity::IdentityLayer {
         let mut subjects: Vec<maknae_graph::identity::SubjectEntry> = self
             .resolved
@@ -1039,7 +1039,7 @@ impl PolicySource {
         maknae_graph::identity::IdentityLayer {
             source: self.identity_source.clone(),
             label: label.into(),
-            bindings_sha256,
+            bindings_sha384,
             subjects,
             aliases: std::collections::BTreeMap::new(),
             agents: self
@@ -1060,9 +1060,9 @@ impl PolicySource {
     /// each canonical JSON through the caller's digest, by key.
     pub fn section_digests(
         &self,
-        digest: fn(&[u8]) -> [u8; 32],
-    ) -> std::collections::BTreeMap<String, [u8; 32]> {
-        let mut out: std::collections::BTreeMap<String, [u8; 32]> = self
+        digest: fn(&[u8]) -> [u8; 48],
+    ) -> std::collections::BTreeMap<String, [u8; 48]> {
+        let mut out: std::collections::BTreeMap<String, [u8; 48]> = self
             .policy
             .sections()
             .map(|(k, v)| (k.to_string(), digest(v.as_bytes())))
@@ -1853,7 +1853,7 @@ pub trait Baseline: maknae_security::Authorizer + sealed::Sealed + Send + Sync +
     /// Blocking I/O, including getpwnam: call it off the async workers.
     fn load_source(&self) -> Result<PolicySource, AuthzBasicError>;
     /// The section digest this baseline's snapshots are compiled with.
-    fn digest(&self) -> fn(&[u8]) -> [u8; 32];
+    fn digest(&self) -> fn(&[u8]) -> [u8; 48];
     /// The installed snapshot's catalog for `uid`, built once per snapshot.
     fn catalog_for(
         &self,
@@ -1886,9 +1886,9 @@ pub trait Baseline: maknae_security::Authorizer + sealed::Sealed + Send + Sync +
         self.snapshot().forge_credentials(agent_uid, principal_uid)
     }
 
-    /// The installed snapshot's [`Snapshot::policy_sha256`].
-    fn policy_sha256(&self) -> String {
-        self.snapshot().policy_sha256(self.digest())
+    /// The installed snapshot's [`Snapshot::policy_sha384`].
+    fn policy_sha384(&self) -> String {
+        self.snapshot().policy_sha384(self.digest())
     }
 }
 
@@ -1941,7 +1941,7 @@ impl Baseline for BasicAuthorizer {
         PolicySource::load(self.paths.clone(), Baseline::principal(self))
     }
 
-    fn digest(&self) -> fn(&[u8]) -> [u8; 32] {
+    fn digest(&self) -> fn(&[u8]) -> [u8; 48] {
         self.digest
     }
 
@@ -2001,7 +2001,7 @@ impl Baseline for HermeticAuthorizer {
         )
     }
 
-    fn digest(&self) -> fn(&[u8]) -> [u8; 32] {
+    fn digest(&self) -> fn(&[u8]) -> [u8; 48] {
         self.inner.digest
     }
 
@@ -2038,7 +2038,7 @@ impl HermeticAuthorizer {
         paths: PolicyPaths,
         principal: maknae_config::Principal,
         req: maknae_config::TargetRequired,
-        digest: fn(&[u8]) -> [u8; 32],
+        digest: fn(&[u8]) -> [u8; 48],
     ) -> Result<Self, AuthzBasicError> {
         let label =
             maknae_security::ClassificationPolicy::unmarked(&maknae_config::BasicPolicy).name;
@@ -2059,7 +2059,7 @@ impl HermeticAuthorizer {
         paths: PolicyPaths,
         principal: maknae_config::Principal,
         req: maknae_config::TargetRequired,
-        digest: fn(&[u8]) -> [u8; 32],
+        digest: fn(&[u8]) -> [u8; 48],
         persisted: Arc<maknae_graph::graph::Graph>,
     ) -> Result<Self, AuthzBasicError> {
         let label = maknae_graph::identity::extract(&persisted)
@@ -2107,7 +2107,7 @@ impl HermeticAuthorizer {
         Ok(())
     }
 
-    pub fn digest(&self) -> fn(&[u8]) -> [u8; 32] {
+    pub fn digest(&self) -> fn(&[u8]) -> [u8; 48] {
         self.inner.digest
     }
 
@@ -2180,7 +2180,7 @@ const SYNCED_GRAPH: &str = "a graph with a sync base reloads through maknaed, no
 fn snapshot_over(
     source: &PolicySource,
     label: &str,
-    digest: fn(&[u8]) -> [u8; 32],
+    digest: fn(&[u8]) -> [u8; 48],
     base: Option<&Arc<maknae_graph::graph::Graph>>,
 ) -> Result<Arc<Snapshot>, AuthzBasicError> {
     use maknae_graph::record::ProvenanceKind;
@@ -2245,12 +2245,12 @@ fn snapshot_over(
         .map_err(AuthzBasicError::Compile)
 }
 
-/// A deterministic 32-byte fold of `bytes` (four FNV-1a-64 lanes). NOT
-/// cryptographic: it stands in for SHA-256 where no store is involved, and a
+/// A deterministic 48-byte fold of `bytes` (six FNV-1a-64 lanes). NOT
+/// cryptographic: it stands in for SHA-384 where no store is involved, and a
 /// digest value never enters a verdict.
 #[cfg(any(test, all(unix, feature = "hermetic-test-seam")))]
-pub fn test_digest(bytes: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
+pub fn test_digest(bytes: &[u8]) -> [u8; 48] {
+    let mut out = [0u8; 48];
     for (lane, chunk) in out.chunks_mut(8).enumerate() {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ lane as u64;
         for b in bytes {
@@ -2927,7 +2927,7 @@ mod tests {
         .unwrap();
         let next = src.with_bindings(live).unwrap();
         assert!(next
-            .identity_layer("UNCLASSIFIED", Some([0; 32]))
+            .identity_layer("UNCLASSIFIED", Some([0; 48]))
             .subjects
             .iter()
             .any(|s| s.uid == 4242 && s.role == "adversary"));
@@ -2943,7 +2943,7 @@ mod tests {
         .unwrap();
         let next = src.with_bindings(live).unwrap();
         assert!(next
-            .identity_layer("UNCLASSIFIED", Some([0; 32]))
+            .identity_layer("UNCLASSIFIED", Some([0; 48]))
             .subjects
             .iter()
             .any(|s| s.uid == 0 && s.role == "adversary"));
@@ -4164,12 +4164,12 @@ mod tests {
                 .collect();
             maknae_graph::identity::hex(&test_digest(lines.as_bytes()))
         };
-        assert_eq!(Baseline::policy_sha256(&auth), folded(ADMIN_ROOT));
+        assert_eq!(Baseline::policy_sha384(&auth), folded(ADMIN_ROOT));
         let next = compiled(&source_with(EMPTY, Some(ADVERSARY_ROOT), &[("root", 0)]));
         Baseline::install(&auth, next.clone());
         assert!(Arc::ptr_eq(&auth.snapshot(), &next));
         assert_eq!(auth.decide(&whoami(0)), contained());
-        assert_eq!(Baseline::policy_sha256(&auth), folded(ADVERSARY_ROOT));
+        assert_eq!(Baseline::policy_sha384(&auth), folded(ADVERSARY_ROOT));
         assert_ne!(folded(ADVERSARY_ROOT), folded(ADMIN_ROOT));
     }
 
@@ -4426,13 +4426,14 @@ mod tests {
     }
 
     #[test]
-    fn test_digest_is_a_pinned_four_lane_fold() {
+    fn test_digest_is_a_pinned_six_lane_fold() {
         assert_eq!(
             test_digest(b""),
             [
                 0x25, 0x23, 0x22, 0x84, 0xe4, 0x9c, 0xf2, 0xcb, 0x24, 0x23, 0x22, 0x84, 0xe4, 0x9c,
                 0xf2, 0xcb, 0x27, 0x23, 0x22, 0x84, 0xe4, 0x9c, 0xf2, 0xcb, 0x26, 0x23, 0x22, 0x84,
-                0xe4, 0x9c, 0xf2, 0xcb
+                0xe4, 0x9c, 0xf2, 0xcb, 0x21, 0x23, 0x22, 0x84, 0xe4, 0x9c, 0xf2, 0xcb, 0x20, 0x23,
+                0x22, 0x84, 0xe4, 0x9c, 0xf2, 0xcb
             ]
         );
         assert_eq!(
@@ -4833,7 +4834,7 @@ mod tests {
                     agents: Default::default(),
                     source: PATH.into(),
                     label: LABEL.into(),
-                    bindings_sha256: Some([7; 32]),
+                    bindings_sha384: Some([7; 48]),
                     subjects: vec![maknae_graph::identity::SubjectEntry {
                         uid: 666,
                         name: "mallory".into(),
@@ -4881,7 +4882,7 @@ mod tests {
                 .collect(),
             system: "US".into(),
             ceiling: "UNCLASSIFIED".into(),
-            sha256: [3; 32],
+            sha384: [3; 48],
             moved_from: Some("/var/log/maknae/old.jsonl".into()),
         };
         let old = Arc::new(
@@ -4891,7 +4892,7 @@ mod tests {
                     agents: Default::default(),
                     source: PATH.into(),
                     label: LABEL.into(),
-                    bindings_sha256: Some([7; 32]),
+                    bindings_sha384: Some([7; 48]),
                     subjects: vec![],
                 },
                 Some(&baseline),
@@ -4953,7 +4954,7 @@ mod tests {
         let b = g.nodes().iter().cloned().map(|mut n| {
             if n.key == maknae_graph::kernel::VOCABULARY_SOURCE_KEY {
                 n.attrs.insert(
-                    maknae_graph::kernel::ATTR_SHA256.into(),
+                    maknae_graph::kernel::ATTR_SHA384.into(),
                     maknae_graph::record::AttrValue::Str("zz".into()),
                 );
             }
@@ -5836,10 +5837,10 @@ mod tests {
         }
     }
 
-    fn stand_in_digest(b: &[u8]) -> [u8; 32] {
-        let mut d = [0u8; 32];
+    fn stand_in_digest(b: &[u8]) -> [u8; 48] {
+        let mut d = [0u8; 48];
         for (i, x) in b.iter().enumerate() {
-            d[i % 32] ^= x.wrapping_add(i as u8);
+            d[i % 48] ^= x.wrapping_add(i as u8);
         }
         d[0] = b.len() as u8;
         d
@@ -5860,8 +5861,8 @@ mod tests {
             stand_in_digest(br#"["~/.ssh/**"]"#)
         );
         assert_ne!(
-            compiled(&empty).policy_sha256(test_digest),
-            compiled(&listed).policy_sha256(test_digest)
+            compiled(&empty).policy_sha384(test_digest),
+            compiled(&listed).policy_sha384(test_digest)
         );
         assert!(compiled(&empty).sensitive().is_empty());
         assert_eq!(
@@ -5897,8 +5898,8 @@ mod tests {
         );
         assert_eq!(digest(TOOLS_ONE), digest(TOOLS_ONE));
         assert_ne!(
-            compiled(&empty).policy_sha256(test_digest),
-            compiled(&empty.clone().with_tools(tools(TOOLS_ONE))).policy_sha256(test_digest)
+            compiled(&empty).policy_sha384(test_digest),
+            compiled(&empty.clone().with_tools(tools(TOOLS_ONE))).policy_sha384(test_digest)
         );
     }
 
@@ -6153,7 +6154,7 @@ mod tests {
             Some("schema_version: 1\nbindings:\n  admin: [alex]\n  adversary: [mallory, {uid: 4242}]\n"),
             &[("alex", 1000), ("mallory", 666)],
         );
-        let layer = s.identity_layer(LABEL, Some([7; 32]));
+        let layer = s.identity_layer(LABEL, Some([7; 48]));
         assert_eq!(layer.source, "/etc/maknae/bindings.yaml");
         let got: Vec<(u32, &str, &str)> = layer
             .subjects
@@ -6369,7 +6370,7 @@ mod tests {
         assert_eq!(src.principal(), &principal());
         assert_eq!(src.paths(), &paths());
         assert_eq!(src.uid_map(), uid_map);
-        let layer = src.identity_layer("UNCLASSIFIED", Some([4; 32]));
+        let layer = src.identity_layer("UNCLASSIFIED", Some([4; 48]));
         let entry = |uid: u32, name: &str, role: &str| maknae_graph::identity::SubjectEntry {
             uid,
             name: name.into(),
@@ -6382,7 +6383,7 @@ mod tests {
                 agents: Default::default(),
                 source: "/etc/maknae/bindings.yaml".into(),
                 label: "UNCLASSIFIED".into(),
-                bindings_sha256: Some([4; 32]),
+                bindings_sha384: Some([4; 48]),
                 subjects: vec![
                     entry(7, "ursula", "user"),
                     entry(666, "mallory", "adversary"),
@@ -6690,7 +6691,7 @@ mod tests {
             PolicySource::load_with_requirement(fx.paths(), principal(), fixture_req()).unwrap()
         }
 
-        fn tools_digest(fx: &Fixture) -> [u8; 32] {
+        fn tools_digest(fx: &Fixture) -> [u8; 48] {
             loaded(fx).section_digests(super::stand_in_digest)["tools"]
         }
 
@@ -7263,7 +7264,7 @@ mod tests {
             let auth = fx.authorizer("admin");
             let current = auth.snapshot();
             let e = maknae_graph::identity::extract(current.persisted()).unwrap();
-            let token = if e.layer.bindings_sha256.is_some() {
+            let token = if e.layer.bindings_sha384.is_some() {
                 r#"{"admin":["root"]}"#
             } else {
                 "null"
@@ -7279,7 +7280,7 @@ mod tests {
                 Some(&sync),
                 &maknae_graph::control::ControlLayer::default(),
                 &maknae_graph::kernel::persisted_compiled_set(LABEL),
-                e.vocabulary_sha256.unwrap(),
+                e.vocabulary_sha384.unwrap(),
                 current.revision(),
                 maknae_graph::record::ProvenanceKind::Seed,
             )
@@ -9783,7 +9784,7 @@ mod tests {
                 );
                 (
                     src.section_digests(test_digest),
-                    compiled(&src).policy_sha256(test_digest),
+                    compiled(&src).policy_sha384(test_digest),
                 )
             };
             let (digests, before) = built(&policy("Read(~/b/**)"));
@@ -9833,8 +9834,8 @@ mod tests {
             assert_eq!(digests["agents.hobi"], test_digest(canonical.as_bytes()));
             let without = source(None, &[], load(vec![hobi()], &[]));
             assert_ne!(
-                compiled(&src).policy_sha256(test_digest),
-                compiled(&without).policy_sha256(test_digest)
+                compiled(&src).policy_sha384(test_digest),
+                compiled(&without).policy_sha384(test_digest)
             );
         }
 
@@ -10092,8 +10093,8 @@ mod tests {
                 off.section_digests(test_digest)["agents.hobi"]
             );
             assert_ne!(
-                compiled(&on).policy_sha256(test_digest),
-                compiled(&off).policy_sha256(test_digest)
+                compiled(&on).policy_sha384(test_digest),
+                compiled(&off).policy_sha384(test_digest)
             );
         }
 

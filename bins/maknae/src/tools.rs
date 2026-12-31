@@ -112,7 +112,7 @@ mod tests {
         })
         .unwrap();
         ToolCatalogReply {
-            digest: CatalogDigest(maknae_crypto::sha256(&bytes)),
+            digest: CatalogDigest(maknae_crypto::sha384(&bytes)),
             graph: maknae_proto::Bytes::new(zeroize::Zeroizing::new(bytes)),
         }
     }
@@ -130,7 +130,7 @@ mod tests {
             ]
         );
         let mut bad = reply();
-        bad.digest = CatalogDigest([0; 32]);
+        bad.digest = CatalogDigest([0; 48]);
         assert!(catalog_lines(&bad).is_err());
     }
 
@@ -165,7 +165,7 @@ mod tests {
         })
         .unwrap();
         let reply = ToolCatalogReply {
-            digest: CatalogDigest(maknae_crypto::sha256(&bytes)),
+            digest: CatalogDigest(maknae_crypto::sha384(&bytes)),
             graph: maknae_proto::Bytes::new(zeroize::Zeroizing::new(bytes)),
         };
         assert_eq!(

@@ -279,7 +279,7 @@ fn podman_render_matches_the_obligation() {
 
     let shaped = &fixtures[4];
     let paths = list(shaped, "files.path");
-    let hashes = list(shaped, "files.sha256");
+    let hashes = list(shaped, "files.sha384");
     assert_eq!(paths.len(), 2);
     let placement = PlacementView {
         stdin: None,
@@ -410,8 +410,8 @@ fn the_launch_keys_the_gate_checks_are_the_keys_the_kernel_signs() {
         (proto::WORKSPACE_DEV, signed::WORKSPACE_DEV),
         (proto::WORKSPACE_INO, signed::WORKSPACE_INO),
         (proto::FILES_PATH, signed::FILES_PATH),
-        (proto::STDIN_SHA256, signed::STDIN_SHA256),
-        (proto::FILES_SHA256, signed::FILES_SHA256),
+        (proto::STDIN_SHA384, signed::STDIN_SHA384),
+        (proto::FILES_SHA384, signed::FILES_SHA384),
     ] {
         assert_eq!(gate, kernel);
     }

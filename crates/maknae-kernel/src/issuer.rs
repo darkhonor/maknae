@@ -36,8 +36,8 @@ pub(crate) enum Withheld {
 pub(crate) struct Held {
     pub serial: Vec<u8>,
     pub not_after: u64,
-    /// The SHA-256 of the registered identity key that asked for it: an agent's or a helper's.
-    pub identity: Option<[u8; 32]>,
+    /// The SHA-384 of the registered identity key that asked for it: an agent's or a helper's.
+    pub identity: Option<[u8; 48]>,
 }
 
 /// The leaves the kernel issued, oldest first under each name.
@@ -181,7 +181,7 @@ impl KernelIssuer {
     pub(crate) fn sign_for(
         &self,
         subject: &PlaneSubject,
-        identity: Option<[u8; 32]>,
+        identity: Option<[u8; 48]>,
         public_key: &[u8],
         now: u64,
     ) -> Result<Signed, Withheld> {
@@ -406,7 +406,7 @@ impl<E: AuditEmit + Send + Sync> IssueTrail<E> {
         &self,
         issuer: &KernelIssuer,
         subject: &PlaneSubject,
-        (identity, public_key): (Option<[u8; 32]>, &[u8]),
+        (identity, public_key): (Option<[u8; 48]>, &[u8]),
         uid: u32,
         now: u64,
         keep: impl AsyncFnOnce() -> Result<bool, Withheld>,

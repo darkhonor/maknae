@@ -14,8 +14,8 @@ Every fact is stamped by the kernel from its own rendering of the call and from 
 | `tool.shape` | `Str` | shape mode only; never on an open or positional call | the shape name the call selected | yes |
 | `tool.class` | `Str`: `read` or `write` | shape mode | the shape's declared class | no |
 | `tool.argv` | `List` (ordered) | always | the final argv: rendered from the shape template in shape mode, as given in open and positional mode | yes |
-| `tool.stdin.sha256` | `Str` | shape mode, when the shape has a `stdin` slot | lowercase hex of `maknae_crypto::sha256` over the stdin bytes | no |
-| `tool.files.sha256` | `List` | shape mode, when the shape has `file` slots | lowercase hex of `maknae_crypto::sha256` over each file slot's content, in slot-name order | no |
+| `tool.stdin.sha384` | `Str` | shape mode, when the shape has a `stdin` slot | lowercase hex of `maknae_crypto::sha384` over the stdin bytes | no |
+| `tool.files.sha384` | `List` | shape mode, when the shape has `file` slots | lowercase hex of `maknae_crypto::sha384` over each file slot's content, in slot-name order | no |
 | `tool.forge.base` | `Set` of forge operations | shape mode | the shape's declared `forge.base` operations | no |
 | `tool.forge.head` | `Set` of forge operations | shape mode | the shape's declared `forge.head` operations | no |
 | `tool.binding` | `Int` | shape mode, when the work has a git binding | the index of the selected binding in the work's bindings | no |
@@ -33,7 +33,7 @@ A shape call is rendered against exactly one binding: the work's only git bindin
 
 The work is a task (an agent's, with sealed bindings and reach) or a person's own conversation (its snapshot of the bindings, repository-only, with no reach). A conversation's call carries no `reach.git.*`.
 
-The launch obligation's `files.path` and `files.sha256` lists use the same slot-name order and the same hash spelling as `tool.files.sha256`.
+The launch obligation's `files.path` and `files.sha384` lists use the same slot-name order and the same hash spelling as `tool.files.sha384`.
 
 `tool.labels` is stamped as an empty set. A labeling engine fills it later; an engine that reads it today sees no labels, never an absent fact.
 

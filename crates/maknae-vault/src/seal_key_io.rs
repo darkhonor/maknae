@@ -1,8 +1,6 @@
-use crate::keychain::{observe_pointer, read_plane_secret};
-use crate::secret_source::{
-    resolve_egress_seal_key_source, seal_key_der, seal_key_from_hex, EgressSealKeySource,
-};
-use crate::{KeychainPlane, VaultError, MAX_SEAL_KEY_BYTES};
+use crate::keychain::{observe_pointer, read_seal_key_items};
+use crate::secret_source::{resolve_egress_seal_key_source, seal_key_bytes, EgressSealKeySource};
+use crate::{KeychainPlane, VaultError, SEAL_KEY_BYTES};
 use maknae_io::{MaknaeSecret, MaknaeSecretBytes};
 use std::path::Path;
 
@@ -16,12 +14,10 @@ pub fn read_egress_seal_key(
     };
     match resolve_egress_seal_key_source(credentials_dir, pointer.as_deref())? {
         EgressSealKeySource::CredentialsDirectory(path) => {
-            let der = crate::read_storage_within(&path, Some(MAX_SEAL_KEY_BYTES as u64))?;
-            seal_key_der(der)
+            let key = crate::read_storage_within(&path, Some(SEAL_KEY_BYTES as u64))?;
+            seal_key_bytes(key)
         }
-        EgressSealKeySource::Keychain(pointer) => {
-            seal_key_from_hex(&read_plane_secret(&pointer, KeychainPlane::Egress)?)
-        }
+        EgressSealKeySource::Keychain(pointer) => read_seal_key_items(&pointer),
     }
 }
 
@@ -52,10 +48,10 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
 
-    fn der() -> maknae_io::MaknaeSecretBytes {
+    fn key_bytes() -> maknae_io::MaknaeSecretBytes {
         maknae_seal::SealPrivateKey::generate()
             .unwrap()
-            .to_pkcs8_der()
+            .to_bytes()
             .unwrap()
     }
 
@@ -155,37 +151,42 @@ mod tests {
 
     #[test]
     fn a_credential_holding_a_seal_key_is_read_whole() {
-        let key = der();
+        let key = key_bytes();
         let creds = creds_with(key.expose());
         let got = read_egress_seal_key(creds.path().to_str(), Path::new(NO_EGRESS_DIR)).unwrap();
         assert!(got.expose() == key.expose());
-        let reloaded = maknae_seal::SealPrivateKey::from_pkcs8_der(got.expose()).unwrap();
-        let original = maknae_seal::SealPrivateKey::from_pkcs8_der(key.expose()).unwrap();
+        let reloaded = maknae_seal::SealPrivateKey::from_bytes(got.expose()).unwrap();
+        let original = maknae_seal::SealPrivateKey::from_bytes(key.expose()).unwrap();
         assert_eq!(
-            reloaded.public_key().spki_der(),
-            original.public_key().spki_der()
+            reloaded.public_key().as_bytes(),
+            original.public_key().as_bytes()
         );
     }
 
     #[test]
-    fn an_empty_or_oversized_credential_is_refused_and_the_bound_is_inclusive() {
-        let empty = creds_with(&[]);
-        assert!(matches!(
-            read_egress_seal_key(empty.path().to_str(), Path::new(NO_EGRESS_DIR)),
-            Err(VaultError::SealKey(_))
-        ));
-        let over = creds_with(&vec![0x30; crate::MAX_SEAL_KEY_BYTES + 1]);
+    fn a_credential_of_any_length_but_the_key_length_is_refused() {
+        for short in [0, crate::SEAL_KEY_BYTES - 1] {
+            let creds = creds_with(&vec![0x30; short]);
+            assert!(
+                matches!(
+                    read_egress_seal_key(creds.path().to_str(), Path::new(NO_EGRESS_DIR)),
+                    Err(VaultError::SealKey(_))
+                ),
+                "{short}"
+            );
+        }
+        let over = creds_with(&vec![0x30; crate::SEAL_KEY_BYTES + 1]);
         assert!(matches!(
             read_egress_seal_key(over.path().to_str(), Path::new(NO_EGRESS_DIR)),
-            Err(VaultError::Io { source, .. }) if source.to_string().starts_with("too large (513 bytes, limit 512)")
+            Err(VaultError::Io { source, .. }) if source.to_string().starts_with("too large (3169 bytes, limit 3168)")
         ));
-        let creds = creds_with(&[0x30; crate::MAX_SEAL_KEY_BYTES]);
+        let creds = creds_with(&[0x30; crate::SEAL_KEY_BYTES]);
         assert_eq!(
             read_egress_seal_key(creds.path().to_str(), Path::new(NO_EGRESS_DIR))
                 .unwrap()
                 .expose()
                 .len(),
-            crate::MAX_SEAL_KEY_BYTES
+            crate::SEAL_KEY_BYTES
         );
     }
 
@@ -198,7 +199,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             read_egress_seal_key(creds.path().to_str(), Path::new(NO_EGRESS_DIR)),
-            Err(VaultError::Io { source, .. }) if source.to_string().starts_with("too large (67108864 bytes, limit 512)")
+            Err(VaultError::Io { source, .. }) if source.to_string().starts_with("too large (67108864 bytes, limit 3168)")
         ));
     }
 

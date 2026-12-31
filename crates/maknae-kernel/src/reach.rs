@@ -1006,7 +1006,7 @@ mod tests {
         }
 
         fn token(server: &str) -> ForgeTokens {
-            let sealed = SealedKey::new(vec![7; 200]).unwrap();
+            let sealed = SealedKey::new(vec![7; maknae_proto::SEALED_KEY_MIN_BYTES]).unwrap();
             ForgeTokens::new(vec![SealedForgeToken::new(
                 server.into(),
                 "0123456789abcdef0123456789abcdef".into(),

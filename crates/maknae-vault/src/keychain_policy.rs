@@ -1,12 +1,13 @@
 use crate::agent_enroll::{AgentId, AGENT_SIGNING_IDENTIFIER};
-use crate::secret_source::{agent_secret_from_trimmed, SecretSourceError};
+use crate::secret_source::{agent_secret_from_trimmed, seal_key_from_halves, SecretSourceError};
 use crate::VaultError;
 use maknae_config::Value;
-use maknae_io::MaknaeSecret;
+use maknae_io::{MaknaeSecret, MaknaeSecretBytes};
 use zeroize::Zeroizing;
 
 pub const SYSTEM_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
 pub const KEYCHAIN_ACCOUNT: &str = "secret-id";
+pub const KEYCHAIN_ACCOUNT_REST: &str = "secret-id-2";
 
 pub const CLI_TOKEN_KEYCHAIN_ITEM: KeychainItem = KeychainItem {
     service: "maknae-cli",
@@ -55,6 +56,20 @@ impl KeychainPlane {
             KeychainPlane::Egress | KeychainPlane::EgressIdentity => "_maknae-egress",
             KeychainPlane::ProxyIdentity => "_maknae-proxy",
             KeychainPlane::RootCa | KeychainPlane::ClientIssuer => "root",
+        }
+    }
+
+    /// The accounts of the plane's items under its service: the Egress Daemon's seal key is
+    /// too long for one `security -i` line, so its hex is split across two.
+    pub const fn accounts(self) -> &'static [&'static str] {
+        match self {
+            KeychainPlane::Egress => &[KEYCHAIN_ACCOUNT, KEYCHAIN_ACCOUNT_REST],
+            KeychainPlane::Graph
+            | KeychainPlane::EgressIdentity
+            | KeychainPlane::ProxyIdentity
+            | KeychainPlane::Issuer
+            | KeychainPlane::RootCa
+            | KeychainPlane::ClientIssuer => &[KEYCHAIN_ACCOUNT],
         }
     }
 
@@ -137,6 +152,20 @@ pub fn gate(euid: u32, expected_uid: Option<u32>, plane: KeychainPlane) -> Resul
     }
 }
 
+/// The plane's one item; the Egress Daemon's seal key is two, and half of it is no key.
+pub fn single_item(plane: KeychainPlane) -> Result<KeychainItem, VaultError> {
+    match plane.accounts() {
+        [account] => Ok(KeychainItem {
+            service: plane.service(),
+            account,
+        }),
+        _ => Err(VaultError::CredentialSource(format!(
+            "the {} key is split across keychain items and is read only whole",
+            plane.service()
+        ))),
+    }
+}
+
 pub fn read_gated<P, K>(
     plane: KeychainPlane,
     euid: u32,
@@ -149,8 +178,38 @@ where
     K: FnOnce(&KeychainItem) -> Result<Zeroizing<String>, VaultError>,
 {
     gate(euid, expected_uid, plane)?;
+    single_item(plane)?;
     let item = parse_pointer(&read_pointer()?, plane)?;
     read_item(&item)
+}
+
+/// The Egress Daemon's seal key: the pointer's item, then the second item under the same
+/// service, joined. A second item that is absent leaves no key.
+pub fn read_egress_seal_key_gated<P, K>(
+    euid: u32,
+    expected_uid: Option<u32>,
+    read_pointer: P,
+    mut read_item: K,
+) -> Result<MaknaeSecretBytes, VaultError>
+where
+    P: FnOnce() -> Result<Value, VaultError>,
+    K: FnMut(&KeychainItem) -> Result<Zeroizing<String>, VaultError>,
+{
+    let plane = KeychainPlane::Egress;
+    gate(euid, expected_uid, plane)?;
+    let item = parse_pointer(&read_pointer()?, plane)?;
+    let first = read_item(&item)?;
+    let rest = match read_item(&KeychainItem {
+        account: KEYCHAIN_ACCOUNT_REST,
+        ..item
+    }) {
+        Ok(rest) => Some(rest),
+        Err(VaultError::Keychain {
+            status: ITEM_NOT_FOUND,
+        }) => None,
+        Err(e) => return Err(e),
+    };
+    seal_key_from_halves(&first, rest.as_ref().map(|r| r.as_str()))
 }
 
 pub fn agent_keychain_item(id: &AgentId) -> (&'static str, String) {
@@ -225,6 +284,101 @@ mod tests {
 
     fn never_item(_: &KeychainItem) -> Result<Zeroizing<String>, VaultError> {
         panic!("the keychain must not be touched")
+    }
+
+    #[test]
+    fn only_the_egress_seal_key_is_two_items() {
+        assert_eq!(KEYCHAIN_ACCOUNT_REST, "secret-id-2");
+        for plane in [
+            KeychainPlane::Egress,
+            KeychainPlane::Graph,
+            KeychainPlane::EgressIdentity,
+            KeychainPlane::ProxyIdentity,
+            KeychainPlane::Issuer,
+            KeychainPlane::RootCa,
+            KeychainPlane::ClientIssuer,
+        ] {
+            let want: &[&str] = match plane {
+                KeychainPlane::Egress => &[KEYCHAIN_ACCOUNT, KEYCHAIN_ACCOUNT_REST],
+                _ => &[KEYCHAIN_ACCOUNT],
+            };
+            assert_eq!(plane.accounts(), want, "{plane:?}");
+        }
+    }
+
+    #[test]
+    fn the_seal_key_is_never_read_as_one_item() {
+        let refused = single_item(KeychainPlane::Egress).unwrap_err().to_string();
+        assert!(refused.contains("io.maknae.maknae-egress"), "{refused}");
+        assert!(refused.contains("split across keychain items"), "{refused}");
+        assert_eq!(
+            single_item(KeychainPlane::Graph).unwrap(),
+            KeychainItem {
+                service: "io.maknae.maknaed.graph",
+                account: KEYCHAIN_ACCOUNT,
+            }
+        );
+        let gated = read_gated(
+            KeychainPlane::Egress,
+            991,
+            Some(991),
+            never_pointer,
+            never_item,
+        );
+        assert!(matches!(gated, Err(VaultError::CredentialSource(_))));
+    }
+
+    #[test]
+    fn the_seal_key_is_both_items_read_through_the_gate() {
+        let hex = "0a".repeat(crate::SEAL_KEY_BYTES);
+        let (first, rest) = hex.split_at(crate::SEAL_KEY_BYTES);
+        let read = |rest_read: Result<&str, VaultError>| {
+            let mut seen = Vec::new();
+            let mut rest_read = Some(rest_read);
+            let got = read_egress_seal_key_gated(
+                7,
+                Some(7),
+                || Ok(good(KeychainPlane::Egress)),
+                |item: &KeychainItem| {
+                    seen.push((item.service, item.account));
+                    match item.account {
+                        KEYCHAIN_ACCOUNT => Ok(Zeroizing::new(first.to_string())),
+                        _ => rest_read
+                            .take()
+                            .unwrap()
+                            .map(|r| Zeroizing::new(r.to_string())),
+                    }
+                },
+            );
+            (got, seen)
+        };
+        let (got, seen) = read(Ok(rest));
+        assert_eq!(got.unwrap().expose(), vec![0x0a; crate::SEAL_KEY_BYTES]);
+        assert_eq!(
+            seen,
+            [
+                ("io.maknae.maknae-egress", "secret-id"),
+                ("io.maknae.maknae-egress", "secret-id-2")
+            ]
+        );
+        let (got, _) = read(Err(VaultError::Keychain {
+            status: ITEM_NOT_FOUND,
+        }));
+        assert!(matches!(
+            got,
+            Err(VaultError::SealKey(
+                "one of its two keychain items is missing"
+            ))
+        ));
+        let (got, _) = read(Err(VaultError::Keychain { status: -25293 }));
+        assert!(matches!(got, Err(VaultError::Keychain { status: -25293 })));
+        assert!(matches!(
+            read_egress_seal_key_gated(7, Some(8), never_pointer, never_item),
+            Err(VaultError::WrongAccount {
+                expected: "_maknae-egress",
+                euid: 7
+            })
+        ));
     }
 
     #[test]
@@ -551,12 +705,12 @@ mod tests {
     #[test]
     fn the_item_read_gets_the_plane_item() {
         let got = read_gated(
-            KeychainPlane::Egress,
-            991,
-            Some(991),
-            || Ok(good(KeychainPlane::Egress)),
+            KeychainPlane::Graph,
+            992,
+            Some(992),
+            || Ok(good(KeychainPlane::Graph)),
             |item| {
-                assert_eq!(item.service, "io.maknae.maknae-egress");
+                assert_eq!(item.service, "io.maknae.maknaed.graph");
                 assert_eq!(item.account, "secret-id");
                 Ok(Zeroizing::new("sid".to_string()))
             },

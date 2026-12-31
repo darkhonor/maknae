@@ -178,7 +178,7 @@ mod tests {
             last_active: u64::MAX,
             turns: u64::MAX,
             bytes: u64::MAX,
-            chain_head: "f".repeat(64),
+            chain_head: "f".repeat(96),
             bindings: Vec::new(),
         };
         let bytes = encode_response(&Response::new(

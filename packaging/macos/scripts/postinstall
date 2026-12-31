@@ -144,6 +144,17 @@ if ! ls -led "$ETC" | grep -Eqx ' *[0-9]+: user:_maknae-proxy allow list,search'
     chmod -h +a "user:_maknae-proxy allow list,search" "$ETC" 2>/dev/null || \
         echo "maknae: could not grant _maknae-proxy list,search on $ETC; the proxy cannot start" >&2
 fi
+# Read by every account: the CLI, the Agent Daemon and the Egress Daemon open it.
+EXTERNAL="/etc/maknae-external"
+install -d -m 0755 -o 0 -g 0 "$EXTERNAL"
+if [ ! -e "$EXTERNAL/external.yaml" ] && [ ! -h "$EXTERNAL/external.yaml" ]; then
+    install -m 0644 -o 0 -g 0 "$DEFAULTS/external.yaml" "$EXTERNAL/external.yaml"
+fi
+chown 0:0  "$EXTERNAL" "$EXTERNAL/external.yaml" 2>/dev/null || :
+chmod 0755 "$EXTERNAL" 2>/dev/null || :
+chmod 0644 "$EXTERNAL/external.yaml" 2>/dev/null || :
+verify "$EXTERNAL ownership/mode" "0 0 755" "$(stat -f '%u %g %Lp' "$EXTERNAL")"
+verify "$EXTERNAL/external.yaml ownership/mode" "0 0 644" "$(stat -f '%u %g %Lp' "$EXTERNAL/external.yaml")"
 # Fresh install only (no store yet): a bindings.yaml root removed stays removed;
 # maknaed keeps enforcing the bindings it holds and `maknae policy sync` restores the file.
 CONFIGS=("$ETC/authz.yaml" "$ETC/maknae.yaml" "$ETC/sensitive.yaml")

@@ -740,7 +740,7 @@ mod tests {
         let not_a_key = Rig::new();
         not_a_key
             .egress
-            .publish("coder", &[b'k'; maknae_seal::SEAL_PUB_PEM_LEN], 0o640);
+            .publish("coder", &[0xff; maknae_seal::SEAL_PUB_LEN], 0o640);
         for (label, rig) in [
             ("absent", &absent),
             ("group-writable", &writable),
@@ -1611,7 +1611,10 @@ mod tests {
             app: _,
             set: _,
             for_revocation: _,
-        } = revoke_request(0, SealedCredentialBytes::new(vec![0; 200]).unwrap());
+        } = revoke_request(
+            0,
+            SealedCredentialBytes::new(vec![0; maknae_proto::SEALED_KEY_MIN_BYTES]).unwrap(),
+        );
         let PermissionSet {
             repositories: _,
             permissions: _,

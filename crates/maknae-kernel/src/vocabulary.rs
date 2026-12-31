@@ -8,7 +8,7 @@ use maknae_graph::schema::CompiledSet;
 pub struct Vocabulary {
     pub full: CompiledSet,
     pub persisted: CompiledSet,
-    pub digest: [u8; 32],
+    pub digest: [u8; 48],
 }
 
 pub fn kernel_vocabulary(label: &str) -> Result<Vocabulary, GraphError> {

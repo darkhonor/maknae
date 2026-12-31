@@ -57,7 +57,7 @@ impl EgressDir {
     pub(crate) fn publish_key(&self, agent: &str) -> SealPrivateKey {
         fips();
         let key = SealPrivateKey::generate().unwrap();
-        self.publish(agent, key.public_key().to_pem().as_bytes(), 0o640);
+        self.publish(agent, key.public_key().as_bytes(), 0o640);
         key
     }
 }

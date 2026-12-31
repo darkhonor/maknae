@@ -522,7 +522,7 @@ async fn agent_plane() -> AgentFront {
         .await
         .expect("the kernel issues the agent's leaf");
     let seal_key =
-        maknae_seal::SealPublicKey::from_pem(&maknae_vault::read_seal_pub_pem().unwrap()).unwrap();
+        maknae_seal::SealPublicKey::from_bytes(&maknae_vault::read_seal_pub().unwrap()).unwrap();
     let mut transport = maknae_config::transport_from_section(None).unwrap();
     transport.agent_socket_path = cfg.agent_socket_path.clone();
     transport.prompt_max_bytes = cfg.prompt_max_bytes;
@@ -1924,7 +1924,7 @@ async fn serve_submit_the_agents_task() {
     let login = person_login();
     let keys = &login.keys;
     let seal_key =
-        maknae_seal::SealPublicKey::from_pem(&maknae_vault::read_seal_pub_pem().unwrap()).unwrap();
+        maknae_seal::SealPublicKey::from_bytes(&maknae_vault::read_seal_pub().unwrap()).unwrap();
     let sealed = maknae_loop::keys::sealed_forge_token(
         &maknae_loop::keys::ForgeTokenTarget {
             kv_mount: &keys.kv_mount,

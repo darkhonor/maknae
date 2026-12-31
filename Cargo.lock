@@ -1665,6 +1665,7 @@ dependencies = [
  "maknae-plane",
  "maknae-proto",
  "maknae-seal",
+ "maknae-vault",
  "nix",
  "reqwest",
  "rustify",

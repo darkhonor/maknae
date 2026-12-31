@@ -7,7 +7,6 @@ pub enum SealError {
     AadField,
     BlobLength,
     Version,
-    EphemeralKey,
     PublicKey,
     PrivateKey,
     Open,
@@ -23,13 +22,12 @@ impl fmt::Display for SealError {
             SealError::AadField => "a sealed-request field is empty or over 1024 bytes",
             SealError::BlobLength => "the sealed blob's length is out of bounds",
             SealError::Version => "the sealed blob has an unknown version",
-            SealError::EphemeralKey => {
-                "the sealed blob's ephemeral key is not an uncompressed P-384 point"
-            }
             SealError::PublicKey => {
-                "the sealing public key is not a canonical P-384 SubjectPublicKeyInfo PEM"
+                "the sealing public key is not an ML-KEM-1024 encapsulation key"
             }
-            SealError::PrivateKey => "the sealing private key is not a P-384 PKCS#8 key",
+            SealError::PrivateKey => {
+                "the sealing private key is not an ML-KEM-1024 decapsulation key"
+            }
             SealError::Open => "the seal does not match this request",
             SealError::Crypto => "a cryptographic primitive failed",
             SealError::CoreDumps(Some(code)) => {
@@ -54,9 +52,8 @@ impl From<maknae_crypto::CryptoError> for SealError {
             C::SealPlaintext => SealError::PlaintextLength,
             C::SealBlob => SealError::BlobLength,
             C::SealVersion => SealError::Version,
-            C::SealEphemeralKey => SealError::EphemeralKey,
-            C::SealPublicKey => SealError::PublicKey,
-            C::SealPrivateKey => SealError::PrivateKey,
+            C::KemEncapsulationKey { .. } => SealError::PublicKey,
+            C::KemDecapsulationKey { .. } => SealError::PrivateKey,
             C::SealOpen => SealError::Open,
             _ => SealError::Crypto,
         }
@@ -85,7 +82,8 @@ mod tests {
     #[test]
     fn each_crypto_refusal_maps_to_its_seal_error_and_message() {
         let crypto = "a cryptographic primitive failed";
-        let table: [(C, SealError, &str); 11] = [
+        let mlkem = maknae_crypto::KemAlgorithm::MlKem1024;
+        let table: [(C, SealError, &str); 14] = [
             (
                 C::NotFips,
                 SealError::FipsUnavailable,
@@ -107,25 +105,32 @@ mod tests {
                 "the sealed blob has an unknown version",
             ),
             (
-                C::SealEphemeralKey,
-                SealError::EphemeralKey,
-                "the sealed blob's ephemeral key is not an uncompressed P-384 point",
-            ),
-            (
-                C::SealPublicKey,
+                C::KemEncapsulationKey { algorithm: mlkem },
                 SealError::PublicKey,
-                "the sealing public key is not a canonical P-384 SubjectPublicKeyInfo PEM",
+                "the sealing public key is not an ML-KEM-1024 encapsulation key",
             ),
             (
-                C::SealPrivateKey,
+                C::KemDecapsulationKey { algorithm: mlkem },
                 SealError::PrivateKey,
-                "the sealing private key is not a P-384 PKCS#8 key",
+                "the sealing private key is not an ML-KEM-1024 decapsulation key",
             ),
             (
                 C::SealOpen,
                 SealError::Open,
                 "the seal does not match this request",
             ),
+            (
+                C::KemCiphertext { algorithm: mlkem },
+                SealError::Crypto,
+                crypto,
+            ),
+            (
+                C::SealKemAlgorithm { algorithm: mlkem },
+                SealError::Crypto,
+                crypto,
+            ),
+            (C::SealEphemeralKey, SealError::Crypto, crypto),
+            (C::SealPublicKey, SealError::Crypto, crypto),
             (C::Random, SealError::Crypto, crypto),
             (C::AeadOpen, SealError::Crypto, crypto),
             (

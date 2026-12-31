@@ -68,8 +68,8 @@ impl maknae_kernel::TaskSigner for FixedSigner {
     ) -> Result<maknae_proto::SignedAddendum, TaskRefusal> {
         Err(TaskRefusal::Unsigned)
     }
-    fn current_leaf(&self) -> Option<[u8; 32]> {
-        Some(maknae_crypto::sha256(&[1]))
+    fn current_leaf(&self) -> Option<[u8; 48]> {
+        Some(maknae_crypto::sha384(&[1]))
     }
 }
 
@@ -195,7 +195,7 @@ fn world_bound(tag: &str, agents: &[Agent], bindings: &str) -> World {
             regular_file: true,
             max_bytes: None,
         },
-        maknae_crypto::sha256,
+        maknae_crypto::sha384,
     )
     .unwrap();
     basic.set_hosts(maknae_authz_basic::HostLookups {
@@ -250,6 +250,7 @@ fn world_bound(tag: &str, agents: &[Agent], bindings: &str) -> World {
         desired: maknae_kernel::AgentAdmission::none().desired,
         crl: maknae_vault::Crl::none(),
         liveness: Default::default(),
+        external: Default::default(),
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
     cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;

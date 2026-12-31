@@ -114,8 +114,8 @@ pub fn key_read_failure(label: &str, e: &VaultError) -> String {
     }
 }
 
-fn seal_key_from(pem: &str) -> Result<SealPublicKey, String> {
-    SealPublicKey::from_pem(pem).map_err(|e| {
+fn seal_key_from(key: &[u8]) -> Result<SealPublicKey, String> {
+    SealPublicKey::from_bytes(key).map_err(|e| {
         format!(
             "the Egress Daemon public key published on this host is not usable ({e}): ask your \
              administrator to run `sudo maknae enroll`"
@@ -205,9 +205,7 @@ impl ForgePlace {
             kv_mount: kv_mount.to_string(),
             user_prefix: user_prefix.to_string(),
             username: crate::login::local_username()?,
-            seal_key: seal_key_from(
-                &maknae_vault::read_seal_pub_pem().map_err(|e| e.to_string())?,
-            )?,
+            seal_key: seal_key_from(&maknae_vault::read_seal_pub().map_err(|e| e.to_string())?)?,
         })
     }
 }
@@ -714,7 +712,7 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
     let context = ContextBudget::new(entry.context_tokens, entry.output_tokens)
         .map_err(|e| format!("provider entry {}: {e}", entry.label))?;
     let username = crate::login::local_username()?;
-    let seal_key = seal_key_from(&maknae_vault::read_seal_pub_pem().map_err(|e| e.to_string())?)?;
+    let seal_key = seal_key_from(&maknae_vault::read_seal_pub().map_err(|e| e.to_string())?)?;
     let session = crate::login::user_session(&document, &dir)?;
     let explicit = explicit_prompt_cap(
         document.section(maknae_config::TRANSPORT_SECTION),
@@ -1493,10 +1491,10 @@ mod tests {
     #[test]
     fn the_published_seal_key_must_parse() {
         let k = maknae_seal::SealPrivateKey::generate().unwrap();
-        assert!(seal_key_from(&k.public_key().to_pem()).unwrap() == *k.public_key());
+        assert!(seal_key_from(k.public_key().as_bytes()).unwrap() == *k.public_key());
         assert_eq!(
-            seal_key_from("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n").unwrap_err(),
-            "the Egress Daemon public key published on this host is not usable (the sealing public key is not a canonical P-384 SubjectPublicKeyInfo PEM): ask your administrator to run `sudo maknae enroll`"
+            seal_key_from(b"-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n").unwrap_err(),
+            "the Egress Daemon public key published on this host is not usable (the sealing public key is not an ML-KEM-1024 encapsulation key): ask your administrator to run `sudo maknae enroll`"
         );
     }
 

@@ -393,6 +393,8 @@ mod tests {
                 "r",
             ),
             ("/etc/maknae/tls/{maknae-int-ca,vault-ca}.crt", "r"),
+            ("/etc/maknae-external/", "r"),
+            ("/etc/maknae-external/external.yaml", "r"),
             ("/etc/ssl/maknae/seal.pub", "r"),
             ("/run/credentials/maknae-agent@*.service/**", "r"),
             ("/run/maknae-agent/maknaed.sock", "rw"),
@@ -413,7 +415,7 @@ mod tests {
             .into_iter()
             .filter(|l| l.starts_with("/etc/maknae"))
             .collect();
-        assert_eq!(etc.len(), 6, "{etc:?}");
+        assert_eq!(etc.len(), 8, "{etc:?}");
         assert!(!rules().iter().any(|l| l.starts_with("/etc/maknae/**")));
         assert!(!rules()
             .iter()

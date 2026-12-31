@@ -945,10 +945,10 @@ pub(crate) fn confirm_unseen(
         .map(maknae_proto::BoardUnseen::Exact)
 }
 
-/// SHA-256 of the post's canonical content, 64 lowercase hex.
+/// SHA-384 of the post's canonical content, 96 lowercase hex.
 pub(crate) fn post_digest(draft: &PostDraft) -> Result<String, ProtoCodecError> {
     let content = maknae_proto::post_content_bytes(draft)?;
-    Ok(maknae_crypto::sha256(&content)
+    Ok(maknae_crypto::sha384(&content)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect())
@@ -2581,7 +2581,7 @@ mod tests {
     }
 
     #[test]
-    fn the_digest_is_sha256_of_the_canonical_content() {
+    fn the_digest_is_sha384_of_the_canonical_content() {
         let mut d = draft("sentinel-695-body", None);
         d.attachments.push(Attachment {
             label: "a".into(),
@@ -2590,12 +2590,12 @@ mod tests {
         });
         let digest = post_digest(&d).unwrap();
         let bytes = maknae_proto::post_content_bytes(&d).unwrap();
-        let want: String = maknae_crypto::sha256(&bytes)
+        let want: String = maknae_crypto::sha384(&bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(digest, want);
-        assert_eq!(digest.len(), 64);
+        assert_eq!(digest.len(), 96);
         assert!(digest
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));

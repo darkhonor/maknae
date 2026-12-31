@@ -1,4 +1,4 @@
-use super::chain::ChainHead;
+use super::chain::{ChainHead, ReplyDigest};
 use super::store::StoreError;
 use maknae_proto::{Binding, ConversationId, PersonalForge};
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,7 @@ pub struct ConversationRecord {
     pub chain: ChainHead,
     pub turns: u64,
     pub bytes: u64,
-    pub last_reply: Option<[u8; 32]>,
+    pub last_reply: Option<ReplyDigest>,
     pub fence: u64,
     pub provenance: Provenance,
     #[serde(default)]
@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn a_record_without_scope_decodes() {
-        const TODAYS: &str = "ad62696478206363636363636363636363636363636363636363636363636363636363636363656f776e65720563637764622f77696f70656e65645f6174036b6c6173745f616374697665036466756c6cf465636861696e784034613861313732353430373634653661383061623337353131313964653631623131626234313936613234393266343364646165306663663064616539366134657475726e7300656279746573006a6c6173745f7265706c79982009090909090909090909090909090909090909090909090909090909090909096566656e6365046a70726f76656e616e6365a26a686967685f77617465726c554e434c415353494649454467736f757263657381637372636973656e73697469766581622f73";
+        const TODAYS: &str = "ad62696478206363636363636363636363636363636363636363636363636363636363636363656f776e65720563637764622f77696f70656e65645f6174036b6c6173745f616374697665036466756c6cf465636861696e7860616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162657475726e7300656279746573006a6c6173745f7265706c7978603039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930396566656e6365046a70726f76656e616e6365a26a686967685f77617465726c554e434c415353494649454467736f757263657381637372636973656e73697469766581622f73";
         let bytes: Vec<u8> = (0..TODAYS.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&TODAYS[i..i + 2], 16).unwrap())
@@ -197,6 +197,31 @@ mod tests {
         assert_eq!(rec.fence, 4);
         assert!(rec.bindings.is_empty());
         assert!(rec.forges.is_empty());
+    }
+
+    #[test]
+    fn a_stored_reply_digest_of_another_width_is_refused() {
+        let rec = sample();
+        let with = |last_reply: ciborium::Value| {
+            let mut value: ciborium::Value =
+                ciborium::from_reader(encode(&rec).unwrap().as_slice()).unwrap();
+            for (k, v) in value.as_map_mut().unwrap() {
+                if k.as_text() == Some("last_reply") {
+                    *v = last_reply.clone();
+                }
+            }
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&value, &mut bytes).unwrap();
+            decode(&bytes, &rec.id)
+        };
+        assert_eq!(
+            with(ciborium::Value::Text("09".repeat(48))),
+            Ok(rec.clone())
+        );
+        let old = ciborium::Value::Array(vec![ciborium::Value::Integer(9.into()); 32]);
+        for bad in [ciborium::Value::Text("09".repeat(32)), old] {
+            assert_eq!(with(bad.clone()), Err(StoreError::Corrupt), "{bad:?}");
+        }
     }
 
     #[test]
@@ -357,7 +382,7 @@ mod tests {
     fn sample() -> ConversationRecord {
         let id = ConversationId::parse(&"c".repeat(32)).unwrap();
         let mut rec = opened(id, 5, "/w".into(), 3, "UNCLASSIFIED");
-        rec.last_reply = Some([9u8; 32]);
+        rec.last_reply = ReplyDigest::from_hex(&"09".repeat(48));
         rec.fence = 4;
         rec.provenance.sources.push("src".into());
         rec.loaded = vec!["gh".into()];

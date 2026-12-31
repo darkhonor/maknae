@@ -79,7 +79,7 @@ impl maknae_kernel::TaskSigner for CaSigner {
         maknae_vault::task_sig::sign_addendum(&self.identity, addendum)
             .map_err(|e| TaskRefusal::Unavailable(e.to_string()))
     }
-    fn current_leaf(&self) -> Option<[u8; 32]> {
+    fn current_leaf(&self) -> Option<[u8; 48]> {
         let skip = self
             .unsigned
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -418,7 +418,7 @@ fn world_with_tools(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)], tool
             regular_file: true,
             max_bytes: None,
         },
-        maknae_crypto::sha256,
+        maknae_crypto::sha384,
     )
     .unwrap();
     basic.set_hosts(maknae_authz_basic::HostLookups {
@@ -552,6 +552,7 @@ fn admission(
         desired,
         crl: maknae_vault::Crl::none(),
         liveness: Default::default(),
+        external: Default::default(),
     };
     (agents, refresher)
 }

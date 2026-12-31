@@ -428,7 +428,7 @@ mod tests {
         .unwrap();
         SubjectCatalog {
             bytes: Arc::new(bytes),
-            digest: maknae_proto::CatalogDigest([7; 32]),
+            digest: maknae_proto::CatalogDigest([7; 48]),
         }
     }
 
@@ -990,7 +990,7 @@ mod tests {
         assert!(menu.dropped.is_empty());
         let undecodable = SubjectCatalog {
             bytes: Arc::new(vec![0xff; 8]),
-            digest: maknae_proto::CatalogDigest([0; 32]),
+            digest: maknae_proto::CatalogDigest([0; 48]),
         };
         assert_eq!(menu_for(&undecodable, &held, &none()), Menu::default());
         assert!(listing(&undecodable, &none()).is_empty());

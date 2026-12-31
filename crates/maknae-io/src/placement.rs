@@ -54,7 +54,7 @@ impl std::fmt::Display for PlacementError {
             }
             PlacementError::BadDigest => write!(
                 f,
-                "an input's digest is not lowercase SHA-256 hex, or two inputs share one"
+                "an input's digest is not lowercase SHA-384 hex, or two inputs share one"
             ),
             PlacementError::Io(e) => e.fmt(f),
         }
@@ -291,7 +291,7 @@ fn plan(
 }
 
 fn is_digest(d: &str) -> bool {
-    d.len() == 64 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    d.len() == 96 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn one_component(name: &str) -> bool {
@@ -380,7 +380,7 @@ fn written<F: AsFd>(
 }
 
 /// Whether `Placement::fill` would refuse these credentials and inputs, without writing any.
-/// `files` pairs each input's signed SHA-256 (lowercase hex) with its bytes.
+/// `files` pairs each input's signed SHA-384 (lowercase hex) with its bytes.
 pub fn check(
     creds: &LockedCredentials,
     server: Option<&str>,
@@ -1071,7 +1071,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     const SENTINEL: &[u8] = b"sentinel-807-value";
-    const DIGEST: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    const DIGEST: &str = "768412320f7b0aa5812fce428dc4706b3cae50e02a64caa16a782249bfe8efc4b7ef1ccb126255d196047dfedf17a0a9";
 
     fn creds(entries: &[(CredentialSlot, &[u8])]) -> LockedCredentials {
         let mut lc = LaunchCredentials::new([3; 16]);
@@ -1489,7 +1489,7 @@ mod tests {
     #[test]
     fn input_files_are_placed_by_digest() {
         let (_t, a) = fixture();
-        let other = "a".repeat(64);
+        let other = "a".repeat(96);
         let p = place(
             &a,
             "launch",
@@ -1513,10 +1513,10 @@ mod tests {
         assert_eq!(read(&inputs.join(&other)), b"other");
         assert_eq!(read(&v.stdin.unwrap()), b"stdin-807");
         for bad in [
-            "A".repeat(64),
-            "a".repeat(63),
-            "g".repeat(64),
-            "../".repeat(21) + "a",
+            "A".repeat(96),
+            "a".repeat(95),
+            "g".repeat(96),
+            "../".repeat(32),
         ] {
             let r = place(&a, "bad", &creds(&[]), None, None, &[(&bad, b"x")]);
             assert!(matches!(r, Err(PlacementError::BadDigest)), "{bad}");
@@ -1531,6 +1531,19 @@ mod tests {
         );
         assert!(matches!(r, Err(PlacementError::BadDigest)));
         assert!(!a.path().join("clash").exists());
+    }
+
+    #[test]
+    fn an_input_named_by_a_64_hex_digest_is_refused() {
+        let (_t, a) = fixture();
+        let sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        assert!(matches!(
+            check(&creds(&[]), None, &[(sha256, b"test")]),
+            Err(PlacementError::BadDigest)
+        ));
+        let r = place(&a, "old", &creds(&[]), None, None, &[(sha256, b"test")]);
+        assert!(matches!(r, Err(PlacementError::BadDigest)));
+        assert!(!a.path().join("old").exists());
     }
 
     #[test]
@@ -1760,7 +1773,7 @@ mod tests {
             ),
             (
                 PlacementError::BadDigest,
-                "an input's digest is not lowercase SHA-256 hex, or two inputs share one",
+                "an input's digest is not lowercase SHA-384 hex, or two inputs share one",
             ),
         ] {
             assert_eq!(e.to_string(), said);
@@ -2013,7 +2026,7 @@ mod tests {
             Err(PlacementError::NoServer)
         ));
         assert!(matches!(
-            check(&creds(&[]), None, &[("NOT-SHA-256", b"x")]),
+            check(&creds(&[]), None, &[("NOT-SHA-384", b"x")]),
             Err(PlacementError::BadDigest)
         ));
         let mut p = create(&a, "launch").unwrap();
@@ -2022,7 +2035,7 @@ mod tests {
             Err(PlacementError::NoServer)
         ));
         assert!(matches!(
-            p.fill(&creds(&[]), None, None, &[("NOT-SHA-256", b"x")], None),
+            p.fill(&creds(&[]), None, None, &[("NOT-SHA-384", b"x")], None),
             Err(PlacementError::BadDigest)
         ));
         assert_eq!(std::fs::read_dir(p.view().dir).unwrap().count(), 0);

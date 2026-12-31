@@ -160,7 +160,7 @@ pub(crate) fn build(
     uid: u32,
     principal_uid: u32,
     forges: &ForgeSet,
-    digest: fn(&[u8]) -> [u8; 32],
+    digest: fn(&[u8]) -> [u8; 48],
 ) -> Result<SubjectCatalog, CatalogError> {
     let input = input(lp, uid, principal_uid, forges, TOOL_CATALOG_MAX_BYTES)?;
     let bytes = maknae_graph::catalog::encode(&input).map_err(|_| CatalogError::Build)?;
@@ -1302,6 +1302,7 @@ mod tests {
             "[0-9]",
             "sentinel-674-argv-lit",
             "sha256",
+            "sha384",
             "sentinel-674-app",
             "--state=",
             canonical.as_str(),
@@ -1396,8 +1397,8 @@ mod tests {
             HOMELAB,
         );
         assert_ne!(
-            unrelated.policy_sha256(test_digest),
-            first.policy_sha256(test_digest)
+            unrelated.policy_sha384(test_digest),
+            first.policy_sha384(test_digest)
         );
         auth.install(unrelated);
         let after = Baseline::catalog_for(&auth, ALICE, PRINCIPAL, &forges()).unwrap();

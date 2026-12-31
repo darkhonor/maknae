@@ -683,7 +683,7 @@ mod tests {
             mount_rule: None,
             entry: None,
             program: None,
-            policy_sha256: None,
+            policy_sha384: None,
             outcome: Outcome {
                 result: "deny".into(),
                 reason: reason.into(),

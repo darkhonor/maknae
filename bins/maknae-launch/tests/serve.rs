@@ -450,8 +450,8 @@ mod linux {
         assert_eq!(exit(&mut l), WireExit::Code(0));
     }
 
-    fn sha256_hex(bytes: &[u8]) -> String {
-        maknae_crypto::sha256(bytes)
+    fn sha384_hex(bytes: &[u8]) -> String {
+        maknae_crypto::sha384(bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()
@@ -468,14 +468,14 @@ mod linux {
         let body = "/run/maknae/slots/body";
         let mut ob = h.rig.unsigned(1, None);
         ob.params.insert(
-            "stdin.sha256".into(),
-            WireAttr::Str(sha256_hex(b"sentinel-806-stdin")),
+            "stdin.sha384".into(),
+            WireAttr::Str(sha384_hex(b"sentinel-806-stdin")),
         );
         ob.params
             .insert("files.path".into(), WireAttr::List(vec![body.into()]));
         ob.params.insert(
-            "files.sha256".into(),
-            WireAttr::List(vec![sha256_hex(b"sentinel-806-body")]),
+            "files.sha384".into(),
+            WireAttr::List(vec![sha384_hex(b"sentinel-806-body")]),
         );
         let ob = h.rig.sign(ob);
         let send_inputs = |seq: u64, file: &[u8]| {

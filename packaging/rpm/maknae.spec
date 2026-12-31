@@ -62,6 +62,7 @@ Source45:       maknae-launch-relay@.socket
 Source46:       maknae-egress-control.socket
 Source47:       maknae-proxy-control.socket
 Source48:       maknae-first-start.service
+Source49:       external.yaml
 
 ExclusiveArch:  x86_64
 
@@ -181,6 +182,7 @@ install -D -m 0640 %{SOURCE8} %{buildroot}%{_sysconfdir}/maknae/authz.yaml
 install -D -m 0640 %{SOURCE9} %{buildroot}%{_sysconfdir}/maknae/maknae.yaml
 install -D -m 0640 %{SOURCE17} %{buildroot}%{_sysconfdir}/maknae/sensitive.yaml
 install -D -m 0640 %{SOURCE25} %{buildroot}%{_sysconfdir}/maknae/proxy.yaml
+install -D -m 0644 %{SOURCE49} %{buildroot}%{_sysconfdir}/maknae-external/external.yaml
 install -D -m 0644 %{SOURCE13} %{buildroot}%{_datadir}/maknae/bindings.yaml
 install -D -m 0644 %{SOURCE20} %{buildroot}%{_datadir}/maknae/tools-homelab.yaml
 install -D -m 0644 %{SOURCE21} %{buildroot}%{_datadir}/maknae/grammars/gh.yaml
@@ -245,7 +247,7 @@ if [ ! -e "$B" ] && [ ! -h "$B" ] && [ ! -e %{_localstatedir}/lib/maknae/kernel.
         exit 1
     fi
 fi
-restorecon -Rv %{_bindir}/maknaed %{_bindir}/maknae-egress %{_bindir}/maknae-proxy %{_bindir}/maknae-agentd %{_sysconfdir}/maknae %{_datadir}/maknae/grammars %{_sysconfdir}/pki/maknae %{_localstatedir}/log/maknae %{_localstatedir}/lib/maknae %{_localstatedir}/lib/maknae-agents 2>/dev/null || :
+restorecon -Rv %{_bindir}/maknaed %{_bindir}/maknae-egress %{_bindir}/maknae-proxy %{_bindir}/maknae-agentd %{_sysconfdir}/maknae %{_sysconfdir}/maknae-external %{_datadir}/maknae/grammars %{_sysconfdir}/pki/maknae %{_localstatedir}/log/maknae %{_localstatedir}/lib/maknae %{_localstatedir}/lib/maknae-agents 2>/dev/null || :
 # #240b (D3): the egress deputy is in neither root nor _maknae, and the config
 # loader refuses any world bit on /etc/maknae, so it reaches the dir by a user
 # ACL granting `rx` — `r` because maknae-io opens the directory
@@ -444,6 +446,8 @@ fi
 %config(noreplace) %attr(0640,root,_maknae) %{_sysconfdir}/maknae/maknae.yaml
 %config(noreplace) %attr(0640,root,_maknae) %{_sysconfdir}/maknae/sensitive.yaml
 %config(noreplace) %attr(0640,root,_maknae-proxy) %{_sysconfdir}/maknae/proxy.yaml
+%dir %attr(0755,root,root) %{_sysconfdir}/maknae-external
+%config(noreplace) %attr(0644,root,root) %{_sysconfdir}/maknae-external/external.yaml
 %dir %attr(0750,root,_maknae) %{_sysconfdir}/maknae/private
 %dir %attr(0750,root,_maknae) %{_sysconfdir}/maknae/grammars
 %dir %attr(0750,root,_maknae) %{_sysconfdir}/maknae/tools.d

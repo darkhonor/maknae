@@ -88,7 +88,7 @@ pub(crate) fn tasker_frame(server: &str, provider: &str, deadline_ms: u64) -> Re
             expected_path: format!("maknae/users/alice/forges/{server}"),
             key_field: "token".into(),
             nonce: "0123456789abcdef0123456789abcdef".into(),
-            sealed: SealedKey::new(vec![7; 200]).unwrap(),
+            sealed: SealedKey::new(vec![7; maknae_proto::SEALED_KEY_MIN_BYTES]).unwrap(),
         },
         vec![ask("o/r")],
         maknae_proto::desired::WorkScope {

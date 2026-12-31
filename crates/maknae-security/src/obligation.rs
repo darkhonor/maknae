@@ -76,12 +76,12 @@ pub mod tool_launch {
     pub const VOLUMES_SCOPE: &str = "volumes.scope";
     pub const VOLUMES_PATH: &str = "volumes.path";
     pub const EPHEMERAL_PATH: &str = "ephemeral.path";
-    pub const SHAPE_SHA256: &str = "shape.sha256";
-    pub const GRAMMAR_SHA256: &str = "grammar.sha256";
+    pub const SHAPE_SHA384: &str = "shape.sha384";
+    pub const GRAMMAR_SHA384: &str = "grammar.sha384";
     pub const ARGV: &str = "argv";
-    pub const STDIN_SHA256: &str = "stdin.sha256";
+    pub const STDIN_SHA384: &str = "stdin.sha384";
     pub const FILES_PATH: &str = "files.path";
-    pub const FILES_SHA256: &str = "files.sha256";
+    pub const FILES_SHA384: &str = "files.sha384";
     pub const FORGE_BASE: &str = "forge.base";
     pub const FORGE_HEAD: &str = "forge.head";
     pub const TASK: &str = "task";

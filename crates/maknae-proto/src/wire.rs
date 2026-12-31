@@ -1074,7 +1074,7 @@ pub const TOOL_CATALOG_MAX_BYTES: usize =
     crate::frame::CONTROL_RESPONSE_MAX - TOOL_CATALOG_ENVELOPE;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CatalogDigest(pub [u8; 32]);
+pub struct CatalogDigest(pub [u8; 48]);
 
 impl std::fmt::Debug for CatalogDigest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1096,10 +1096,10 @@ impl<'de> Deserialize<'de> for CatalogDigest {
         impl<'de> serde::de::Visitor<'de> for V {
             type Value = CatalogDigest;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a 32-byte byte string")
+                f.write_str("a 48-byte byte string")
             }
             fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<CatalogDigest, E> {
-                <[u8; 32]>::try_from(v.as_slice())
+                <[u8; 48]>::try_from(v.as_slice())
                     .map(CatalogDigest)
                     .map_err(|_| E::invalid_length(v.len(), &self))
             }
@@ -1471,7 +1471,7 @@ impl Whole for ContainmentView {
 pub struct BaselineView {
     /// `root-file`, or empty when nothing is pending.
     pub source: String,
-    /// The change set's hash (64 lowercase hex), or empty.
+    /// The change set's hash (96 lowercase hex), or empty.
     pub hash: String,
     /// `none`, `pending`, `invalid`, `accepted`, `stale`.
     pub state: String,
@@ -1492,7 +1492,7 @@ impl Whole for BaselineView {
         {
             // Which source proposed the change set (#490): a fixed token.
             let _: &&String = &source;
-            // The change set's sha256 (#490): what an accept must name; derived from the values,
+            // The change set's digest (#490): what an accept must name; derived from the values,
             // discloses none of them.
             let _: &&String = &hash;
             // None, pending, invalid, accepted or stale (#490): fixed kernel vocabulary.
@@ -1568,6 +1568,10 @@ pub struct StatusView {
     pub incidents: u64,
     #[serde(default)]
     pub notices: u64,
+    /// The outgoing-connection setting as `maknaed` read it at its start:
+    /// `profile=<name>` and `refuse_256_bit_curves=<bool>`.
+    #[serde(default)]
+    pub external: Vec<String>,
 }
 
 impl Whole for StatusView {
@@ -1589,6 +1593,7 @@ impl Whole for StatusView {
             liveness,
             incidents,
             notices,
+            external,
         }) = None::<&Self>
         {
             // The daemon's own version; an operator debugging needs it and any peer that
@@ -1631,6 +1636,9 @@ impl Whole for StatusView {
             // How many are open, never an id, agent or task (#775).
             let _: &&u64 = &incidents;
             let _: &&u64 = &notices;
+            // The admin's outgoing TLS profile and curve refusal, from a file every account
+            // can read.
+            let _: &&Vec<String> = &external;
         }
     };
 }
@@ -2414,6 +2422,7 @@ mod tests {
                 liveness: vec![],
                 incidents: 0,
                 notices: 0,
+                external: vec![],
             })),
             None,
         )
@@ -3131,7 +3140,7 @@ mod tests {
             format!("{:?}", choice()),
             "ProviderChoice { provider: <6 bytes>, model: <12 bytes>, \
              key_subpath: \"<omitted>\", key_field: \"<omitted>\", \
-             sealed_key: SealedKey(<127 bytes>) }"
+             sealed_key: SealedKey(<1598 bytes>) }"
         );
         let verb = Verb::SessionPrompt {
             conversation: "c".into(),
@@ -4592,6 +4601,41 @@ mod tests {
         assert_eq!((again.incidents, again.notices), (2, 3));
     }
 
+    #[test]
+    fn an_old_kernels_status_decodes_with_no_external_lines() {
+        let mut old = Vec::new();
+        ciborium::into_writer(
+            &OldStatusView {
+                version: "v".into(),
+                protocol_version: 1,
+                listener: "l".into(),
+                authz_backend: "b".into(),
+                classification_policy: "US".into(),
+            },
+            &mut old,
+        )
+        .unwrap();
+        let back: StatusView = ciborium::from_reader(old.as_slice()).unwrap();
+        assert!(back.external.is_empty());
+        let external = vec![
+            "profile=fips1403".to_string(),
+            "refuse_256_bit_curves=true".into(),
+        ];
+        let mut new = Vec::new();
+        ciborium::into_writer(
+            &StatusView {
+                external: external.clone(),
+                ..back
+            },
+            &mut new,
+        )
+        .unwrap();
+        let old: OldStatusView = ciborium::from_reader(new.as_slice()).unwrap();
+        assert_eq!(old.listener, "l");
+        let again: StatusView = ciborium::from_reader(new.as_slice()).unwrap();
+        assert_eq!(again.external, external);
+    }
+
     mod class_tests {
         use super::*;
         use crate::frame::{ATTEMPT_REQUEST_MAX, ATTEMPT_RESPONSE_MAX, CONTROL_REQUEST_MAX};
@@ -4612,7 +4656,7 @@ mod tests {
                 last_active: u64::MAX,
                 turns: u64::MAX,
                 bytes: u64::MAX,
-                chain_head: "f".repeat(64),
+                chain_head: "f".repeat(96),
                 bindings: Vec::new(),
             }
         }
@@ -5647,7 +5691,7 @@ mod tests {
         let response = Response::new(
             PROTOCOL_VERSION,
             RespResult::Ok(Payload::BoardPage(crate::BoardPage { posts, more: true })),
-            Some(CatalogDigest([0xff; 32])),
+            Some(CatalogDigest([0xff; 48])),
         );
         let bytes = encode_response(&response).unwrap();
         assert!(
@@ -5696,7 +5740,7 @@ mod tests {
                 entries: decoded_entries,
                 older: Some(u64::MAX),
             })),
-            Some(CatalogDigest([0xff; 32])),
+            Some(CatalogDigest([0xff; 48])),
         );
         let bytes = encode_response(&response).unwrap();
         assert!(
@@ -5812,7 +5856,7 @@ mod tests {
 
     fn catalog_view(n: usize) -> ToolCatalogReply {
         ToolCatalogReply {
-            digest: CatalogDigest([0x5a; 32]),
+            digest: CatalogDigest([0x5a; 48]),
             graph: crate::Bytes::new(zeroize::Zeroizing::new(vec![0x47; n])),
         }
     }
@@ -5831,7 +5875,7 @@ mod tests {
         let response = Response::new(
             PROTOCOL_VERSION,
             RespResult::Ok(Payload::ToolCatalog(catalog_view(TOOL_CATALOG_MAX_BYTES))),
-            Some(CatalogDigest([0xa5; 32])),
+            Some(CatalogDigest([0xa5; 48])),
         );
         let bytes = encode_response(&response).unwrap();
         assert!(
@@ -5880,10 +5924,10 @@ mod tests {
     #[test]
     fn a_digest_is_a_cbor_byte_string() {
         let mut buf = Vec::new();
-        ciborium::into_writer(&CatalogDigest([0x11; 32]), &mut buf).unwrap();
+        ciborium::into_writer(&CatalogDigest([0x11; 48]), &mut buf).unwrap();
         let value: ciborium::Value = ciborium::from_reader(buf.as_slice()).unwrap();
-        assert_eq!(value, ciborium::Value::Bytes(vec![0x11; 32]));
-        for n in [31, 33] {
+        assert_eq!(value, ciborium::Value::Bytes(vec![0x11; 48]));
+        for n in [32, 47, 49] {
             let mut buf = Vec::new();
             ciborium::into_writer(&ciborium::Value::Bytes(vec![0; n]), &mut buf).unwrap();
             assert!(ciborium::from_reader::<CatalogDigest, _>(buf.as_slice()).is_err());
@@ -5893,14 +5937,14 @@ mod tests {
     #[test]
     fn a_refused_digest_or_graph_names_what_was_expected() {
         let mut buf = Vec::new();
-        ciborium::into_writer(&ciborium::Value::Bytes(vec![0; 31]), &mut buf).unwrap();
+        ciborium::into_writer(&ciborium::Value::Bytes(vec![0; 32]), &mut buf).unwrap();
         let err = ciborium::from_reader::<CatalogDigest, _>(buf.as_slice()).unwrap_err();
         assert!(
-            format!("{err:?}").contains("expected a 32-byte byte string"),
+            format!("{err:?}").contains("expected a 48-byte byte string"),
             "{err:?}"
         );
         let reply = ciborium::Value::Map(vec![
-            ("digest".into(), ciborium::Value::Bytes(vec![0; 32])),
+            ("digest".into(), ciborium::Value::Bytes(vec![0; 48])),
             (
                 "graph".into(),
                 ciborium::Value::Bytes(vec![0; TOOL_CATALOG_MAX_BYTES + 1]),
@@ -5918,7 +5962,7 @@ mod tests {
         let response = Response::new(
             PROTOCOL_VERSION,
             RespResult::Ok(Payload::TaskIdle),
-            Some(CatalogDigest([0x3c; 32])),
+            Some(CatalogDigest([0x3c; 48])),
         );
         let bytes = encode_response(&response).unwrap();
         assert_eq!(decode_response(&bytes).unwrap(), response);
@@ -5929,7 +5973,7 @@ mod tests {
             .iter()
             .find(|(k, _)| k.as_text() == Some("catalog_digest"))
             .map(|(_, v)| v.clone());
-        assert_eq!(digest, Some(ciborium::Value::Bytes(vec![0x3c; 32])));
+        assert_eq!(digest, Some(ciborium::Value::Bytes(vec![0x3c; 48])));
     }
 
     fn launch_obligations() -> Vec<WireObligation> {
@@ -5964,7 +6008,7 @@ mod tests {
             ..Response::new(
                 PROTOCOL_VERSION,
                 RespResult::Ok(Payload::TaskIdle),
-                Some(CatalogDigest([0x3c; 32])),
+                Some(CatalogDigest([0x3c; 48])),
             )
         };
         let bytes = encode_response(&response).unwrap();
@@ -5992,7 +6036,7 @@ mod tests {
             ..Response::new(
                 PROTOCOL_VERSION,
                 RespResult::Ok(Payload::Pong),
-                Some(CatalogDigest([0x11; 32])),
+                Some(CatalogDigest([0x11; 48])),
             )
         };
         let bytes = encode_response(&response).unwrap();
@@ -6002,7 +6046,7 @@ mod tests {
         let old: PreChangeResponse = ciborium::from_reader(bytes.as_slice()).unwrap();
         assert_eq!(old.protocol_version, PROTOCOL_VERSION);
         assert_eq!(old.result, RespResult::Ok(Payload::Pong));
-        assert_eq!(old.catalog_digest, Some(CatalogDigest([0x11; 32])));
+        assert_eq!(old.catalog_digest, Some(CatalogDigest([0x11; 48])));
     }
 
     #[test]
@@ -6055,7 +6099,7 @@ mod tests {
                 ..Response::new(
                     PROTOCOL_VERSION,
                     RespResult::Ok(Payload::Pong),
-                    Some(CatalogDigest([0x11; 32])),
+                    Some(CatalogDigest([0x11; 48])),
                 )
             };
             let bytes = encode_response(&response).unwrap();
@@ -6065,7 +6109,7 @@ mod tests {
             let old: PreChangeResponse = ciborium::from_reader(bytes.as_slice()).unwrap();
             assert_eq!(old.protocol_version, PROTOCOL_VERSION);
             assert_eq!(old.result, RespResult::Ok(Payload::Pong));
-            assert_eq!(old.catalog_digest, Some(CatalogDigest([0x11; 32])));
+            assert_eq!(old.catalog_digest, Some(CatalogDigest([0x11; 48])));
         }
     }
 
@@ -6097,7 +6141,7 @@ mod tests {
     #[test]
     fn debug_shows_no_graph_bytes() {
         let view = ToolCatalogReply {
-            digest: CatalogDigest([0xab; 32]),
+            digest: CatalogDigest([0xab; 48]),
             graph: crate::Bytes::new(zeroize::Zeroizing::new(b"SENTINEL-GRAPH".to_vec())),
         };
         let shown = format!("{:?}", Payload::ToolCatalog(view));

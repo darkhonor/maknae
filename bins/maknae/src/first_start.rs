@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 
 pub(crate) const ROOT_LIFETIME: u64 = 315_360_000;
 pub(crate) const ISSUER_LIFETIME: u64 = 157_680_000;
-const MAX_KEY_BYTES: usize = 512;
+const MAX_KEY_BYTES: usize = maknae_vault::SEAL_KEY_BYTES;
 const MAX_FILE_BYTES: u64 = maknae_vault::MAX_PUBLIC_ISSUER_BYTES as u64;
 
 fn common_name(ca: Ca) -> &'static str {
@@ -932,8 +932,8 @@ async fn first_start_on(
             Step::WriteSealPub => {
                 let key = store.load(SealedKey::EgressSeal).await?;
                 let key =
-                    maknae_seal::SealPrivateKey::from_pkcs8_der(&key).map_err(EnrollError::from)?;
-                seal_pub = Some(key.public_key().to_pem());
+                    maknae_seal::SealPrivateKey::from_bytes(&key).map_err(EnrollError::from)?;
+                seal_pub = Some(key.public_key().as_bytes().to_vec());
             }
             _ => {}
         }
@@ -976,8 +976,8 @@ async fn first_start_on(
     if steps.contains(&Step::CreateSealKey) {
         crate::enroll::place_seal_key(store, layout, KeyWrite::Add, locale).await?;
     }
-    if let Some(pem) = &seal_pub {
-        crate::enroll::publish_seal_pub(layout, pem)?;
+    if let Some(key) = &seal_pub {
+        crate::enroll::publish_seal_pub(layout, key)?;
         lines.push(format!(
             "wrote {} from the sealing key",
             layout
@@ -1099,7 +1099,8 @@ async fn host_command(which: Command) -> Result<String, Error> {
             Command::CaRenew => CA_RENEW,
         },
     )?;
-    maknae_crypto::init().map_err(|e| Error::Refused(maknae_vault::crypto_refusal_message(&e)))?;
+    maknae_vault::init_crypto(Path::new(maknae_vault::HOST_EXTERNAL_PATH))
+        .map_err(Error::Refused)?;
     let now = maknae_io::now_unix().map_err(|e| EnrollError::Clock(e.to_string()))?;
     let macos = cfg!(target_os = "macos");
     let home = crate::enroll::seal_pub_home(macos, crate::enroll::read_os_release)?;
@@ -1474,11 +1475,11 @@ pub(crate) mod tests {
             );
         }
         let seal =
-            maknae_seal::SealPrivateKey::from_pkcs8_der(&store.key(SealedKey::EgressSeal).unwrap())
+            maknae_seal::SealPrivateKey::from_bytes(&store.key(SealedKey::EgressSeal).unwrap())
                 .unwrap();
         assert_eq!(
             read(&seal_pub_file(l)),
-            seal.public_key().to_pem().into_bytes(),
+            seal.public_key().as_bytes(),
             "{case}"
         );
     }
@@ -1742,13 +1743,10 @@ pub(crate) mod tests {
         }
 
         let seal =
-            maknae_seal::SealPrivateKey::from_pkcs8_der(&store.key(SealedKey::EgressSeal).unwrap())
+            maknae_seal::SealPrivateKey::from_bytes(&store.key(SealedKey::EgressSeal).unwrap())
                 .unwrap();
         let seal_pub = l.at(Path::new(maknae_vault::seal_pub_path(l.home)));
-        assert_eq!(
-            String::from_utf8(read(&seal_pub)).unwrap(),
-            seal.public_key().to_pem()
-        );
+        assert_eq!(read(&seal_pub), seal.public_key().as_bytes());
 
         let marker = maknae_config::PostureMarker::from_value(
             &maknae_config::load_str(
@@ -2919,11 +2917,11 @@ pub(crate) mod tests {
         let new = store.key(SealedKey::EgressSeal).unwrap();
         assert_ne!(Some(&new), old.as_ref());
         assert_eq!(
-            String::from_utf8(read(&seal_pub)).unwrap(),
-            maknae_seal::SealPrivateKey::from_pkcs8_der(&new)
+            read(&seal_pub),
+            maknae_seal::SealPrivateKey::from_bytes(&new)
                 .unwrap()
                 .public_key()
-                .to_pem()
+                .as_bytes()
         );
     }
 
@@ -2974,7 +2972,7 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                e.contains("/etc/maknae/private/k.cred holds more than 512 bytes"),
+                e.contains("/etc/maknae/private/k.cred holds more than 3168 bytes"),
                 "{len}: {e}"
             );
         }

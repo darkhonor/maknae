@@ -91,8 +91,8 @@ impl maknae_kernel::TaskSigner for FixedSigner {
     ) -> Result<maknae_proto::SignedAddendum, TaskRefusal> {
         Err(TaskRefusal::Unsigned)
     }
-    fn current_leaf(&self) -> Option<[u8; 32]> {
-        Some(maknae_crypto::sha256(&[LEAF]))
+    fn current_leaf(&self) -> Option<[u8; 48]> {
+        Some(maknae_crypto::sha384(&[LEAF]))
     }
 }
 
@@ -249,7 +249,7 @@ fn world_under(
             regular_file: true,
             max_bytes: None,
         },
-        maknae_crypto::sha256,
+        maknae_crypto::sha384,
     )
     .unwrap();
     basic.set_hosts(maknae_authz_basic::HostLookups {
@@ -321,6 +321,7 @@ fn world_under(
         desired,
         crl: maknae_vault::Crl::none(),
         liveness: Default::default(),
+        external: Default::default(),
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
     cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;
@@ -641,6 +642,7 @@ impl World {
                 desired: maknae_kernel::AgentAdmission::none().desired,
                 crl: maknae_vault::Crl::none(),
                 liveness: Default::default(),
+                external: Default::default(),
             },
             clock: self.clock.clone(),
             blobs: self.blobs.clone(),
@@ -1019,7 +1021,7 @@ impl maknae_kernel::TaskSigner for CaSigner {
     ) -> Result<maknae_proto::SignedAddendum, TaskRefusal> {
         maknae_vault::task_sig::sign_addendum(&self.0, addendum).map_err(|_| TaskRefusal::Unsigned)
     }
-    fn current_leaf(&self) -> Option<[u8; 32]> {
+    fn current_leaf(&self) -> Option<[u8; 48]> {
         maknae_vault::task_sig::identity_fingerprint(&self.0).ok()
     }
     fn sign_launch(
@@ -1311,7 +1313,7 @@ async fn an_addendum_is_sealed_signed_and_handed_to_the_agent_that_verifies_it()
     let token = maknae_proto::ForgeTokens::new(vec![maknae_proto::SealedForgeToken::new(
         LAB.into(),
         "0f1e2d3c4b5a69788796a5b4c3d2e1f0".into(),
-        maknae_proto::SealedKey::new(vec![7; 200]).unwrap(),
+        maknae_proto::SealedKey::new(vec![7; maknae_proto::SEALED_KEY_MIN_BYTES]).unwrap(),
     )
     .unwrap()])
     .unwrap();
@@ -1796,7 +1798,7 @@ async fn an_agent_fetches_the_catalog_its_claim_stamped() {
     };
     assert_eq!(view.digest, stamp);
     assert_eq!(
-        maknae_proto::CatalogDigest(maknae_crypto::sha256(&view.graph.0)),
+        maknae_proto::CatalogDigest(maknae_crypto::sha384(&view.graph.0)),
         view.digest
     );
 }
@@ -6522,7 +6524,7 @@ mod board {
                 Some("sentinel-695-attachment".len() as u32)
             );
             let digest = b.digest.as_deref().expect("a digest");
-            assert_eq!(digest.len(), 64);
+            assert_eq!(digest.len(), 96);
             assert!(digest
                 .bytes()
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));

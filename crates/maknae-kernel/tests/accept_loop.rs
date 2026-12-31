@@ -1728,6 +1728,7 @@ fn agents(pairs: &[(&str, u32)]) -> maknae_kernel::AgentAdmission {
         desired: maknae_kernel::AgentAdmission::none().desired,
         crl: maknae_vault::Crl::none(),
         liveness: Default::default(),
+        external: Default::default(),
     }
 }
 
@@ -2108,7 +2109,7 @@ fn agent_pdp_over(
             regular_file: true,
             max_bytes: None,
         },
-        maknae_crypto::sha256,
+        maknae_crypto::sha384,
     )
     .unwrap();
     basic.set_hosts(maknae_authz_basic::HostLookups {

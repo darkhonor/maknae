@@ -49,7 +49,7 @@ pub(crate) fn local_username() -> Result<String, String> {
 }
 
 fn session() -> Result<Session, String> {
-    maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
+    maknae_vault::init_crypto(Path::new(maknae_vault::HOST_EXTERNAL_PATH))?;
     let dir = crate::cli::resolve_config_dir();
     let doc = maknae_config::load_config(&dir, &crate::cli::cli_config_specs())
         .map_err(|e| e.to_string())?;

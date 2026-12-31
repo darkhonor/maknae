@@ -238,7 +238,7 @@ pub fn render(graph: &Graph, config_dir: &Path) -> Result<String, String> {
             .to_str()
             .ok_or("the configuration directory is not UTF-8")?
             .to_string(),
-        base: maknae_config::base_token(&base, maknae_crypto::sha256),
+        base: maknae_config::base_token(&base, maknae_crypto::sha384),
         conflicts,
     };
     let text = maknae_config::render_mirror(&header, &live);
@@ -247,16 +247,16 @@ pub fn render(graph: &Graph, config_dir: &Path) -> Result<String, String> {
     Ok(text)
 }
 
-/// Ok: `sha256:<12 hex>` of the published bytes.
+/// Ok: `sha384:<12 hex>` of the published bytes.
 pub fn publish_mirror(dir: &StateDir, graph: &Graph, config_dir: &Path) -> Result<String, String> {
     let text = render(graph, config_dir)?;
     dir.publish_mirror(text.as_bytes())
         .map_err(|e| format!("publish: {e}"))?;
-    let hex: String = maknae_crypto::sha256(text.as_bytes())[..6]
+    let hex: String = maknae_crypto::sha384(text.as_bytes())[..6]
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    Ok(format!("sha256:{hex}"))
+    Ok(format!("sha384:{hex}"))
 }
 
 /// On a failure the old mirror is removed and the status marked stale.
@@ -420,7 +420,7 @@ mod tests {
         IdentityLayer {
             source: "/etc/maknae/bindings.yaml".into(),
             label: "UNCLASSIFIED".into(),
-            bindings_sha256: explicit.then_some([1; 32]),
+            bindings_sha384: explicit.then_some([1; 48]),
             subjects: vec![SubjectEntry {
                 uid: 0,
                 name: "root".into(),
@@ -438,7 +438,7 @@ mod tests {
             s,
             &maknae_graph::control::ControlLayer::default(),
             &persisted_compiled_set("UNCLASSIFIED"),
-            [9; 32],
+            [9; 48],
             revision,
             ProvenanceKind::RootFile,
         )
@@ -483,11 +483,11 @@ mod tests {
     }
 
     fn short_hash(bytes: &[u8]) -> String {
-        let hex: String = maknae_crypto::sha256(bytes)
+        let hex: String = maknae_crypto::sha384(bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        format!("sha256:{}", &hex[..12])
+        format!("sha384:{}", &hex[..12])
     }
 
     #[test]
@@ -596,7 +596,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rebuilt.kind, SyncKind::Lost);
-        let digests = |m: &MergedSource| m.source.section_digests(maknae_crypto::sha256);
+        let digests = |m: &MergedSource| m.source.section_digests(maknae_crypto::sha384);
         assert!(digests(&kept).contains_key("bindings"));
         assert_eq!(digests(&kept), digests(&rebuilt));
         let layer = |m: &MergedSource| {
@@ -1012,7 +1012,7 @@ mod tests {
         let m = maknae_config::parse_mirror(&text).unwrap();
         let want = maknae_config::base_token(
             &Section::from_canonical(base).unwrap(),
-            maknae_crypto::sha256,
+            maknae_crypto::sha384,
         );
         assert_eq!(
             (
@@ -1068,7 +1068,7 @@ mod tests {
             Some(&drifted),
             &maknae_graph::control::ControlLayer::default(),
             &persisted_compiled_set("UNCLASSIFIED"),
-            [9; 32],
+            [9; 48],
             4,
             ProvenanceKind::RootFile,
         )
@@ -1087,7 +1087,7 @@ mod tests {
             render(&g, Path::new("/etc/maknae")).unwrap().into_bytes()
         );
         assert_eq!(hash, short_hash(&bytes));
-        assert_eq!(hash.len(), "sha256:".len() + 12);
+        assert_eq!(hash.len(), "sha384:".len() + 12);
     }
 
     #[test]

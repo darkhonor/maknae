@@ -440,7 +440,7 @@ impl std::fmt::Display for TaskRefusal {
     }
 }
 
-/// Signs each task the kernel authorizes. `current_leaf` is the SHA-256 of the
+/// Signs each task the kernel authorizes. `current_leaf` is the SHA-384 of the
 /// current signing leaf's DER.
 pub trait TaskSigner: Send + Sync {
     fn sign(&self, task: TaskObject) -> Result<SignedTask, TaskRefusal>;
@@ -448,7 +448,7 @@ pub trait TaskSigner: Send + Sync {
         &self,
         addendum: maknae_proto::TaskAddendum,
     ) -> Result<maknae_proto::SignedAddendum, TaskRefusal>;
-    fn current_leaf(&self) -> Option<[u8; 32]>;
+    fn current_leaf(&self) -> Option<[u8; 48]>;
     fn sign_launch(
         &self,
         _ob: maknae_proto::WireObligation,
@@ -472,7 +472,7 @@ impl TaskSigner for PlaneSigner {
         let identity = identity.as_ref().ok_or(TaskRefusal::Unsigned)?;
         maknae_vault::task_sig::sign_addendum(identity, addendum).map_err(|_| TaskRefusal::Unsigned)
     }
-    fn current_leaf(&self) -> Option<[u8; 32]> {
+    fn current_leaf(&self) -> Option<[u8; 48]> {
         leaf_of(self.0.current_identity().as_ref())
     }
     fn sign_launch(
@@ -506,7 +506,7 @@ impl TaskSigner for UnverifiedSigner {
             signature: unverified(),
         })
     }
-    fn current_leaf(&self) -> Option<[u8; 32]> {
+    fn current_leaf(&self) -> Option<[u8; 48]> {
         None
     }
     fn sign_launch(
@@ -536,7 +536,7 @@ fn signed_by(
     maknae_vault::task_sig::sign_task(identity, task).map_err(|_| TaskRefusal::Unsigned)
 }
 
-fn leaf_of(identity: Option<&maknae_vault::PlaneIdentity>) -> Option<[u8; 32]> {
+fn leaf_of(identity: Option<&maknae_vault::PlaneIdentity>) -> Option<[u8; 48]> {
     maknae_vault::task_sig::identity_fingerprint(identity?).ok()
 }
 
@@ -2063,7 +2063,7 @@ impl TaskStore {
         uid: u32,
         signer: &dyn TaskSigner,
     ) -> Result<Arc<SignedTask>, TaskRefusal> {
-        let signed_under = |leaf: &maknae_proto::Bytes, current: [u8; 32]| {
+        let signed_under = |leaf: &maknae_proto::Bytes, current: [u8; 48]| {
             maknae_vault::task_sig::leaf_fingerprint(&leaf.0) == current
         };
         let (mut held, mut added) = handable_with_addendum(&self.held(), id, agent, uid)?;
@@ -4566,7 +4566,7 @@ mod tests {
             maknae_vault::task_sig::sign_addendum(&self.identity.lock().unwrap(), addendum)
                 .map_err(|_| TaskRefusal::Unsigned)
         }
-        fn current_leaf(&self) -> Option<[u8; 32]> {
+        fn current_leaf(&self) -> Option<[u8; 48]> {
             leaf_of(Some(&self.identity.lock().unwrap()))
         }
     }
@@ -4581,7 +4581,7 @@ mod tests {
         ) -> Result<maknae_proto::SignedAddendum, TaskRefusal> {
             (**self).sign_addendum(addendum)
         }
-        fn current_leaf(&self) -> Option<[u8; 32]> {
+        fn current_leaf(&self) -> Option<[u8; 48]> {
             (**self).current_leaf()
         }
     }
@@ -4602,7 +4602,7 @@ mod tests {
         ) -> Result<maknae_proto::SignedAddendum, TaskRefusal> {
             Err(TaskRefusal::Unsigned)
         }
-        fn current_leaf(&self) -> Option<[u8; 32]> {
+        fn current_leaf(&self) -> Option<[u8; 48]> {
             leaf_of(None)
         }
     }
@@ -4689,7 +4689,7 @@ mod tests {
         ) -> Result<maknae_proto::SignedAddendum, TaskRefusal> {
             self.inner.sign_addendum(addendum)
         }
-        fn current_leaf(&self) -> Option<[u8; 32]> {
+        fn current_leaf(&self) -> Option<[u8; 48]> {
             self.inner.current_leaf()
         }
     }
@@ -4710,12 +4710,12 @@ mod tests {
         ) -> Result<maknae_proto::SignedAddendum, TaskRefusal> {
             self.inner.sign_addendum(addendum)
         }
-        fn current_leaf(&self) -> Option<[u8; 32]> {
+        fn current_leaf(&self) -> Option<[u8; 48]> {
             self.inner.current_leaf()
         }
     }
 
-    fn fingerprint(t: &SignedTask) -> [u8; 32] {
+    fn fingerprint(t: &SignedTask) -> [u8; 48] {
         maknae_vault::task_sig::leaf_fingerprint(&t.signature.leaf.0)
     }
 
@@ -8968,7 +8968,7 @@ mod tests {
         ) -> Result<maknae_proto::SignedAddendum, TaskRefusal> {
             self.0.sign_addendum(addendum)
         }
-        fn current_leaf(&self) -> Option<[u8; 32]> {
+        fn current_leaf(&self) -> Option<[u8; 48]> {
             self.0.current_leaf()
         }
     }
@@ -11526,7 +11526,7 @@ mod tests {
         const PREFIX: &str = "maknae/users";
         const NONCE: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
         fn sealed_token() -> Vec<u8> {
-            b"sentinel-168c-sealed-forge-token-".repeat(5)
+            b"sentinel-168c-sealed-forge-token-".repeat(49)
         }
         const APP: &str = "maknae-github-read";
         const GRANT: &str = "Tool(github-read gh:pr.view)";
@@ -12675,7 +12675,7 @@ mod tests {
                             )),
                         },
                     )),
-                    Some(maknae_proto::CatalogDigest([0xff; 32])),
+                    Some(maknae_proto::CatalogDigest([0xff; 48])),
                 );
                 let len = maknae_proto::encode_response(&response).unwrap().len();
                 assert!(len <= maknae_proto::prompt_response_cap(text_max), "{len}");

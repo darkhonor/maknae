@@ -654,7 +654,7 @@ impl Fixture {
                 regular_file: true,
                 max_bytes: None,
             },
-            maknae_crypto::sha256,
+            maknae_crypto::sha384,
         )
         .unwrap();
         let us = &maknae_config::BasicPolicy;

@@ -2089,6 +2089,34 @@ mod tests {
     }
 
     #[test]
+    fn the_widest_provider_choice_fits_the_prompt_envelope() {
+        let prompt_max = 1 << 20;
+        let choice = ProviderChoice {
+            provider: "p".repeat(maknae_config::MAX_PROVIDER_NAME_BYTES),
+            model: "m".repeat(maknae_config::MAX_MODEL_BYTES),
+            key_subpath: "k".repeat(maknae_config::MAX_KEY_SUBPATH_BYTES),
+            key_field: "f".repeat(maknae_config::MAX_KEY_FIELD_BYTES),
+            sealed_key: SealedKey::new(vec![7; maknae_proto::SEALED_KEY_MAX_BYTES]).unwrap(),
+        };
+        let verb = Verb::SessionPrompt {
+            conversation: "c".repeat(maknae_proto::CONVERSATION_ID_HEX_LEN),
+            turns: vec![Turn::User {
+                content: vec![maknae_proto::ContentBlock::Text {
+                    text: maknae_proto::SecretText::from(zeroize::Zeroizing::new(
+                        "a".repeat(prompt_max),
+                    )),
+                }],
+            }],
+            output_tokens: Some(u64::MAX),
+            choice: Some(choice),
+        };
+        assert!(frame_fits(
+            &verb,
+            maknae_proto::prompt_request_cap(prompt_max)
+        ));
+    }
+
+    #[test]
     fn the_prompt_frame_is_sized_before_the_key_is_wrapped() {
         let src = include_str!("plane.rs");
         let body = &src[src.find(concat!("async fn ", "prompt(")).unwrap()..];
@@ -2333,7 +2361,7 @@ mod tests {
             })
             .unwrap();
             ToolCatalogReply {
-                digest: maknae_proto::CatalogDigest(maknae_crypto::sha256(&bytes)),
+                digest: maknae_proto::CatalogDigest(maknae_crypto::sha384(&bytes)),
                 graph: Bytes::new(Zeroizing::new(bytes)),
             }
         }

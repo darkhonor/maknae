@@ -36,7 +36,7 @@ pub(crate) struct GraphWriter<E> {
     revision: Arc<AtomicU64>,
     lock: tokio::sync::Mutex<()>,
     compiled: CompiledSet,
-    vocabulary_sha256: [u8; 32],
+    vocabulary_sha384: [u8; 48],
     trail: Trail<E>,
     #[cfg(test)]
     in_save: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
@@ -114,7 +114,7 @@ impl<E: AuditEmit + Send + Sync + 'static> GraphWriter<E> {
             revision,
             lock: tokio::sync::Mutex::new(()),
             compiled: vocabulary.persisted.clone(),
-            vocabulary_sha256: vocabulary.digest,
+            vocabulary_sha384: vocabulary.digest,
             trail,
             #[cfg(test)]
             in_save: Mutex::new(None),
@@ -233,7 +233,7 @@ impl<E: AuditEmit + Send + Sync + 'static> GraphWriter<E> {
             stored.sync.as_ref(),
             &unsaved.layer,
             &self.compiled,
-            self.vocabulary_sha256,
+            self.vocabulary_sha384,
             revision.saturating_add(1),
             who.provenance(),
         )

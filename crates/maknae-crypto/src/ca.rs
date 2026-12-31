@@ -1357,9 +1357,10 @@ mod tests {
         let h = hierarchy();
         let v = Validity::from_now(NOW, ISSUER_LIFE);
         let ml = ml_dsa_key();
+        let preferred =
+            crypto_profile_awslc4::admit(crate::Profile::Preferred, crate::Options::default());
         let ec =
-            signature::KeyPair::generate(crate::admitted(), SignatureAlgorithm::EcdsaP384Sha384)
-                .unwrap();
+            signature::KeyPair::generate(&preferred, SignatureAlgorithm::EcdsaP384Sha384).unwrap();
         let other = create_root("Maknae Root", Validity::from_now(NOW, ROOT_LIFE)).unwrap();
         let other = Root::load(&other.certificate_der, &other.key_pkcs8).unwrap();
         let renamed = rcgen::Issuer::new(

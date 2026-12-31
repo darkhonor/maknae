@@ -110,6 +110,10 @@ for H in maknae_launch_t maknae_launch_user_t $runners; do
 done
 for p in open read search getattr; do has maknaed_t maknae_launch_etc_t dir "$p"; done
 for p in read open getattr; do has maknaed_t maknae_launch_etc_t file "$p"; done
+for d in maknaed_t maknae_egress_t maknae_agentd_t staff_t user_t; do
+  for p in open read search getattr; do has "$d" maknae_external_t dir "$p"; done
+  for p in read open getattr; do has "$d" maknae_external_t file "$p"; done
+done
 for p in add_name write; do has init_t maknae_launch_state_t dir "$p"; done
 for H in maknae_launch_t maknae_launch_user_t; do
   if [ "$H" = maknae_launch_t ]; then
@@ -441,6 +445,8 @@ done <<'PATHS'
 /var/lib/maknae-launch maknae_launch_state_t
 /var/lib/maknae-launch/1000/storage maknae_launch_state_t
 /etc/maknae maknae_etc_t
+/etc/maknae-external maknae_external_t
+/etc/maknae-external/external.yaml maknae_external_t
 /run/credentials var_run_t
 /run/credentials/systemd-journald.service var_run_t
 /run/credentials/maknaed.service maknaed_cred_t

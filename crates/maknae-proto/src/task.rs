@@ -503,7 +503,7 @@ pub fn prompt_request_cap(prompt_max_bytes: usize) -> usize {
 }
 
 /// The most a TaskSubmit or TaskAdd `forge_tokens` field may add to a request, its key included.
-pub const FORGE_TOKENS_MAX_BYTES: usize = 11_734;
+pub const FORGE_TOKENS_MAX_BYTES: usize = 23_502;
 
 /// The request frame cap for TaskSubmit and TaskAdd: a prompt request and the most tokens.
 pub fn task_request_cap(prompt_max_bytes: usize) -> usize {
@@ -2256,7 +2256,7 @@ mod tests {
     }
 
     fn delivery_envelope(bindings: Vec<Binding>, reach: Vec<BindingReach>) -> usize {
-        const CATALOG_DIGEST_ENCODED_MAX: usize = 49;
+        const CATALOG_DIGEST_ENCODED_MAX: usize = 65;
         let prompt_max = 1 << 20;
         let agent = "a".repeat(32);
         let alg = "ml-dsa-87";
@@ -2296,7 +2296,7 @@ mod tests {
             )
         };
         let bare = crate::encode_response(&response(None)).unwrap().len();
-        let stamped = crate::encode_response(&response(Some(crate::CatalogDigest([0xff; 32]))))
+        let stamped = crate::encode_response(&response(Some(crate::CatalogDigest([0xff; 48]))))
             .unwrap()
             .len();
         assert_eq!(stamped - bare, CATALOG_DIGEST_ENCODED_MAX);
@@ -2392,9 +2392,9 @@ mod tests {
 
     #[test]
     fn the_prompt_caps_add_the_envelope_the_tokens_and_then_the_signature() {
-        assert_eq!(FORGE_TOKENS_MAX_BYTES, 11_734);
+        assert_eq!(FORGE_TOKENS_MAX_BYTES, 23_502);
         assert_eq!(prompt_request_cap(65_536), 65_536 + 4096);
-        assert_eq!(task_request_cap(65_536), 65_536 + 4096 + 11_734);
+        assert_eq!(task_request_cap(65_536), 65_536 + 4096 + 23_502);
         assert_eq!(prompt_response_cap(65_536), 65_536 + 4096 + 32 * 1024);
         assert_eq!(prompt_request_cap(usize::MAX), usize::MAX);
         assert_eq!(task_request_cap(usize::MAX - 4096), usize::MAX);
@@ -2924,7 +2924,7 @@ mod tests {
             ..crate::Response::new(
                 crate::PROTOCOL_VERSION,
                 crate::RespResult::Ok(payload),
-                Some(crate::CatalogDigest([0xff; 32])),
+                Some(crate::CatalogDigest([0xff; 48])),
             )
         }
     }
@@ -2961,7 +2961,7 @@ mod tests {
             last_active: u64::MAX,
             turns: u64::MAX,
             bytes: u64::MAX,
-            chain_head: "f".repeat(64),
+            chain_head: "f".repeat(96),
             bindings: Vec::new(),
         });
         for unseen in [crate::BoardUnseen::Exact(32), crate::BoardUnseen::Over] {
@@ -4222,7 +4222,7 @@ mod tests {
                     items,
                     addendum: Some(Bytes::new(enc(&signed).into())),
                 })),
-                Some(crate::CatalogDigest([0xff; 32])),
+                Some(crate::CatalogDigest([0xff; 48])),
             );
             let len = crate::encode_response(&response).unwrap().len();
             assert!(

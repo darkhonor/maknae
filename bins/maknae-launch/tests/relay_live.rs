@@ -344,12 +344,15 @@ fn curl(args: &[&str]) -> Vec<u8> {
     ok(out, &format!("curl {args:?}"))
 }
 
-fn sha256_of(bytes: &[u8]) -> String {
-    let hex: String = maknae_crypto::sha256(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    format!("sha256:{hex}")
+/// Image digests are SHA-256 by the OCI specification, which `maknae-crypto` does not offer.
+fn sha256_of(file: &Path) -> String {
+    let out = Command::new("/usr/bin/sha256sum")
+        .arg("--")
+        .arg(file)
+        .output()
+        .unwrap();
+    let out = String::from_utf8(ok(out, "sha256sum")).unwrap();
+    format!("sha256:{}", out.split(' ').next().unwrap())
 }
 
 struct Manifest {
@@ -383,7 +386,7 @@ impl Quay {
         let dir = fixture_cache().join("blobs");
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join(digest.replace(':', "-"));
-        if fs::read(&file).is_ok_and(|b| sha256_of(&b) == digest) {
+        if file.exists() && sha256_of(&file) == digest {
             return file;
         }
         let part = dir.join(format!("{}.part", digest.replace(':', "-")));
@@ -395,7 +398,7 @@ impl Quay {
         }
         args.extend(["-o", part.to_str().unwrap(), &url]);
         curl(&args);
-        assert_eq!(sha256_of(&fs::read(&part).unwrap()), digest, "{url}");
+        assert_eq!(sha256_of(&part), digest, "{url}");
         fs::rename(&part, &file).unwrap();
         file
     }
@@ -609,7 +612,7 @@ fn site() -> &'static Site {
             "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.crt",
         ]);
         fs::set_permissions(tls.join("server.key"), fs::Permissions::from_mode(0o644)).unwrap();
-        let salt: String = maknae_crypto::sha256(format!("{:?}", Instant::now()).as_bytes())
+        let salt: String = maknae_crypto::sha384(format!("{:?}", Instant::now()).as_bytes())
             .iter()
             .take(8)
             .map(|b| format!("{b:02x}"))

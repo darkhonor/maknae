@@ -28,6 +28,8 @@ profile maknaed /usr/bin/maknaed {
   # own DAC or credential posture).
   /etc/maknae/                           r,
   /etc/maknae/**                         r,
+  /etc/maknae-external/                  r,
+  /etc/maknae-external/external.yaml     r,
   /usr/share/maknae/grammars/            r,
   /usr/share/maknae/grammars/**          r,
 

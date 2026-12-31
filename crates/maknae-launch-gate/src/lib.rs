@@ -182,8 +182,8 @@ impl Launched {
 /// await leaves a launch `stop_all` reaches. `stop_all` stops what this launcher registered at or
 /// before it.
 ///
-/// The helper checks `inputs` against the signed `stdin.sha256`, and each file against the
-/// `files.sha256` entry beside its own `files.path`, in any order.
+/// The helper checks `inputs` against the signed `stdin.sha384`, and each file against the
+/// `files.sha384` entry beside its own `files.path`, in any order.
 ///
 /// `launch` must return within a bound the implementation sets (#755).
 pub trait Launcher: Send {

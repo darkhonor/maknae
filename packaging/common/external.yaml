@@ -1,0 +1,6 @@
+# Every connection Maknae's own programs make to a service outside it: Vault, model providers,
+# forges and the web, but not image pulls. Each service reads this file once, at its own start.
+# What the refusal reaches, on macOS in particular: docs/configuration.md, 2.12.
+external:
+  profile: preferred            # or fips1403
+  refuse_256_bit_curves: false  # true refuses P-256, X25519 and Ed25519

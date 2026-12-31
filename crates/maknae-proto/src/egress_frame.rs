@@ -1493,7 +1493,7 @@ mod tests {
                 .to_string();
             assert!(
                 msg.contains(&format!("invalid length {len}"))
-                    && msg.contains("a sealed key of 127..=1150 bytes"),
+                    && msg.contains("a sealed key of 1598..=2621 bytes"),
                 "{len}: {msg}"
             );
         }
@@ -1703,7 +1703,7 @@ mod tests {
             .to_string();
             assert!(
                 msg.contains(&format!("invalid length {n}"))
-                    && msg.contains("a sealed credential of 127..=1150 bytes"),
+                    && msg.contains("a sealed credential of 1598..=2621 bytes"),
                 "{n}: {msg}"
             );
             assert!(SealedCredentialBytes::new(vec![3; n]).is_err(), "{n}");
@@ -1742,12 +1742,12 @@ mod tests {
         let cred = SealedCredential {
             set: 0,
             expires_at: "2026-11-19T10:00:00Z".into(),
-            for_agent: sealed(200, 0x41),
-            for_revocation: sealed(300, 0x42),
+            for_agent: sealed(1600, 0x41),
+            for_revocation: sealed(1700, 0x42),
         };
         assert_eq!(
             format!("{cred:?}"),
-            r#"SealedCredential { set: 0, expires_at: "2026-11-19T10:00:00Z", for_agent: SealedCredentialBytes(<200 bytes>), for_revocation: SealedCredentialBytes(<300 bytes>) }"#
+            r#"SealedCredential { set: 0, expires_at: "2026-11-19T10:00:00Z", for_agent: SealedCredentialBytes(<1600 bytes>), for_revocation: SealedCredentialBytes(<1700 bytes>) }"#
         );
         assert_eq!(
             format!("{:?}", MintReply::Minted(vec![cred])),
@@ -1762,7 +1762,7 @@ mod tests {
         );
         assert_eq!(
             format!("{:?}", sealed(crate::SEALED_KEY_MAX_BYTES, 0x43)),
-            "SealedCredentialBytes(<1150 bytes>)"
+            "SealedCredentialBytes(<2621 bytes>)"
         );
     }
 
@@ -2155,7 +2155,7 @@ mod tests {
         let shown = format!("{f:?}");
         assert_eq!(
             shown,
-            r#"Reach(ReachRequest { server: "forge.example", provider: "p", deadline_ms: 20000, side: Tasker { tasker: "alice", expected_path: "<omitted>", key_field: "<omitted>", nonce: "<omitted>", sealed: SealedKey(<127 bytes>) }, asks: [RepoAsk { base: "o/r", change: Some(7), head: None }], scope: WorkScope { uid: 1000, agent: None, task: None, since: 0 } })"#
+            r#"Reach(ReachRequest { server: "forge.example", provider: "p", deadline_ms: 20000, side: Tasker { tasker: "alice", expected_path: "<omitted>", key_field: "<omitted>", nonce: "<omitted>", sealed: SealedKey(<1598 bytes>) }, asks: [RepoAsk { base: "o/r", change: Some(7), head: None }], scope: WorkScope { uid: 1000, agent: None, task: None, since: 0 } })"#
         );
         for secret in [VAULT_PATH, KEY_FIELD, NONCE, "a7", "167"] {
             assert!(!shown.contains(secret), "{secret} leaked: {shown}");

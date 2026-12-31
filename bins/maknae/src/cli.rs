@@ -808,7 +808,7 @@ impl From<String> for AcceptHash {
 
 impl std::fmt::Debug for AcceptHash {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "sha256:{}", self.short())
+        write!(f, "sha384:{}", self.short())
     }
 }
 
@@ -925,7 +925,7 @@ fn absolute_path(path: PathBuf) -> Result<String, String> {
 
 /// The FIPS provider installed, then the CLI's document and its transport section.
 pub(crate) fn cli_config() -> Result<(PathBuf, Document, TransportConfig), String> {
-    maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
+    maknae_vault::init_crypto(Path::new(maknae_vault::HOST_EXTERNAL_PATH))?;
 
     let dir = resolve_config_dir();
 
@@ -1232,6 +1232,13 @@ fn status_lines(s: &maknae_proto::StatusView) -> Vec<String> {
             s.plane_key
                 .as_deref()
                 .map_or_else(|| "not reported".to_string(), terminal_safe)
+        ),
+        format!(
+            "external_at_start     {}",
+            match s.external.is_empty() {
+                true => "not reported".to_string(),
+                false => terminal_safe(&s.external.join(" ")),
+            }
         ),
     ];
     lines.extend(kernel_graph_line(
@@ -1923,9 +1930,9 @@ fn baseline_lines(v: &maknae_proto::BaselineView) -> Vec<String> {
 fn accepted_line(hash: &AcceptHash, v: &maknae_proto::BaselineView) -> Result<String, String> {
     let short = terminal_safe(hash.short());
     match (v.state.as_str(), v.apply.as_str()) {
-        ("accepted", "live") => Ok(format!("accepted sha256:{short}; applied live")),
+        ("accepted", "live") => Ok(format!("accepted sha384:{short}; applied live")),
         ("accepted", "restart") => Ok(format!(
-            "accepted sha256:{short}; maknaed is restarting to apply it"
+            "accepted sha384:{short}; maknaed is restarting to apply it"
         )),
         ("accepted", apply) => Err(format!(
             "protocol error: an accepted baseline with apply {:?}",
@@ -1939,11 +1946,11 @@ fn accepted_line(hash: &AcceptHash, v: &maknae_proto::BaselineView) -> Result<St
 }
 
 fn accept_hash(hash: String) -> Result<String, String> {
-    if hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if hash.len() == 96 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         Ok(hash)
     } else {
         Err(
-            "baseline-accept takes the 64-character lowercase hex hash `maknae baseline-show` prints"
+            "baseline-accept takes the 96-character lowercase hex hash `maknae baseline-show` prints"
                 .into(),
         )
     }
@@ -4001,6 +4008,7 @@ mod tests {
             liveness: vec![],
             incidents: 0,
             notices: 0,
+            external: vec![],
         };
         let base = status_lines(&s);
         assert_eq!(
@@ -4011,6 +4019,20 @@ mod tests {
         let mut reported = s.clone();
         reported.plane_key = Some("ml-dsa-87".into());
         assert!(status_lines(&reported).contains(&"plane_key             ml-dsa-87".to_string()));
+        assert!(base.contains(&"external_at_start     not reported".to_string()));
+        reported.external = vec![
+            "profile=fips1403".into(),
+            "refuse_256_bit_curves=true".into(),
+        ];
+        let lines = status_lines(&reported);
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("plane_key "))
+            .unwrap();
+        assert_eq!(
+            lines[at + 1],
+            "external_at_start     profile=fips1403 refuse_256_bit_curves=true"
+        );
         assert!(!base.iter().any(|l| l.starts_with("identity problem")));
         s.identity_problem_counts = vec!["unbound_conflict=0".into(), "released=0".into()];
         assert_eq!(status_lines(&s), base, "all-zero counts print nothing");
@@ -4620,7 +4642,7 @@ mod tests {
 
     #[test]
     fn the_accept_verbs_debug_carries_only_the_hash_prefix() {
-        let h = "0123456789ab".to_string() + &"cd".repeat(26);
+        let h = "0123456789ab".to_string() + &"cd".repeat(42);
         let shown = format!(
             "{:?}",
             Verb::AdminBaselineAccept {
@@ -4628,12 +4650,12 @@ mod tests {
             }
         );
         assert!(!shown.contains(&h[..13]), "{shown}");
-        assert!(shown.contains("sha256:0123456789ab"), "{shown}");
+        assert!(shown.contains("sha384:0123456789ab"), "{shown}");
     }
 
     #[test]
     fn baseline_accept_reports_how_the_accepted_set_applies() {
-        let h = "ef".repeat(32);
+        let h = "ef".repeat(48);
         let accept = || Verb::AdminBaselineAccept {
             hash: h.clone().into(),
         };
@@ -4642,7 +4664,7 @@ mod tests {
                 &h.clone().into(),
                 &bview("accepted", "live", "", &[maknae_config::SUPPRESSED_CHANGED])
             ),
-            Ok(format!("accepted sha256:{}; applied live", &h[..12]))
+            Ok(format!("accepted sha384:{}; applied live", &h[..12]))
         );
         assert_eq!(
             accepted_line(
@@ -4655,7 +4677,7 @@ mod tests {
                 )
             ),
             Ok(format!(
-                "accepted sha256:{}; maknaed is restarting to apply it",
+                "accepted sha384:{}; maknaed is restarting to apply it",
                 &h[..12]
             ))
         );
@@ -4677,20 +4699,21 @@ mod tests {
 
     #[test]
     fn baseline_accept_takes_exactly_a_shown_hash() {
-        let h = "0123456789abcdef".repeat(4);
+        let h = "0123456789abcdef".repeat(6);
         assert_eq!(accept_hash(h.clone()), Ok(h.clone()));
         for bad in [
             String::new(),
-            h[..63].to_string(),
+            h[..95].to_string(),
             format!("{h}0"),
+            h[..64].to_string(),
             h.to_uppercase(),
-            format!("{}g", &h[..63]),
-            format!("sha256:{}", &h[..57]),
+            format!("{}g", &h[..95]),
+            format!("sha384:{}", &h[..89]),
         ] {
             assert_eq!(
                 accept_hash(bad.clone()),
                 Err(
-                    "baseline-accept takes the 64-character lowercase hex hash `maknae baseline-show` prints"
+                    "baseline-accept takes the 96-character lowercase hex hash `maknae baseline-show` prints"
                         .into()
                 ),
                 "{bad}"
@@ -4849,6 +4872,7 @@ mod tests {
             liveness: vec![],
             incidents: 0,
             notices: 0,
+            external: vec![],
         };
         let lines = status_lines(&s);
         assert_eq!(
@@ -5128,6 +5152,7 @@ mod tests {
             liveness: vec![],
             incidents: 0,
             notices: 0,
+            external: vec![],
         };
         let base = status_lines(&s);
         s.control = control;
@@ -5171,6 +5196,7 @@ mod tests {
             liveness: vec![],
             incidents: 0,
             notices: 0,
+            external: vec![],
         };
         let base = status_lines(&s);
         s.liveness = liveness;
@@ -5718,6 +5744,7 @@ mod tests {
             liveness: vec![],
             incidents,
             notices,
+            external: vec![],
         }
     }
 

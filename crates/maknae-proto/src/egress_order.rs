@@ -184,7 +184,7 @@ mod tests {
     fn a_revoke_shows_lengths_only() {
         assert_eq!(
             format!("{:?}", revoke(2)),
-            r#"RevokeRequest { task: "aa", agent: "aa", class: "aa", kind: "aa", app: "aa", set: 1, for_revocation: SealedCredentialBytes(<1150 bytes>) }"#
+            r#"RevokeRequest { task: "aa", agent: "aa", class: "aa", kind: "aa", app: "aa", set: 1, for_revocation: SealedCredentialBytes(<2621 bytes>) }"#
         );
     }
 }

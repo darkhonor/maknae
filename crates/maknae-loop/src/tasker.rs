@@ -568,7 +568,7 @@ mod tests {
         })
         .unwrap();
         maknae_proto::ToolCatalogReply {
-            digest: maknae_proto::CatalogDigest(maknae_crypto::sha256(&bytes)),
+            digest: maknae_proto::CatalogDigest(maknae_crypto::sha384(&bytes)),
             graph: maknae_proto::Bytes::new(zeroize::Zeroizing::new(bytes)),
         }
     }
@@ -614,7 +614,7 @@ mod tests {
         assert!(matches!(c.forges().await, Err(TaskerError::Protocol(_))));
         let junk = b"not a catalog".to_vec();
         let undecodable = maknae_proto::ToolCatalogReply {
-            digest: maknae_proto::CatalogDigest(maknae_crypto::sha256(&junk)),
+            digest: maknae_proto::CatalogDigest(maknae_crypto::sha384(&junk)),
             graph: maknae_proto::Bytes::new(zeroize::Zeroizing::new(junk)),
         };
         let c = client(

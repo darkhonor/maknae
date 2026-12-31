@@ -1,21 +1,76 @@
-//! The `preferred` profile resolved once, and the process default built from it (#589). Service
-//! work, between Maknae's own components and outside TLS, refuses the 256-bit curves; client work,
-//! to services outside Maknae, keeps them.
+//! Client work, to services outside Maknae, is on the admin's [`External`] setting, which is
+//! also the process default. Service work, between Maknae's own components and outside TLS, is
+//! on `cnsa2`.
 use crate::{
     digest, fips, tls, Admitted, CryptoError, HashAlgorithm, Options, Profile, Resolved, TlsError,
 };
 use crypto_profile_awslc4::rustls::crypto::CryptoProvider;
 use std::sync::OnceLock;
 
-const SHA256_ADMITTED: &str =
-    "preferred admits SHA-256 (preferred_admits_every_family_maknae_uses)";
+const SHA384_ADMITTED: &str = "every profile admits SHA-384 (sha384_is_fips_180_4)";
 
-/// Client work: the profile of every connection to a service outside Maknae, resolved against
-/// the linked module. It keeps P-256, which most public certificates still use.
+/// The profiles an admin may choose for connections to services outside Maknae.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExternalProfile {
+    /// `preferred`.
+    #[default]
+    Preferred,
+    /// `fips1403`.
+    Fips1403,
+}
+
+impl ExternalProfile {
+    /// The profile `name` names exactly, or `None`.
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Preferred, Self::Fips1403]
+            .into_iter()
+            .find(|p| p.as_str() == name)
+    }
+
+    /// The name an admin writes.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Preferred => "preferred",
+            Self::Fips1403 => "fips1403",
+        }
+    }
+
+    const fn profile(self) -> Profile {
+        match self {
+            Self::Preferred => Profile::Preferred,
+            Self::Fips1403 => Profile::Fips1403,
+        }
+    }
+}
+
+/// The admin's setting for every connection to a service outside Maknae.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct External {
+    /// The profile.
+    pub profile: ExternalProfile,
+    /// Refuse P-256, X25519 and Ed25519.
+    pub refuse_256_bit_curves: bool,
+}
+
+/// `external` resolved against the linked module.
+pub fn resolve_external(external: External) -> Result<Resolved, CryptoError> {
+    let mut options = Options::default();
+    options.refuse_256_bit_curves = external.refuse_256_bit_curves;
+    crypto_profile_awslc4::resolve(external.profile.profile(), options)
+}
+
+static HELD: OnceLock<External> = OnceLock::new();
+
+fn held() -> External {
+    *HELD.get_or_init(External::default)
+}
+
+/// Client work: the process's [`External`] setting, resolved against the linked module;
+/// [`External::default`] when nothing set one.
 pub fn policy() -> Result<&'static Resolved, CryptoError> {
     static POLICY: OnceLock<Result<Resolved, CryptoError>> = OnceLock::new();
     POLICY
-        .get_or_init(|| crypto_profile_awslc4::resolve(Profile::Preferred, Options::default()))
+        .get_or_init(|| resolve_external(held()))
         .as_ref()
         .map_err(|e| *e)
 }
@@ -34,43 +89,37 @@ pub fn control_policy() -> Result<&'static Resolved, CryptoError> {
         .map_err(|e| *e)
 }
 
-/// Service work: `preferred` less the 256-bit curves, for the certificate behind a kernel
-/// signature.
-pub fn signature_policy() -> Result<&'static Resolved, CryptoError> {
-    static POLICY: OnceLock<Result<Resolved, CryptoError>> = OnceLock::new();
-    POLICY
-        .get_or_init(|| {
-            crypto_profile_awslc4::resolve(Profile::Preferred, without_256_bit_curves())
-        })
-        .as_ref()
-        .map_err(|e| *e)
-}
-
 fn without_256_bit_curves() -> Options {
     let mut options = Options::default();
     options.refuse_256_bit_curves = true;
     options
 }
 
-/// Service work: the `preferred` profile's families outside TLS less the 256-bit curves,
-/// admitted once.
+/// Service work outside TLS: the `cnsa2` profile's families, admitted once.
 pub fn admitted() -> &'static Admitted {
     static ADMITTED: OnceLock<Admitted> = OnceLock::new();
-    ADMITTED
-        .get_or_init(|| crypto_profile_awslc4::admit(Profile::Preferred, without_256_bit_curves()))
+    ADMITTED.get_or_init(|| crypto_profile_awslc4::admit(Profile::Cnsa2, without_256_bit_curves()))
 }
 
-/// SHA-256 of `data` under [`admitted`].
-pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let d = digest::digest(admitted(), HashAlgorithm::Sha256, data).expect(SHA256_ADMITTED);
-    let mut out = [0u8; 32];
+/// SHA-384 of `data` under [`admitted`]: the digest of everything Maknae names itself.
+pub fn sha384(data: &[u8]) -> [u8; 48] {
+    let d = digest::digest(admitted(), HashAlgorithm::Sha384, data).expect(SHA384_ADMITTED);
+    let mut out = [0u8; 48];
     out.copy_from_slice(&d);
     out
 }
 
-/// A streaming SHA-256 under [`admitted`].
-pub fn sha256_hasher() -> digest::Hasher {
-    digest::Hasher::new(admitted(), HashAlgorithm::Sha256).expect(SHA256_ADMITTED)
+/// A streaming SHA-384 under [`admitted`].
+pub fn sha384_hasher() -> digest::Hasher {
+    digest::Hasher::new(admitted(), HashAlgorithm::Sha384).expect(SHA384_ADMITTED)
+}
+
+/// [`init`] under `external`; `PolicyDrift` when the process already holds another setting.
+pub fn init_with(external: External) -> Result<(), CryptoError> {
+    if *HELD.get_or_init(|| external) != external {
+        return Err(CryptoError::PolicyDrift);
+    }
+    init()
 }
 
 /// Asserts FIPS mode, installs [`policy`]'s provider as the process default if none is
@@ -100,71 +149,59 @@ pub fn assert_fips_provider() -> Result<(), CryptoError> {
 mod tests {
     use super::*;
     use crate::{
-        AeadAlgorithm, Algorithm, KdfAlgorithm, KeyAgreementAlgorithm, SignatureAlgorithm,
+        AeadAlgorithm, Algorithm, KdfAlgorithm, KemAlgorithm, KeyAgreementAlgorithm,
+        SignatureAlgorithm,
     };
 
-    fn maknae_families(a: &Admitted) -> Result<(), CryptoError> {
-        a.admit_hash(HashAlgorithm::Sha256)?;
-        a.admit_aead(AeadAlgorithm::Aes256Gcm)?;
-        a.admit_key_agreement(KeyAgreementAlgorithm::EcdhP384)?;
-        a.admit_kdf(KdfAlgorithm::HkdfSha384)
-    }
-
     #[test]
-    fn preferred_admits_every_family_maknae_uses() {
-        assert_eq!(maknae_families(admitted()), Ok(()));
-        assert_eq!(
-            maknae_families(&crypto_profile_awslc4::admit(
-                Profile::Cnsa2,
-                Options::default()
-            )),
-            Err(CryptoError::NotInProfile {
-                profile: Profile::Cnsa2,
-                algorithm: Algorithm::Hash(HashAlgorithm::Sha256),
-            })
-        );
-        assert_eq!(
-            maknae_families(&crypto_profile_awslc4::admit(
-                Profile::Bsi,
-                Options::default()
-            )),
-            Err(CryptoError::NotInProfile {
-                profile: Profile::Bsi,
-                algorithm: Algorithm::KeyAgreement(KeyAgreementAlgorithm::EcdhP384),
-            })
-        );
-    }
-
-    #[test]
-    fn service_work_outside_tls_refuses_p256_which_preferred_alone_admits() {
-        let p256 = |a: &Admitted| {
-            (
-                a.admit_key_agreement(KeyAgreementAlgorithm::EcdhP256)
-                    .is_ok(),
-                a.admit_signature(SignatureAlgorithm::EcdsaP256Sha256)
-                    .is_ok(),
-            )
-        };
-        let preferred = crypto_profile_awslc4::admit(Profile::Preferred, Options::default());
-        assert_eq!(p256(&preferred), (true, true));
-        assert_eq!(p256(admitted()), (false, false));
-    }
-
-    #[test]
-    fn sha256_is_fips_180_4() {
-        let hex: String = sha256(b"abc").iter().map(|b| format!("{b:02x}")).collect();
+    fn sha384_is_fips_180_4() {
+        let hex: String = sha384(b"abc").iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed\
+             8086072ba1e7cc2358baeca134c825a7"
         );
     }
 
     #[test]
-    fn sha256_hasher_matches_sha256() {
-        let mut h = sha256_hasher();
-        h.update(b"ab");
-        h.update(b"c");
-        assert_eq!(h.finish(), sha256(b"abc"));
+    fn sha384_hasher_matches_sha384() {
+        let mut h = sha384_hasher();
+        h.update(b"sentinel-");
+        h.update(b"565");
+        assert_eq!(h.finish(), sha384(b"sentinel-565"));
+    }
+
+    #[test]
+    fn cnsa2_admits_every_family_maknae_uses_inside() {
+        let a = admitted();
+        assert_eq!(a.admit_hash(HashAlgorithm::Sha384), Ok(()));
+        assert_eq!(a.admit_aead(AeadAlgorithm::Aes256Gcm), Ok(()));
+        assert_eq!(a.admit_kdf(KdfAlgorithm::HkdfSha384), Ok(()));
+        assert_eq!(a.admit_kem(KemAlgorithm::MlKem1024), Ok(()));
+        assert_eq!(a.admit_signature(SignatureAlgorithm::MlDsa87), Ok(()));
+    }
+
+    #[test]
+    fn the_inside_admission_refuses_sha256_p384_ecdh_and_ecdsa() {
+        let a = admitted();
+        let refused = |algorithm| {
+            Err(CryptoError::NotInProfile {
+                profile: Profile::Cnsa2,
+                algorithm,
+            })
+        };
+        assert_eq!(
+            [
+                a.admit_hash(HashAlgorithm::Sha256),
+                a.admit_key_agreement(KeyAgreementAlgorithm::EcdhP384),
+                a.admit_signature(SignatureAlgorithm::EcdsaP384Sha384),
+            ],
+            [
+                refused(Algorithm::Hash(HashAlgorithm::Sha256)),
+                refused(Algorithm::KeyAgreement(KeyAgreementAlgorithm::EcdhP384)),
+                refused(Algorithm::Signature(SignatureAlgorithm::EcdsaP384Sha384)),
+            ]
+        );
     }
 
     #[test]
@@ -216,6 +253,76 @@ mod tests {
         assert_eq!(
             installed.cipher_suites.len(),
             policy().unwrap().tls.cipher_suites.len()
+        );
+    }
+
+    #[test]
+    fn fips1403_offers_tls12_which_preferred_does_not() {
+        let tls12 = |profile| {
+            resolve_external(External {
+                profile,
+                refuse_256_bit_curves: false,
+            })
+            .unwrap()
+            .tls
+            .versions
+            .contains(&crate::TlsVersion::Tls12)
+        };
+        assert!(tls12(ExternalProfile::Fips1403));
+        assert!(!tls12(ExternalProfile::Preferred));
+    }
+
+    #[test]
+    fn refusing_the_256_bit_curves_removes_them_under_either_profile() {
+        use crate::{KxGroup as K, TlsSignatureScheme as T};
+        for profile in [ExternalProfile::Preferred, ExternalProfile::Fips1403] {
+            let tls = |refuse_256_bit_curves| {
+                resolve_external(External {
+                    profile,
+                    refuse_256_bit_curves,
+                })
+                .unwrap()
+                .tls
+            };
+            let (kept, refused) = (tls(false), tls(true));
+            assert!(kept.kx_groups.contains(&K::Secp256r1), "{profile:?}");
+            assert!(kept.signature_schemes.contains(&T::EcdsaNistp256Sha256));
+            assert!(!kept.refuse_256_bit_curves);
+            assert!(refused.refuse_256_bit_curves, "{profile:?}");
+            assert!(!refused.kx_groups.contains(&K::Secp256r1), "{profile:?}");
+            assert!(!refused.kx_groups.contains(&K::X25519), "{profile:?}");
+            assert!(!refused.signature_schemes.contains(&T::EcdsaNistp256Sha256));
+            assert!(refused.kx_groups.contains(&K::Secp384r1), "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_two_names_are_profiles() {
+        for p in [ExternalProfile::Preferred, ExternalProfile::Fips1403] {
+            assert_eq!(ExternalProfile::parse(p.as_str()), Some(p));
+        }
+        assert_eq!(
+            [ExternalProfile::Preferred, ExternalProfile::Fips1403].map(ExternalProfile::as_str),
+            ["preferred", "fips1403"]
+        );
+        for name in ["cnsa2", "Preferred", "", "fips1402", "preferred "] {
+            assert_eq!(ExternalProfile::parse(name), None, "{name:?}");
+        }
+        assert_eq!(ExternalProfile::default(), ExternalProfile::Preferred);
+        assert_eq!(
+            External::default(),
+            External {
+                profile: ExternalProfile::Preferred,
+                refuse_256_bit_curves: false,
+            }
+        );
+    }
+
+    #[test]
+    fn the_default_setting_resolves_to_the_process_policy() {
+        assert_eq!(
+            &resolve_external(External::default()).unwrap(),
+            policy().unwrap()
         );
     }
 

@@ -205,6 +205,7 @@ install -m 0644 "$REPO/packaging/common/bindings.yaml" "$D/usr/local/share/makna
 install -m 0644 "$REPO/packaging/common/maknae.yaml" "$D/usr/local/share/maknae/defaults/maknae.yaml"
 install -m 0644 "$REPO/packaging/common/sensitive.yaml" "$D/usr/local/share/maknae/defaults/sensitive.yaml"
 install -m 0644 "$REPO/packaging/common/proxy.yaml" "$D/usr/local/share/maknae/defaults/proxy.yaml"
+install -m 0644 "$REPO/packaging/common/external.yaml" "$D/usr/local/share/maknae/defaults/external.yaml"
 install -m 0644 "$REPO/packaging/common/tools-homelab.yaml" "$D/usr/local/share/maknae/tools-homelab.yaml"
 install -m 0644 "$REPO/packaging/common/grammars/gh.yaml" "$D/usr/local/share/maknae/grammars/gh.yaml"
 install -m 0644 "$REPO/packaging/common/tools.d/gh.yaml" "$D/usr/local/share/maknae/tools.d/gh.yaml"

@@ -108,6 +108,14 @@ for s in io.maknae.maknae-egress io.maknae.maknae-egress.identity-key io.maknae.
            kc_left="$kc_left $s" ;;
     esac
 done
+rc=0
+security delete-generic-password -a secret-id-2 -s io.maknae.maknae-egress /Library/Keychains/System.keychain >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 44 ] || [ -f /Library/Keychains/System.keychain ] || rc="44, no System keychain file"
+case "$rc" in
+    0|44) : ;;
+    *) echo "WARNING: could not delete the io.maknae.maknae-egress secret-id-2 keychain item (exit $rc)" >&2
+       kc_left="$kc_left io.maknae.maknae-egress(secret-id-2)" ;;
+esac
 
 # One item per agent under each service; each delete removes the first match.
 delete_agent_items() {
@@ -204,7 +212,7 @@ if [ -d /var/log/maknae ] && [ ! -L /var/log/maknae ]; then
 fi
 
 echo "DELETED: the host's CA keys and the published CA certificates; a reinstall makes a new CA, and every enrollment must be redone."
-echo "RETAINED: /var/log/maknae and /etc/maknae; remove by hand for a full teardown."
+echo "RETAINED: /var/log/maknae, /etc/maknae and /etc/maknae-external; remove by hand for a full teardown."
 echo "NOT REVOKED: each SecretID enroll minted stays valid in Vault until destroyed there; destroy the accessors recorded in /etc/maknae/private/*enroll-state.yaml (vault write auth/<mount>/role/<role>/secret-id-accessor/destroy secret_id_accessor=<accessor>)."
 echo "RETAINED: the kernel graph state, conversation store, task store and board store at /usr/local/var/db/maknae/state and the graph key, System-keychain item io.maknae.maknaed.graph; remove both by hand for a full teardown."
 [ "$ace_left" = false ] || echo "FAILED: /etc/maknae still carries, or could not be read back for, the deputy's ACE or an orphaned user:<UUID> ACE" >&2

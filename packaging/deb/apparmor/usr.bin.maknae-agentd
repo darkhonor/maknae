@@ -21,6 +21,8 @@ profile maknae-agentd /usr/bin/maknae-agentd {
   /etc/maknae/agents/*/{agent.yaml,persona.md,enrollment.yaml} r,
   /etc/maknae/tls/                             r,
   /etc/maknae/tls/{maknae-int-ca,vault-ca}.crt r,
+  /etc/maknae-external/                        r,
+  /etc/maknae-external/external.yaml           r,
   /etc/ssl/maknae/                             r,
   /etc/ssl/maknae/seal.pub                     r,
 

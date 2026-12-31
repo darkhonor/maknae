@@ -270,7 +270,7 @@ pub(crate) fn fixture(
         regular_file: true,
         max_bytes: None,
     };
-    let basic = HermeticAuthorizer::new(paths, principal, req, maknae_crypto::sha256)
+    let basic = HermeticAuthorizer::new(paths, principal, req, maknae_crypto::sha384)
         .expect("fixture constructs");
     (DirGuard(dir), basic)
 }

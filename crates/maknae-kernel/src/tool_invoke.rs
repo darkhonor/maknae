@@ -1092,7 +1092,7 @@ mod tests {
         fn sign_addendum(&self, _a: TaskAddendum) -> Result<SignedAddendum, TaskRefusal> {
             Err(TaskRefusal::Unsigned)
         }
-        fn current_leaf(&self) -> Option<[u8; 32]> {
+        fn current_leaf(&self) -> Option<[u8; 48]> {
             None
         }
         fn sign_launch(&self, ob: WireObligation) -> Result<WireObligation, TaskRefusal> {
@@ -1110,7 +1110,7 @@ mod tests {
         fn sign_addendum(&self, _a: TaskAddendum) -> Result<SignedAddendum, TaskRefusal> {
             Err(TaskRefusal::Unsigned)
         }
-        fn current_leaf(&self) -> Option<[u8; 32]> {
+        fn current_leaf(&self) -> Option<[u8; 48]> {
             None
         }
     }
