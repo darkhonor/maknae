@@ -155,8 +155,6 @@ pub struct Desk {
     board: BoardUnseen,
     stopped: bool,
     lost: usize,
-    #[cfg(test)]
-    typed_only: bool,
     /// Every answer to an `/inbox`, in order.
     #[cfg(test)]
     answers: Vec<Notice>,
@@ -198,7 +196,6 @@ impl Desk {
             stopped: false,
             lost: 0,
             #[cfg(test)]
-            typed_only: false,
             #[cfg(test)]
             answers: Vec::new(),
         };
@@ -450,10 +447,6 @@ impl Desk {
             };
             self.flight = Some(Flight::Typed(turn));
             return Some(call);
-        }
-        #[cfg(test)]
-        if self.typed_only {
-            return None;
         }
         if self.stopped {
             return None;
@@ -1067,17 +1060,24 @@ mod tests {
         desk: Desk,
         conv: Conversation,
         now: u64,
+        /// The kernel the background reads: the agent list, and each agent's tasks.
+        entries: Vec<AgentEntry>,
+        undecided: u32,
+        lists: alloc::collections::BTreeMap<u16, Vec<TaskView>>,
+        /// Each agent whose tasks the background listed, not yet looked at.
+        relisted: Vec<Who>,
     }
 
     impl Run {
-        /// A desk that serves typed turns only, so every call is one a line queued.
         fn new(entries: &[AgentEntry], undecided: u32, address: Option<&str>) -> Run {
-            let mut desk = Desk::new(entries, undecided, address);
-            desk.typed_only = true;
             Run {
-                desk,
+                desk: Desk::new(entries, undecided, address),
                 conv: Conversation::new(1 << 20, 4096),
                 now: 0,
+                entries: entries.to_vec(),
+                undecided,
+                lists: alloc::collections::BTreeMap::new(),
+                relisted: Vec::new(),
             }
         }
 
@@ -1090,8 +1090,42 @@ mod tests {
                 .enter(Zeroizing::new(line.into()), self.now, &mut self.conv)
         }
 
+        /// The next call a typed line queued; the background's calls before it
+        /// are answered from the kernel `Run` keeps.
         fn next(&mut self) -> Option<Got> {
-            self.desk.next_op(self.now, &self.conv).map(got)
+            loop {
+                let call = self.desk.next_op(self.now, &self.conv)?;
+                if matches!(self.desk.flight, Some(Flight::Typed(_))) {
+                    return Some(got(call));
+                }
+                self.background(call);
+            }
+        }
+
+        fn background(&mut self, call: Call) {
+            let answer = match call {
+                Call::Agent(who, Op::ListAll) => {
+                    self.relisted.push(who);
+                    Answer::Tasks(self.lists.get(&who.0).cloned().unwrap_or_default())
+                }
+                Call::Agent(who, Op::Poll { after }) => {
+                    let after = after.map_or(0, |cursor| cursor.seq());
+                    let entries = self.lists.get(&who.0).cloned().unwrap_or_default();
+                    Answer::Page(TaskPage {
+                        entries: entries
+                            .into_iter()
+                            .filter(|view| view.cursor.seq() > after)
+                            .collect(),
+                        next: None,
+                    })
+                }
+                Call::Agents => Answer::Agents {
+                    entries: self.entries.clone(),
+                    undecided: self.undecided,
+                },
+                other => panic!("the background asked {:?}", got(other)),
+            };
+            self.answer(Ok(answer));
         }
 
         fn answer(&mut self, answer: Result<Answer, Failure>) {
@@ -1113,18 +1147,32 @@ mod tests {
             }
         }
 
-        /// The tasks of `who`'s book, read as its opening list.
+        /// `who`'s tasks at the kernel are `views`, and its book has read them.
         fn listed(&mut self, who: Who, views: Vec<TaskView>) {
-            let book = &mut self.desk.rows[usize::from(who.0)].book;
-            assert!(matches!(
-                book.next_due(self.now, &self.conv, false, false),
-                Some(Op::ListAll)
-            ));
-            book.done(Ok(Answer::Tasks(views)), self.now, &mut self.conv);
+            self.lists.insert(who.0, views);
+            for relist in [false, true] {
+                if relist {
+                    self.desk.rows[usize::from(who.0)].book.relist();
+                }
+                while let Some(call) = self.desk.next_op(self.now, &self.conv) {
+                    assert!(!matches!(self.desk.flight, Some(Flight::Typed(_))));
+                    let read = matches!(call, Call::Agent(w, Op::ListAll) if w == who);
+                    self.background(call);
+                    if read {
+                        self.relisted.retain(|w| *w != who);
+                        return;
+                    }
+                }
+            }
+            panic!("{who:?}'s tasks were never listed");
         }
 
-        /// Whether `who`'s book has a list of its tasks due.
+        /// Whether `who`'s book listed its tasks in the background, or has a list due.
         fn relisting(&mut self, who: Who) -> bool {
+            if let Some(at) = self.relisted.iter().position(|w| *w == who) {
+                self.relisted.remove(at);
+                return true;
+            }
             let book = &mut self.desk.rows[usize::from(who.0)].book;
             let due = book.next_due(self.now, &self.conv, false, false);
             let relisting = matches!(due, Some(Op::ListAll));
