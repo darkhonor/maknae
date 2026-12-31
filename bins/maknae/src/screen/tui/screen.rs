@@ -6,6 +6,7 @@ use ratatui::backend::Backend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Position;
 use ratatui::Terminal;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[derive(Debug)]
 pub(crate) enum ScreenError {
@@ -57,8 +58,8 @@ pub(crate) struct Screen {
     /// The frame with the writer follows the modes.
     entering: bool,
     redraw_owed: bool,
-    /// The last frame holds a symbol terminals may draw differently.
-    unsure: bool,
+    /// A hash of the last frame's rows that hold a symbol terminals may draw differently.
+    unsure: u64,
 }
 
 impl Screen {
@@ -72,7 +73,7 @@ impl Screen {
             enter_owed: false,
             entering: false,
             redraw_owed: true,
-            unsure: false,
+            unsure: 0,
         })
     }
 
@@ -106,8 +107,8 @@ impl Screen {
         self.terminal.autoresize()?;
         let buf = self.terminal.current_buffer_mut();
         let cursor = render(buf);
-        let unsure = buf.content.iter().any(|cell| unsure(cell.symbol()));
-        if self.redraw_owed || self.unsure || unsure {
+        let unsure = unsure_rows(buf);
+        if self.redraw_owed || self.unsure != unsure {
             self.terminal.clear()?;
         }
         self.unsure = unsure;
@@ -201,6 +202,19 @@ impl Screen {
         self.terminal.current_buffer_mut().reset();
         self.terminal.swap_buffers();
     }
+}
+
+/// A hash of the rows of `buf` that hold a symbol terminals may draw differently.
+/// With autowrap off such a symbol can only cover cells of its own row.
+fn unsure_rows(buf: &Buffer) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    let width = usize::from(buf.area.width).max(1);
+    for (y, row) in buf.content.chunks(width).enumerate() {
+        if row.iter().any(|cell| unsure(cell.symbol())) {
+            (y, row).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
 }
 
 impl Drop for Screen {
@@ -754,6 +768,51 @@ mod tests {
         assert!(!sent.windows(4).any(|w| w == b"\x1b[2J"));
         assert_eq!(sent.iter().filter(|b| **b == b'a').count(), 24);
         assert_eq!(sent.iter().filter(|b| **b == b'r').count(), 0);
+        open.close();
+    }
+
+    #[test]
+    fn only_a_row_holding_a_symbol_terminals_draw_apart_clears_when_it_changes() {
+        let _one = one_session();
+        let mut open = opened();
+        let mut cleared = |rows: &[(u16, &str)]| {
+            let at = open.pty.out.upto().len();
+            let sent = open.screen.draw(|buf| {
+                for (y, text) in rows {
+                    assert!(place_row(buf, 0, *y, 80, text, Style::new()).whole);
+                }
+                None
+            });
+            assert!(sent.unwrap());
+            assert_eq!(
+                shown(&open.rt, &open.session, &mut open.screen),
+                Shown::Whole
+            );
+            assert!(open.pty.out.wait_for(FRAME_END));
+            open.pty.out.upto()[at..]
+                .windows(4)
+                .any(|w| w == b"\x1b[2J")
+        };
+        let marked = "ae\u{301}b";
+        for (rows, clears, why) in [
+            (&[(5, marked), (10, "one")][..], true, "the symbol arrives"),
+            (&[(5, marked), (10, "two")], false, "another row changes"),
+            (&[(5, marked), (10, "two")], false, "nothing changes"),
+            (
+                &[(5, "ae\u{301}c"), (10, "two")],
+                true,
+                "a cell of its row changes",
+            ),
+            (&[(4, "ae\u{301}c"), (10, "two")], true, "its row scrolls"),
+            (
+                &[(4, "aec"), (10, "two")],
+                true,
+                "the symbol leaves the row",
+            ),
+            (&[(4, "aec"), (10, "three")], false, "no row holds one"),
+        ] {
+            assert_eq!(cleared(rows), clears, "{why}");
+        }
         open.close();
     }
 
