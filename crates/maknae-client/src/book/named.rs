@@ -283,6 +283,10 @@ impl Book {
                             COLLECT_OPEN_MS
                         };
                     p.unanswered |= !refused && e.unknown();
+                    if refused {
+                        let p = named.placed.remove(at);
+                        named.placed.extend(p);
+                    }
                 }
                 if refused {
                     named.acks_after = now + COLLECT_IDLE_MS;
@@ -1029,6 +1033,35 @@ mod tests {
         run.wait(1);
         assert_eq!(run.next(), Some(ack(1, 9)));
         assert_eq!(run.notices(), said);
+    }
+
+    #[test]
+    fn a_report_whose_acknowledgement_is_always_refused_holds_back_none_of_the_others() {
+        let mut run = Run::opened(vec![]);
+        run.book.inbox();
+        assert_eq!(run.next(), Some(INBOX));
+        run.answer(reports(
+            vec![
+                report(1, 1, "one"),
+                report(2, 2, "two"),
+                report(3, 3, "three"),
+            ],
+            None,
+        ));
+        run.draw_all();
+        let done = run.run_until(MINUTE, 100, |k| match k {
+            k if *k == ack(1, 1) => Err(REFUSED),
+            Kind::Collect { after: Some(_), .. } | Kind::Collect { after: None, .. } => {
+                reports(vec![], None)
+            }
+            Kind::Poll(_) => page(vec![]),
+            Kind::ListAll => tasks(vec![]),
+            other => panic!("{other:?}"),
+        });
+        for acked in [ack(2, 2), ack(3, 3)] {
+            assert!(done.contains(&acked), "{acked:?} never went out: {done:?}");
+        }
+        assert_eq!(run.book.owed(), 1, "only the refused one is still held");
     }
 
     #[test]
