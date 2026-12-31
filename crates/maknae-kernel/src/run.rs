@@ -2914,8 +2914,8 @@ async fn serve_connection<S, E, P>(
                     liveness: agents.liveness.view(),
                     incidents: agents.desired.open_incidents(),
                     notices: agents.desired.open_notices(),
-                    external: (*agents.external).clone(),
-                    internal: (*agents.internal).clone(),
+                    external: agents.tls.external.clone(),
+                    internal: agents.tls.internal.clone(),
                 }),
                 // The current snapshot, via the seam. `None` means the backend cannot
                 // enumerate, and that is reported as unavailable below --
@@ -7966,8 +7966,7 @@ pub struct AgentAdmission {
     pub crl: Arc<maknae_vault::Crl>,
     pub liveness: Arc<crate::liveness::Liveness>,
     /// `admin.status`'s lines for each side of `tls`, as the kernel started under it.
-    pub external: Arc<Vec<String>>,
-    pub internal: Arc<Vec<String>>,
+    pub tls: Arc<crate::tls_start::Lines>,
 }
 
 /// The operator's banner: loaded at start, replaced by each applied reload.
@@ -8046,8 +8045,7 @@ impl AgentAdmission {
             desired,
             crl: maknae_vault::Crl::none(),
             liveness: Default::default(),
-            external: Default::default(),
-            internal: Default::default(),
+            tls: Default::default(),
         }
     }
 }
@@ -9932,8 +9930,7 @@ struct Reloader<B: maknae_authz_basic::Baseline, E> {
     web: Option<Arc<maknae_config::WebConfig>>,
     revocation: Arc<Revocation>,
     liveness: Arc<crate::liveness::Liveness>,
-    external: Arc<Vec<String>>,
-    internal: Arc<Vec<String>>,
+    tls: Arc<crate::tls_start::Lines>,
 }
 
 /// The kernel's revocation list, which every trust it builds checks leaves against: the serials
@@ -10562,8 +10559,7 @@ where
             desired: Arc::clone(&self.desired),
             crl: Arc::clone(&self.revocation.crl),
             liveness: Arc::clone(&self.liveness),
-            external: Arc::clone(&self.external),
-            internal: Arc::clone(&self.internal),
+            tls: Arc::clone(&self.tls),
         }
     }
 
@@ -14476,7 +14472,6 @@ async fn boot_after_sink(
     if let Some(warning) = crate::tls_start::warning(&tls) {
         journal(format!("maknaed: tls: {warning}"));
     }
-    let tls_lines = Arc::new(crate::tls_start::lines(&tls));
     if let Some(line) = account_source_diag(&deployment, || {
         matches!(
             maknae_io::presence(Path::new(crate::session_facts::USERDB_MULTIPLEXER)),
@@ -14987,8 +14982,7 @@ async fn boot_after_sink(
         web: boot.web().cloned().map(Arc::new),
         revocation: Arc::clone(&revocation),
         liveness: Default::default(),
-        external: Arc::new(tls_lines.external.clone()),
-        internal: Arc::new(tls_lines.internal.clone()),
+        tls: Arc::new(crate::tls_start::lines(&tls)),
     };
     let outcome = serve_after_mint(
         &client,
@@ -27598,8 +27592,10 @@ mod reload_fixture {
             web: None,
             revocation: Arc::clone(&revocation),
             liveness: Default::default(),
-            external: Arc::new(vec!["profile=sentinel-574".into()]),
-            internal: Arc::new(vec!["profile=sentinel-internal".into()]),
+            tls: Arc::new(crate::tls_start::Lines {
+                external: vec!["profile=sentinel-574".into()],
+                internal: vec!["profile=sentinel-internal".into()],
+            }),
         });
         boot_control(
             &reloader.links,
@@ -30239,8 +30235,8 @@ mod reload_tests {
                 max_identities_per_subject: 64,
             },
         );
-        assert_eq!(*agents.external, ["profile=sentinel-574"]);
-        assert_eq!(*agents.internal, ["profile=sentinel-internal"]);
+        assert_eq!(agents.tls.external, ["profile=sentinel-574"]);
+        assert_eq!(agents.tls.internal, ["profile=sentinel-internal"]);
     }
 
     #[tokio::test]
@@ -44211,9 +44207,7 @@ mod notice_verb_tests {
 
     async fn status_under(tag: &str, tls: &maknae_vault::TlsConfig) -> (Vec<String>, Vec<String>) {
         let mut k = kernel(tag, &["admin.status"]);
-        let lines = crate::tls_start::lines(tls);
-        k.agents.internal = Arc::new(lines.internal);
-        k.agents.external = Arc::new(lines.external);
+        k.agents.tls = Arc::new(crate::tls_start::lines(tls));
         match k.ask(ROOT, Verb::AdminStatus).await.0 {
             RespResult::Ok(Payload::Status(s)) => (s.internal, s.external),
             other => panic!("not a status: {other:?}"),

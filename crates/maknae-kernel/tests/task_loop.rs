@@ -321,8 +321,7 @@ fn world_under(
         desired,
         crl: maknae_vault::Crl::none(),
         liveness: Default::default(),
-        external: Default::default(),
-        internal: Default::default(),
+        tls: Default::default(),
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
     cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;
@@ -643,8 +642,7 @@ impl World {
                 desired: maknae_kernel::AgentAdmission::none().desired,
                 crl: maknae_vault::Crl::none(),
                 liveness: Default::default(),
-                external: Default::default(),
-                internal: Default::default(),
+                tls: Default::default(),
             },
             clock: self.clock.clone(),
             blobs: self.blobs.clone(),

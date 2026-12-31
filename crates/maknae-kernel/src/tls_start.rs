@@ -7,7 +7,7 @@ use std::path::Path;
 
 /// `admin.status`'s lines for each side.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Lines {
+pub struct Lines {
     pub internal: Vec<String>,
     pub external: Vec<String>,
 }
