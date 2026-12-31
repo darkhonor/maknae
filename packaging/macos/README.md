@@ -24,7 +24,7 @@
 
 The payload ships `/usr/local/share/maknae/grammars/gh.yaml` (the vendor grammar `maknae tools enable` links to; `maknaed` reads it through the link) and `/usr/local/share/maknae/tools.d/gh.yaml` (the entry template; never read by `maknaed`), both `root:wheel 0644` in `0755` directories, outside `defaults/` so `postinstall` never copies them. `postinstall` creates `/etc/maknae/grammars` and `/etc/maknae/tools.d` as `root:_maknae 0750` when absent and re-asserts them on every install; they are not in the payload, so an upgrade never empties them. `smoke.sh` checks the payload inventory at release.
 
-The payload ships `/usr/local/share/maknae/defaults/external.yaml`, the profile and curve refusal of every outgoing connection. `postinstall` creates `/etc/maknae-external` as `root:wheel 0755` and installs the file there as `root:wheel 0644` when absent, and re-asserts both on every install; every account reads it, because the CLI, the Agent Daemon and the Egress Daemon open it. `uninstall.sh` keeps it.
+The payload ships `/usr/local/share/maknae/defaults/external.yaml`, the profile and curve refusal of Maknae's own outgoing connections (what the refusal reaches on macOS: `docs/configuration.md` §2.12). `postinstall` creates `/etc/maknae-external` as `root:wheel 0755` and installs the file there as `root:wheel 0644` when absent, and re-asserts both on every install; every account reads it, because the CLI, the Agent Daemon and the Egress Daemon open it. `uninstall.sh` keeps it.
 
 ## Plane secrets: the System keychain
 
