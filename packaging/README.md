@@ -122,9 +122,11 @@ maknae login
 
 ### The Vault port label (SELinux hosts)
 
-The SELinux policy grants the Egress Daemon and the agent daemons `name_connect` **only to a
-port labeled `maknae_vault_port_t`**, so Vault egress is restricted to the one port Maknae
-declares. `maknaed`, the tool runners and the launch helper reach no Vault port. The proxy
+The SELinux policy grants `maknaed`, the Egress Daemon and the agent daemons `name_connect`
+**only to a port labeled `maknae_vault_port_t`**, so Vault egress is restricted to the one port
+Maknae declares. `maknaed` connects to Vault only when `tls.internal.ca` is `vault`, but the
+shipped SELinux rule and its AppArmor profile's `network tcp` allow the connection on every
+host. The tool runners and the launch helper reach no Vault port. The proxy
 holds no Vault login, and SELinux does not bound its outbound ports: `maknae_proxy_t` may
 connect to every port, because a permitted site, a subject's own Vault among them, may be on any.
 `maknae enroll` labels the port of `--vault-url` before any Vault call, and refuses, with
