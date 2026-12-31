@@ -18,18 +18,22 @@ A component's certificate lives 72 hours; an agent's and its helper's, 1 hour. E
 - **The CA.** One root, `Maknae Root CA`, valid 10 years, and two issuers under it, `Maknae Internal Issuer` and `Maknae Client Issuer`, valid 5 years each. Every key is ML-DSA-87. The internal issuer signs every component's certificate; the client issuer is made and not yet used. `maknaed` keeps the revocation list itself, and no CA signs it.
 - **The identity keys** of the people's tool runner, the agents' tool runner, the Egress Daemon and the proxy (on macOS, the Egress Daemon and the proxy). Each component signs its certificate request with its own key. An agent's key and its helper's are made by `maknae enroll agent`.
 - **The Egress Daemon's sealing key pair**, and its public half, `seal.pub`.
-- **The posture marker**, `/etc/maknae/private/posture.yaml`, which names where the issuer key is kept.
+- **The posture marker**, `/etc/maknae/private/posture.yaml`, which names where the issuer key is kept, or, with Vault as the internal CA, where `maknaed`'s SecretID is kept.
+- **The TLS settings and the anchor every component reads.** First start reads the `tls` section of the configuration `maknaed` reads (`/etc/maknae/maknae.yaml` with `config.d/`, root's and writable by no one else; no configuration at all is the defaults), and writes from it the copy every account reads, `/etc/maknae-external/external.yaml` ([configuration, 2.12](configuration.md#212-externalyaml)), and the internal side's issuing CA wherever a component reads it: `/etc/maknae/tls/maknae-int-ca.crt`, the Egress Daemon's and the proxy's copies, and the public copy. With Maknae's own CA that is the internal issuer's certificate. With another CA it is the internal side's `issuing_ca_file`, which must hold one certificate and be root's, with every directory above it, and writable by no one else. First start makes Maknae's own root and both issuers whichever CA is chosen.
 
-It makes only what is missing, so running it again changes nothing on a host that has everything. It writes a line for each thing it made or wrote, or `first start: everything is in place`.
+It makes only what is missing, and writes a file only when it holds anything else, so running it again changes nothing on a host that has everything. It writes a line for each thing it made or wrote, or `first start: everything is in place`.
+
+The copy of the settings is written whole and never read: one that is missing, cut short, of an old shape or edited by hand is replaced, so first start is what repairs it. So is each copy of the anchor outside `/etc/maknae/tls`, by a new file renamed over the old one, so a program starting at that moment reads the old file or the new one. `/etc/maknae/tls/maknae-int-ca.crt` is written in place instead, because each agent reads it through an access entry on the file itself, which a new file would not carry; a program that reads it while it is written finds a certificate cut short, which does not parse, and stops; restarting it reads the whole file. If that file is a link, has a second name, or is not root's or is writable by others, first start refuses, naming it, before it writes any copy; a copy outside `/etc/maknae/tls` that fails the same check is replaced.
 
 | What | Linux | macOS |
 |---|---|---|
 | Root, internal issuer and client issuer keys | `/etc/maknae/private/maknae-root-ca-key.cred`, `maknae-internal-issuer-key.cred`, `maknae-client-issuer-key.cred`, `root:root 0400`, sealed to the TPM2 | System-keychain items `io.maknae.maknae.root-ca-key`, `io.maknae.maknaed.issuer` and `io.maknae.maknae.client-issuer-key` |
 | Component identity keys | `/etc/maknae/private/maknae-tool-run-people-identity-key.cred`, `maknae-tool-run-agents-identity-key.cred`, `maknae-egress-identity-key.cred`, `maknae-proxy-identity-key.cred` | items `io.maknae.maknae-egress.identity-key` and `io.maknae.maknae-proxy.identity-key` |
 | Their registered public halves | `/etc/maknae/identity/<name>.pub`, `root 0644`, in a `root 0755` directory | the same |
-| Certificates | `/etc/maknae/tls/maknae-root-ca.crt`, `maknae-int-ca.crt`, `maknae-client-ca.crt`, `root:_maknae 0640` | the same |
-| Public copies of the certificates | `/etc/pki/maknae/` (Red Hat family) or `/etc/ssl/maknae/` (Debian family), beside `seal.pub`, `root:root 0644` | `/Library/Application Support/Maknae/pki/` |
-| The internal issuer for two components | `/etc/maknae/egress/maknae-int-ca.crt` and `/etc/maknae/proxy/maknae-int-ca.crt` | the same |
+| Certificates | `/etc/maknae/tls/maknae-root-ca.crt`, `maknae-internal-issuer.crt`, `maknae-client-ca.crt`, `root:_maknae 0640` | the same |
+| Public copies of the certificates | `maknae-root-ca.crt`, `maknae-int-ca.crt` (the internal side's issuing CA) and `maknae-client-ca.crt` in `/etc/pki/maknae/` (Red Hat family) or `/etc/ssl/maknae/` (Debian family), beside `seal.pub`, `root:root 0644` | `/Library/Application Support/Maknae/pki/` |
+| The internal side's issuing CA for the components | `/etc/maknae/tls/maknae-int-ca.crt` (`root:_maknae 0640`), `/etc/maknae/egress/maknae-int-ca.crt` and `/etc/maknae/proxy/maknae-int-ca.crt` | the same |
+| The TLS settings | `/etc/maknae-external/external.yaml`, `root:root 0644` in a `root:root 0755` directory | the same, `root:wheel` |
 | Sealing key | `/etc/maknae/private/maknae-egress-seal-key.cred` | item `io.maknae.maknae-egress` |
 
 On macOS each item is readable only by the one signed binary that uses it: the root and client issuer keys by `maknae`, the issuer key by `maknaed`, each identity key by its daemon. `/etc/maknae/private/maknaed-issuer-key.keychain` names the issuer's item for `maknaed`.
@@ -49,6 +53,10 @@ sudo maknae first-start
 
 It refuses a caller that is not root (``maknae first-start must run as root: run `sudo maknae first-start` ``), and refuses to run beside another first start, a `ca renew` or an `enroll --rotate-seal-key` (`another maknae first-start, maknae ca renew or maknae enroll --rotate-seal-key is running; first-start changed nothing`). If a CA key is present but its certificate is missing, it refuses and writes nothing.
 
+It also refuses, and writes nothing, when the configuration cannot be read (`/etc/maknae/maknae.yaml and its config.d cannot be read: <cause>; nothing was written`), when its `tls` section is refused (`the tls section of /etc/maknae/maknae.yaml was refused: tls.internal.vault.url: missing; nothing was written`, naming the key), and when `issuing_ca_file` is not one certificate it may trust (`tls.internal.issuing_ca_file <path>: <cause>; nothing was written`). At boot on Linux that fails `maknae-first-start.service`, and with it every unit that requires it, until the file is corrected; then run `sudo maknae first-start`, or reboot.
+
+If a run stops partway, for a key store that fails or a disk that fills, what it wrote stays and the next run completes it: it makes only what is still missing, and the copies and the settings are written last, settings after anchor, so a host left between the two has its new anchor beside its old settings until it runs again.
+
 ### Show the root certificate
 
 ```bash
@@ -65,7 +73,7 @@ The issuers last 5 years. Renew them before they end:
 sudo maknae ca renew
 ```
 
-It signs both issuers' present keys again with the root, for another 5 years, and rewrites their certificates and public copies in place. It ends with `renewed the internal and client issuers until <date>; maknaed reads its issuer at start, so restart it: sudo systemctl restart maknaed.service` (on macOS, `sudo launchctl kickstart -k system/io.maknae.maknaed`). Restart `maknaed` as it says. Nothing else restarts: the keys are unchanged, so every certificate already issued keeps verifying.
+It signs both issuers' present keys again with the root, for another 5 years, rewrites their certificates in place and writes their copies again as first start does. With another CA on the internal side, the copies of the anchor go on holding its `issuing_ca_file`. `ca renew` reads the `tls` section as first start does, and refuses as it does. It ends with `renewed the internal and client issuers until <date>; maknaed reads its issuer at start, so restart it: sudo systemctl restart maknaed.service` (on macOS, `sudo launchctl kickstart -k system/io.maknae.maknaed`). Restart `maknaed` as it says. Nothing else restarts: the keys are unchanged, so every certificate already issued keeps verifying.
 
 An issuer signs no leaf that would outlive it, so in its last 72 hours the kernel and the fixed components get no new leaf, and in its last hour no agent does. An issuer renewed after the root's fifth year ends after the root does.
 
@@ -78,8 +86,9 @@ sudo rm -f /etc/maknae/private/maknae-root-ca-key.cred /etc/maknae/private/makna
   /etc/maknae/private/maknae-client-issuer-key.cred /etc/maknae/private/maknae-tool-run-people-identity-key.cred \
   /etc/maknae/private/maknae-tool-run-agents-identity-key.cred /etc/maknae/private/maknae-egress-identity-key.cred \
   /etc/maknae/private/maknae-proxy-identity-key.cred /etc/maknae/private/maknae-egress-seal-key.cred \
-  /etc/maknae/private/posture.yaml /etc/maknae/tls/maknae-root-ca.crt /etc/maknae/tls/maknae-int-ca.crt \
-  /etc/maknae/tls/maknae-client-ca.crt /etc/maknae/egress/maknae-int-ca.crt /etc/maknae/proxy/maknae-int-ca.crt
+  /etc/maknae/private/posture.yaml /etc/maknae/tls/maknae-root-ca.crt /etc/maknae/tls/maknae-internal-issuer.crt \
+  /etc/maknae/tls/maknae-int-ca.crt /etc/maknae/tls/maknae-client-ca.crt /etc/maknae/egress/maknae-int-ca.crt \
+  /etc/maknae/proxy/maknae-int-ca.crt
 sudo rm -f /etc/maknae/identity/*.pub
 sudo rm -f /etc/pki/maknae/maknae-*-ca.crt /etc/pki/maknae/seal.pub   # Debian family: /etc/ssl/maknae/
 ```
@@ -91,10 +100,10 @@ The next boot then makes a new CA and new keys. On macOS first start runs when t
 If the internal issuer's key may have been copied, as root:
 
 1. Stop every Maknae unit (`maknaed`, `maknae-egress`, `maknae-proxy`, the tool runners, the agents and their helpers).
-2. Remove the issuer's key and leave its certificate where it is, because that file carries each agent's read access:
+2. Remove the issuer's key, and leave its certificate and `/etc/maknae/tls/maknae-int-ca.crt` where they are, because that file carries each agent's read access:
    - Linux: `sudo rm /etc/maknae/private/maknae-internal-issuer-key.cred`
    - macOS: `sudo security delete-generic-password -a secret-id -s io.maknae.maknaed.issuer /Library/Keychains/System.keychain`
-3. Run `sudo maknae first-start`. It makes a new issuer under the existing root, writes its certificate over the old one and rewrites its public copies and the two component copies.
+3. Run `sudo maknae first-start`. It makes a new issuer under the existing root, writes its certificate over the old one and writes it again to each copy of the anchor.
 4. Start the units again.
 
 What follows:
@@ -107,6 +116,20 @@ What follows:
 The old issuer's certificate stays valid under the root until its end. Nothing anchors on the root, so nothing trusts it.
 
 **A compromised root, or private files that may have been copied.** Do the same, but in step 2 remove the root's key (`maknae-root-ca-key.cred`, or the item `io.maknae.maknae.root-ca-key`), every identity key (`/etc/maknae/private/*-identity-key.cred`, or the identity items) and every registry file (`/etc/maknae/identity/*.pub`). First start then makes a new root, both issuers and the fixed components' identity keys. Before starting the agents, give each its keys again with `sudo maknae enroll agent <id> --refresh-access`. If the sealing key may have been copied too, replace it with `sudo maknae enroll --rotate-seal-key` (with the arguments you enrolled with), then store again every credential sealed to the old key.
+
+### Change the TLS settings or the internal CA
+
+Every component reads the copy of `tls`, `/etc/maknae-external/external.yaml`, and its anchor at its own start, so an edit to `tls` in `/etc/maknae/maknae.yaml` ([configuration, 6.10](configuration.md#610-the-tls-section)) takes `maknae first-start` and a restart of every unit. Nothing changes while they run. As root:
+
+1. Stop every Maknae unit (`maknaed`, `maknae-egress`, `maknae-proxy`, the tool runners, the agents and their helpers).
+2. Edit `tls` in `/etc/maknae/maknae.yaml`. For another CA, put its issuing CA certificate where `issuing_ca_file` names, under `/etc/maknae`.
+3. Run `sudo maknae first-start`. It writes the copy and the anchor; on a refusal it names the key and changes nothing.
+4. Start the units: `maknaed` first, since every component asks it for its certificate, then the others. On Linux each unit requires `maknae-first-start.service`, so a boot runs first start before any of them; on macOS `io.maknae.first-start` runs it at boot.
+
+What is refused in between:
+
+- A component reads the copy and the anchor at its start, and one left running keeps what it read. After a change of CA its handshakes with a component started under the new anchor fail, because neither end's certificate verifies under the other's anchor; after a change of profile, a handshake between two ends on different profiles may fail. Restart each.
+- A copy that a program cannot accept stops it at its start; its refusal names the file and `sudo maknae first-start`.
 
 ### When the issue socket is not bound
 
@@ -209,7 +232,7 @@ The package creates the group, and enroll adds you to it. Log out and back in (o
 
 ### 2. The daemon's issuer
 
-`maknaed` signs its own certificate with the host's internal issuer. It reads the certificate from `/etc/maknae/tls/maknae-int-ca.crt`, which it refuses unless the file and every directory above it are root's and writable by no one else. It reads the key from its unit's credential `maknae-internal-issuer-key` (`LoadCredentialEncrypted=maknae-internal-issuer-key:/etc/maknae/private/maknae-internal-issuer-key.cred` in `maknaed.service`), and on macOS from the System-keychain item that `/etc/maknae/private/maknaed-issuer-key.keychain` names, which opens only for the signed `maknaed`. It refuses to start without both, or when the key is not the certificate's. It reads nothing from Vault. First start made both (Chapter 1).
+`maknaed` signs its own certificate with the host's internal issuer. It reads the certificate from `/etc/maknae/tls/maknae-internal-issuer.crt`, which it refuses unless the file and every directory above it are root's and writable by no one else. It reads the key from its unit's credential `maknae-internal-issuer-key` (`LoadCredentialEncrypted=maknae-internal-issuer-key:/etc/maknae/private/maknae-internal-issuer-key.cred` in `maknaed.service`), and on macOS from the System-keychain item that `/etc/maknae/private/maknaed-issuer-key.keychain` names, which opens only for the signed `maknaed`. It refuses to start without both, or when the key is not the certificate's. It reads nothing from Vault. First start made both (Chapter 1).
 
 ### 3. The socket directories
 

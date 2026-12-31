@@ -158,13 +158,14 @@ The host side, `<config-dir>` (`/etc/maknae` when packaged):
 ├── proxy.yaml            # maknae-proxy's own bounds and listen addresses — a SEPARATE document read by the proxy alone (§2.10); 0640 root:_maknae-proxy
 ├── egress-bounds.yaml    # required WHEN any provider is authorized, read when a GitHub forge is configured (§6.1.3); written by `maknae enroll`, 0644 root:root
 ├── tls/                  # 0750 root:_maknae, written by `maknae first-start`
-│   ├── maknae-root-ca.crt maknae-int-ca.crt maknae-client-ca.crt   # the host's CA certificates, 0640 root:_maknae
+│   ├── maknae-root-ca.crt maknae-internal-issuer.crt maknae-client-ca.crt   # the host's CA certificates, 0640 root:_maknae
+│   ├── maknae-int-ca.crt # the internal side's issuing CA, which the components anchor on, 0640 root:_maknae, written by `maknae first-start`
 │   └── vault-ca.crt      # the Vault TLS anchor, written by `maknae enroll`
 ├── identity/             # 0755 root:root, written by `maknae first-start` and `maknae enroll agent`
 │   └── <name>.pub        # each component's registered identity public key, 0644 root:root
 ├── egress/               # 0750 root:_maknae-egress, created by the package; files written by `maknae enroll`
 │   ├── vault-ca.crt      # 0640 root:_maknae-egress — the deputy's Vault TLS anchor
-│   ├── maknae-int-ca.crt # 0640 root:_maknae-egress — the internal issuer, written by `maknae first-start`
+│   ├── maknae-int-ca.crt # 0640 root:_maknae-egress — the internal side's issuing CA, written by `maknae first-start`
 │   ├── minting.yaml      # operator-written, never regenerated; 0640 root:_maknae-egress; needed for minting and for any GitHub forge (§6.1.4)
 │   ├── role-id           # Linux, only while minting: the deputy's AppRole role id, 0640 root:_maknae-egress
 │   ├── agents/           # Linux: 0750 root:_maknae-egress, created by `maknae enroll agent`
@@ -172,13 +173,13 @@ The host side, `<config-dir>` (`/etc/maknae` when packaged):
 │   └── maknae-egress-secret-id.keychain   # macOS only: points at the first of the two System-keychain items holding the deputy's seal key
 ├── proxy/                # 0750 root:_maknae-proxy, created by `maknae first-start`
 │   ├── plane.yaml        # the trust domain, written by `maknae enroll`, 0640 root:_maknae-proxy
-│   └── maknae-int-ca.crt # the internal issuer, written by `maknae first-start`, 0640 root:_maknae-proxy
+│   └── maknae-int-ca.crt # the internal side's issuing CA, written by `maknae first-start`, 0640 root:_maknae-proxy
 ├── private/              # 0750 root:_maknae
 │   ├── maknae-root-ca-key.cred maknae-internal-issuer-key.cred maknae-client-issuer-key.cred   # Linux: the CA keys, sealed by systemd-creds, 0400 root:root
 │   ├── <component>-identity-key.cred      # Linux: each fixed component's identity key (the two tool runners, the deputy, the proxy), 0400 root:root
 │   ├── agent-<id>-identity-key.cred helper-<id>-identity-key.cred   # Linux: an agent's identity key and its helper's, 0400 root:root
 │   ├── maknaed-issuer-key.keychain        # macOS only: points at the System-keychain item holding the internal issuer key, 0640 root:_maknae
-│   ├── posture.yaml                       # where the internal issuer key is kept, 0640 root:_maknae
+│   ├── posture.yaml                       # where the internal issuer key, or with Vault as the internal CA maknaed's SecretID, is kept, 0640 root:_maknae
 │   ├── maknae-egress-seal-key.cred        # Linux only: the deputy's seal key, sealed by systemd-creds, 0400 root:root
 │   ├── maknae-egress-secret-id.cred       # Linux, only while minting: the deputy's AppRole SecretID, 0400 root:root
 │   ├── maknae-egress-enroll-state.yaml    # Linux: the minting SecretIDs enroll has issued and not yet destroyed, 0600 root:root
@@ -195,7 +196,7 @@ The tree shows the files this reference covers; `private/` also holds `maknaed`'
 
 The launch helper's site settings are not in `<config-dir>`. The `maknae-launch` package installs them in `/etc/maknae-launch/` (`root:root 0755`), which every account that launches can read: `launch.yaml` (`root:root 0644`, §2.11) and `keys/` (`root:root 0755`), the public image keys `launch.yaml` names.
 
-The TLS settings every program reads are not in `<config-dir>` either, because an ordinary user cannot open `/etc/maknae`. The base packages install `/etc/maknae-external/external.yaml` (`root:root 0644` in a `root:root 0755` directory, §2.12), which every account can read.
+The TLS settings every program reads are not in `<config-dir>` either, because an ordinary user cannot open `/etc/maknae`. The base packages install `/etc/maknae-external/external.yaml` (`root:root 0644` in a `root:root 0755` directory, §2.12), which every account can read, and `maknae first-start` writes it from the `tls` section.
 
 The macOS pointer is named `maknae-egress-secret-id.keychain` although it now names the seal key, not a SecretID; the name is a named residual (`KeychainPlane::Egress.pointer_file()`).
 
@@ -820,7 +821,7 @@ registries:
 
 ### 2.12 `external.yaml`
 
-`/etc/maknae-external/external.yaml` holds what every program needs of the [`tls` section](#610-the-tls-section), in a file every account can read. It has two sides:
+`/etc/maknae-external/external.yaml` holds what every program needs of the [`tls` section](#610-the-tls-section), in a file every account can read. Edit `tls` in `/etc/maknae/maknae.yaml`, never this file: `maknae first-start` writes it from the `tls` section of the configuration `maknaed` reads, at every boot and when you run it ([runbook, Change the TLS settings or the internal CA](runbook.md#change-the-tls-settings-or-the-internal-ca)). It writes the whole file as a new one renamed over the old, so a program starting at that moment reads one or the other, and it never reads what the file held: one that is missing, cut short, of an old shape or edited by hand is written over. It has two sides:
 
 - `tls.external` sets the TLS profile of every connection Maknae's own programs make to a service outside it: Vault, the model providers, the forges and the web. One setting covers them all, Vault included; there is no setting per destination. It does not reach the TLS of other programs: Podman and cosign, which pull and check container images, and the tools an agent or a person runs.
 - `tls.internal` names the internal CA, profile and curve refusal. Each program that reads the file checks them, and builds every connection to another of Maknae's components under them ([6.10](#610-the-tls-section)): `cnsa2` with the 256-bit curves refused unless the file says otherwise.
@@ -841,7 +842,7 @@ tls:
 
 The file must be a regular file owned by root and not writable by group or other. An absent file takes the shipped values. A file that is there must name all five: an empty file, a missing value, a file that cannot be read, any other key at either level, and a value of the wrong type refuse it. It holds no secret.
 
-Each process reads it once, at its own start: the CLI wherever it reaches the kernel or Vault (`maknae login`, `maknae enroll` and `maknae first-start` included), each Agent Daemon, the Egress Daemon, the forward proxy, both tool runners and every launch helper, a person's and an agent's. Each installs `tls.external` for its connections to services outside Maknae and builds its connections to other components under `tls.internal`. A refused file stops that process from starting and names the file. A change takes a restart of each process. `maknaed` opens no outgoing connection: it reads the file at its start, refuses to start on a file it refuses, and reports what it read. `maknae status` prints it as `external_at_start     profile=<name> refuse_256_bit_curves=<true|false>`, the setting as it stood when `maknaed` started, or `external_at_start     not reported` from a kernel that does not report it.
+Each process reads it once, at its own start: the CLI wherever it reaches the kernel or Vault (`maknae login` and `maknae enroll` included), each Agent Daemon, the Egress Daemon, the forward proxy, both tool runners and every launch helper, a person's and an agent's. Each installs `tls.external` for its connections to services outside Maknae and builds its connections to other components under `tls.internal`. A refused file stops that process from starting, and its refusal names the file and ends ``run `sudo maknae first-start`, which writes it again from the tls section of maknae.yaml``. `maknae first-start` and `maknae ca renew` do not read it: they install `tls.external` from the `tls` section they read. A change takes a restart of each process. `maknaed` opens no outgoing connection: it reads the file at its start, refuses to start on a file it refuses, and reports what it read. `maknae status` prints it as `external_at_start     profile=<name> refuse_256_bit_curves=<true|false>`, the setting as it stood when `maknaed` started, or `external_at_start     not reported` from a kernel that does not report it.
 
 ## 3. Sections and precedence
 
