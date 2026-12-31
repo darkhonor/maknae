@@ -556,6 +556,7 @@ impl Desk {
         let mut complete = undecided == 0 && entries.len() <= AGENTS_MAX;
         let mut on = alloc::vec![false; self.rows.len()];
         for row in &mut self.rows {
+            row.behind = 0;
             row.waiting = 0;
         }
         for entry in entries.iter().take(AGENTS_MAX) {
@@ -600,8 +601,6 @@ impl Desk {
         for ((row, on), who) in self.rows.iter_mut().zip(on).zip(0u16..) {
             if !on && row.listed {
                 row.listed = false;
-                row.behind = 0;
-                row.waiting = 0;
                 row.board = false;
                 if self.addressed == Some(Who(who)) {
                     left = Some(Who(who));
@@ -3480,6 +3479,23 @@ mod tests {
             world.desk.answers,
             [Notice::InboxReading(2), Notice::InboxReading(1)]
         );
+    }
+
+    #[test]
+    fn an_agent_an_incomplete_list_leaves_out_has_no_reports_counted() {
+        let mut world = World::of(&["hobi", "jin"]);
+        world.pump();
+        let theirs = world.model.give(1, TaskState::Reported);
+        world.run(ROSTER_EVERY_MS, 100, false);
+        assert_eq!(world.desk.counts().inbox, 1);
+        assert_eq!(world.desk.agents()[1].waiting, 1);
+        world.model.agents[1].2 = false;
+        world.model.undecided = 1;
+        world.model.collected_elsewhere(&theirs);
+        world.run(2 * ROSTER_EVERY_MS, 100, false);
+        assert!(!world.desk.complete);
+        assert_eq!(world.desk.counts().inbox, 0);
+        assert_eq!(world.desk.agents()[1].waiting, 0);
     }
 
     #[test]
