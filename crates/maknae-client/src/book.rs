@@ -114,7 +114,7 @@ pub enum Failure {
 
 impl Failure {
     /// Whether the verb may have taken effect although no answer says so.
-    fn unknown(&self) -> bool {
+    pub(crate) fn unknown(&self) -> bool {
         match self {
             Failure::Refused { outcome_unknown } => *outcome_unknown,
             Failure::Unreachable { maybe_sent } => *maybe_sent,
@@ -333,7 +333,6 @@ struct Cursor {
 
 enum Plan {
     Cursor(Cursor),
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 4"))]
     Named(Named),
 }
 
@@ -645,10 +644,15 @@ impl Book {
     }
 
     fn stop_all(&mut self) {
+        self.stopping_all();
+        self.queue.push_back((Op::StopAll, Asked::StopAll));
+    }
+
+    /// A stop of all work is on its way: every open task becomes a session task.
+    pub(crate) fn stopping_all(&mut self) {
         for task in self.tasks.iter_mut().filter(|t| t.open()) {
             task.here = true;
         }
-        self.queue.push_back((Op::StopAll, Asked::StopAll));
     }
 
     fn list(&mut self) {
@@ -1011,23 +1015,13 @@ impl Book {
 
     fn steer_failed(&mut self, sent: Sent, e: &Failure, conv: &mut Conversation) {
         self.not_taken += 1;
+        self.say(conv, steer_failure(sent, e));
         if e.unknown() {
-            self.say(conv, Notice::OutcomeUnknown(sent));
             self.reread = true;
             if sent == Sent::Submit {
                 self.lost_submit();
             }
-            return;
         }
-        let cause = match e {
-            Failure::Unreachable { .. } => Cause::Unreachable,
-            Failure::Clock => Cause::Clock,
-            Failure::NotSent(why) => Cause::Other(why.clone()),
-            Failure::Refused { .. } | Failure::Unreadable => {
-                return self.say(conv, Notice::Refused);
-            }
-        };
-        self.say(conv, Notice::NotSent { sent, cause });
     }
 
     fn collected(
@@ -1368,6 +1362,14 @@ impl Book {
     }
 }
 
+#[cfg(test)]
+impl Book {
+    /// Whether task `n` is a session task.
+    pub(crate) fn is_here(&self, n: u32) -> bool {
+        self.task_index(n).is_some_and(|at| self.tasks[at].here)
+    }
+}
+
 fn stop_op(task: TaskRef, n: u32) -> (Op, Asked) {
     (Op::Stop { task }, Asked::Stop(n))
 }
@@ -1376,8 +1378,22 @@ fn drop_op(task: TaskRef, n: u32) -> (Op, Asked) {
     (Op::Drop { task }, Asked::Drop(n))
 }
 
-fn add_copy(add: &str) -> (Zeroizing<String>, Alloc) {
+pub(crate) fn add_copy(add: &str) -> (Zeroizing<String>, Alloc) {
     joined(add.len(), &[add])
+}
+
+/// What the person is told when a steering request failed.
+pub(crate) fn steer_failure(sent: Sent, e: &Failure) -> Notice {
+    if e.unknown() {
+        return Notice::OutcomeUnknown(sent);
+    }
+    let cause = match e {
+        Failure::Unreachable { .. } => Cause::Unreachable,
+        Failure::Clock => Cause::Clock,
+        Failure::NotSent(why) => Cause::Other(why.clone()),
+        Failure::Refused { .. } | Failure::Unreadable => return Notice::Refused,
+    };
+    Notice::NotSent { sent, cause }
 }
 
 fn repo(binding: &Binding) -> Repo {

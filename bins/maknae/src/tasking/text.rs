@@ -112,6 +112,12 @@ pub(crate) fn warns(notice: &Notice) -> bool {
         | Notice::Refused
         | Notice::ReadFailed(_)
         | Notice::InboxFailed(_)
+        | Notice::NobodyAddressed(None)
+        | Notice::NotAnAgent
+        | Notice::ListIncomplete
+        | Notice::Undecided
+        | Notice::NoLongerListed
+        | Notice::InboxIncomplete
         | Notice::Unanswered(_)
         | Notice::UnexpectedAnswer
         | Notice::SignedOut => true,
@@ -132,6 +138,9 @@ pub(crate) fn warns(notice: &Notice) -> bool {
         | Notice::NoSuchTask(_)
         | Notice::NoOpenTask(_)
         | Notice::ReadElsewhere(_)
+        | Notice::Addressing
+        | Notice::NobodyAddressed(Some(_))
+        | Notice::NoReports
         | Notice::BoardUnseen(_)
         | Notice::MoreNotShown
         | Notice::Help
@@ -574,6 +583,40 @@ impl Words {
                 out.put(&self.agent);
                 out.put("'s reports: ");
                 out.read_failed(failure);
+            }
+            Notice::Addressing => {
+                out.put("addressing ");
+                out.put(&self.agent);
+                out.put(": plain text is now a task for ");
+                out.put(&self.agent);
+            }
+            Notice::NobodyAddressed(None) => out.put(
+                "not sent: nobody is addressed; begin with @name, or enter @name alone to address an agent",
+            ),
+            Notice::NobodyAddressed(Some(Command::List)) => {
+                out.put("nobody is addressed: enter @name first");
+            }
+            Notice::NobodyAddressed(Some(_)) => {
+                out.put("nobody is addressed: enter @name first, or give a task number");
+            }
+            Notice::NotAnAgent => out.put(
+                "not sent: no agent of that name; /agents lists yours. To send text that begins with @, put a space before it",
+            ),
+            Notice::ListIncomplete => {
+                out.put("not sent: could not check every agent right now; try again");
+            }
+            Notice::Undecided => {
+                out.put("not sent: the kernel could not decide whether you can task ");
+                out.put(&self.agent);
+                out.put("; try again");
+            }
+            Notice::NoLongerListed => {
+                out.put(&self.agent);
+                out.put(" is no longer on your agent list; nobody is addressed");
+            }
+            Notice::NoReports => out.put("no reports are waiting"),
+            Notice::InboxIncomplete => {
+                out.put("could not check every agent for reports; enter /inbox again");
             }
             Notice::Unanswered(n) => out.unanswered(*n),
             Notice::UnexpectedAnswer => {
@@ -1395,6 +1438,68 @@ mod tests {
     }
 
     #[test]
+    fn each_new_notice_has_its_line() {
+        let words = Words::new("j\u{1b}in");
+        let said = |notice: &Notice| {
+            let mut line = String::new();
+            words.line(&Body::Notice(notice.clone()), &mut |piece| {
+                line.push_str(piece)
+            });
+            line
+        };
+        let nobody = "nobody is addressed: enter @name first, or give a task number";
+        for (notice, line) in [
+            (Notice::ReadElsewhere(3), "#3: its report was collected elsewhere"),
+            (
+                Notice::InboxFailed(Failure::Unreadable),
+                "could not read j\\u{001b}in's reports: the kernel's answer could not be read; try again",
+            ),
+            (Notice::Usage(Command::At), "usage: @name [text]"),
+            (Notice::Usage(Command::Tasks), "usage: /tasks"),
+            (Notice::Usage(Command::Inbox), "usage: /inbox"),
+            (Notice::Usage(Command::Agents), "usage: /agents"),
+            (
+                Notice::Addressing,
+                "addressing j\\u{001b}in: plain text is now a task for j\\u{001b}in",
+            ),
+            (
+                Notice::NobodyAddressed(None),
+                "not sent: nobody is addressed; begin with @name, or enter @name alone to address an agent",
+            ),
+            (
+                Notice::NobodyAddressed(Some(Command::List)),
+                "nobody is addressed: enter @name first",
+            ),
+            (Notice::NobodyAddressed(Some(Command::Add)), nobody),
+            (Notice::NobodyAddressed(Some(Command::Stop)), nobody),
+            (Notice::NobodyAddressed(Some(Command::Drop)), nobody),
+            (
+                Notice::NotAnAgent,
+                "not sent: no agent of that name; /agents lists yours. To send text that begins with @, put a space before it",
+            ),
+            (
+                Notice::ListIncomplete,
+                "not sent: could not check every agent right now; try again",
+            ),
+            (
+                Notice::Undecided,
+                "not sent: the kernel could not decide whether you can task j\\u{001b}in; try again",
+            ),
+            (
+                Notice::NoLongerListed,
+                "j\\u{001b}in is no longer on your agent list; nobody is addressed",
+            ),
+            (Notice::NoReports, "no reports are waiting"),
+            (
+                Notice::InboxIncomplete,
+                "could not check every agent for reports; enter /inbox again",
+            ),
+        ] {
+            assert_eq!(said(&notice), line, "{notice:?}");
+        }
+    }
+
+    #[test]
     fn each_session_command_written_wrongly_has_its_usage_line() {
         for (command, line) in [
             (Command::At, "usage: @name [text]"),
@@ -1797,6 +1902,16 @@ mod tests {
             (Notice::ReadFailed(Failure::Unreadable), true),
             (Notice::InboxFailed(Failure::Unreadable), true),
             (Notice::ReadElsewhere(3), false),
+            (Notice::Addressing, false),
+            (Notice::NobodyAddressed(None), true),
+            (Notice::NobodyAddressed(Some(Command::List)), false),
+            (Notice::NobodyAddressed(Some(Command::Stop)), false),
+            (Notice::NotAnAgent, true),
+            (Notice::ListIncomplete, true),
+            (Notice::Undecided, true),
+            (Notice::NoLongerListed, true),
+            (Notice::NoReports, false),
+            (Notice::InboxIncomplete, true),
             (Notice::Unanswered(1), true),
             (Notice::UnexpectedAnswer, true),
             (Notice::BoardUnseen(BoardUnseen::Exact(1)), false),

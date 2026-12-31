@@ -123,6 +123,21 @@ pub enum Notice {
     ReadElsewhere(u32),
     /// The agent's waiting reports could not be read.
     InboxFailed(Failure),
+    /// The entry's agent is addressed now.
+    Addressing,
+    /// Not sent: nobody is addressed. `None` for plain text, else the command that needed an agent.
+    NobodyAddressed(Option<Command>),
+    /// Not sent: no listed agent has the name typed.
+    NotAnAgent,
+    /// Not sent: the name is not on an agent list that may be incomplete.
+    ListIncomplete,
+    /// Not sent: the kernel could not decide whether the person may task the entry's agent.
+    Undecided,
+    /// The entry's agent left the agent list, and the address with it.
+    NoLongerListed,
+    NoReports,
+    /// Not every agent could be checked for reports.
+    InboxIncomplete,
     Unanswered(u32),
     UnexpectedAnswer,
     BoardUnseen(BoardUnseen),
@@ -178,6 +193,14 @@ impl Notice {
             | Notice::ReadFailed(_)
             | Notice::ReadElsewhere(_)
             | Notice::InboxFailed(_)
+            | Notice::Addressing
+            | Notice::NobodyAddressed(_)
+            | Notice::NotAnAgent
+            | Notice::ListIncomplete
+            | Notice::Undecided
+            | Notice::NoLongerListed
+            | Notice::NoReports
+            | Notice::InboxIncomplete
             | Notice::Unanswered(_)
             | Notice::UnexpectedAnswer
             | Notice::BoardUnseen(_)

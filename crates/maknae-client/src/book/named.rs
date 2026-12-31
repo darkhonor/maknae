@@ -98,7 +98,6 @@ fn wanted(task: &Task, held: &VecDeque<Held>) -> bool {
 impl Book {
     /// A book for one agent of a session over several, numbering from `numbers`.
     /// Its typed queue holds only what [`Book::act`] queues.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 4"))]
     pub(crate) fn named(standing: Standing, who: Who, numbers: Numbers) -> Book {
         let mut book = Book::new(standing, false);
         book.queue.clear();
@@ -121,13 +120,11 @@ impl Book {
         self.standing = standing;
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 4"))]
     pub(crate) fn has(&self, number: u32) -> bool {
         self.task_index(number).is_some()
     }
 
     /// The front of the typed queue, taken into flight.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 4"))]
     pub(crate) fn next_typed(&mut self) -> Option<Op> {
         if self.flight.is_some() || self.stopped {
             return None;
@@ -206,7 +203,6 @@ impl Book {
     }
 
     /// The tasks are read again now, whatever the last refusal.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 4"))]
     pub(crate) fn relist(&mut self) {
         if let Plan::Named(named) = &mut self.plan {
             named.relist = true;

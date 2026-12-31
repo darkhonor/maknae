@@ -4,6 +4,7 @@ extern crate alloc;
 
 mod book;
 mod command;
+mod desk;
 mod fixed;
 mod notice;
 mod store;
@@ -15,6 +16,7 @@ pub use book::{
     POLL_EVERY_MS, SWEEP_PAGES, UNSAID_CAP,
 };
 pub use command::{parse_desk, Parsed, Typed};
+pub use desk::{Aim, Call, Desk, Went, AGENTS_MAX};
 pub use fixed::{alloc_of, joined, Alloc, FixedText, Full};
 pub use notice::{Cause, Command, Notice, Sent, Steer, TaskDetail, TaskLine};
 pub use store::{

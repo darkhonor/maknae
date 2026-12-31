@@ -618,6 +618,8 @@ files = [
   "crates/maknae-client/src/book/unsaid.rs",
   # #887: the report plan of a session over several agents. An acknowledgement that names no task, or goes out before its report was seen, removes reports nobody read; a refused read asked again at once floods the kernel.
   "crates/maknae-client/src/book/named.rs",
+  # #887: the session over every agent. A typed line handed to an agent the person did not name gives that agent a task nobody asked it for; a turn served out of order stops or adds to the wrong work.
+  "crates/maknae-client/src/desk.rs",
   "crates/maknae-client/src/command.rs",
   # #885: what the session tells the person, as typed facts. An untrusted part left out of the count lets a notice store past the conversation's cap.
   "crates/maknae-client/src/notice.rs",
