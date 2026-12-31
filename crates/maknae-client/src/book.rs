@@ -95,6 +95,11 @@ pub enum Answer {
     /// The kernel's view of a task its add bound, and the candidates the client did not bind.
     Added(TaskView, Vec<Unbound>),
     StoppedAll(maknae_proto::StoppedAllView),
+    /// The agents the person may task, and how many entries the list left out undecided.
+    Agents {
+        entries: Vec<maknae_proto::AgentEntry>,
+        undecided: u32,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -187,16 +192,13 @@ enum Asked {
         away: bool,
     },
     /// The acknowledgement of one placed report.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 5"))]
     Ack {
         task: TaskRef,
         cursor: u64,
     },
     /// The report of one session task.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 5"))]
     Read,
     /// The oldest page of the agent's reports.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 5"))]
     Inbox,
     Poll {
         from: Option<u64>,
@@ -920,12 +922,8 @@ impl Book {
             (Asked::Poll { .. }, _) => self.next_poll = now + POLL_EVERY_MS,
             _ => {}
         }
-        match &answer {
-            Ok(_) | Err(Failure::Refused { .. }) => self.connection = Link::Connected,
-            Err(Failure::Unreachable { .. }) => self.connection = Link::Unreachable,
-            Err(Failure::Unreadable) => self.connection = Link::Unreadable,
-            Err(Failure::Clock) => self.connection = Link::Clock,
-            Err(Failure::NotSent(_)) => {}
+        if let Some(link) = link_of(answer.as_ref().map(|_| ())) {
+            self.connection = link;
         }
         match (asked, answer) {
             (Asked::Collect { after, away }, Ok(Answer::Reports(page))) => {
@@ -1386,6 +1384,10 @@ impl Book {
     pub(crate) fn is_here(&self, n: u32) -> bool {
         self.task_index(n).is_some_and(|at| self.tasks[at].here)
     }
+
+    pub(crate) fn number_for(&self, task: &TaskRef) -> Option<u32> {
+        self.index_of(task).map(|at| self.tasks[at].number)
+    }
 }
 
 fn stop_op(task: TaskRef, n: u32) -> (Op, Asked) {
@@ -1398,6 +1400,17 @@ fn drop_op(task: TaskRef, n: u32) -> (Op, Asked) {
 
 pub(crate) fn add_copy(add: &str) -> (Zeroizing<String>, Alloc) {
     joined(add.len(), &[add])
+}
+
+/// The connection as an answer or a failure leaves it; `None` leaves it as it was.
+pub(crate) fn link_of(answer: Result<(), &Failure>) -> Option<Link> {
+    match answer {
+        Ok(()) | Err(Failure::Refused { .. }) => Some(Link::Connected),
+        Err(Failure::Unreachable { .. }) => Some(Link::Unreachable),
+        Err(Failure::Unreadable) => Some(Link::Unreadable),
+        Err(Failure::Clock) => Some(Link::Clock),
+        Err(Failure::NotSent(_)) => None,
+    }
 }
 
 /// What the person is told when a steering request failed.

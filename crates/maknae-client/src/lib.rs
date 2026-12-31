@@ -16,7 +16,10 @@ pub use book::{
     POLL_EVERY_MS, SWEEP_PAGES, UNSAID_CAP,
 };
 pub use command::{parse_desk, Parsed, Typed};
-pub use desk::{Aim, Call, Desk, Went, AGENTS_MAX};
+pub use desk::{
+    AgentRow, Aim, Call, Counts, Desk, TaskRow, Went, AGENTS_MAX, POLL_GAP_MS, ROSTER_EVERY_MS,
+    ROSTER_RETRY_MS,
+};
 pub use fixed::{alloc_of, joined, Alloc, FixedText, Full};
 pub use notice::{Cause, Command, Notice, Sent, Steer, TaskDetail, TaskLine};
 pub use store::{

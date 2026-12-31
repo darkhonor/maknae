@@ -119,7 +119,6 @@ impl Book {
         book
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 5"))]
     pub(crate) fn set_standing(&mut self, standing: Standing) {
         self.standing = standing;
     }
@@ -140,7 +139,6 @@ impl Book {
 
     /// The background verb due now, if any: a list, an acknowledgement, a
     /// report read (`reads`), an inbox page (`reads`), or a poll (`polls`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 5"))]
     pub(crate) fn next_due(
         &mut self,
         now: u64,
@@ -199,7 +197,6 @@ impl Book {
     }
 
     /// The agent's waiting reports are read, a page at a time.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 5"))]
     pub(crate) fn inbox(&mut self) {
         if let Plan::Named(named) = &mut self.plan {
             named.inbox = true;
@@ -216,7 +213,6 @@ impl Book {
 
     /// Reports at the kernel this session holds or will read itself: held,
     /// placed with no acknowledgement gone unanswered, or wanted.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 5"))]
     pub(crate) fn owed(&self) -> u32 {
         let placed = match &self.plan {
             Plan::Named(named) => named.placed.iter().filter(|p| !p.unanswered).count(),
@@ -226,9 +222,13 @@ impl Book {
         u32::try_from(self.held.len() + placed + wanted).unwrap_or(u32::MAX)
     }
 
+    /// Session tasks whose report is at the kernel for this session to read.
+    pub(crate) fn reported(&self) -> usize {
+        self.tasks.iter().filter(|t| wanted(t, &self.held)).count()
+    }
+
     /// Since the last call: the reports inbox pages newly brought, and whether
     /// more follow the last one.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 5"))]
     pub(crate) fn take_inbox_page(&mut self) -> Option<(u32, bool)> {
         match &mut self.plan {
             Plan::Named(named) => named.page.take(),
