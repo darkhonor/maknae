@@ -343,6 +343,10 @@ allow maknaed_t { maknae_egress_t init_t }:unix_stream_socket connectto;
 # dgram-only journal interface.
 logging_send_syslog_msg(maknaed_t)
 
+allow maknaed_t self:tcp_socket { create connect setopt getopt read write bind getattr shutdown };
+allow maknaed_t maknae_vault_port_t:tcp_socket name_connect;
+corenet_tcp_bind_generic_node(maknaed_t)
+corenet_tcp_sendrecv_generic_node(maknaed_t)
 sysnet_dns_name_resolve(maknaed_t)
 
 # Standard daemon needs
