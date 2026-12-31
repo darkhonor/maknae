@@ -6,6 +6,8 @@ use std::path::Path;
 pub const ROOT_CA_FILE: &str = "maknae-root-ca.crt";
 pub const INT_CA_FILE: &str = "maknae-int-ca.crt";
 pub const CLIENT_CA_FILE: &str = "maknae-client-ca.crt";
+pub const OWN_ISSUER_FILE: &str = "maknae-internal-issuer.crt";
+const MAX_CERTIFICATE_BYTES: u64 = crate::MAX_PUBLIC_ISSUER_BYTES as u64;
 
 /// The pinned issuer certificate (DER), the one trust anchor.
 pub struct CaBundle {
@@ -52,6 +54,24 @@ pub(crate) fn pem_block(label: &str, der: &[u8]) -> String {
     }
     pem.push_str(&format!("\n-----END {label}-----\n"));
     pem
+}
+
+/// The one certificate, as DER, in the file at `path`, once it and every directory and link
+/// from `from` down to it belong to `owner` and none of them is writable by group or others.
+pub fn load_owned_certificate(path: &Path, owner: u32, from: &Path) -> Result<Vec<u8>, VaultError> {
+    maknae_io::root_owned_target_from(from, path, owner, maknae_io::Kind::File).map_err(|e| {
+        VaultError::UntrustedCaPin {
+            detail: e.to_string(),
+            path: path.to_path_buf(),
+        }
+    })?;
+    let bytes = crate::read_storage_within(path, Some(MAX_CERTIFICATE_BYTES))?;
+    let (rest, _) = x509_parser::pem::parse_x509_pem(&bytes)
+        .map_err(|_| VaultError::Pem("malformed certificate PEM"))?;
+    if !rest.iter().all(u8::is_ascii_whitespace) {
+        return Err(VaultError::Pem("the file holds more than one certificate"));
+    }
+    cert_der_from_pem(&bytes)
 }
 
 /// `<tls>/maknae-int-ca.crt`, once the pin and every directory and link from `from` down to it
@@ -132,6 +152,78 @@ mod tests {
         assert_eq!(written, pem);
         assert_eq!(certificate_der_from_pem(written.as_bytes()).unwrap(), der);
         assert_eq!(CLIENT_CA_FILE, "maknae-client-ca.crt");
+    }
+
+    #[test]
+    fn an_owned_certificate_is_one_certificate_under_the_pins_owner_rule() {
+        let d = TempDir::new("one-certificate");
+        let pem = self_signed_pem();
+        let path = d.0.join("tls").join("issuing-ca.crt");
+        let me = maknae_io::effective_uid();
+        d.write("issuing-ca.crt", &pem);
+        let (_, want) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).unwrap();
+        assert_eq!(
+            load_owned_certificate(&path, me, &d.0).unwrap(),
+            want.contents
+        );
+        d.write("issuing-ca.crt", format!("{pem}\n\n"));
+        assert_eq!(
+            load_owned_certificate(&path, me, &d.0).unwrap(),
+            want.contents
+        );
+
+        let key = "-----BEGIN PRIVATE KEY-----\nAAAAAAAA\n-----END PRIVATE KEY-----\n";
+        for bad in [
+            String::new(),
+            "not a pem".to_string(),
+            format!("{pem}{}", self_signed_pem()),
+            format!("{pem}{key}"),
+            format!("{pem}trailing text\n"),
+            key.to_string(),
+        ] {
+            d.write("issuing-ca.crt", &bad);
+            assert!(
+                matches!(
+                    load_owned_certificate(&path, me, &d.0),
+                    Err(VaultError::Pem(_))
+                ),
+                "{bad}"
+            );
+        }
+
+        d.write("issuing-ca.crt", &pem);
+        let untrusted = |owner: u32| match load_owned_certificate(&path, owner, &d.0) {
+            Err(e @ VaultError::UntrustedCaPin { .. }) => e.to_string(),
+            other => panic!("{other:?}"),
+        };
+        assert!(untrusted(me + 1).contains(&path.display().to_string()));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(untrusted(me).contains(&path.display().to_string()));
+        std::fs::remove_file(&path).unwrap();
+        assert!(untrusted(me).contains(&path.display().to_string()));
+        let padded = format!(
+            "{pem}{}",
+            "\n".repeat(MAX_CERTIFICATE_BYTES as usize - pem.len())
+        );
+        d.write("issuing-ca.crt", &padded);
+        assert_eq!(
+            load_owned_certificate(&path, me, &d.0).unwrap(),
+            want.contents
+        );
+        d.write("issuing-ca.crt", format!("{padded}\n"));
+        assert!(load_owned_certificate(&path, me, &d.0).is_err());
+    }
+
+    #[test]
+    fn a_certificate_cut_short_reads_as_nothing_or_as_the_whole_certificate() {
+        let pem = self_signed_pem();
+        let whole = cert_der_from_pem(pem.as_bytes()).unwrap();
+        let body_ends = pem.find("-----END").unwrap();
+        for len in 0..pem.len() {
+            if let Ok(der) = cert_der_from_pem(&pem.as_bytes()[..len]) {
+                assert!(der == whole && len > body_ends, "{len}");
+            }
+        }
     }
 
     #[test]

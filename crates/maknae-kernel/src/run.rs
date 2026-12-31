@@ -22028,7 +22028,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 ..seams_with(TestEnv::default())
             },
         );
-        let pin = d.0.join("tls").join(maknae_vault::INT_CA_FILE);
+        let pin = d.0.join("tls").join(maknae_vault::OWN_ISSUER_FILE);
         assert!(
             matches!(&r, Err(RunError::Other(m)) if m.starts_with(&format!(
                 "the internal issuer certificate: the CA pin {} cannot be trusted",

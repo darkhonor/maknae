@@ -155,8 +155,8 @@ pub(crate) struct KernelIssuer {
 }
 
 impl KernelIssuer {
-    /// The issuer whose certificate is `config_dir/tls/maknae-int-ca.crt`, `owner`'s from `from`
-    /// down, with its key from `source`, holding its leaves in `held`.
+    /// The issuer whose certificate is `config_dir/tls/maknae-internal-issuer.crt`, `owner`'s
+    /// from `from` down, with its key from `source`, holding its leaves in `held`.
     pub(crate) fn open(
         source: &IssuerKeySource,
         config_dir: &Path,
@@ -165,11 +165,15 @@ impl KernelIssuer {
         deployment_id: &str,
         held: Arc<Leaves>,
     ) -> Result<Arc<Self>, String> {
-        let pin = maknae_vault::load_owned_ca_pin_in(&config_dir.join("tls"), owner, from)
-            .map_err(|e| format!("the internal issuer certificate: {e}"))?;
+        let certificate = maknae_vault::load_owned_certificate(
+            &config_dir.join("tls").join(maknae_vault::OWN_ISSUER_FILE),
+            owner,
+            from,
+        )
+        .map_err(|e| format!("the internal issuer certificate: {e}"))?;
         let key = maknae_vault::read_issuer_key(source)
             .map_err(|e| format!("the internal issuer key: {e}"))?;
-        Self::over(&pin.int_der, &key, deployment_id, held)
+        Self::over(&certificate, &key, deployment_id, held)
     }
 
     #[cfg(test)]
@@ -1376,7 +1380,7 @@ mod tests {
         crate::test_fixtures::write_issuer(dir.path(), other_issuer_material());
         let (cert, _) = issuer_material();
         std::fs::write(
-            dir.path().join("tls").join(maknae_vault::INT_CA_FILE),
+            dir.path().join("tls").join(maknae_vault::OWN_ISSUER_FILE),
             maknae_vault::test_pki::certificate_pem(cert),
         )
         .unwrap();
@@ -1403,7 +1407,7 @@ mod tests {
             KernelIssuer::open(&source, dir.path(), me + 1, dir.path(), TD, Arc::default())
                 .err()
                 .unwrap();
-        let pin = dir.path().join("tls").join(maknae_vault::INT_CA_FILE);
+        let pin = dir.path().join("tls").join(maknae_vault::OWN_ISSUER_FILE);
         assert!(
             refused.starts_with(&format!(
                 "the internal issuer certificate: the CA pin {} cannot be trusted",

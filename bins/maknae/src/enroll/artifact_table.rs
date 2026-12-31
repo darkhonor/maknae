@@ -103,6 +103,11 @@ pub enum ContentKind {
     ProxyPlane,
     /// The internal issuer's copy for the proxy.
     ProxyIntCaCopy,
+    /// The internal side's issuing CA in `/etc/maknae/tls`, which each agent reads through an
+    /// access entry of its own on the file.
+    IntCaCopy,
+    /// `external.yaml`, the copy of the `tls` settings every account reads.
+    TlsSettings,
 }
 
 /// One row of the enroll-created artifact table.
@@ -237,11 +242,20 @@ pub enum Ca {
 impl Ca {
     pub const ALL: [Ca; 3] = [Ca::Root, Ca::Internal, Ca::Client];
 
+    /// The name of the certificate's copies.
     pub fn file(self) -> &'static str {
         match self {
             Ca::Root => maknae_vault::ROOT_CA_FILE,
             Ca::Internal => maknae_vault::INT_CA_FILE,
             Ca::Client => maknae_vault::CLIENT_CA_FILE,
+        }
+    }
+
+    /// The name of the certificate itself in `/etc/maknae/tls`.
+    pub fn own_file(self) -> &'static str {
+        match self {
+            Ca::Internal => maknae_vault::OWN_ISSUER_FILE,
+            Ca::Root | Ca::Client => self.file(),
         }
     }
 }
@@ -431,6 +445,15 @@ pub fn first_start_rows(home: maknae_vault::SealPubHome, macos: bool) -> Vec<Art
             ContentKind::Dir,
         ),
         identity_dir_row(),
+        row(
+            Path::new(maknae_vault::HOST_EXTERNAL_PATH)
+                .parent()
+                .expect("the settings copy has a directory")
+                .to_path_buf(),
+            Owner::RootRoot,
+            0o755,
+            ContentKind::Dir,
+        ),
     ];
     rows.extend(
         seal_pub_rows(home)
@@ -439,7 +462,7 @@ pub fn first_start_rows(home: maknae_vault::SealPubHome, macos: bool) -> Vec<Art
     );
     for ca in Ca::ALL {
         rows.push(row(
-            etc.join("tls").join(ca.file()),
+            etc.join("tls").join(ca.own_file()),
             Owner::RootMaknaeGroup,
             0o640,
             ContentKind::CaCertificate(ca),
@@ -480,11 +503,17 @@ pub fn first_start_rows(home: maknae_vault::SealPubHome, macos: bool) -> Vec<Art
         0o640,
         ContentKind::Posture,
     ));
+    rows.push(row(
+        PathBuf::from(maknae_vault::HOST_EXTERNAL_PATH),
+        Owner::RootRoot,
+        0o644,
+        ContentKind::TlsSettings,
+    ));
     rows
 }
 
-/// The copies of the CA certificates: the public ones, and the internal issuer's for the Egress
-/// Daemon and the proxy.
+/// The copies of the CA certificates: the public ones, and the internal side's issuing CA for the
+/// Egress Daemon, the proxy and the components that read `/etc/maknae/tls`.
 pub fn ca_copy_rows(home: maknae_vault::SealPubHome) -> Vec<Artifact> {
     let etc = Path::new("/etc/maknae");
     let mut rows: Vec<Artifact> = Ca::ALL
@@ -509,6 +538,12 @@ pub fn ca_copy_rows(home: maknae_vault::SealPubHome) -> Vec<Artifact> {
         Owner::RootMaknaeProxyGroup,
         0o640,
         ContentKind::ProxyIntCaCopy,
+    ));
+    rows.push(row(
+        etc.join("tls").join(maknae_vault::INT_CA_FILE),
+        Owner::RootMaknaeGroup,
+        0o640,
+        ContentKind::IntCaCopy,
     ));
     rows
 }
@@ -1058,38 +1093,83 @@ mod tests {
 
     #[test]
     fn the_posture_marker_and_the_issuer_copies_are_readable_by_their_one_group() {
-        let got: Vec<_> = first_start_rows(maknae_vault::SealPubHome::RedHat, false)
-            .into_iter()
-            .filter(|r| {
-                matches!(
-                    r.content,
-                    ContentKind::Posture
-                        | ContentKind::EgressIntCaCopy
-                        | ContentKind::ProxyIntCaCopy
-                )
-            })
-            .map(|r| (r.path.display().to_string(), r.owner, r.mode))
-            .collect();
-        assert_eq!(
-            got,
-            [
-                (
-                    "/etc/maknae/egress/maknae-int-ca.crt".to_string(),
-                    Owner::RootMaknaeEgressGroup,
-                    0o640
-                ),
-                (
-                    "/etc/maknae/proxy/maknae-int-ca.crt".to_string(),
-                    Owner::RootMaknaeProxyGroup,
-                    0o640
-                ),
-                (
-                    "/etc/maknae/private/posture.yaml".to_string(),
-                    Owner::RootMaknaeGroup,
-                    0o640
-                ),
-            ]
-        );
+        for macos in [false, true] {
+            let got: Vec<_> = first_start_rows(maknae_vault::SealPubHome::RedHat, macos)
+                .into_iter()
+                .filter(|r| {
+                    matches!(
+                        r.content,
+                        ContentKind::Posture
+                            | ContentKind::EgressIntCaCopy
+                            | ContentKind::ProxyIntCaCopy
+                            | ContentKind::IntCaCopy
+                            | ContentKind::CaCertificate(Ca::Internal)
+                    )
+                })
+                .map(|r| (r.path.display().to_string(), r.owner, r.mode))
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    (
+                        "/etc/maknae/tls/maknae-internal-issuer.crt".to_string(),
+                        Owner::RootMaknaeGroup,
+                        0o640
+                    ),
+                    (
+                        "/etc/maknae/egress/maknae-int-ca.crt".to_string(),
+                        Owner::RootMaknaeEgressGroup,
+                        0o640
+                    ),
+                    (
+                        "/etc/maknae/proxy/maknae-int-ca.crt".to_string(),
+                        Owner::RootMaknaeProxyGroup,
+                        0o640
+                    ),
+                    (
+                        "/etc/maknae/tls/maknae-int-ca.crt".to_string(),
+                        Owner::RootMaknaeGroup,
+                        0o640
+                    ),
+                    (
+                        "/etc/maknae/private/posture.yaml".to_string(),
+                        Owner::RootMaknaeGroup,
+                        0o640
+                    ),
+                ],
+                "macos {macos}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_settings_copy_is_roots_and_every_account_reads_it() {
+        for macos in [false, true] {
+            let rows = first_start_rows(maknae_vault::SealPubHome::Debian, macos);
+            let got: Vec<_> = rows
+                .iter()
+                .filter(|r| r.path.starts_with("/etc/maknae-external"))
+                .map(|r| (r.path.display().to_string(), r.owner, r.mode, &r.content))
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    (
+                        "/etc/maknae-external".to_string(),
+                        Owner::RootRoot,
+                        0o755,
+                        &ContentKind::Dir
+                    ),
+                    (
+                        "/etc/maknae-external/external.yaml".to_string(),
+                        Owner::RootRoot,
+                        0o644,
+                        &ContentKind::TlsSettings
+                    ),
+                ],
+                "macos {macos}"
+            );
+        }
     }
 
     #[test]

@@ -903,7 +903,7 @@ pub(crate) fn other_issuer_material() -> (&'static [u8], &'static [u8]) {
     (cert, key)
 }
 
-/// `config_dir/tls/maknae-int-ca.crt` and the key's credential under `config_dir/credentials`,
+/// `config_dir/tls/maknae-internal-issuer.crt` and the key's credential under `config_dir/credentials`,
 /// as first start leaves them; the key's source.
 pub(crate) fn write_issuer(
     config_dir: &Path,
@@ -916,7 +916,7 @@ pub(crate) fn write_issuer(
         std::fs::create_dir_all(dir).unwrap();
     }
     std::fs::write(
-        tls.join(maknae_vault::INT_CA_FILE),
+        tls.join(maknae_vault::OWN_ISSUER_FILE),
         maknae_vault::test_pki::certificate_pem(cert),
     )
     .unwrap();

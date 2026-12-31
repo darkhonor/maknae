@@ -295,18 +295,23 @@ pub fn write_artifacts(
 }
 
 /// Whether the file is published whole: its old content holds settings the new content is
-/// merged from, or it is in the person's own directory.
-fn replaced_by_rename(kind: &ContentKind) -> bool {
+/// merged from, it is in the person's own directory, or a program may read it while it is
+/// replaced and nothing is granted on the file itself.
+pub(crate) fn replaced_by_rename(kind: &ContentKind) -> bool {
     match kind {
         ContentKind::DaemonYaml
         | ContentKind::DaemonYamlWithTransport
         | ContentKind::EgressBounds
         | ContentKind::CliYaml
-        | ContentKind::VaultCaCopy => true,
+        | ContentKind::VaultCaCopy
+        | ContentKind::PublicCaCertificate(_)
+        | ContentKind::EgressIntCaCopy
+        | ContentKind::ProxyIntCaCopy
+        | ContentKind::TlsSettings => true,
         ContentKind::Dir
         | ContentKind::SealedKey(_)
         | ContentKind::CaCertificate(_)
-        | ContentKind::PublicCaCertificate(_)
+        | ContentKind::IntCaCopy
         | ContentKind::IdentityPublic(_)
         | ContentKind::SealedGraphKey
         | ContentKind::SealPub
@@ -319,9 +324,7 @@ fn replaced_by_rename(kind: &ContentKind) -> bool {
         | ContentKind::AgentSealPub
         | ContentKind::SealedAgentSealKey
         | ContentKind::EgressVaultCaCopy
-        | ContentKind::EgressIntCaCopy
-        | ContentKind::ProxyPlane
-        | ContentKind::ProxyIntCaCopy => false,
+        | ContentKind::ProxyPlane => false,
         #[cfg(not(target_os = "macos"))]
         ContentKind::SealedAgentSecret => false,
     }
