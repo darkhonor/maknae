@@ -86,6 +86,26 @@ mod tests {
     use alloc::vec::Vec;
 
     #[test]
+    fn a_small_notice_does_not_overtake_a_large_one_that_waits() {
+        use crate::book::Failure;
+        use crate::Untrusted;
+        let mut conv = Conversation::new(3 * 64, 64);
+        let report = conv.push_report(Who(0), 1, false, &"r".repeat(64)).unwrap();
+        let mut unsaid = Unsaid::new();
+        let large = Notice::ReadFailed(Failure::NotSent(Untrusted::from("w".repeat(65).as_str())));
+        unsaid.say(&mut conv, None, large);
+        unsaid.say(&mut conv, None, Notice::NoTasks);
+        assert_eq!(unsaid.waiting(), 2);
+        assert_eq!(conv.last(), Some(report), "nothing was pushed");
+        conv.seen(report, report);
+        assert!(unsaid.drain(&mut conv));
+        assert_eq!(unsaid.waiting(), 0);
+        let last = conv.last().unwrap();
+        assert_eq!(conv.body(last), Some(crate::Body::Notice(Notice::NoTasks)));
+        assert_eq!(last.get(), report.get() + 2, "the large one was said first");
+    }
+
+    #[test]
     fn past_the_bound_one_line_says_the_rest_were_not_shown_every_time_it_fills() {
         let mut conv = Conversation::new(64 * 16, 64);
         let mut unsaid = Unsaid::new();
