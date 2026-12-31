@@ -152,6 +152,20 @@ pub fn gate(euid: u32, expected_uid: Option<u32>, plane: KeychainPlane) -> Resul
     }
 }
 
+/// The plane's one item; the Egress Daemon's seal key is two, and half of it is no key.
+pub fn single_item(plane: KeychainPlane) -> Result<KeychainItem, VaultError> {
+    match plane.accounts() {
+        [account] => Ok(KeychainItem {
+            service: plane.service(),
+            account,
+        }),
+        _ => Err(VaultError::CredentialSource(format!(
+            "the {} key is split across keychain items and is read only whole",
+            plane.service()
+        ))),
+    }
+}
+
 pub fn read_gated<P, K>(
     plane: KeychainPlane,
     euid: u32,
@@ -164,6 +178,7 @@ where
     K: FnOnce(&KeychainItem) -> Result<Zeroizing<String>, VaultError>,
 {
     gate(euid, expected_uid, plane)?;
+    single_item(plane)?;
     let item = parse_pointer(&read_pointer()?, plane)?;
     read_item(&item)
 }
@@ -289,6 +304,28 @@ mod tests {
             };
             assert_eq!(plane.accounts(), want, "{plane:?}");
         }
+    }
+
+    #[test]
+    fn the_seal_key_is_never_read_as_one_item() {
+        let refused = single_item(KeychainPlane::Egress).unwrap_err().to_string();
+        assert!(refused.contains("io.maknae.maknae-egress"), "{refused}");
+        assert!(refused.contains("split across keychain items"), "{refused}");
+        assert_eq!(
+            single_item(KeychainPlane::Graph).unwrap(),
+            KeychainItem {
+                service: "io.maknae.maknaed.graph",
+                account: KEYCHAIN_ACCOUNT,
+            }
+        );
+        let gated = read_gated(
+            KeychainPlane::Egress,
+            991,
+            Some(991),
+            never_pointer,
+            never_item,
+        );
+        assert!(matches!(gated, Err(VaultError::CredentialSource(_))));
     }
 
     #[test]
@@ -668,12 +705,12 @@ mod tests {
     #[test]
     fn the_item_read_gets_the_plane_item() {
         let got = read_gated(
-            KeychainPlane::Egress,
-            991,
-            Some(991),
-            || Ok(good(KeychainPlane::Egress)),
+            KeychainPlane::Graph,
+            992,
+            Some(992),
+            || Ok(good(KeychainPlane::Graph)),
             |item| {
-                assert_eq!(item.service, "io.maknae.maknae-egress");
+                assert_eq!(item.service, "io.maknae.maknaed.graph");
                 assert_eq!(item.account, "secret-id");
                 Ok(Zeroizing::new("sid".to_string()))
             },

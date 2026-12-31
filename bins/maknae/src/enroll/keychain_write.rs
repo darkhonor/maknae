@@ -246,6 +246,123 @@ pub(crate) async fn run(
         })
 }
 
+/// A plane's keychain items under its service, by account.
+pub(crate) trait PlaneItems {
+    async fn present(&self, account: &'static str) -> Result<bool, EnrollError>;
+    async fn add(&self, content: &str, account: &'static str) -> Result<(), EnrollError>;
+    async fn delete(&self, account: &'static str) -> Result<(), EnrollError>;
+}
+
+pub(crate) fn every_item_present(found: &[bool]) -> bool {
+    found.iter().all(|f| *f)
+}
+
+const ROTATE_SEAL_KEY: &str = "run `sudo maknae enroll --rotate-seal-key`";
+
+/// Adds without deleting: an existing item fails its add.
+pub(crate) async fn add_plane_items(
+    items: &impl PlaneItems,
+    plane: KeychainPlane,
+    secret: &str,
+) -> Result<(), EnrollError> {
+    match plane {
+        KeychainPlane::Egress => add_seal_key_items(items, secret).await,
+        KeychainPlane::Graph
+        | KeychainPlane::EgressIdentity
+        | KeychainPlane::ProxyIdentity
+        | KeychainPlane::Issuer
+        | KeychainPlane::RootCa
+        | KeychainPlane::ClientIssuer => items.add(secret, KEYCHAIN_ACCOUNT).await,
+    }
+}
+
+/// Deletes every item of the plane, stopping at the first delete that fails, then adds.
+pub(crate) async fn replace_plane_items(
+    items: &impl PlaneItems,
+    plane: KeychainPlane,
+    secret: &str,
+) -> Result<(), EnrollError> {
+    for account in plane.accounts() {
+        items.delete(account).await?;
+    }
+    add_plane_items(items, plane, secret).await
+}
+
+/// A failed second add deletes both items: that add can create its item and then fail its
+/// verify.
+async fn add_seal_key_items(items: &impl PlaneItems, hex: &str) -> Result<(), EnrollError> {
+    let first_held = items.present(KEYCHAIN_ACCOUNT).await?;
+    if first_held != items.present(KEYCHAIN_ACCOUNT_REST).await? {
+        return Err(EnrollError::Keychain {
+            op: "add",
+            detail: format!(
+                "the Egress Daemon seal key holds one of its two keychain items: {ROTATE_SEAL_KEY}"
+            ),
+        });
+    }
+    let (first, rest) = seal_key_halves(hex);
+    items.add(first, KEYCHAIN_ACCOUNT).await?;
+    let Err(e) = items.add(rest, KEYCHAIN_ACCOUNT_REST).await else {
+        return Ok(());
+    };
+    let mut left = Vec::new();
+    for account in KeychainPlane::Egress.accounts() {
+        if let Err(d) = items.delete(account).await {
+            left.push(d.to_string());
+        }
+    }
+    if left.is_empty() {
+        return Err(e);
+    }
+    Err(EnrollError::Keychain {
+        op: "add",
+        detail: format!("{e}; then {}; {ROTATE_SEAL_KEY}", left.join("; ")),
+    })
+}
+
+#[cfg(target_os = "macos")]
+struct Security<'a> {
+    service: &'static str,
+    binary: &'a str,
+    identifier: &'static str,
+    team: &'a str,
+}
+
+#[cfg(target_os = "macos")]
+impl<'a> Security<'a> {
+    fn of(plane: KeychainPlane, binary: &'a str, team: &'a str) -> Self {
+        Self {
+            service: plane.service(),
+            binary,
+            identifier: signing_identifier(plane),
+            team,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl PlaneItems for Security<'_> {
+    async fn present(&self, account: &'static str) -> Result<bool, EnrollError> {
+        find_item(self.service, account).await
+    }
+
+    async fn add(&self, content: &str, account: &'static str) -> Result<(), EnrollError> {
+        add_verified_item(
+            content,
+            self.service,
+            account,
+            self.binary,
+            self.identifier,
+            self.team,
+        )
+        .await
+    }
+
+    async fn delete(&self, account: &'static str) -> Result<(), EnrollError> {
+        delete_item(self.service, account).await
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) async fn seal_secret_macos(
     secret: &str,
@@ -254,10 +371,14 @@ pub(crate) async fn seal_secret_macos(
     team: &str,
 ) -> Result<(), EnrollError> {
     validate_item_content(plane, secret)?;
-    for account in plane.accounts() {
-        delete_item(plane.service(), account).await?;
-    }
-    add_secret_macos(secret, plane, binary, team).await
+    replace_plane_items(&Security::of(plane, binary, team), plane, secret).await
+}
+
+#[cfg(target_os = "macos")]
+async fn find_item(service: &str, account: &str) -> Result<bool, EnrollError> {
+    let out = run(Program::Security, &find_args(service, account)).await?;
+    classify_find(out.status.code(), &String::from_utf8_lossy(&out.stdout))
+        .map_err(|detail| EnrollError::Keychain { op: "find", detail })
 }
 
 #[cfg(target_os = "macos")]
@@ -312,9 +433,7 @@ pub(crate) async fn agent_secret_present_macos(
     agent: &maknae_vault::agent_enroll::AgentId,
 ) -> Result<bool, EnrollError> {
     let (service, account) = agent_keychain_item(agent);
-    let out = run(Program::Security, &find_args(service, &account)).await?;
-    classify_find(out.status.code(), &String::from_utf8_lossy(&out.stdout))
-        .map_err(|detail| EnrollError::Keychain { op: "find", detail })
+    find_item(service, &account).await
 }
 
 /// The agent's identity key, trusted to the Agent Daemon as its SecretID is; `Replace` deletes
@@ -358,9 +477,7 @@ pub(crate) async fn agent_identity_present_macos(
     agent: &maknae_vault::agent_enroll::AgentId,
 ) -> Result<bool, EnrollError> {
     let (service, account) = maknae_vault::agent_identity_keychain_item(agent);
-    let out = run(Program::Security, &find_args(service, &account)).await?;
-    classify_find(out.status.code(), &String::from_utf8_lossy(&out.stdout))
-        .map_err(|detail| EnrollError::Keychain { op: "find", detail })
+    find_item(service, &account).await
 }
 
 /// Adds the item without deleting a previous one: `add-generic-password`
@@ -373,53 +490,7 @@ pub(crate) async fn add_secret_macos(
     team: &str,
 ) -> Result<(), EnrollError> {
     validate_item_content(plane, secret)?;
-    match plane {
-        KeychainPlane::Egress => add_seal_key_items(secret, binary, team).await,
-        KeychainPlane::Graph
-        | KeychainPlane::EgressIdentity
-        | KeychainPlane::ProxyIdentity
-        | KeychainPlane::Issuer
-        | KeychainPlane::RootCa
-        | KeychainPlane::ClientIssuer => {
-            add_verified_item(
-                secret,
-                plane.service(),
-                KEYCHAIN_ACCOUNT,
-                binary,
-                signing_identifier(plane),
-                team,
-            )
-            .await
-        }
-    }
-}
-
-/// Both items or neither: a failed second add removes the first.
-#[cfg(target_os = "macos")]
-async fn add_seal_key_items(hex: &str, binary: &str, team: &str) -> Result<(), EnrollError> {
-    let plane = KeychainPlane::Egress;
-    let (service, identifier) = (plane.service(), signing_identifier(plane));
-    let (first, rest) = seal_key_halves(hex);
-    add_verified_item(first, service, KEYCHAIN_ACCOUNT, binary, identifier, team).await?;
-    let Err(e) = add_verified_item(
-        rest,
-        service,
-        KEYCHAIN_ACCOUNT_REST,
-        binary,
-        identifier,
-        team,
-    )
-    .await
-    else {
-        return Ok(());
-    };
-    Err(match delete_item(service, KEYCHAIN_ACCOUNT).await {
-        Ok(()) => e,
-        Err(left) => EnrollError::Keychain {
-            op: "add",
-            detail: format!("{e}; the first item was left in place: {left}"),
-        },
-    })
+    add_plane_items(&Security::of(plane, binary, team), plane, secret).await
 }
 
 #[cfg(target_os = "macos")]
@@ -446,7 +517,7 @@ async fn add_verified_item(
         .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(io)?;
     {
@@ -482,13 +553,11 @@ async fn add_verified_item(
 
 #[cfg(target_os = "macos")]
 pub(crate) async fn item_presence(plane: KeychainPlane) -> Result<bool, EnrollError> {
-    let mut present = true;
+    let mut found = Vec::with_capacity(plane.accounts().len());
     for account in plane.accounts() {
-        let find = run(Program::Security, &find_args(plane.service(), account)).await?;
-        present &= classify_find(find.status.code(), &String::from_utf8_lossy(&find.stdout))
-            .map_err(|detail| EnrollError::Keychain { op: "find", detail })?;
+        found.push(find_item(plane.service(), account).await?);
     }
-    Ok(present)
+    Ok(every_item_present(&found))
 }
 
 #[cfg(target_os = "macos")]
@@ -756,6 +825,213 @@ mod tests {
         assert!(e.contains("io.maknae.maknae-egress"), "{e}");
         assert!(e.contains("secret-id-2"), "{e}");
         assert!(e.contains(&out.status.to_string()), "{e}");
+    }
+
+    #[derive(Default)]
+    struct FakeItems {
+        held: std::cell::RefCell<std::collections::BTreeSet<&'static str>>,
+        fail_add: Option<&'static str>,
+        fail_delete: Option<&'static str>,
+        calls: std::cell::RefCell<Vec<String>>,
+        added: std::cell::RefCell<String>,
+    }
+
+    impl FakeItems {
+        fn holding(accounts: &[&'static str]) -> Self {
+            let f = Self::default();
+            f.held.borrow_mut().extend(accounts);
+            f
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+
+        fn held(&self) -> Vec<&'static str> {
+            self.held.borrow().iter().copied().collect()
+        }
+    }
+
+    fn fake_error(op: &'static str, account: &str) -> EnrollError {
+        EnrollError::Keychain {
+            op,
+            detail: format!("fake {op} of {account} failed"),
+        }
+    }
+
+    impl PlaneItems for FakeItems {
+        async fn present(&self, account: &'static str) -> Result<bool, EnrollError> {
+            self.calls.borrow_mut().push(format!("find {account}"));
+            Ok(self.held.borrow().contains(account))
+        }
+
+        async fn add(&self, content: &str, account: &'static str) -> Result<(), EnrollError> {
+            self.calls.borrow_mut().push(format!("add {account}"));
+            if self.held.borrow().contains(account) {
+                return Err(fake_error("add", account));
+            }
+            self.held.borrow_mut().insert(account);
+            self.added.borrow_mut().push_str(content);
+            if self.fail_add == Some(account) {
+                return Err(fake_error("add", account));
+            }
+            Ok(())
+        }
+
+        async fn delete(&self, account: &'static str) -> Result<(), EnrollError> {
+            self.calls.borrow_mut().push(format!("delete {account}"));
+            if self.fail_delete == Some(account) {
+                return Err(fake_error("delete", account));
+            }
+            self.held.borrow_mut().remove(account);
+            Ok(())
+        }
+    }
+
+    fn seal_hex() -> String {
+        format!("{}{}", "ab".repeat(1584), "cd".repeat(1584))
+    }
+
+    #[test]
+    fn a_plane_is_present_only_when_every_item_is() {
+        assert!(every_item_present(&[true, true]));
+        assert!(every_item_present(&[true]));
+        assert!(!every_item_present(&[true, false]));
+        assert!(!every_item_present(&[false, true]));
+        assert!(!every_item_present(&[false]));
+    }
+
+    #[tokio::test]
+    async fn the_seal_key_is_added_as_its_two_halves() {
+        let items = FakeItems::default();
+        add_plane_items(&items, KeychainPlane::Egress, &seal_hex())
+            .await
+            .unwrap();
+        assert_eq!(
+            items.calls(),
+            [
+                "find secret-id",
+                "find secret-id-2",
+                "add secret-id",
+                "add secret-id-2"
+            ]
+        );
+        assert_eq!(*items.added.borrow(), seal_hex());
+        assert_eq!(items.held(), [KEYCHAIN_ACCOUNT, KEYCHAIN_ACCOUNT_REST]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_second_add_deletes_both_items_and_returns_its_error() {
+        let items = FakeItems {
+            fail_add: Some(KEYCHAIN_ACCOUNT_REST),
+            ..FakeItems::default()
+        };
+        let e = add_plane_items(&items, KeychainPlane::Egress, &seal_hex())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "keychain add failed: fake add of secret-id-2 failed");
+        assert_eq!(
+            items.calls(),
+            [
+                "find secret-id",
+                "find secret-id-2",
+                "add secret-id",
+                "add secret-id-2",
+                "delete secret-id",
+                "delete secret-id-2"
+            ]
+        );
+        assert!(items.held().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_clean_up_still_deletes_the_other_item_and_names_what_is_left() {
+        let items = FakeItems {
+            fail_add: Some(KEYCHAIN_ACCOUNT_REST),
+            fail_delete: Some(KEYCHAIN_ACCOUNT),
+            ..FakeItems::default()
+        };
+        let e = add_plane_items(&items, KeychainPlane::Egress, &seal_hex())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("fake add of secret-id-2 failed"), "{e}");
+        assert!(e.contains("fake delete of secret-id failed"), "{e}");
+        assert!(e.contains("sudo maknae enroll --rotate-seal-key"), "{e}");
+        assert_eq!(
+            items.calls()[4..],
+            ["delete secret-id", "delete secret-id-2"]
+        );
+        assert_eq!(items.held(), [KEYCHAIN_ACCOUNT]);
+    }
+
+    #[tokio::test]
+    async fn an_add_meeting_one_leftover_half_names_the_rotate_command_and_touches_nothing() {
+        for left in [KEYCHAIN_ACCOUNT, KEYCHAIN_ACCOUNT_REST] {
+            let items = FakeItems::holding(&[left]);
+            let e = add_plane_items(&items, KeychainPlane::Egress, &seal_hex())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("sudo maknae enroll --rotate-seal-key"), "{e}");
+            assert_eq!(items.calls(), ["find secret-id", "find secret-id-2"]);
+            assert_eq!(items.held(), [left]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_add_meeting_a_whole_key_fails_and_deletes_nothing() {
+        let items = FakeItems::holding(&[KEYCHAIN_ACCOUNT, KEYCHAIN_ACCOUNT_REST]);
+        let e = add_plane_items(&items, KeychainPlane::Egress, &seal_hex())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "keychain add failed: fake add of secret-id failed");
+        assert_eq!(
+            items.calls(),
+            ["find secret-id", "find secret-id-2", "add secret-id"]
+        );
+        assert_eq!(items.held(), [KEYCHAIN_ACCOUNT, KEYCHAIN_ACCOUNT_REST]);
+    }
+
+    #[tokio::test]
+    async fn replace_deletes_every_item_before_the_first_add() {
+        let items = FakeItems::holding(&[KEYCHAIN_ACCOUNT, KEYCHAIN_ACCOUNT_REST]);
+        replace_plane_items(&items, KeychainPlane::Egress, &seal_hex())
+            .await
+            .unwrap();
+        assert_eq!(
+            items.calls()[..3],
+            ["delete secret-id", "delete secret-id-2", "find secret-id"]
+        );
+        assert_eq!(*items.added.borrow(), seal_hex());
+
+        let one = FakeItems::holding(&[KEYCHAIN_ACCOUNT]);
+        replace_plane_items(&one, KeychainPlane::Graph, "00ff")
+            .await
+            .unwrap();
+        assert_eq!(one.calls(), ["delete secret-id", "add secret-id"]);
+    }
+
+    #[tokio::test]
+    async fn replace_stops_at_a_failed_delete() {
+        for failing in [KEYCHAIN_ACCOUNT, KEYCHAIN_ACCOUNT_REST] {
+            let items = FakeItems {
+                fail_delete: Some(failing),
+                ..FakeItems::holding(&[KEYCHAIN_ACCOUNT, KEYCHAIN_ACCOUNT_REST])
+            };
+            let e = replace_plane_items(&items, KeychainPlane::Egress, &seal_hex())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                e,
+                format!("keychain delete failed: fake delete of {failing} failed")
+            );
+            assert_eq!(items.calls().last(), Some(&format!("delete {failing}")));
+            assert!(items.added.borrow().is_empty());
+        }
     }
 
     #[test]

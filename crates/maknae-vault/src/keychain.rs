@@ -50,10 +50,7 @@ pub(crate) fn read_plane_item(plane: KeychainPlane) -> Result<Zeroizing<String>,
     crate::keychain_policy::gate(nix::unistd::geteuid().as_raw(), expected_uid, plane)?;
     read_item_from(
         Path::new(crate::SYSTEM_KEYCHAIN),
-        &KeychainItem {
-            service: plane.service(),
-            account: crate::KEYCHAIN_ACCOUNT,
-        },
+        &crate::keychain_policy::single_item(plane)?,
     )
 }
 
