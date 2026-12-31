@@ -22431,13 +22431,18 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     /// [`issuing_fixture`] with Vault at `url` as the internal CA under [`site_ca`], its copies
     /// written as first start writes them, and `maknaed`'s SecretID placed.
     fn vault_fixture(tag: &str, url: &str, vault_ca_pem: &str) -> Dir {
+        vault_fixture_with(tag, url, vault_ca_pem, "")
+    }
+
+    /// [`vault_fixture`] with `external` after the internal side.
+    fn vault_fixture_with(tag: &str, url: &str, vault_ca_pem: &str, external: &str) -> Dir {
         let d = issuing_fixture(tag);
         let tls = d.0.join("tls");
         put(&tls, "site-int.crt", site_ca().pem(), 0o644);
         put(&tls, maknae_vault::INT_CA_FILE, site_ca().pem(), 0o644);
         put(&tls, "vault-ca.crt", vault_ca_pem, 0o644);
         let section = format!(
-            "tls:\n  internal:\n    ca: vault\n    issuing_ca_file: {}\n    vault:\n      url: {url}\n      ca_file: {}\n      auth:\n        type: approle\n        mount: approle\n        role_id: role-1\n      pki_mount: pki-int\n      pki_role: maknae\n",
+            "tls:\n  internal:\n    ca: vault\n    issuing_ca_file: {}\n    vault:\n      url: {url}\n      ca_file: {}\n      auth:\n        type: approle\n        mount: approle\n        role_id: role-1\n      pki_mount: pki-int\n      pki_role: maknae\n{external}",
             tls.join("site-int.crt").display(),
             tls.join("vault-ca.crt").display(),
         );
@@ -22485,6 +22490,44 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         assert_eq!(
             posture_of(&recs).1,
             "Vault SecretID custody recorded: systemd credential; plane key: ml-dsa-87"
+        );
+    }
+
+    fn copy_read_as_maknaed_reads_it(
+        path: &Path,
+    ) -> Result<Result<maknae_vault::Settings, String>, String> {
+        maknae_vault::init_holding(path, owned_external)
+    }
+
+    #[test]
+    fn a_start_whose_sides_differ_runs_on_the_copy_through_the_real_init() {
+        let _g = env_lock();
+        let d = vault_fixture_with(
+            "real-init",
+            "https://vault.site.test:8200",
+            "unused",
+            "  external:\n    profile: fips1403\n    refuse_256_bit_curves: true\n",
+        );
+        let seams = BootSeams {
+            external: ExternalSeam {
+                path: test_external_path,
+                init: copy_read_as_maknaed_reads_it,
+            },
+            ..vault_seams(site_vault)
+        };
+        let r = block_on_run_inner_with(&d.0, seams);
+        assert!(unbound_start(&r), "{r:?}");
+        assert_eq!(issued_in(&d), 1);
+        assert_eq!(
+            maknae_crypto::init_with(maknae_crypto::External {
+                profile: maknae_crypto::ExternalProfile::Fips1403,
+                refuse_256_bit_curves: true,
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            maknae_crypto::init_with(maknae_crypto::External::default()),
+            Err(maknae_crypto::CryptoError::PolicyDrift)
         );
     }
 
