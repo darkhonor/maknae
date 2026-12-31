@@ -3,8 +3,9 @@ locals {
   # maknaed's longest certificate lifetime
   leaf_ttl_seconds = 259200
 
-  # maknaed accepts a leaf ending up to 60 s late, so its start is backdated as far
-  leaf_backdate = "60s"
+  # Tolerates a Vault clock 60 s ahead. Vault refuses a leaf that starts before its CA does,
+  # so the CAs are backdated as far. Vault reads "60s" back as "1m".
+  backdate = "1m"
 
   # 30 days: what an issuing CA lives at least, and what the root lives beyond it
   min_issuing_ca_ttl_seconds = 2592000
@@ -25,6 +26,8 @@ resource "vault_pki_secret_backend_root_cert" "root" {
   key_type      = "ml-dsa"
   parameter_set = "ml-dsa-87"
   ttl           = "${var.root_ttl_seconds}s"
+
+  not_before_duration = local.backdate
 
   lifecycle {
     prevent_destroy = true
@@ -67,6 +70,8 @@ resource "vault_pki_secret_backend_root_sign_intermediate" "internal" {
   csr         = vault_pki_secret_backend_intermediate_cert_request.internal.csr
   common_name = "Maknae Internal Issuing CA"
   ttl         = "${var.int_ttl_seconds}s"
+
+  not_before_duration = local.backdate
 
   depends_on = [vault_pki_secret_backend_root_cert.root]
 }
@@ -126,6 +131,8 @@ resource "vault_pki_secret_backend_root_sign_intermediate" "client" {
   common_name = "Maknae Client Issuing CA"
   ttl         = "${var.int_ttl_seconds}s"
 
+  not_before_duration = local.backdate
+
   depends_on = [vault_pki_secret_backend_root_cert.root]
 }
 
@@ -183,7 +190,7 @@ resource "vault_pki_secret_backend_role" "plane" {
 
   ttl                 = local.leaf_ttl_seconds
   max_ttl             = local.leaf_ttl_seconds
-  not_before_duration = local.leaf_backdate
+  not_before_duration = local.backdate
 }
 
 resource "vault_pki_secret_backend_role" "client" {
@@ -220,7 +227,7 @@ resource "vault_pki_secret_backend_role" "client" {
 
   ttl                 = local.leaf_ttl_seconds
   max_ttl             = local.leaf_ttl_seconds
-  not_before_duration = local.leaf_backdate
+  not_before_duration = local.backdate
 }
 
 # ---- maknaed's login ----------------------------------------------------------

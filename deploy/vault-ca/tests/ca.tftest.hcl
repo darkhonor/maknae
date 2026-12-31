@@ -358,8 +358,12 @@ run "the_roles_sign_an_ml_dsa_87_leaf_for_both_ends_of_a_connection" {
     error_message = "a leaf lives 72 h at most"
   }
   assert {
-    condition     = alltrue([for r in [vault_pki_secret_backend_role.plane, vault_pki_secret_backend_role.client] : r.not_before_duration == "60s"])
+    condition     = alltrue([for r in [vault_pki_secret_backend_role.plane, vault_pki_secret_backend_role.client] : r.not_before_duration == "1m"])
     error_message = "a leaf starts 60 s before Vault signs it, so a Vault clock up to 60 s ahead still gives a leaf valid now"
+  }
+  assert {
+    condition     = alltrue([for d in [vault_pki_secret_backend_root_cert.root.not_before_duration, vault_pki_secret_backend_root_sign_intermediate.internal.not_before_duration, vault_pki_secret_backend_root_sign_intermediate.client.not_before_duration] : d == "1m"])
+    error_message = "a CA starts as early as a leaf it signs at once"
   }
 }
 
@@ -475,6 +479,16 @@ run "a_vault_url_with_no_host_is_refused" {
 
   variables {
     vault_url = "https://:8200"
+  }
+
+  expect_failures = [var.vault_url]
+}
+
+run "a_vault_url_with_a_path_is_refused" {
+  command = plan
+
+  variables {
+    vault_url = "https://vault.example:8200/v1"
   }
 
   expect_failures = [var.vault_url]

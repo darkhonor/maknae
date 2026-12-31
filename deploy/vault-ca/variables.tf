@@ -35,8 +35,8 @@ variable "vault_url" {
   description = "The URL maknaed reaches this Vault at. It goes into the tls output; the provider itself reads VAULT_ADDR."
 
   validation {
-    condition     = can(regex("^https://[^/?#:@\\s][^@\\s]*$", var.vault_url))
-    error_message = "vault_url must be an https:// URL with a host and no user name or password."
+    condition     = can(regex("^https://[^/?#:@\\s][^/?#@\\s]*/?$", var.vault_url))
+    error_message = "vault_url must be https://<host>, with a port if it needs one, and no user name, password, path or query."
   }
 }
 

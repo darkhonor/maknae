@@ -26,7 +26,8 @@ Terraform state.
 `maknaed` sends beside it, which must lie under `spiffe://<deployment_id>/`. Certificates carry
 `digitalSignature`, `serverAuth` and `clientAuth`, and live 72 hours at most. Each starts 60 seconds
 before Vault signs it (`not_before_duration`), so a Vault clock up to 60 seconds ahead of
-`maknaed`'s still gives a certificate that is valid when it arrives. Vault does **not**
+`maknaed`'s still gives a certificate that is valid when it arrives. The CA certificates start as
+early, because Vault refuses a certificate that starts before its CA's. Vault does **not**
 apply a role's ML-DSA `parameter_set` to `sign/`, so the role does not keep a weaker key out:
 `maknaed` checks the key of every certificate Vault returns, and every component refuses a peer
 whose key is not ML-DSA-87.
