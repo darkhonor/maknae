@@ -859,10 +859,8 @@ impl Paint<'_, '_> {
         for (row_y, row) in (y + 1..).zip(&listing.rows[..whole]) {
             let (glyph, mark, role) = match row.mark {
                 Some(RowMark::Held) => (self.look.glyph(Glyph::Warning), Role::Warn, Role::Warn),
-                Some(RowMark::Running(frame)) => {
-                    (self.look.spinner(frame), Role::Accent, Role::Text)
-                }
-                Some(RowMark::Still) => (self.look.glyph(Glyph::Idle), Role::Dim, Role::Text),
+                Some(RowMark::Running(frame)) => (self.look.spinner(frame), Role::Good, Role::Good),
+                Some(RowMark::Still) => (self.look.glyph(Glyph::Idle), Role::Dim, Role::Dim),
                 None => ("", Role::Text, Role::Text),
             };
             let text_x = if row.mark.is_some() {

@@ -2575,8 +2575,8 @@ fn held_rows_are_drawn_as_held() {
         let fg = |role| look.style(role).fg.unwrap();
         for (y, glyph, mark, text) in [
             (top + 1, look.glyph(Glyph::Warning), Role::Warn, Role::Warn),
-            (top + 2, look.spinner('⠋'), Role::Accent, Role::Text),
-            (top + 3, look.glyph(Glyph::Idle), Role::Dim, Role::Text),
+            (top + 2, look.spinner('⠋'), Role::Good, Role::Good),
+            (top + 3, look.glyph(Glyph::Idle), Role::Dim, Role::Dim),
         ] {
             assert_eq!(cells(&buf, 2, y, 2), glyph.trim_end(), "{y}");
             assert_eq!(buf[(2, y)].fg, fg(mark), "{y}");
@@ -2585,6 +2585,8 @@ fn held_rows_are_drawn_as_held() {
         }
         assert_eq!(cells(&buf, 2, top + 4, 58), "jin: tasks not read yet");
         assert_ne!(fg(Role::Warn), fg(Role::Text));
+        assert_ne!(fg(Role::Good), fg(Role::Text));
+        assert_ne!(fg(Role::Dim), fg(Role::Text));
     }
 }
 
