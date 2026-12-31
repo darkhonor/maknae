@@ -79,3 +79,40 @@ impl<const N: usize> PartialEq<[Notice; N]> for Unsaid {
         self.queue.iter().map(|(_, notice)| notice).eq(other)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn past_the_bound_one_line_says_the_rest_were_not_shown_every_time_it_fills() {
+        let mut conv = Conversation::new(64 * 16, 64);
+        let mut unsaid = Unsaid::new();
+        for round in 0..2 {
+            let full = conv
+                .push_report(Who(0), 1, false, &"r".repeat(64 * 16))
+                .unwrap();
+            for n in 0..12 {
+                unsaid.say(&mut conv, Some(Who(n)), Notice::NoSuchTask(n.into()));
+            }
+            assert_eq!(unsaid.waiting(), UNSAID_CAP + 1, "{round}");
+            assert!(!unsaid.drain(&mut conv), "{round}");
+            conv.seen(full, full);
+            assert!(unsaid.drain(&mut conv), "{round}");
+            assert_eq!(unsaid.waiting(), 0, "{round}");
+            let mut said = Vec::new();
+            let mut at = conv.first();
+            while let Some(id) = at {
+                said.push((conv.who(id), conv.body(id)));
+                at = conv.next(id);
+            }
+            let kept = (0..8).map(|n| (n, Notice::NoSuchTask(n.into())));
+            let want: Vec<_> = kept
+                .chain([(8, Notice::MoreNotShown)])
+                .map(|(n, notice)| (Some(Who(n)), Some(crate::Body::Notice(notice))))
+                .collect();
+            assert_eq!(said, want, "{round}");
+        }
+    }
+}
