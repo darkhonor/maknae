@@ -571,7 +571,10 @@ pub(crate) fn push_report(store: &mut Conversation, text: &str) -> EntryId {
     let mut session = Session::new("hobi", Standing::Enrolled, false);
     assert!(matches!(
         session.next_op(0, store),
-        Some(Op::Collect { after: None })
+        Some(Op::Collect {
+            after: None,
+            task: None
+        })
     ));
     let report = TaskReportView {
         task: TaskRef::from_id(&TaskId([1; 16])),

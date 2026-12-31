@@ -91,6 +91,10 @@ impl EntryId {
     }
 }
 
+/// An index into the session's agent list; `Who(0)` in line mode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Who(pub u16);
+
 /// What an entry is. Only a request, a report and a note have text.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Body {
@@ -126,6 +130,7 @@ impl Body {
 
 struct Entry {
     id: EntryId,
+    who: Option<Who>,
     body: Body,
     block: u64,
     offset: usize,
@@ -179,44 +184,56 @@ impl Conversation {
 
     pub(crate) fn push_request(
         &mut self,
+        who: Who,
         add_to: Option<u32>,
         text: &str,
     ) -> Result<EntryId, Full> {
-        self.push(Body::Request { add_to }, Content::Text(text))
+        self.push(Some(who), Body::Request { add_to }, Content::Text(text))
     }
 
     pub(crate) fn push_report(
         &mut self,
+        who: Who,
         task: u32,
         away: bool,
         text: &str,
     ) -> Result<EntryId, Full> {
-        self.push(Body::Report { task, away }, Content::Text(text))
+        self.push(Some(who), Body::Report { task, away }, Content::Text(text))
     }
 
     pub(crate) fn push_closed(
         &mut self,
+        who: Who,
         task: u32,
         away: bool,
         close: TaskClose,
     ) -> Result<EntryId, Full> {
         let body = Body::Closed { task, away, close };
-        self.push(body, Content::Reserve(NOTICE_BYTES))
+        self.push(Some(who), body, Content::Reserve(NOTICE_BYTES))
     }
 
-    pub(crate) fn push_notice(&mut self, notice: &Notice) -> Result<EntryId, Full> {
+    pub(crate) fn push_notice(
+        &mut self,
+        who: Option<Who>,
+        notice: &Notice,
+    ) -> Result<EntryId, Full> {
         let charge = NOTICE_BYTES.saturating_add(notice.untrusted_len());
-        self.push(Body::Notice(notice.clone()), Content::Reserve(charge))
+        self.push(who, Body::Notice(notice.clone()), Content::Reserve(charge))
     }
 
     pub fn push_note(&mut self, text: &str) -> Result<EntryId, Full> {
-        self.push(Body::Note, Content::Text(text))
+        self.push(None, Body::Note, Content::Text(text))
     }
 
     /// Stores the entry, dropping the oldest entries to make room. `Full`, with
     /// nothing changed, when that would drop a report or close not yet seen or
     /// the entry does not fit the cap at all.
-    fn push(&mut self, body: Body, content: Content<'_>) -> Result<EntryId, Full> {
+    fn push(
+        &mut self,
+        who: Option<Who>,
+        body: Body,
+        content: Content<'_>,
+    ) -> Result<EntryId, Full> {
         let with_tail = self.blocks_needed(content, self.tail_room());
         let fresh = self.blocks_needed(content, 0);
         let drop = self.plan(|all_dropped| if all_dropped { fresh } else { with_tail })?;
@@ -242,6 +259,7 @@ impl Conversation {
         };
         self.entries.push_back(Entry {
             id,
+            who,
             body,
             block,
             offset,
@@ -381,6 +399,11 @@ impl Conversation {
         self.entry(id).is_some()
     }
 
+    /// `None` for a note, a session-wide notice and an id not held.
+    pub fn who(&self, id: EntryId) -> Option<Who> {
+        self.entry(id).and_then(|e| e.who)
+    }
+
     pub fn body(&self, id: EntryId) -> Option<Body> {
         self.entry(id).map(|e| e.body.clone())
     }
@@ -468,6 +491,8 @@ impl Conversation {
 mod tests {
     use super::*;
 
+    const ME: Who = Who(0);
+
     struct Pieces {
         pieces: Vec<String>,
         answer: Flow,
@@ -491,6 +516,29 @@ mod tests {
 
     fn text(c: &Conversation, id: EntryId) -> String {
         pieces(c, id, 0).concat()
+    }
+
+    #[test]
+    fn an_entry_keeps_who_it_was_pushed_for() {
+        let mut c = Conversation::new(64 * 8, 64);
+        let three = Who(3);
+        let request = c.push_request(three, Some(1), "more").unwrap();
+        let report = c.push_report(three, 1, false, "done").unwrap();
+        let close = c.push_closed(three, 1, false, TaskClose::Stopped).unwrap();
+        let said = c.push_notice(Some(three), &Notice::NoTasks).unwrap();
+        for id in [request, report, close, said] {
+            assert_eq!(c.who(id), Some(three), "{id:?}");
+        }
+        let note = c.push_note("a line").unwrap();
+        let session_wide = c.push_notice(None, &Notice::NoTasks).unwrap();
+        for id in [note, session_wide, c.id(session_wide.n + 1)] {
+            assert_eq!(c.who(id), None, "{id:?}");
+        }
+        assert_eq!(Conversation::new(64 * 8, 64).who(request), None);
+        c.seen(request, session_wide);
+        c.push_note(&"n".repeat(64 * 8)).unwrap();
+        assert!(!c.has(request));
+        assert_eq!(c.who(request), None);
     }
 
     #[test]
@@ -522,10 +570,10 @@ mod tests {
         let ceiling = 16_777_216;
         let mut c = Conversation::for_prompt_ceiling(ceiling);
         assert_eq!(c.block_count(), 0);
-        let req = c.push_request(None, "do the thing").unwrap();
+        let req = c.push_request(ME, None, "do the thing").unwrap();
         let hostile = "\u{1b}".repeat(ceiling);
         assert!(!c.would_drop_unseen(hostile.len()));
-        let report = c.push_report(1, false, &hostile).unwrap();
+        let report = c.push_report(ME, 1, false, &hostile).unwrap();
         drop(hostile);
         assert_eq!(c.first(), Some(req));
         assert_eq!(c.text_len(report), ceiling);
@@ -538,7 +586,7 @@ mod tests {
         let mut c = Conversation::new(64 * 8, 64);
         assert!(!c.has(EntryId::DROPPED_NOTICE));
         assert!(!c.has(c.id(1)));
-        let a = c.push_request(None, "hello").unwrap();
+        let a = c.push_request(ME, None, "hello").unwrap();
         assert!(!c.is_empty());
         assert!(c.has(a));
         assert!(!c.has(c.id(a.n + 1)));
@@ -549,7 +597,7 @@ mod tests {
         let b = c.push_note("#1 submitted").unwrap();
         assert_eq!(c.block_count(), 1);
         let long = "가나다\u{1b}".repeat(10);
-        let l = c.push_report(1, false, &long).unwrap();
+        let l = c.push_report(ME, 1, false, &long).unwrap();
         assert_eq!(text(&c, a), "hello");
         assert_eq!(text(&c, b), "#1 submitted");
         assert!(pieces(&c, l, 0).len() > 1);
@@ -569,13 +617,16 @@ mod tests {
     fn the_oldest_seen_entry_is_wiped_and_dropped_first() {
         let mut c = Conversation::new(64 * 4, 64);
         let ids: Vec<EntryId> = (0..4)
-            .map(|i| c.push_report(1, false, &format!("{i}").repeat(64)).unwrap())
+            .map(|i| {
+                c.push_report(ME, 1, false, &format!("{i}").repeat(64))
+                    .unwrap()
+            })
             .collect();
         assert_eq!(c.block_count(), 4);
         assert!(!c.dropped_earlier());
         c.seen(ids[0], ids[3]);
         let ptrs: Vec<*const u8> = c.blocks.iter().map(|b| b.as_str().as_ptr()).collect();
-        let next = c.push_report(1, false, &"n".repeat(64)).unwrap();
+        let next = c.push_report(ME, 1, false, &"n".repeat(64)).unwrap();
         assert!(c.dropped_earlier());
         assert_eq!(c.first(), Some(ids[1]));
         assert_eq!(c.is_seen(ids[0]), None);
@@ -597,10 +648,13 @@ mod tests {
     fn a_full_store_stops_collecting_rather_than_drop_an_unseen_report() {
         let mut c = Conversation::new(64 * 4, 64);
         let ids: Vec<EntryId> = (0..4)
-            .map(|i| c.push_report(1, false, &format!("{i}").repeat(64)).unwrap())
+            .map(|i| {
+                c.push_report(ME, 1, false, &format!("{i}").repeat(64))
+                    .unwrap()
+            })
             .collect();
         assert!(c.would_drop_unseen(1));
-        assert_eq!(c.push_report(1, false, "late"), Err(Full));
+        assert_eq!(c.push_report(ME, 1, false, "late"), Err(Full));
         assert_eq!(c.push_note("late"), Err(Full));
         assert_eq!(c.first(), Some(ids[0]));
         assert_eq!(c.last(), Some(ids[3]));
@@ -609,7 +663,7 @@ mod tests {
         c.seen(ids[0], ids[0]);
         assert!(!c.would_drop_unseen(50));
         assert!(c.would_drop_unseen(120));
-        let late = c.push_report(1, false, "late").unwrap();
+        let late = c.push_report(ME, 1, false, "late").unwrap();
         assert_eq!(c.first(), Some(ids[1]));
         assert_eq!(text(&c, late), "late");
     }
@@ -617,10 +671,10 @@ mod tests {
     #[test]
     fn unseen_requests_and_notices_may_be_dropped() {
         let mut c = Conversation::new(64 * 2, 64);
-        c.push_request(None, &"r".repeat(60)).unwrap();
+        c.push_request(ME, None, &"r".repeat(60)).unwrap();
         c.push_note(&"n".repeat(60)).unwrap();
         assert!(!c.would_drop_unseen(60));
-        let x = c.push_request(None, &"x".repeat(120)).unwrap();
+        let x = c.push_request(ME, None, &"x".repeat(120)).unwrap();
         assert_eq!(c.first(), Some(x));
         assert_eq!(c.block_count(), 2);
     }
@@ -628,7 +682,7 @@ mod tests {
     #[test]
     fn a_kept_tail_block_takes_the_start_of_the_next_entry() {
         let mut c = Conversation::new(64 * 2, 64);
-        let a = c.push_report(1, false, &"a".repeat(64)).unwrap();
+        let a = c.push_report(ME, 1, false, &"a".repeat(64)).unwrap();
         c.seen(a, a);
         let b = c.push_note(&"b".repeat(10)).unwrap();
         let next = c.push_note(&"c".repeat(100)).unwrap();
@@ -641,7 +695,7 @@ mod tests {
     #[test]
     fn once_every_block_would_go_the_entry_is_counted_from_a_fresh_block() {
         let mut c = Conversation::new(64 * 2, 64);
-        let a = c.push_report(1, false, &"a".repeat(64)).unwrap();
+        let a = c.push_report(ME, 1, false, &"a".repeat(64)).unwrap();
         c.seen(a, a);
         c.push_note(&"b".repeat(10)).unwrap();
         assert_eq!(c.push_note(&"c".repeat(130)), Err(Full));
@@ -652,8 +706,8 @@ mod tests {
     #[test]
     fn an_empty_entry_sits_at_the_end_of_the_last_block() {
         let mut c = Conversation::new(64 * 3, 64);
-        let a = c.push_report(1, false, &"a".repeat(64)).unwrap();
-        let b = c.push_report(1, false, &"b".repeat(128)).unwrap();
+        let a = c.push_report(ME, 1, false, &"a".repeat(64)).unwrap();
+        let b = c.push_report(ME, 1, false, &"b".repeat(128)).unwrap();
         c.seen(a, b);
         let empty = c.push_note("").unwrap();
         let f = c.push_note(&"f".repeat(128)).unwrap();
@@ -666,7 +720,7 @@ mod tests {
     #[test]
     fn an_entry_larger_than_the_cap_is_refused_even_when_empty() {
         let mut c = Conversation::new(64 * 2, 64);
-        assert_eq!(c.push_report(1, false, &"a".repeat(129)), Err(Full));
+        assert_eq!(c.push_report(ME, 1, false, &"a".repeat(129)), Err(Full));
         assert!(c.is_empty());
         assert_eq!(c.block_count(), 0);
         assert!(c.would_drop_unseen(129));
@@ -676,7 +730,7 @@ mod tests {
     fn mark_seen_marks_only_the_range() {
         let mut c = Conversation::new(64 * 4, 64);
         let ids: Vec<EntryId> = (0..4)
-            .map(|_| c.push_report(1, false, "r").unwrap())
+            .map(|_| c.push_report(ME, 1, false, "r").unwrap())
             .collect();
         c.seen(ids[1], ids[2]);
         let seen: Vec<bool> = ids.iter().map(|&i| c.is_seen(i).unwrap()).collect();
@@ -687,7 +741,7 @@ mod tests {
     #[test]
     fn a_read_from_inside_a_character_or_past_the_end_gives_nothing() {
         let mut c = Conversation::new(64 * 4, 8);
-        let id = c.push_report(1, false, "ab가나다").unwrap();
+        let id = c.push_report(ME, 1, false, "ab가나다").unwrap();
         assert_eq!(pieces(&c, id, 0), ["ab가나", "다"]);
         assert_eq!(pieces(&c, id, 2), ["가나", "다"]);
         assert_eq!(pieces(&c, id, 5), ["나", "다"]);
@@ -705,7 +759,7 @@ mod tests {
     #[test]
     fn a_read_stops_when_the_escaper_says_stop() {
         let mut c = Conversation::new(64 * 4, 64);
-        let id = c.push_report(1, false, &"s".repeat(200)).unwrap();
+        let id = c.push_report(ME, 1, false, &"s".repeat(200)).unwrap();
         assert_eq!(pieces(&c, id, 0).len(), 4);
         let mut stop = Pieces {
             pieces: Vec::new(),
@@ -718,7 +772,7 @@ mod tests {
     #[test]
     fn seen_ignores_a_reversed_range_and_ids_no_entry_has() {
         let mut c = Conversation::new(64 * 2, 64);
-        let gone = c.push_request(None, &"g".repeat(64)).unwrap();
+        let gone = c.push_request(ME, None, &"g".repeat(64)).unwrap();
         let ids: Vec<EntryId> = (0..3)
             .map(|_| c.push_note(&"n".repeat(30)).unwrap())
             .collect();
@@ -739,7 +793,7 @@ mod tests {
     fn a_block_too_small_for_a_character_is_raised_to_hold_one() {
         let mut c = Conversation::new(16, 1);
         assert!(!c.would_drop_unseen(1));
-        let id = c.push_report(1, false, "가나").unwrap();
+        let id = c.push_report(ME, 1, false, "가나").unwrap();
         assert_eq!(pieces(&c, id, 0), ["가", "나"]);
         assert!(!c.would_drop_unseen(1));
         assert!(c.would_drop_unseen(1000));
@@ -749,10 +803,10 @@ mod tests {
     fn the_store_never_marks_an_entry_seen_itself() {
         let mut c = Conversation::new(64 * 2, 64);
         for n in 0..6 {
-            c.push_request(None, &"r".repeat(50 + n)).unwrap();
+            c.push_request(ME, None, &"r".repeat(50 + n)).unwrap();
             c.push_note(&"n".repeat(30)).unwrap();
         }
-        c.push_report(1, false, "the report").unwrap();
+        c.push_report(ME, 1, false, "the report").unwrap();
         assert!(c.dropped_earlier());
         let mut at = c.first();
         let mut count = 0;
@@ -767,7 +821,7 @@ mod tests {
     #[test]
     fn a_close_not_yet_seen_is_never_dropped() {
         let mut c = Conversation::new(64 * 2, 64);
-        let close = c.push_closed(1, false, TaskClose::Dropped).unwrap();
+        let close = c.push_closed(ME, 1, false, TaskClose::Dropped).unwrap();
         assert_eq!(c.text_len(close), 0);
         assert!(pieces(&c, close, 0).is_empty());
         assert!(!c.would_drop_unseen(61));
@@ -789,9 +843,9 @@ mod tests {
             })
         };
         let mut c = Conversation::new(3 * 64, 64);
-        let report = c.push_report(1, false, &"r".repeat(64)).unwrap();
-        assert_eq!(c.push_notice(&host(65)), Err(Full));
-        let notice = c.push_notice(&host(64)).unwrap();
+        let report = c.push_report(ME, 1, false, &"r".repeat(64)).unwrap();
+        assert_eq!(c.push_notice(None, &host(65)), Err(Full));
+        let notice = c.push_notice(None, &host(64)).unwrap();
         assert_eq!(c.text_len(notice), 0);
         assert_eq!(c.first(), Some(report));
     }
@@ -802,7 +856,7 @@ mod tests {
         use crate::Untrusted;
         let mut c = Conversation::new(4 * 128, 128);
         let why = Untrusted::from("w".repeat(100).as_str());
-        c.push_notice(&Notice::ReadFailed(Failure::NotSent(why)))
+        c.push_notice(None, &Notice::ReadFailed(Failure::NotSent(why)))
             .unwrap();
         assert_eq!(c.block_count(), 2);
         c.push_note(&"n".repeat(2 * 128 - 100 - NOTICE_BYTES))

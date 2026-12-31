@@ -17,7 +17,7 @@ pub use book::{
 pub use fixed::{alloc_of, joined, Alloc, FixedText, Full};
 pub use notice::{Cause, Command, Notice, Sent, Steer, TaskDetail, TaskLine};
 pub use store::{
-    conversation_cap, Body, Conversation, EntryId, BLOCK_BYTES, CAP_FACTOR, NOTICE_BYTES,
+    conversation_cap, Body, Conversation, EntryId, Who, BLOCK_BYTES, CAP_FACTOR, NOTICE_BYTES,
 };
 pub use text::{Escaper, Flow, Untrusted};
 pub use unbound::{Reason, Repo, Subject, Unbound};

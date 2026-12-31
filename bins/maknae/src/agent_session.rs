@@ -70,6 +70,7 @@ pub(crate) trait Tasker {
         &self,
         agent: &AgentId,
         after: Option<TaskCursor>,
+        task: Option<TaskRef>,
     ) -> Result<TaskReportPage, TaskerError>;
     fn board_unseen(&self) -> Option<BoardUnseen> {
         None
@@ -127,8 +128,12 @@ impl Tasker for TaskerClient {
         &self,
         agent: &AgentId,
         after: Option<TaskCursor>,
+        task: Option<TaskRef>,
     ) -> Result<TaskReportPage, TaskerError> {
-        TaskerClient::collect(self, agent, after).await
+        match task {
+            Some(task) => TaskerClient::collect_one(self, agent, &task, after).await,
+            None => TaskerClient::collect(self, agent, after).await,
+        }
     }
     fn board_unseen(&self) -> Option<BoardUnseen> {
         self.take_board_unseen()
@@ -230,7 +235,7 @@ impl<T: Tasker, S: TokenSupply> Kernel<T, S> {
     async fn perform(&self, op: Op, now: u64) -> Result<Answer, Failure> {
         let (t, a) = (&self.tasker, &self.agent);
         let answer = match op {
-            Op::Collect { after } => t.collect(a, after).await.map(Answer::Reports),
+            Op::Collect { after, task } => t.collect(a, after, task).await.map(Answer::Reports),
             Op::Poll { after } => t.list_page(a, after).await.map(Answer::Page),
             Op::ListAll => t.list(a).await.map(Answer::Tasks),
             Op::Submit { text } => {
@@ -1048,6 +1053,7 @@ mod tests {
         unreachable: bool,
         count: Option<BoardUnseen>,
         kept: Option<BoardUnseen>,
+        collected: Vec<(String, Option<TaskCursor>, Option<TaskRef>)>,
     }
 
     #[derive(Clone)]
@@ -1270,11 +1276,14 @@ mod tests {
         }
         async fn collect(
             &self,
-            _: &AgentId,
+            agent: &AgentId,
             after: Option<TaskCursor>,
+            task: Option<TaskRef>,
         ) -> Result<TaskReportPage, TaskerError> {
             self.gate().await;
             let mut s = self.call("collect");
+            s.collected
+                .push((agent.as_str().into(), after.clone(), task));
             if s.unreachable {
                 return Err(TaskerError::Unreachable {
                     after_write: false,
@@ -2079,6 +2088,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_collect_naming_a_task_reaches_the_tasker_with_that_task_and_cursor() {
+        let kernel = Kernel {
+            tasker: Fake::new(&[], 0),
+            logins: NoLogins::lasting(),
+            agent: agent(),
+            hints: no_hints(),
+        };
+        let cursor = TaskCursor::from_seq(4);
+        let task = view(7, TaskState::Reported).task;
+        for op in [
+            Op::Collect {
+                after: Some(cursor.clone()),
+                task: Some(task.clone()),
+            },
+            Op::Collect {
+                after: Some(cursor.clone()),
+                task: None,
+            },
+        ] {
+            assert!(matches!(
+                kernel.perform(op, now()).await,
+                Ok(Answer::Reports(_))
+            ));
+        }
+        assert_eq!(
+            kernel.tasker.state.lock().unwrap().collected,
+            [
+                ("hobi".to_string(), Some(cursor.clone()), Some(task)),
+                ("hobi".to_string(), Some(cursor), None),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn an_expired_login_sends_nothing() {
         let now = now();
         let logins = NoLogins::until(now + 7200);
@@ -2089,12 +2132,28 @@ mod tests {
             hints: no_hints(),
         };
         assert!(matches!(
-            kernel.send(Op::Collect { after: None }, now).await,
+            kernel
+                .send(
+                    Op::Collect {
+                        after: None,
+                        task: None
+                    },
+                    now
+                )
+                .await,
             Event::Done(Ok(Answer::Reports(_)), _)
         ));
         logins.expire();
         assert!(matches!(
-            kernel.send(Op::Collect { after: None }, now).await,
+            kernel
+                .send(
+                    Op::Collect {
+                        after: None,
+                        task: None
+                    },
+                    now
+                )
+                .await,
             Event::LoginExpired
         ));
         assert_eq!(

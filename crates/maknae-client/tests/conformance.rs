@@ -337,7 +337,8 @@ impl Kernel {
     ) -> Option<Request> {
         for _ in 0..READS_PER_RUN {
             let answer = match book.next_op(now, conv)? {
-                Op::Collect { after } => self.collect(after.map(|c| c.seq())),
+                Op::Collect { after, task: None } => self.collect(after.map(|c| c.seq())),
+                Op::Collect { task: Some(_), .. } => panic!("{at}: a collect that names a task"),
                 Op::Poll { after } => Ok(Answer::Page(TaskPage {
                     entries: self.views(after.map(|c| c.seq()), at),
                     next: None,

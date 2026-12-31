@@ -1,6 +1,6 @@
 use super::command::{parse, Parsed};
 use super::notice::{Cause, Notice, Sent, Steer, TaskDetail, TaskLine};
-use crate::store::{Conversation, EntryId, NOTICE_BYTES};
+use crate::store::{Conversation, EntryId, Who, NOTICE_BYTES};
 use crate::{joined, Alloc, Repo, Unbound, Untrusted};
 use alloc::collections::{BTreeSet, VecDeque};
 use alloc::string::String;
@@ -10,6 +10,9 @@ use maknae_proto::{
     TaskReportPage, TaskReportView, TaskState, TaskView,
 };
 use zeroize::Zeroizing;
+
+pub(crate) mod unsaid;
+use unsaid::Unsaid;
 
 pub const POLL_EVERY_MS: u64 = 1_000;
 pub const COLLECT_OPEN_MS: u64 = 2_000;
@@ -44,8 +47,10 @@ impl Standing {
 /// One tasker verb for the caller's client to send.
 #[derive(Debug)]
 pub enum Op {
+    /// `task` narrows the collect, and its acknowledgement, to that task's record.
     Collect {
         after: Option<TaskCursor>,
+        task: Option<TaskRef>,
     },
     /// One `TaskList` page.
     Poll {
@@ -273,6 +278,7 @@ struct Held {
 /// told. Sends nothing itself: the caller takes each [`Op`] from
 /// [`Book::next_op`] and hands its answer to [`Book::done`].
 pub struct Book {
+    who: Who,
     standing: Standing,
     announce: bool,
     tasks: Vec<Task>,
@@ -295,8 +301,7 @@ pub struct Book {
     lines: Vec<TaskLine>,
     away: bool,
     adopt: bool,
-    unsaid: VecDeque<Notice>,
-    folded: bool,
+    unsaid: Unsaid,
     warned: bool,
     lost: usize,
     not_taken: usize,
@@ -319,7 +324,10 @@ impl Book {
     pub fn new(standing: Standing, announce: bool) -> Book {
         let mut queue = VecDeque::new();
         queue.push_back((
-            Op::Collect { after: None },
+            Op::Collect {
+                after: None,
+                task: None,
+            },
             Asked::Collect {
                 after: None,
                 away: true,
@@ -327,6 +335,7 @@ impl Book {
         ));
         queue.push_back((Op::ListAll, Asked::ListAll { opening: true }));
         Book {
+            who: Who(0),
             standing,
             announce,
             tasks: Vec::new(),
@@ -349,8 +358,7 @@ impl Book {
             lines: Vec::new(),
             away: true,
             adopt: false,
-            unsaid: VecDeque::with_capacity(UNSAID_CAP + 1),
-            folded: false,
+            unsaid: Unsaid::new(),
             warned: false,
             lost: 0,
             not_taken: 0,
@@ -384,7 +392,7 @@ impl Book {
 
     /// Notices waiting for room in the conversation.
     pub fn notices_waiting(&self) -> usize {
-        self.unsaid.len()
+        self.unsaid.waiting()
     }
 
     /// Whether an indicator is on screen, so the spinner turns.
@@ -586,7 +594,7 @@ impl Book {
     fn submit(&mut self, shown: Zeroizing<String>, conv: &mut Conversation) {
         if let Some(refusal) = self.refuse_tasking() {
             self.refuse(conv, refusal);
-        } else if conv.push_request(None, &shown).is_err() {
+        } else if conv.push_request(self.who, None, &shown).is_err() {
             self.refuse(conv, Notice::ConversationFull);
         } else {
             let text = SecretText::from(shown);
@@ -644,7 +652,7 @@ impl Book {
         let Some((n, task)) = self.target(number, conv, Steer::Add) else {
             return;
         };
-        if conv.push_request(Some(n), shown).is_err() {
+        if conv.push_request(self.who, Some(n), shown).is_err() {
             return self.refuse(conv, Notice::ConversationFull);
         }
         let (copy, _) = add_copy(add);
@@ -746,6 +754,7 @@ impl Book {
             });
             return Some(Op::Collect {
                 after: after.map(TaskCursor::from_seq),
+                task: None,
             });
         }
         if (self.reread || shown) && now >= self.next_poll {
@@ -970,8 +979,8 @@ impl Book {
                 return;
             }
             let pushed = match report.close {
-                Some(close) => conv.push_closed(n, away, close),
-                None => conv.push_report(n, away, report.text.expose()),
+                Some(close) => conv.push_closed(self.who, n, away, close),
+                None => conv.push_report(self.who, n, away, report.text.expose()),
             };
             let Ok(id) = pushed else {
                 return;
@@ -1144,17 +1153,7 @@ impl Book {
     pub fn tick(&mut self, now: u64, conv: &mut Conversation) -> bool {
         let waiting = self.held.len();
         self.place(now, conv);
-        let mut said = false;
-        while let Some(notice) = self.unsaid.front() {
-            if conv.push_notice(notice).is_err() {
-                break;
-            }
-            self.unsaid.pop_front();
-            said = true;
-        }
-        if self.unsaid.is_empty() {
-            self.folded = false;
-        }
+        let said = self.unsaid.drain(conv);
         let before = core::mem::take(&mut self.lines);
         self.refresh(now);
         said || before != self.lines || waiting != self.held.len()
@@ -1198,21 +1197,8 @@ impl Book {
         }
     }
 
-    /// A notice the conversation has no room for now is kept and said later.
     fn say(&mut self, conv: &mut Conversation, notice: Notice) {
-        if !self.unsaid.is_empty() || conv.push_notice(&notice).is_err() {
-            self.defer(notice);
-        }
-    }
-
-    /// Keeps a notice for later, in order; past [`UNSAID_CAP`] the rest are one notice.
-    fn defer(&mut self, notice: Notice) {
-        if self.unsaid.len() < UNSAID_CAP {
-            self.unsaid.push_back(notice);
-        } else if !self.folded {
-            self.unsaid.push_back(Notice::MoreNotShown);
-            self.folded = true;
-        }
+        self.unsaid.say(conv, Some(self.who), notice);
     }
 
     fn refresh(&mut self, now: u64) {
@@ -1496,6 +1482,60 @@ mod tests {
     }
 
     #[test]
+    fn every_entry_a_book_pushes_is_for_its_agent() {
+        let mut run = Run {
+            book: Book::new(Standing::Enrolled, false),
+            conv: Conversation::new(3 * 256, 256),
+            now: 0,
+        };
+        run.book.who = Who(3);
+        let _ = run.op();
+        run.answer(reports(vec![
+            report(1, 1, "done", None),
+            report(2, 2, "gone", Some(TaskClose::Dropped)),
+        ]));
+        let _ = run.op();
+        run.answer(Ok(Answer::Tasks(vec![view(3, 3, TaskState::Working)])));
+        run.enter("/add 3 more");
+        let _ = run.op();
+        run.answer(Ok(Answer::View(view(3, 3, TaskState::Working))));
+        run.enter("tidy");
+        run.enter(&"m".repeat(800));
+        assert_eq!(run.book.notices_waiting(), 0);
+        let mut seen = Vec::new();
+        let mut id = run.conv.first();
+        while let Some(at) = id {
+            assert_eq!(run.conv.who(at), Some(Who(3)), "{:?}", run.conv.body(at));
+            seen.push(run.conv.body(at).unwrap());
+            id = run.conv.next(at);
+        }
+        assert!(matches!(
+            &seen[..],
+            [
+                Body::Report { .. },
+                Body::Closed { .. },
+                Body::Request { add_to: Some(_) },
+                Body::Notice(Notice::Added(_)),
+                Body::Request { add_to: None },
+                Body::Notice(Notice::ConversationFull),
+            ]
+        ));
+    }
+
+    #[test]
+    fn a_notice_said_later_is_still_for_its_agent() {
+        let mut run = full_run();
+        run.book.who = Who(3);
+        refused(&mut run, "/stop 1");
+        assert_eq!(run.book.notices_waiting(), 1);
+        run.draw_all();
+        run.wait(100);
+        assert_eq!(run.book.notices_waiting(), 0);
+        let last = run.conv.last().unwrap();
+        assert_eq!(run.conv.who(last), Some(Who(3)));
+    }
+
+    #[test]
     fn the_add_copy_never_grows() {
         let (copy, at) = add_copy("the logs too \u{1F600}");
         assert_eq!(alloc_of(&copy, copy.capacity()), at);
@@ -1648,7 +1688,13 @@ mod tests {
                 conv: Conversation::new(1 << 20, 4096),
                 now: 0,
             };
-            assert!(matches!(run.op(), Op::Collect { after: None }));
+            assert!(matches!(
+                run.op(),
+                Op::Collect {
+                    after: None,
+                    task: None
+                }
+            ));
             run.answer(reports(vec![]));
             assert!(!run.book.list_read());
             assert!(matches!(run.op(), Op::ListAll));
@@ -1727,7 +1773,7 @@ mod tests {
             run.book.tick(run.now, &mut run.conv);
             while let Some(op) = run.book.next_op(run.now, &run.conv) {
                 match op {
-                    Op::Collect { after } => {
+                    Op::Collect { after, task: None } => {
                         assert!(after.is_none(), "{after:?}");
                         run.answer(reports(vec![]));
                     }
@@ -1745,7 +1791,13 @@ mod tests {
         }
         assert!(entries >= 2);
         run.now += COLLECT_IDLE_MS;
-        assert!(matches!(run.op(), Op::Collect { after: None }));
+        assert!(matches!(
+            run.op(),
+            Op::Collect {
+                after: None,
+                task: None
+            }
+        ));
     }
 
     struct Raw(String);
