@@ -1014,13 +1014,24 @@ fn every_pasted_character_is_on_the_input_rows() {
     }
     pasted.push_str("visible");
     want.push_str("visible");
-    for (w, n) in [(40, 3), (80, 1)] {
+    let word = want.trim_start();
+    for (w, want) in [
+        (
+            40,
+            vec![
+                String::new(),
+                word[..34].to_string(),
+                word[34..].to_string(),
+            ],
+        ),
+        (80, vec![want.clone()]),
+    ] {
+        let n = want.len();
         let mut f = Fixture::said(TRUE);
         f.typed(&pasted);
         let (buf, cursor) = f.draw(w, 24);
         let shown = input_rows(&buf);
-        assert_eq!(shown.len(), n, "{w} {shown:?}");
-        assert_eq!(shown.concat(), want, "{w}");
+        assert_eq!(shown, want, "{w}");
         let (top, x) = input_top(&buf);
         let last = u16::try_from(shown[n - 1].chars().count()).unwrap();
         assert_eq!(
@@ -1032,6 +1043,54 @@ fn every_pasted_character_is_on_the_input_rows() {
             "{w}"
         );
     }
+}
+
+#[test]
+fn input_rows_break_between_words_and_the_cursor_is_where_the_next_character_goes() {
+    let at = |f: &mut Fixture, w: u16| {
+        let (buf, cursor) = f.draw(w, 24);
+        let (top, x) = input_top(&buf);
+        let cursor = cursor.unwrap();
+        (input_rows(&buf), (cursor.x - x - 4, cursor.y - top - 1))
+    };
+    let mut f = Fixture::said(TRUE);
+    f.typed("the quick brown fox jumps over the lazy dog");
+    let words = ["the quick brown fox jumps over the", "lazy dog"].map(String::from);
+    assert_eq!(at(&mut f, 40), (words.to_vec(), (8, 1)));
+    for (left, want) in [(8, (0, 1)), (9, (0, 1)), (10, (33, 0)), (12, (31, 0))] {
+        let mut f = Fixture::said(TRUE);
+        f.typed("the quick brown fox jumps over the lazy dog");
+        for _ in 0..left {
+            f.editor.apply(&Key::Left);
+        }
+        assert_eq!(at(&mut f, 40).1, want, "{left}");
+    }
+
+    for full in ["x".repeat(34), format!("{}가", "x".repeat(32))] {
+        let mut f = Fixture::said(TRUE);
+        f.typed(&full);
+        assert_eq!(at(&mut f, 40), (vec![full.clone(), String::new()], (0, 1)));
+        f.typed("y");
+        assert_eq!(at(&mut f, 40), (vec![full.clone(), "y".into()], (1, 1)));
+    }
+    let mut f = Fixture::said(TRUE);
+    f.typed(&"x".repeat(33));
+    assert_eq!(at(&mut f, 40), (vec!["x".repeat(33)], (33, 0)));
+    for (typed, last) in [(" ", ""), (" ", ""), ("y", "y")] {
+        f.typed(typed);
+        let cursor = u16::try_from(last.len()).unwrap();
+        assert_eq!(
+            at(&mut f, 40),
+            (vec!["x".repeat(33), last.into()], (cursor, 1)),
+            "{typed:?}"
+        );
+    }
+
+    let mut f = Fixture::said(TRUE);
+    f.typed(&format!("{}\ny", "x".repeat(34)));
+    f.editor.apply(&Key::Left);
+    f.editor.apply(&Key::Left);
+    assert_eq!(at(&mut f, 40), (vec!["x".repeat(34), "y".into()], (34, 0)));
 }
 
 #[test]

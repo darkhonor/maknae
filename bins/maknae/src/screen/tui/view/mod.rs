@@ -793,10 +793,25 @@ impl Paint<'_, '_> {
         let cursor = editor.cursor();
         let text_x = x + 4;
         let cols = width - 6;
-        let at = rows
+        let mut at = rows
             .iter()
             .rposition(|r| r.source() < cursor || r.source() == cursor && !r.mid_piece())
             .unwrap_or(0);
+        let mut held = false;
+        if let Some(row) = rows.get(at) {
+            draw_text(text, row, &mut |source, _| {
+                held = source >= cursor;
+                if held {
+                    Flow::Stop
+                } else {
+                    Flow::More
+                }
+            });
+        }
+        let on_line_break = text.get(cursor..).is_some_and(|t| t.starts_with('\n'));
+        if !held && !on_line_break && at + 1 < rows.len() {
+            at += 1;
+        }
         let first = at.saturating_sub(shown - 1);
         let mut cursor_at = Position::default();
         for (k, row) in rows.iter().enumerate().skip(first).take(shown) {

@@ -546,7 +546,12 @@ mod tests {
                     assert_eq!(spans[0].start, 0, "{cluster:?}");
                     assert_eq!(spans[spans.len() - 1].end, text.len(), "{cluster:?}");
                     for pair in spans.windows(2) {
-                        assert_eq!(pair[0].end, pair[1].start, "{cluster:?} {width}");
+                        let gap = &text[pair[0].end..pair[1].start];
+                        let with_gap = &text[pair[0].start..pair[1].start];
+                        assert!(
+                            gap.is_empty() || gap == " " && !placed_whole(with_gap, width),
+                            "{cluster:?} {width} {gap:?}"
+                        );
                     }
                     for span in &spans {
                         let row = &text[span.start..span.end];
