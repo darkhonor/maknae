@@ -11,7 +11,6 @@ pub(crate) const SPIN_MS: u64 = 100;
 pub(crate) struct Session {
     book: Book,
     words: Words,
-    /// The last clock reading.
     now: u64,
 }
 
@@ -126,7 +125,6 @@ impl Session {
         changed || turned && self.book.tasks().iter().any(|t| t.running)
     }
 
-    /// The login ended.
     pub(crate) fn stop(&mut self, conv: &mut Conversation) {
         self.book.signed_out(conv);
     }
