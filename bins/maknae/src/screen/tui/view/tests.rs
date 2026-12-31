@@ -752,7 +752,7 @@ fn a_stale_summary_marks_the_counts_last_known_and_never_says_nothing_waiting() 
         let (buf, _) = f.draw(200, 46);
         let text = all(&buf);
         assert!(text.contains(" 1 held"), "{at}");
-        assert!(text.contains("1 task on hold"), "{at}");
+        assert!(!text.contains("on hold"), "{at}");
         assert!(!text.contains("nothing waiting"), "{at}");
         if !known {
             assert!(!text.contains("tasks"), "{text}");
@@ -844,14 +844,9 @@ fn news_names_reports_a_notice_and_held_tasks() {
         (1, false, 0, reports(1)),
         (2, false, 0, reports(2)),
         (0, true, 0, notice.to_string()),
-        (0, false, 1, "1 task on hold".to_string()),
-        (0, false, 3, "3 tasks on hold".to_string()),
-        (
-            2,
-            true,
-            3,
-            format!("{} · {notice} · 3 tasks on hold", reports(2)),
-        ),
+        (0, false, 1, String::new()),
+        (0, false, 3, String::new()),
+        (2, true, 3, format!("{} · {notice}", reports(2))),
         (0, false, 0, "nothing waiting".to_string()),
     ] {
         let mut f = Fixture::said(TRUE);
@@ -864,15 +859,16 @@ fn news_names_reports_a_notice_and_held_tasks() {
         };
         let (buf, _) = f.draw(200, 46);
         assert!(row(&buf, 1).ends_with(&want), "{want} {:?}", row(&buf, 1));
+        assert_eq!(row(&buf, 1).trim() == LOGO[1], want.is_empty(), "{want}");
+        assert!(!all(&buf).contains("on hold"), "{want}");
         let (buf, _) = f.draw(80, 24);
         let news = row(&buf, 2);
-        if want.chars().count() <= 78 {
+        if want.is_empty() {
+            assert_eq!(rule(&buf), 2, "{want}");
+        } else if want.chars().count() <= 78 {
             assert!(news.ends_with(&want), "{want} {news:?}");
         } else {
-            assert!(
-                news.ends_with(" 2 reports, a notice waiting · 3 tasks on hold"),
-                "{news:?}"
-            );
+            assert!(news.ends_with(" 2 reports, a notice waiting"), "{news:?}");
         }
     }
 }
@@ -901,14 +897,14 @@ fn the_news_on_its_own_row_takes_its_long_form_only_when_that_fits_inside_the_ma
 fn a_waiting_notice_is_named_however_narrow_the_window() {
     for (w, reports, notice, want) in [
         (40, 2, true, " 2 reports, a notice waiting"),
-        (60, 2, true, " 2 reports, a notice waiting · 1 task on hold"),
-        (40, 2, false, " 2 reports waiting · 1 task on hold"),
-        (40, 0, true, " a notice is waiting · 1 task on hold"),
+        (60, 2, true, " 2 reports, a notice waiting"),
+        (40, 2, false, " 2 reports waiting"),
+        (40, 0, true, " a notice is waiting"),
         (
             80,
             1,
             false,
-            " 1 report waiting for room: scroll down to read on · 1 task on hold",
+            " 1 report waiting for room: scroll down to read on",
         ),
     ] {
         let mut f = Fixture::said(TRUE);
@@ -920,6 +916,8 @@ fn a_waiting_notice_is_named_however_narrow_the_window() {
         let y = has_row(&buf, "waiting").unwrap_or_else(|| panic!("{w}\n{}", all(&buf)));
         assert!(row(&buf, y).ends_with(want), "{w} {:?}", row(&buf, y));
         assert!(!row(&buf, y).contains('…'), "{w} {:?}", row(&buf, y));
+        assert!(has_row(&buf, " 1 held").is_some(), "{w}\n{}", all(&buf));
+        assert!(!all(&buf).contains("on hold"), "{w}\n{}", all(&buf));
     }
 }
 
@@ -2749,8 +2747,13 @@ fn the_news_names_each_agent_with_reports_and_shortens_when_it_does_not_fit() {
     }
     f.summary.held = 1;
     let (buf, _) = f.draw(200, 24);
+    assert!(row(&buf, 1).ends_with(long), "{:?}", row(&buf, 1));
+    f.summary.reports_waiting = 1;
+    let (buf, _) = f.draw(200, 24);
     assert!(
-        row(&buf, 1).ends_with(" 3 new  hobi 1 report · jin 2 reports · 1 task on hold  /inbox"),
+        row(&buf, 1).ends_with(
+            " 3 new  hobi 1 report · jin 2 reports · 1 report waiting for room: scroll down to read on  /inbox"
+        ),
         "{:?}",
         row(&buf, 1)
     );
@@ -3010,4 +3013,52 @@ fn the_leading_at_name_is_drawn_in_the_agent_colour_only_for_a_listed_agent() {
             );
         }
     }
+}
+
+#[test]
+fn the_news_says_tasks_on_hold_only_when_the_counts_cannot_show_the_held_tag() {
+    let mut f = Fixture::said(TRUE);
+    f.summary.tasks = Some(1);
+    f.summary.held = 1;
+    let (buf, _) = f.draw(200, 46);
+    assert!(
+        row(&buf, 0).ends_with("3 agents │ 1 task  1 held"),
+        "{}",
+        all(&buf)
+    );
+    assert!(!all(&buf).contains("on hold"), "{}", all(&buf));
+    f.summary.reports_waiting = 1;
+    let (buf, _) = f.draw(200, 46);
+    let news = "1 report waiting for room: scroll down to read on";
+    assert!(row(&buf, 1).ends_with(news), "{}", all(&buf));
+    assert!(!all(&buf).contains("on hold"), "{}", all(&buf));
+
+    f.summary.reports_waiting = 0;
+    f.summary.stale = true;
+    f.summary.nothing_waiting = false;
+    let (buf, _) = f.draw(40, 12);
+    let counts = has_row(&buf, "1 held").unwrap_or_else(|| panic!("{}", all(&buf)));
+    assert!(
+        row(&buf, counts).ends_with("1 held  (last know…"),
+        "{}",
+        all(&buf)
+    );
+    assert!(!all(&buf).contains("on hold"), "{}", all(&buf));
+
+    f.summary.agents = Some(100_000_000_000);
+    let (buf, _) = f.draw(40, 12);
+    let counts = has_row(&buf, " 1 held").unwrap_or_else(|| panic!("{}", all(&buf)));
+    assert!(row(&buf, counts).ends_with(" 1 held …"), "{}", all(&buf));
+    assert!(!all(&buf).contains("on hold"), "{}", all(&buf));
+    f.summary.agents = Some(1_000_000_000_000);
+    let (buf, _) = f.draw(40, 12);
+    assert!(!all(&buf).contains(" 1 held "), "{}", all(&buf));
+    assert!(has_row(&buf, " 1 task on hold").is_some(), "{}", all(&buf));
+
+    f.summary.stale = false;
+    f.summary.tasks = Some(1_000_000_000_000);
+    let (buf, _) = f.draw(40, 12);
+    assert!(!all(&buf).contains("held"), "{}", all(&buf));
+    assert!(has_row(&buf, "agents │").is_some(), "{}", all(&buf));
+    assert!(has_row(&buf, " 1 task on hold").is_some(), "{}", all(&buf));
 }

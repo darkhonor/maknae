@@ -178,7 +178,6 @@ impl View {
         let header = Header::new(summary, scene.waiting, self.look);
         let state = header.state();
         let counts = header.counts();
-        let news = header.news();
         let joined = if counts.is_empty() {
             state.to_vec()
         } else {
@@ -186,13 +185,16 @@ impl View {
         };
         let beside = w - BESIDE_LOGO - 1;
         let one_row = w >= FULL_COLS && paint.fit(&joined, beside).is_some();
-        let news_beside = one_row && paint.fit(&news, beside).is_some();
         let state_own = !one_row && paint.fit(&state, beside).is_none();
         let counts_own = !one_row && paint.fit(&counts, beside).is_none();
 
         let mut spare = h - 2 * b - MIN_ROWS;
         let state_row = take(&mut spare, state_own);
         let counts_row = take(&mut spare, counts_own);
+        // Narrower than their own row, the counts are whole or the news has no row.
+        let held_shown = header.held_shown(&mut paint, w - 2);
+        let news = header.news(held_shown);
+        let news_beside = one_row && paint.fit(&news, beside).is_some();
         let news_row = take(&mut spare, !news_beside && !news.is_empty());
         let mut shown = 1;
         while shown < self.input.len().min(INPUT_ROWS_MAX) && take(&mut spare, true) {
@@ -206,7 +208,7 @@ impl View {
         if one_row {
             paint.right(BESIDE_LOGO, top, beside, &joined);
             if !news_row {
-                let news = header.news_in(&mut paint, beside);
+                let news = header.news_in(&mut paint, beside, held_shown);
                 paint.right(BESIDE_LOGO, top + 1, beside, &news);
             }
         } else {
@@ -218,7 +220,7 @@ impl View {
             }
         }
         let mut y = top + 2;
-        let news_own = header.news_in(&mut paint, w - 2);
+        let news_own = header.news_in(&mut paint, w - 2, held_shown);
         for (own, parts) in [
             (state_row, &state[..]),
             (counts_row, &counts),
@@ -429,8 +431,9 @@ struct Header {
     held: String,
     /// Reports at the kernel: the tag, then the agents named one by one, then counted.
     inbox: Option<(String, [String; 2])>,
-    /// What waits here, then named shortly with the held tasks, then without them.
-    local: [String; 3],
+    /// What waits here, then named shortly with the held tasks, then without them;
+    /// the second set never names the held tasks, for when the counts show them.
+    local: [[String; 3]; 2],
     /// Only `nothing waiting` is to be said.
     quiet: bool,
     waiting: String,
@@ -459,6 +462,7 @@ impl Header {
         if summary.notice_waiting {
             news.push("a notice is waiting: scroll down to read on".to_string());
         }
+        let unheld = news.join(" · ");
         if held > 0 {
             news.push(format!("{} on hold", plural(held, "task")));
         }
@@ -511,7 +515,10 @@ impl Header {
                 String::new()
             },
             inbox,
-            local: [news.join(" · "), with_held, without],
+            local: [
+                [news.join(" · "), with_held, without.clone()],
+                [unheld, without.clone(), without],
+            ],
             quiet: quiet && summary.nothing_waiting && !summary.stale,
             waiting,
         }
@@ -559,9 +566,18 @@ impl Header {
         parts
     }
 
+    /// Whether the counts placed in `width` columns show the held tag whole.
+    fn held_shown(&self, paint: &mut Paint<'_, '_>, width: u16) -> bool {
+        let counts = self.counts();
+        let Some(at) = counts.iter().position(|part| part.role == Role::WarnPill) else {
+            return false;
+        };
+        paint.fit(&counts, width).is_some() || paint.fit(&counts[..=at], width - 1).is_some()
+    }
+
     /// The news in form `form` of [`FORMS`]; empty when nothing is to be said.
-    fn form(&self, (named, local): (usize, usize)) -> Vec<Part<'_>> {
-        let local = &self.local[local];
+    fn form(&self, (named, local): (usize, usize), held_shown: bool) -> Vec<Part<'_>> {
+        let local = &self.local[usize::from(held_shown)][local];
         let Some((tag, words)) = &self.inbox else {
             return match (local.is_empty(), self.quiet) {
                 (false, _) => vec![Part::new(local, Role::Warn)],
@@ -586,13 +602,16 @@ impl Header {
     }
 
     /// Empty when nothing is to be said.
-    fn news(&self) -> Vec<Part<'_>> {
-        self.form(FORMS[0])
+    fn news(&self, held_shown: bool) -> Vec<Part<'_>> {
+        self.form(FORMS[0], held_shown)
     }
 
     /// The news in the first of its forms that is whole in `width` columns, else its shortest.
-    fn news_in(&self, paint: &mut Paint<'_, '_>, width: u16) -> Vec<Part<'_>> {
-        let mut forms = FORMS.into_iter().map(|form| self.form(form)).peekable();
+    fn news_in(&self, paint: &mut Paint<'_, '_>, width: u16, held_shown: bool) -> Vec<Part<'_>> {
+        let mut forms = FORMS
+            .into_iter()
+            .map(|form| self.form(form, held_shown))
+            .peekable();
         while let Some(form) = forms.next() {
             if forms.peek().is_none() || paint.fit(&form, width).is_some() {
                 return form;
