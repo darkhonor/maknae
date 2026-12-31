@@ -250,8 +250,9 @@ impl<'a> Table<'a> {
     ) -> Result<P, String> {
         match self.text("profile")? {
             None => Ok(unset),
-            Some(name) => parse(name)
-                .ok_or_else(|| self.refuse("profile", format!("{name:?} is not one of {names}"))),
+            Some(name) => {
+                parse(name).ok_or_else(|| self.refuse("profile", format!("not one of {names}")))
+            }
         }
     }
 
@@ -266,19 +267,15 @@ impl<'a> Table<'a> {
     pub(crate) fn ca(&self, unset: CaChoice) -> Result<CaChoice, String> {
         match self.text("ca")? {
             None => Ok(unset),
-            Some(name) => CaChoice::parse(name).ok_or_else(|| {
-                self.refuse(
-                    "ca",
-                    format!("{name:?} is not one of maknae, vault or cert_manager"),
-                )
-            }),
+            Some(name) => CaChoice::parse(name)
+                .ok_or_else(|| self.refuse("ca", "not one of maknae, vault or cert_manager")),
         }
     }
 
     fn login_type(&self, want: &str) -> Result<(), String> {
         let found = self.required_text("type")?;
         if found != want {
-            return Err(self.refuse("type", format!("{found:?} is not `{want}`")));
+            return Err(self.refuse("type", format!("not `{want}`")));
         }
         Ok(())
     }
@@ -1141,6 +1138,35 @@ tls:
                 };
                 accepted(side, key, text(segments));
                 accepted(side, key, text(&"a".repeat(256)));
+            }
+        }
+    }
+
+    #[test]
+    fn no_refusal_shows_the_value_it_refused() {
+        let cases = [
+            ("profile", "SENTINEL-v"),
+            ("ca", "SENTINEL-v"),
+            ("vault.auth.type", "SENTINEL-v"),
+            ("cert_manager.auth.type", "SENTINEL-v"),
+            ("vault.url", "https://u:SENTINEL-v@vault.example:8200"),
+            ("vault.url", "https://vault.example:8200/SENTINEL-v"),
+            ("cert_manager.url", "https://k8s.example/?SENTINEL-v"),
+            ("vault.auth.mount", "SENTINEL-v x"),
+            ("vault.pki_mount", "SENTINEL-v/"),
+            ("vault.pki_role", "SENTINEL-v/b"),
+            ("vault.namespace", "SENTINEL-v;"),
+            ("cert_manager.namespace", "SENTINEL-v"),
+            ("cert_manager.issuer.name", "SENTINEL-v"),
+            ("issuing_ca_file", "SENTINEL-v"),
+            ("vault.ca_file", "/elsewhere/SENTINEL-v"),
+        ];
+        for side in SIDES {
+            for (key, bad) in cases {
+                let section = edited(&[(&format!("{side}.{key}"), Some(text(bad)))]);
+                let why = refusal(&section);
+                assert!(why.starts_with(&format!("tls.{side}.{key}: ")), "{why}");
+                assert!(!why.contains("SENTINEL"), "{side}.{key}: {why}");
             }
         }
     }

@@ -316,15 +316,15 @@ mod tests {
             ),
             (
                 "tls: { external: { profile: cnsa2 } }\n",
-                "tls.external.profile: \"cnsa2\" is not one of preferred or fips1403",
+                "tls.external.profile: not one of preferred or fips1403",
             ),
             (
                 "tls: { internal: { profile: fips1402 } }\n",
-                "tls.internal.profile: \"fips1402\" is not one of cnsa2, preferred or fips1403",
+                "tls.internal.profile: not one of cnsa2, preferred or fips1403",
             ),
             (
                 "tls: { internal: { ca: cert-manager } }\n",
-                "tls.internal.ca: \"cert-manager\" is not one of maknae, vault or cert_manager",
+                "tls.internal.ca: not one of maknae, vault or cert_manager",
             ),
             (
                 "tls: { internal: { profile: 3 } }\n",
@@ -403,7 +403,7 @@ mod tests {
         assert!(e.starts_with(&format!("{}: ", path.display())), "{e}");
         if nix::unistd::geteuid().is_root() {
             assert!(
-                e.contains("tls.external.profile: \"cnsa2\" is not one of preferred or fips1403; "),
+                e.contains("tls.external.profile: not one of preferred or fips1403; "),
                 "{e}"
             );
         } else {
