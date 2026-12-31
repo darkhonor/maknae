@@ -1096,6 +1096,9 @@ mod tests {
         }
     }
 
+    /// Reports are numbered on their own, as the kernel numbers them.
+    const REPORTS_FROM: u64 = 1000;
+
     fn view(seq: u64, state: TaskState) -> TaskView {
         view_of("hobi", seq, state)
     }
@@ -1164,7 +1167,7 @@ mod tests {
                     close: None,
                     text: SecretText::from(Zeroizing::new(text.into())),
                     at_secs: 0,
-                    cursor: TaskCursor::from_seq(seq),
+                    cursor: TaskCursor::from_seq(REPORTS_FROM + seq),
                 });
             }
             s.tasks.push(v.clone());
@@ -2878,7 +2881,7 @@ mod tests {
             close: None,
             text: SecretText::from(Zeroizing::new(text.into())),
             at_secs: 0,
-            cursor: TaskCursor::from_seq(seq),
+            cursor: TaskCursor::from_seq(REPORTS_FROM + seq),
         }
     }
 
@@ -2942,7 +2945,8 @@ mod tests {
             "Home did not show the top"
         );
         eventually(|| collected(&fake).len() == 2, "never acknowledged");
-        let acknowledged: Collect = ("jin".into(), Some(TaskCursor::from_seq(1)), Some(task));
+        let after = Some(TaskCursor::from_seq(REPORTS_FROM + 1));
+        let acknowledged: Collect = ("jin".into(), after, Some(task));
         assert_eq!(collected(&fake), [read, acknowledged]);
         assert!(fake.state.lock().unwrap().reports.is_empty());
         pty.type_keys(b"/bye\r");
@@ -2973,7 +2977,11 @@ mod tests {
             collected(&fake),
             [
                 ("hobi".into(), None, None),
-                ("hobi".into(), Some(TaskCursor::from_seq(50)), Some(task)),
+                (
+                    "hobi".into(),
+                    Some(TaskCursor::from_seq(REPORTS_FROM + 50)),
+                    Some(task)
+                ),
             ]
         );
         assert!(fake.state.lock().unwrap().reports.is_empty());
