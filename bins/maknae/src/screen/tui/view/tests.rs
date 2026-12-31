@@ -292,6 +292,36 @@ fn each_region_sits_on_its_rows_at_the_agreed_sizes() {
 }
 
 #[test]
+fn on_a_wide_window_everything_of_the_conversation_stays_in_the_left_130_columns() {
+    let mut f = Fixture::new(TRUE);
+    for i in 0..60 {
+        f.page.store.push_note(&format!("note {i}")).unwrap();
+    }
+    f.shown(200, 46);
+    f.scroll(Scroll::Up(10));
+    f.shown(200, 46);
+    f.page.store.push_note("newest").unwrap();
+    f.summary.newest = Some(task(2, false));
+    f.menu(&["/stop"]);
+    let (buf, _) = f.draw(200, 46);
+    let menu = has_row(&buf, "Commands").unwrap();
+    assert_eq!(buf[(0, menu)].symbol(), "╭");
+    let idle = TRUE.glyph(Glyph::Idle);
+    assert!(row(&buf, menu - 1).starts_with(&format!(" {idle} ")));
+    let tag = has_row(&buf, "End to jump").unwrap();
+    assert_eq!(tag, menu - 2);
+    let text = row(&buf, tag);
+    let text = text.trim();
+    let at = (130 - text.chars().count() as u16 - 2) / 2;
+    assert_eq!(cells(&buf, at + 1, tag, 130 - at - 1), text);
+    let region = rule(&buf) + 1;
+    assert!((region..tag).all(|y| buf[(129, y)].symbol() != " "));
+    for y in region..input_top(&buf).0 + 3 {
+        assert_eq!(cells(&buf, 130, y, 70), "", "{y}");
+    }
+}
+
+#[test]
 fn the_console_frame_has_no_bold_cell_and_none_of_the_refused_glyphs() {
     let refused = |c: char| "✦✧❯→╭╮╰╯".contains(c) || ('\u{2800}'..='\u{28ff}').contains(&c);
     let mut first = Fixture::new(CONSOLE);
@@ -1685,7 +1715,7 @@ fn refused(store: &mut Conversation, text: &str) -> (EntryId, EntryId) {
     (request, store.last().unwrap())
 }
 
-/// The text column of row `y` in a window up to 130 columns wide.
+/// The text column of row `y`.
 fn text(buf: &Buffer, y: u16) -> String {
     cells(buf, 3, y, (buf.area.width - 4).min(TEXT_COLS_MAX))
 }
