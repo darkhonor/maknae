@@ -19,14 +19,51 @@ pub(crate) struct Lines {
     pub external: Vec<String>,
 }
 
-/// Refuses a copy that does not hold the five values of `tls`. `fell_back` is the cause when the
-/// configuration was refused and `tls` is the accepted one, which `first-start` cannot repair.
-pub(crate) fn copy_matches(
-    tls: &TlsConfig,
-    copy: &Settings,
-    path: &Path,
-    fell_back: Option<&str>,
-) -> Result<(), String> {
+/// A refusal of the `tls` section `maknaed` runs, and whether `first-start` repairs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    why: String,
+    first_start_repairs: bool,
+}
+
+impl From<String> for Refusal {
+    fn from(why: String) -> Self {
+        Self {
+            why,
+            first_start_repairs: false,
+        }
+    }
+}
+
+impl Refusal {
+    fn repaired_by_first_start(why: String) -> Self {
+        Self {
+            why,
+            first_start_repairs: true,
+        }
+    }
+
+    /// `fell_back` is the cause when the configuration was refused and the section is the
+    /// accepted one, which `first-start` cannot repair.
+    pub(crate) fn said(self, fell_back: Option<&str>) -> String {
+        match (fell_back, self.first_start_repairs) {
+            (Some(cause), _) => format!(
+                "{}; maknaed runs the tls section last accepted, because maknae.yaml and its \
+                 config.d were refused: {cause}; correct them, then start maknaed",
+                self.why
+            ),
+            (None, true) => format!(
+                "{}; {}, then start maknaed",
+                self.why,
+                maknae_vault::REWRITE_THE_COPY
+            ),
+            (None, false) => self.why,
+        }
+    }
+}
+
+/// Refuses a copy that does not hold the five values of `tls`.
+pub(crate) fn copy_matches(tls: &TlsConfig, copy: &Settings, path: &Path) -> Result<(), Refusal> {
     let runs = maknae_vault::settings_of(tls);
     let ca = |own: bool| if own { "maknae" } else { "a CA outside Maknae" };
     let mut differ = Vec::new();
@@ -57,17 +94,10 @@ pub(crate) fn copy_matches(
         .map(|(key, held)| format!("{key} is {held} there"))
         .collect::<Vec<_>>()
         .join(", ");
-    let remedy = match fell_back {
-        None => format!("{}, then start maknaed", maknae_vault::REWRITE_THE_COPY),
-        Some(cause) => format!(
-            "maknaed runs the tls section last accepted, because maknae.yaml and its config.d \
-             were refused: {cause}; correct them, then start maknaed"
-        ),
-    };
-    Err(format!(
-        "the settings copy {} does not hold the tls section maknaed runs: {named}; {remedy}",
+    Err(Refusal::repaired_by_first_start(format!(
+        "the settings copy {} does not hold the tls section maknaed runs: {named}",
         path.display()
-    ))
+    )))
 }
 
 /// Each side's issuing CA: Maknae's own issuer for the side, or the side's `issuing_ca_file`,
@@ -131,16 +161,15 @@ pub(crate) fn anchor_copy_matches(
     config_dir: &Path,
     owner: u32,
     from: &Path,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     let path = config_dir.join("tls").join(maknae_vault::INT_CA_FILE);
     let held = maknae_vault::load_owned_certificate(&path, owner, from)
         .map_err(|e| format!("the anchor copy {}: {e}", path.display()))?;
     if held != cas.internal {
-        return Err(format!(
-            "the anchor copy {} is not the internal side's issuing CA; {}, then start maknaed",
-            path.display(),
-            maknae_vault::REWRITE_THE_COPY
-        ));
+        return Err(Refusal::repaired_by_first_start(format!(
+            "the anchor copy {} is not the internal side's issuing CA",
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -200,13 +229,22 @@ mod tests {
         maknae_vault::settings_of(tls)
     }
 
+    fn copy_check(
+        tls: &TlsConfig,
+        copy: &Settings,
+        path: &Path,
+        fell_back: Option<&str>,
+    ) -> Result<(), String> {
+        copy_matches(tls, copy, path).map_err(|r| r.said(fell_back))
+    }
+
     #[test]
     fn a_copy_that_holds_the_tls_section_passes() {
         let dir = Path::new("/etc/maknae");
         for ca in [CaChoice::Maknae, CaChoice::Vault] {
             let tls = tls_with(ca, dir);
             assert_eq!(
-                copy_matches(&tls, &copy_of(&tls), Path::new("/c"), None),
+                copy_check(&tls, &copy_of(&tls), Path::new("/c"), None),
                 Ok(())
             );
         }
@@ -275,7 +313,7 @@ mod tests {
             ),
         ];
         for (key, held, copy) in cases {
-            let refused = copy_matches(&tls, &copy, path, None).unwrap_err();
+            let refused = copy_check(&tls, &copy, path, None).unwrap_err();
             assert_eq!(
                 refused,
                 format!(
@@ -289,7 +327,7 @@ mod tests {
         }
         let mut vault = tls_with(CaChoice::Vault, Path::new("/etc/maknae"));
         vault.internal.profile = InternalProfile::Preferred;
-        let refused = copy_matches(&vault, &base, path, None).unwrap_err();
+        let refused = copy_check(&vault, &base, path, None).unwrap_err();
         assert!(
             refused
                 .contains("tls.internal.ca is maknae there, tls.internal.profile is cnsa2 there;"),
@@ -307,7 +345,7 @@ mod tests {
             },
             ..copy_of(&tls)
         };
-        let refused = copy_matches(
+        let refused = copy_check(
             &tls,
             &copy,
             Path::new("/c"),
@@ -324,7 +362,7 @@ mod tests {
         );
         assert!(!refused.contains("first-start"), "{refused}");
         assert_eq!(
-            copy_matches(&tls, &copy_of(&tls), Path::new("/c"), Some("x")),
+            copy_check(&tls, &copy_of(&tls), Path::new("/c"), Some("x")),
             Ok(())
         );
     }
@@ -365,6 +403,7 @@ mod tests {
 
         fn anchor(&self, cas: &IssuingCas) -> Result<(), String> {
             anchor_copy_matches(cas, self.path(), maknae_io::effective_uid(), self.path())
+                .map_err(|r| r.said(None))
         }
     }
 

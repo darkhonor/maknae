@@ -211,8 +211,9 @@ const ACCEPT_UNAVAILABLE: &str = "baseline accept unavailable";
 const ACCEPT_INVALID: &str = "baseline accept refused: invalid (cause in the journal)";
 const ACCEPTED_CANNOT_START_RECORDED: &str =
     "accepted baseline cannot start (cause in the journal)";
-const COPY_FELL_BACK_RECORDED: &str =
-    "the settings copy does not hold the accepted tls section maknaed runs (cause in the journal)";
+const TLS_FELL_BACK_RECORDED: &str =
+    "the tls section last accepted cannot start, and maknae.yaml or its config.d was refused \
+     (cause in the journal)";
 
 fn accept_unavailable(reply: &'static str, why: String) -> AcceptAnswer {
     eprintln!("maknaed: {why}");
@@ -8861,7 +8862,7 @@ pub fn run(config_dir: &Path) -> ExitCode {
         },
         external: ExternalSeam {
             path: |_| PathBuf::from(maknae_vault::HOST_EXTERNAL_PATH),
-            init: maknae_vault::init_crypto,
+            init: maknae_vault::init_crypto_holding,
         },
         vault: VaultSeam {
             secret_id: production_secret_id,
@@ -12847,7 +12848,7 @@ impl LaunchSeam {
 #[derive(Clone, Copy)]
 struct ExternalSeam {
     path: fn(&Path) -> PathBuf,
-    init: fn(&Path) -> Result<maknae_vault::Settings, String>,
+    init: fn(&Path) -> Result<Result<maknae_vault::Settings, String>, String>,
 }
 
 type OutsideOpener = fn(
@@ -13849,7 +13850,9 @@ async fn run_inner(
     let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|e| RunError::Other(format!("cannot install SIGHUP handler: {e}")))?;
     let copy_path = (seams.external.path)(config_dir);
-    let copy = (seams.external.init)(&copy_path).map_err(|why| format!("the settings copy {why}"));
+    let copy = (seams.external.init)(&copy_path)
+        .map_err(RunError::Other)?
+        .map_err(|why| format!("the settings copy {why}"));
 
     let env = &*seams.env;
     let euid = nix::unistd::geteuid().as_raw();
@@ -14081,6 +14084,19 @@ struct SettingsCopy {
     path: PathBuf,
     read: Result<maknae_vault::Settings, String>,
     fell_back: Option<String>,
+}
+
+/// With the configuration refused and its accepted sections running, the refusal goes to the
+/// journal and the start records that it is there.
+fn tls_refused(refusal: crate::tls_start::Refusal, fell_back: Option<&str>) -> RunError {
+    let why = refusal.said(fell_back);
+    match fell_back {
+        None => RunError::Other(why),
+        Some(_) => {
+            journal(format!("maknaed: {why}"));
+            RunError::Other(TLS_FELL_BACK_RECORDED.into())
+        }
+    }
 }
 
 /// What lets the kernel sign: the internal issuer's key, or its login to the internal side's Vault.
@@ -14406,16 +14422,10 @@ async fn boot_after_sink(
         ..
     } = validated;
     let held = copy.read.map_err(RunError::Other)?;
-    maknae_vault::unsupported_ca(&tls).map_err(RunError::Other)?;
-    crate::tls_start::copy_matches(&tls, &held, &copy.path, copy.fell_back.as_deref()).map_err(
-        |why| match copy.fell_back {
-            None => RunError::Other(why),
-            Some(_) => {
-                journal(format!("maknaed: {why}"));
-                RunError::Other(COPY_FELL_BACK_RECORDED.into())
-            }
-        },
-    )?;
+    let fell_back = copy.fell_back.as_deref();
+    let refused = |r: crate::tls_start::Refusal| tls_refused(r, fell_back);
+    maknae_vault::unsupported_ca(&tls).map_err(|e| refused(e.into()))?;
+    crate::tls_start::copy_matches(&tls, &held, &copy.path).map_err(refused)?;
     if let Some(warning) = crate::tls_start::warning(&tls) {
         journal(format!("maknaed: tls: {warning}"));
     }
@@ -14709,11 +14719,10 @@ async fn boot_after_sink(
     let kernel_graph = Arc::new(Some(booted.status));
 
     let (owner, from) = (seams.issuer_owner)(config_dir);
-    let cas =
-        crate::tls_start::issuing_cas(&tls, config_dir, owner, &from).map_err(RunError::Other)?;
-    crate::tls_start::anchor_copy_matches(&cas, config_dir, owner, &from)
-        .map_err(RunError::Other)?;
-    crate::tls_start::distinct(&cas).map_err(RunError::Other)?;
+    let cas = crate::tls_start::issuing_cas(&tls, config_dir, owner, &from)
+        .map_err(|e| refused(e.into()))?;
+    crate::tls_start::anchor_copy_matches(&cas, config_dir, owner, &from).map_err(refused)?;
+    crate::tls_start::distinct(&cas).map_err(|e| refused(e.into()))?;
     let custody = match (tls.internal.ca, &tls.internal.vault) {
         (maknae_vault::CaChoice::Maknae, _) => Custody::IssuerKey(
             (seams.issuer_source)(config_dir).map_err(|e| RunError::Other(e.to_string()))?,
@@ -21911,18 +21920,20 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         }
     }
 
-    /// [`maknae_vault::init_crypto`] over a copy the test owns, installing the default external
-    /// profile whatever the copy holds: the provider is process-wide and other tests share it.
-    pub(super) fn owned_init(path: &Path) -> Result<maknae_vault::Settings, String> {
-        let settings = owned_external(path).map_err(|e| {
+    /// [`maknae_vault::init_crypto_holding`] over a copy the test owns, installing the default
+    /// external profile whatever the copy holds: the provider is process-wide and other tests share
+    /// it.
+    pub(super) fn owned_init(
+        path: &Path,
+    ) -> Result<Result<maknae_vault::Settings, String>, String> {
+        maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
+        Ok(owned_external(path).map_err(|e| {
             format!(
                 "{}: {e}; {}",
                 path.display(),
                 maknae_vault::REWRITE_THE_COPY
             )
-        })?;
-        maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
-        Ok(settings)
+        }))
     }
 
     pub(super) fn secret_id_in_credentials(
@@ -22497,6 +22508,32 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         );
     }
 
+    fn refusing_provider(_: &Path) -> Result<Result<maknae_vault::Settings, String>, String> {
+        Err("SENTINEL-provider refused".into())
+    }
+
+    #[test]
+    fn a_provider_that_fails_its_own_check_ends_the_start_at_once() {
+        let _g = env_lock();
+        let d = issuing_fixture("provider-refused");
+        let before = trail_of(&d, "audit.jsonl").len();
+        let r = block_on_run_inner_with(
+            &d.0,
+            BootSeams {
+                external: ExternalSeam {
+                    path: test_external_path,
+                    init: refusing_provider,
+                },
+                ..seams_with(TestEnv::default())
+            },
+        );
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m == "SENTINEL-provider refused"),
+            "{r:?}"
+        );
+        assert_eq!(trail_of(&d, "audit.jsonl").len(), before);
+    }
+
     #[test]
     fn a_copy_that_is_refused_stops_maknaed_before_vault_is_reached() {
         let _g = env_lock();
@@ -22708,14 +22745,67 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         );
         assert!(!said[0].contains("first-start"), "{said:?}");
         assert!(
-            matches!(&r, Err(RunError::Other(m)) if m == COPY_FELL_BACK_RECORDED),
+            matches!(&r, Err(RunError::Other(m)) if m == TLS_FELL_BACK_RECORDED),
             "{r:?}"
         );
         let last = trail_of(&d, "audit.jsonl").pop().unwrap();
         assert_eq!(
             (last.action.as_str(), last.outcome.reason.as_str()),
-            ("start", COPY_FELL_BACK_RECORDED)
+            ("start", TLS_FELL_BACK_RECORDED)
         );
+    }
+
+    #[test]
+    fn with_another_section_refused_every_tls_refusal_names_the_refused_file() {
+        let _g = env_lock();
+        let spoil_anchor = |d: &Dir| {
+            put(
+                &d.0.join("tls"),
+                maknae_vault::INT_CA_FILE,
+                site_ca().pem(),
+                0o644,
+            )
+        };
+        let drop_issuer = |d: &Dir| {
+            std::fs::remove_file(d.0.join("tls").join(maknae_vault::OWN_ISSUER_FILE)).unwrap()
+        };
+        let cases: [(&str, &dyn Fn(&Dir), &str); 2] = [
+            ("fell-back-anchor", &spoil_anchor, "the anchor copy "),
+            (
+                "fell-back-issuer",
+                &drop_issuer,
+                "the internal issuer certificate: ",
+            ),
+        ];
+        for (tag, spoil, refused) in cases {
+            let d = issuing_fixture(tag);
+            let seams = || BootSeams {
+                issuer_source: issuer_in_credentials,
+                ..seams_with(TestEnv::default())
+            };
+            let first = block_on_run_inner_with(&d.0, seams());
+            assert!(unbound_start(&first), "{first:?}");
+            with_appended(&d, "providers:\n  - name: openai\n");
+            spoil(&d);
+            let from = journal_capture::since(0, "").1;
+            let r = block_on_run_inner_with(&d.0, seams());
+            let said = journal_capture::on_this_thread(from, refused);
+            assert_eq!(said.len(), 1, "{tag}: {said:?}");
+            assert!(
+                said[0].contains(
+                    "; maknaed runs the tls section last accepted, because maknae.yaml and its \
+                     config.d were refused: "
+                ) && said[0].contains("providers")
+                    && said[0].ends_with("; correct them, then start maknaed"),
+                "{tag}: {said:?}"
+            );
+            assert!(!said[0].contains("first-start"), "{tag}: {said:?}");
+            assert!(
+                matches!(&r, Err(RunError::Other(m)) if m == TLS_FELL_BACK_RECORDED),
+                "{tag}: {r:?}"
+            );
+            assert_eq!(denied_start(&d), TLS_FELL_BACK_RECORDED, "{tag}");
+        }
     }
 
     #[test]

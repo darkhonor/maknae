@@ -126,10 +126,37 @@ pub fn load_settings(path: &Path) -> Result<Settings, ExternalError> {
     from_loaded(maknae_config::load_root_file(path))
 }
 
+/// [`init_holding`] over the root-owned copy at `path`.
+pub fn init_crypto_holding(path: &Path) -> Result<Result<Settings, String>, String> {
+    init_holding(path, load_settings)
+}
+
+/// The provider, installed under the copy's external setting, or under the default when the copy
+/// is refused; then the copy's settings or why it was refused. `Err` is the provider's refusal.
+pub fn init_holding(
+    path: &Path,
+    load: impl FnOnce(&Path) -> Result<Settings, ExternalError>,
+) -> Result<Result<Settings, String>, String> {
+    let provider = |e: maknae_crypto::CryptoError| crate::crypto_refusal_message(&e);
+    match load(path) {
+        Ok(settings) => {
+            maknae_crypto::init_with(settings.external).map_err(provider)?;
+            Ok(Ok(settings))
+        }
+        Err(e) => {
+            maknae_crypto::init().map_err(provider)?;
+            Ok(Err(copy_refused(path, &e)))
+        }
+    }
+}
+
+fn copy_refused(path: &Path, e: &ExternalError) -> String {
+    format!("{}: {e}; {REWRITE_THE_COPY}", path.display())
+}
+
 /// [`load_settings`], then [`maknae_crypto::init_with`] under its external setting.
 pub fn init_crypto(path: &Path) -> Result<Settings, String> {
-    let settings =
-        load_settings(path).map_err(|e| format!("{}: {e}; {REWRITE_THE_COPY}", path.display()))?;
+    let settings = load_settings(path).map_err(|e| copy_refused(path, &e))?;
     maknae_crypto::init_with(settings.external).map_err(|e| crate::crypto_refusal_message(&e))?;
     Ok(settings)
 }
@@ -412,6 +439,42 @@ mod tests {
         assert!(
             e.ends_with("; run `sudo maknae first-start`, which writes it again from the tls section of maknae.yaml"),
             "{e}"
+        );
+    }
+
+    #[test]
+    fn a_refused_copy_is_held_once_the_provider_has_passed_its_own_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("external.yaml");
+        std::fs::write(&path, "tls:\n  external:\n    profile: cnsa2\n").unwrap();
+        assert!(maknae_crypto::assert_fips_provider().is_err());
+        let held = init_crypto_holding(&path).unwrap();
+        let why = held.unwrap_err();
+        assert!(why.starts_with(&format!("{}: ", path.display())), "{why}");
+        assert!(why.ends_with(REWRITE_THE_COPY), "{why}");
+        assert_eq!(maknae_crypto::assert_fips_provider(), Ok(()));
+    }
+
+    #[test]
+    fn a_provider_that_fails_its_own_check_is_not_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("external.yaml");
+        maknae_crypto::init_with(maknae_crypto::External {
+            profile: ExternalProfile::Fips1403,
+            refuse_256_bit_curves: true,
+        })
+        .unwrap();
+        assert_eq!(
+            init_crypto_holding(&path),
+            Err(crate::crypto_refusal_message(
+                &maknae_crypto::CryptoError::PolicyDrift
+            ))
+        );
+        assert_eq!(
+            init_holding(&path, |_| Ok(Settings::default())),
+            Err(crate::crypto_refusal_message(
+                &maknae_crypto::CryptoError::PolicyDrift
+            ))
         );
     }
 
