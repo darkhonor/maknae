@@ -90,8 +90,6 @@ impl<'a> Layout<'a> {
         ))
     }
 
-    /// The custody the posture marker names: with Vault as the internal CA, `maknaed`'s
-    /// SecretID's credential or pointer; otherwise the issuer key's.
     fn custody(&self, internal: CaChoice) -> PathBuf {
         match (internal, self.macos) {
             (CaChoice::Vault, false) => PathBuf::from("/etc/maknae/private/maknaed-secret-id.cred"),
@@ -461,8 +459,6 @@ impl Certificates {
         }
     }
 
-    /// What the copies hold: these certificates, with the internal side's issuing CA in place
-    /// of the internal issuer when another CA signs for the internal side.
     fn copied(self, anchor: Option<Vec<u8>>) -> Certificates {
         Certificates {
             internal: anchor.unwrap_or(self.internal),
@@ -638,6 +634,12 @@ fn posture_current(layout: &Layout<'_>, internal: Option<CaChoice>) -> Result<bo
     let Some(bytes) = read_file(&path, Some(layout.owner))? else {
         return Ok(false);
     };
+    let row = layout.row(&ContentKind::Posture).ok_or_else(|| {
+        EnrollError::State("first start has no row for the posture marker".into())
+    })?;
+    if differs_from(layout, &row)? {
+        return Ok(false);
+    }
     let Some(internal) = internal else {
         return Ok(true);
     };
@@ -672,7 +674,7 @@ async fn survey(
         };
         // With no root key all three certificates are made again, so none is read.
         if root && key {
-            certificates[i] = read_certificate(layout, ca)?;
+            certificates[i] = read_certificate(layout, ca, internal)?;
         }
         cas[i].1 = Held {
             key,
@@ -700,25 +702,41 @@ async fn survey(
     Ok((present, certificates))
 }
 
-fn not_a_certificate(layout: &Layout<'_>, ca: Ca, detail: impl fmt::Display) -> Error {
+fn not_a_certificate(
+    layout: &Layout<'_>,
+    ca: Ca,
+    internal: Option<CaChoice>,
+    detail: impl fmt::Display,
+) -> Error {
+    let refused = format!(
+        "{} does not hold a certificate: {detail}; nothing was replaced",
+        layout.certificate(ca).display()
+    );
+    if ca == Ca::Internal && internal != Some(CaChoice::Maknae) {
+        return Error::Refused(refused);
+    }
     let copies: Vec<String> = copy_rows(layout.home)
         .into_iter()
         .filter(|c| c.of == ca)
         .map(|c| layout.at(&c.row.path).display().to_string())
         .collect();
     Error::Refused(format!(
-        "{} does not hold a certificate: {detail}; nothing was replaced, and a good copy may still be at {}",
-        layout.certificate(ca).display(),
+        "{refused}, and a good copy may still be at {}",
         copies.join(", ")
     ))
 }
 
 /// `None` when the certificate is absent; a file that does not parse is refused.
-fn read_certificate(layout: &Layout<'_>, ca: Ca) -> Result<Option<Vec<u8>>, Error> {
+fn read_certificate(
+    layout: &Layout<'_>,
+    ca: Ca,
+    internal: Option<CaChoice>,
+) -> Result<Option<Vec<u8>>, Error> {
     let Some(pem) = read_file(&layout.certificate(ca), Some(layout.owner))? else {
         return Ok(None);
     };
-    maknae_vault::certificate_der_from_pem(&pem).map_err(|e| not_a_certificate(layout, ca, e))?;
+    maknae_vault::certificate_der_from_pem(&pem)
+        .map_err(|e| not_a_certificate(layout, ca, internal, e))?;
     Ok(Some(pem))
 }
 
@@ -870,11 +888,50 @@ fn write(layout: &Layout<'_>, kind: ContentKind, bytes: &[u8]) -> Result<(), Err
     Ok(())
 }
 
-/// What the file holds, if it exists. A file replaced by a rename that fails [`read_file`]'s
-/// check is taken as holding nothing; one written in place is refused.
-fn current(row: &Artifact, owner: Option<u32>) -> Result<Option<Vec<u8>>, Error> {
+fn differs_from_row(
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    row: &Artifact,
+    (want_uid, want_gid): (Option<nix::unistd::Uid>, Option<nix::unistd::Gid>),
+) -> bool {
+    mode & 0o7777 != row.mode
+        || want_uid.is_some_and(|want| want.as_raw() != uid)
+        || want_gid.is_some_and(|want| want.as_raw() != gid)
+}
+
+fn differs_from(layout: &Layout<'_>, row: &Artifact) -> Result<bool, Error> {
+    use std::os::unix::fs::MetadataExt;
+    let ids = layout.resolver.resolve(row.owner)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "maknae-io's read returns no mode, owner or group to compare with the row"
+    )]
+    let found = std::fs::symlink_metadata(&row.path);
+    let meta = found.map_err(|e| Error::Read {
+        path: row.path.clone(),
+        detail: e.to_string(),
+    })?;
+    Ok(differs_from_row(
+        meta.mode(),
+        meta.uid(),
+        meta.gid(),
+        row,
+        ids,
+    ))
+}
+
+/// What the file holds, if it exists. One whose mode, owner or group is not its row's holds
+/// nothing; one that fails [`read_file`]'s check holds nothing when it is replaced by a rename,
+/// and is refused when it is written in place.
+fn current(
+    layout: &Layout<'_>,
+    row: &Artifact,
+    owner: Option<u32>,
+) -> Result<Option<Vec<u8>>, Error> {
     match read_file(&row.path, owner) {
         Err(_) if artifact_write::replaced_by_rename(&row.content) => Ok(None),
+        Ok(Some(_)) if differs_from(layout, row)? => Ok(None),
         read => read,
     }
 }
@@ -890,40 +947,39 @@ fn put(layout: &Layout<'_>, row: &Artifact, bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Writes `bytes` when the file is missing or holds anything else.
 fn write_if_differs(
     layout: &Layout<'_>,
     row: &Artifact,
     bytes: &[u8],
     owner: Option<u32>,
 ) -> Result<bool, Error> {
-    if current(row, owner)?.as_deref() == Some(bytes) {
+    if current(layout, row, owner)?.as_deref() == Some(bytes) {
         return Ok(false);
     }
     put(layout, row, bytes)?;
     Ok(true)
 }
 
-/// `keep_internal` leaves every copy of the internal side's issuing CA as it is.
+/// With no `internal` CA known, every copy of the internal side's issuing CA is left as it is.
 fn rewrite_copies(
     layout: &Layout<'_>,
     tls: &Certificates,
-    keep_internal: bool,
+    internal: Option<CaChoice>,
 ) -> Result<Vec<PathBuf>, Error> {
     for ca in Ca::ALL {
         maknae_vault::certificate_der_from_pem(tls.of(ca))
-            .map_err(|e| not_a_certificate(layout, ca, e))?;
+            .map_err(|e| not_a_certificate(layout, ca, internal, e))?;
     }
     let mut found = Vec::new();
     for copy in copy_rows(layout.home) {
-        if keep_internal && copy.of == Ca::Internal {
+        if internal.is_none() && copy.of == Ca::Internal {
             continue;
         }
         let copy = Copy {
             row: layout.rooted(&copy.row),
             ..copy
         };
-        let now = current(&copy.row, Some(layout.owner))?;
+        let now = current(layout, &copy.row, Some(layout.owner))?;
         found.push((copy, now));
     }
     let mut written = Vec::new();
@@ -968,7 +1024,6 @@ fn certificates(known: [Option<Vec<u8>>; 3], layout: &Layout<'_>) -> Result<Cert
     })
 }
 
-/// The sections `maknaed` registers.
 pub(crate) fn daemon_specs() -> [maknae_config::SectionSpec; maknae_config::DAEMON_SECTIONS.len()] {
     maknae_config::DAEMON_SECTIONS.map(|name| maknae_config::SectionSpec {
         name: name.into(),
@@ -976,10 +1031,10 @@ pub(crate) fn daemon_specs() -> [maknae_config::SectionSpec; maknae_config::DAEM
     })
 }
 
-/// The `tls` section, or why the configuration could not be read at all.
 pub(crate) enum TlsSource {
     Read(Box<TlsConfig>),
     Unreadable(String),
+    Absent(String),
 }
 
 impl TlsSource {
@@ -987,39 +1042,64 @@ impl TlsSource {
     pub(crate) fn required(self) -> Result<TlsConfig, Error> {
         match self {
             TlsSource::Read(tls) => Ok(*tls),
-            TlsSource::Unreadable(cause) => Err(Error::Refused(format!(
-                "{}; {NOTHING_WRITTEN}",
-                unreadable(&cause)
-            ))),
+            TlsSource::Unreadable(cause) | TlsSource::Absent(cause) => Err(Error::Refused(
+                format!("{}; {NOTHING_WRITTEN}", unreadable(&cause)),
+            )),
         }
     }
+}
+
+/// How the configuration directory is read: [`maknae_config::load_config_root_owned`] on a host.
+pub(crate) type ConfigReader<'a> =
+    &'a dyn Fn(&Path) -> Result<maknae_config::Document, maknae_config::ConfigError>;
+
+/// Reads `tls` and installs its external profile, the defaults' when there is no `tls` to read.
+pub(crate) fn settings(config_dir: &Path, read: ConfigReader<'_>) -> Result<TlsSource, Error> {
+    let source = configured_tls(read(config_dir))?;
+    let external = match &source {
+        TlsSource::Read(tls) => maknae_vault::settings_of(tls).external,
+        TlsSource::Unreadable(_) | TlsSource::Absent(_) => {
+            maknae_vault::settings_of(&TlsConfig::default()).external
+        }
+    };
+    maknae_crypto::init_with(external)
+        .map_err(|e| Error::Refused(maknae_vault::crypto_refusal_message(&e)))?;
+    Ok(source)
 }
 
 fn unreadable(cause: &str) -> String {
     format!("{CONFIG_DIR}/maknae.yaml and its config.d cannot be read: {cause}")
 }
 
-/// `tls` from the configuration `maknaed` reads; with no configuration at all, the defaults.
 pub(crate) fn configured_tls(
     configured: Result<maknae_config::Document, maknae_config::ConfigError>,
 ) -> Result<TlsSource, Error> {
     match configured {
-        Ok(doc) => maknae_vault::tls_from_section(
-            doc.section(maknae_config::TLS_SECTION),
-            Path::new(CONFIG_DIR),
-        )
-        .map(|tls| TlsSource::Read(Box::new(tls)))
-        .map_err(|e| {
-            Error::Refused(format!(
-                "the tls section of {CONFIG_DIR}/maknae.yaml was refused: {e}; {NOTHING_WRITTEN}"
-            ))
-        }),
-        Err(maknae_config::ConfigError::NotFound { .. }) => Ok(TlsSource::Read(Box::default())),
+        Ok(doc) => {
+            let from = match doc.source_of(maknae_config::TLS_SECTION) {
+                Some(maknae_config::Source::ConfigD(member)) => member.display().to_string(),
+                Some(maknae_config::Source::Base) | None => format!("{CONFIG_DIR}/maknae.yaml"),
+            };
+            let tls = maknae_vault::tls_from_section(
+                doc.section(maknae_config::TLS_SECTION),
+                Path::new(CONFIG_DIR),
+            )
+            .map_err(|e| {
+                Error::Refused(format!(
+                    "the tls section of {from} was refused: {e}; {NOTHING_WRITTEN}"
+                ))
+            })?;
+            maknae_vault::unsupported_ca(&tls)
+                .map_err(|e| Error::Refused(format!("{e}; {NOTHING_WRITTEN}")))?;
+            Ok(TlsSource::Read(Box::new(tls)))
+        }
+        Err(e @ maknae_config::ConfigError::NotFound { .. }) => {
+            Ok(TlsSource::Absent(e.to_string()))
+        }
         Err(e) => Ok(TlsSource::Unreadable(e.to_string())),
     }
 }
 
-/// The internal side's issuing CA, as PEM, when a CA other than Maknae's signs for it.
 fn outside_anchor(layout: &Layout<'_>, tls: &TlsConfig) -> Result<Option<Vec<u8>>, Error> {
     let file = match (tls.internal.ca, &tls.internal.issuing_ca_file) {
         (CaChoice::Maknae, _) => return Ok(None),
@@ -1030,21 +1110,48 @@ fn outside_anchor(layout: &Layout<'_>, tls: &TlsConfig) -> Result<Option<Vec<u8>
             )))
         }
     };
-    let der = maknae_vault::load_owned_certificate(
-        &file,
-        layout.owner,
-        &layout.at(Path::new(CONFIG_DIR)),
-    )
-    .map_err(|e| {
-        Error::Refused(format!(
-            "tls.internal.issuing_ca_file {}: {e}; {NOTHING_WRITTEN}",
-            file.display()
-        ))
-    })?;
+    let config_dir = layout.at(Path::new(CONFIG_DIR));
+    if let Some(resolved) =
+        maknae_io::root_owned_target_from(&config_dir, &file, layout.owner, maknae_io::Kind::File)
+            .ok()
+            .and_then(|found| resolved_file(&found))
+    {
+        if written_by_first_start(layout)?.contains(&resolved) {
+            return Err(Error::Refused(format!(
+                "tls.internal.issuing_ca_file {}: {} is a file first start writes; {NOTHING_WRITTEN}",
+                file.display(),
+                resolved.display()
+            )));
+        }
+    }
+    let der =
+        maknae_vault::load_owned_certificate(&file, layout.owner, &config_dir).map_err(|e| {
+            Error::Refused(format!(
+                "tls.internal.issuing_ca_file {}: {e}; {NOTHING_WRITTEN}",
+                file.display()
+            ))
+        })?;
     Ok(Some(maknae_vault::certificate_pem(&der).into_bytes()))
 }
 
-/// Writes the copy of `tls` every account reads, without reading what it held.
+/// The files of [`first_start_rows`], each with its directory's links followed; a file whose
+/// directory does not exist yet is not listed.
+fn written_by_first_start(layout: &Layout<'_>) -> Result<Vec<PathBuf>, Error> {
+    Ok(first_start_rows(layout.home, layout.macos)
+        .iter()
+        .filter(|row| row.content != ContentKind::Dir)
+        .filter_map(|row| resolved_file(&layout.at(&row.path)))
+        .collect())
+}
+
+fn resolved_file(path: &Path) -> Option<PathBuf> {
+    Some(
+        maknae_io::resolve_dir(path.parent()?)
+            .ok()?
+            .join(path.file_name()?),
+    )
+}
+
 fn write_settings(layout: &Layout<'_>, tls: &TlsConfig) -> Result<Option<PathBuf>, Error> {
     let row = layout
         .row(&ContentKind::TlsSettings)
@@ -1061,12 +1168,23 @@ async fn first_start_on(
     now: u64,
     locale: Locale,
 ) -> Result<String, Error> {
-    let tls = match source {
-        TlsSource::Read(tls) => Some(tls.as_ref()),
-        TlsSource::Unreadable(cause) => {
-            kept_in_place(layout, cause)?;
-            None
-        }
+    let defaults = TlsConfig::default();
+    let (tls, kept) = match source {
+        TlsSource::Read(tls) => (Some(tls.as_ref()), None),
+        TlsSource::Unreadable(cause) => match first_missing(layout)? {
+            Some(path) => {
+                return Err(Error::Refused(format!(
+                    "{}; {} is missing, and first start writes it only from the tls section; {NOTHING_WRITTEN}",
+                    unreadable(cause),
+                    path.display()
+                )))
+            }
+            None => (None, Some(cause)),
+        },
+        TlsSource::Absent(cause) => match first_missing(layout)? {
+            Some(_) => (Some(&defaults), None),
+            None => (None, Some(cause)),
+        },
     };
     let anchor = match tls {
         Some(tls) => outside_anchor(layout, tls)?,
@@ -1074,7 +1192,7 @@ async fn first_start_on(
     };
     let (present, mut known) = survey(store, layout, tls.map(|t| t.internal.ca)).await?;
     let steps = missing(&present).map_err(|why| refusal(layout, why))?;
-    if let TlsSource::Unreadable(cause) = source {
+    if let Some(cause) = kept {
         if let Some(ca) = steps.iter().find_map(|step| match step {
             Step::CreateRoot => Some(Ca::Root),
             Step::CreateIssuer(Ca::Internal) => Some(Ca::Internal),
@@ -1193,7 +1311,7 @@ async fn first_start_on(
     }
     write_pointers(layout)?;
     let certificates = certificates(known, layout)?.copied(anchor);
-    for path in rewrite_copies(layout, &certificates, tls.is_none())? {
+    for path in rewrite_copies(layout, &certificates, tls.map(|t| t.internal.ca))? {
         lines.push(format!("wrote {}", path.display()));
     }
     if let Some(path) = tls
@@ -1207,18 +1325,18 @@ async fn first_start_on(
         lines.push("first start: everything is in place".to_string());
     }
     let summary = lines.join("\n");
-    match source {
-        TlsSource::Read(_) => Ok(summary),
-        TlsSource::Unreadable(cause) => Err(Error::Kept {
+    match kept {
+        None => Ok(summary),
+        Some(cause) => Err(Error::Kept {
             summary,
             cause: cause.clone(),
         }),
     }
 }
 
-/// With no `tls` to write them from, first start goes on only when the copy, the anchor and
-/// the posture marker are each in place, and leaves them as they are.
-fn kept_in_place(layout: &Layout<'_>, cause: &str) -> Result<(), Error> {
+/// The first of the files written only from `tls` that is missing; with none missing, a run
+/// with no `tls` to read keeps them.
+fn first_missing(layout: &Layout<'_>) -> Result<Option<PathBuf>, Error> {
     for path in [
         maknae_vault::HOST_EXTERNAL_PATH,
         "/etc/maknae/tls/maknae-int-ca.crt",
@@ -1226,14 +1344,10 @@ fn kept_in_place(layout: &Layout<'_>, cause: &str) -> Result<(), Error> {
     ] {
         let path = layout.at(Path::new(path));
         if read_file(&path, None)?.is_none() {
-            return Err(Error::Refused(format!(
-                "{}; {} is missing, and first start writes it only from the tls section; {NOTHING_WRITTEN}",
-                unreadable(cause),
-                path.display()
-            )));
+            return Ok(Some(path));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn ca_renew_on(
@@ -1245,7 +1359,7 @@ async fn ca_renew_on(
     let anchor = outside_anchor(layout, tls)?;
     let mut known = [None, None, None];
     for (i, ca) in Ca::ALL.into_iter().enumerate() {
-        known[i] = read_certificate(layout, ca)?;
+        known[i] = read_certificate(layout, ca, Some(tls.internal.ca))?;
     }
     let held = certificates(known, layout)?;
     let root = load_root(store, layout, Some(&held.root)).await?;
@@ -1253,7 +1367,7 @@ async fn ca_renew_on(
     let mut renewed = Vec::new();
     for ca in [Ca::Internal, Ca::Client] {
         let der = maknae_vault::certificate_der_from_pem(held.of(ca))
-            .map_err(|e| not_a_certificate(layout, ca, e))?;
+            .map_err(|e| not_a_certificate(layout, ca, Some(tls.internal.ca), e))?;
         renewed.push((
             ca,
             maknae_vault::certificate_pem(&root.renew_issuer(&der, validity)?),
@@ -1273,7 +1387,7 @@ async fn ca_renew_on(
             client: client.into_bytes(),
         }
         .copied(anchor),
-        false,
+        Some(tls.internal.ca),
     )?;
     let restart = if layout.macos {
         "sudo launchctl kickstart -k system/io.maknae.maknaed"
@@ -1291,7 +1405,7 @@ pub(crate) async fn run_first_start<S, F, Fut>(
     euid: u32,
     open: F,
     layout: &Layout<'_>,
-    source: &TlsSource,
+    read: ConfigReader<'_>,
     now: u64,
 ) -> Result<String, Error>
 where
@@ -1301,8 +1415,9 @@ where
 {
     preflight(euid, FIRST_START)?;
     let _lock = lock(layout, "first-start changed nothing")?;
+    let source = settings(&layout.at(Path::new(CONFIG_DIR)), read)?;
     let store = open().await?;
-    first_start_on(&store, layout, source, now, detect_locale()).await
+    first_start_on(&store, layout, &source, now, detect_locale()).await
 }
 
 /// `open` is called only once the caller is known to be root.
@@ -1310,7 +1425,7 @@ pub(crate) async fn run_ca_renew<S, F, Fut>(
     euid: u32,
     open: F,
     layout: &Layout<'_>,
-    tls: &TlsConfig,
+    read: ConfigReader<'_>,
     now: u64,
 ) -> Result<String, Error>
 where
@@ -1320,8 +1435,9 @@ where
 {
     preflight(euid, CA_RENEW)?;
     let _lock = lock(layout, "ca renew changed nothing")?;
+    let tls = settings(&layout.at(Path::new(CONFIG_DIR)), read)?.required()?;
     let store = open().await?;
-    ca_renew_on(&store, layout, tls, now).await
+    ca_renew_on(&store, layout, &tls, now).await
 }
 
 #[derive(Clone, Copy)]
@@ -1339,20 +1455,6 @@ async fn host_command(which: Command) -> Result<String, Error> {
             Command::CaRenew => CA_RENEW,
         },
     )?;
-    let source = configured_tls(maknae_config::load_config_root_owned(
-        Path::new(CONFIG_DIR),
-        &daemon_specs(),
-    ))?;
-    let source = match which {
-        Command::FirstStart => source,
-        Command::CaRenew => TlsSource::Read(Box::new(source.required()?)),
-    };
-    let external = match &source {
-        TlsSource::Read(tls) => maknae_vault::settings_of(tls).external,
-        TlsSource::Unreadable(_) => maknae_vault::settings_of(&TlsConfig::default()).external,
-    };
-    maknae_crypto::init_with(external)
-        .map_err(|e| Error::Refused(maknae_vault::crypto_refusal_message(&e)))?;
     let now = maknae_io::now_unix().map_err(|e| EnrollError::Clock(e.to_string()))?;
     let macos = cfg!(target_os = "macos");
     let home = crate::enroll::seal_pub_home(macos, crate::enroll::read_os_release)?;
@@ -1370,9 +1472,10 @@ async fn host_command(which: Command) -> Result<String, Error> {
             team,
         ))
     };
+    let read = |dir: &Path| maknae_config::load_config_root_owned(dir, &daemon_specs());
     match which {
-        Command::FirstStart => run_first_start(euid, open, &layout, &source, now).await,
-        Command::CaRenew => run_ca_renew(euid, open, &layout, &source.required()?, now).await,
+        Command::FirstStart => run_first_start(euid, open, &layout, &read, now).await,
+        Command::CaRenew => run_ca_renew(euid, open, &layout, &read, now).await,
     }
 }
 
@@ -1856,38 +1959,60 @@ pub(crate) mod tests {
                 if m.is_dir() {
                     dirs.push(path);
                 } else {
-                    out.insert(
-                        path.clone(),
-                        (read(&path), m.ino(), m.mtime(), m.mtime_nsec()),
-                    );
+                    let bytes = if m.file_type().is_symlink() {
+                        std::fs::read_link(&path)
+                            .unwrap()
+                            .into_os_string()
+                            .into_encoded_bytes()
+                    } else {
+                        read(&path)
+                    };
+                    out.insert(path.clone(), (bytes, m.ino(), m.mtime(), m.mtime_nsec()));
                 }
             }
         }
         out
     }
 
+    const SHIPPED_CONFIGURATION: &str = include_str!("../../../packaging/common/maknae.yaml");
+
+    /// The package's `/etc/maknae`, with its `maknae.yaml`, the first time it is called.
     fn installed(l: &Layout<'_>) {
         use std::os::unix::fs::PermissionsExt;
         let etc = at(l, "/etc/maknae");
+        let fresh = !etc.exists();
         std::fs::create_dir_all(&etc).unwrap();
         std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o750)).unwrap();
+        if fresh {
+            let file = etc.join("maknae.yaml");
+            std::fs::write(&file, SHIPPED_CONFIGURATION).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
     }
 
-    /// What `host_command` reads, held to this test's owner in place of root.
+    /// The reader `host_command` passes, held to this test's owner in place of root.
+    fn read_in(
+        owner: u32,
+    ) -> impl Fn(&Path) -> Result<maknae_config::Document, maknae_config::ConfigError> {
+        move |dir| {
+            maknae_config::load_config_root_owned_with_requirement(
+                dir,
+                &daemon_specs(),
+                maknae_io::TargetRequired {
+                    owner: Some(owner),
+                    ..maknae_config::ROOT_ARTIFACT
+                },
+            )
+        }
+    }
+
     fn configured(l: &Layout<'_>) -> Result<TlsSource, Error> {
-        configured_tls(maknae_config::load_config_root_owned_with_requirement(
-            &at(l, "/etc/maknae"),
-            &daemon_specs(),
-            maknae_io::TargetRequired {
-                owner: Some(l.owner),
-                ..maknae_config::ROOT_ARTIFACT
-            },
-        ))
+        configured_tls(read_in(l.owner)(&at(l, "/etc/maknae")))
     }
 
     async fn first_start_raw(store: &Recording, l: &Layout<'_>, now: u64) -> Result<String, Error> {
         installed(l);
-        run_first_start(0, || async { Ok(store) }, l, &configured(l)?, now).await
+        run_first_start(0, || async { Ok(store) }, l, &read_in(l.owner), now).await
     }
 
     async fn first_start(store: &Recording, l: &Layout<'_>, now: u64) -> Result<(), String> {
@@ -1899,10 +2024,7 @@ pub(crate) mod tests {
 
     async fn renew(store: &Recording, l: &Layout<'_>, now: u64) -> Result<(), String> {
         installed(l);
-        let tls = configured(l)
-            .and_then(TlsSource::required)
-            .map_err(|e| e.to_string())?;
-        run_ca_renew(0, || async { Ok(store) }, l, &tls, now)
+        run_ca_renew(0, || async { Ok(store) }, l, &read_in(l.owner), now)
             .await
             .map(drop)
             .map_err(|e| e.to_string())
@@ -2486,16 +2608,10 @@ pub(crate) mod tests {
             let before = snapshot(&p.0);
 
             let store = HostStore::Creds(&l);
-            let e = run_first_start(
-                0,
-                || async { Ok(&store) },
-                &l,
-                &TlsSource::Read(Box::default()),
-                NOW + 60,
-            )
-            .await
-            .unwrap_err()
-            .to_string();
+            let e = run_first_start(0, || async { Ok(&store) }, &l, &read_in(l.owner), NOW + 60)
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(e.contains(&cred.display().to_string()), "{why}: {e}");
             assert!(
                 e.contains("is present but unusable, and first start does not replace it"),
@@ -2789,7 +2905,7 @@ pub(crate) mod tests {
                 opened.set(true);
                 Ok(&store)
             };
-            let e = run_first_start(euid, open, &l, &TlsSource::Read(Box::default()), NOW)
+            let e = run_first_start(euid, open, &l, &read_in(l.owner), NOW)
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -2800,7 +2916,7 @@ pub(crate) mod tests {
                 opened.set(true);
                 Ok(&store)
             };
-            let e = run_ca_renew(euid, open, &l, &TlsConfig::default(), NOW)
+            let e = run_ca_renew(euid, open, &l, &read_in(l.owner), NOW)
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -3100,7 +3216,7 @@ pub(crate) mod tests {
                 internal: good[..good.len() / 2].to_vec(),
                 client: good,
             },
-            false,
+            Some(CaChoice::Maknae),
         )
         .unwrap_err()
         .to_string();
@@ -3125,11 +3241,12 @@ pub(crate) mod tests {
         )
         .unwrap();
         let held = anchor.try_lock_exclusive().unwrap();
+        let before = snapshot(&p.0);
         let open = || async {
             opened.set(true);
             Ok(&store)
         };
-        let e = run_first_start(0, open, &l, &TlsSource::Read(Box::default()), NOW)
+        let e = run_first_start(0, open, &l, &read_in(l.owner), NOW)
             .await
             .unwrap_err();
         assert_eq!(
@@ -3140,7 +3257,7 @@ pub(crate) mod tests {
             opened.set(true);
             Ok(&store)
         };
-        let e = run_ca_renew(0, open, &l, &TlsConfig::default(), NOW)
+        let e = run_ca_renew(0, open, &l, &read_in(l.owner), NOW)
             .await
             .unwrap_err();
         assert_eq!(
@@ -3148,7 +3265,7 @@ pub(crate) mod tests {
             "another maknae first-start, maknae ca renew or maknae enroll --rotate-seal-key is running; ca renew changed nothing"
         );
         assert!(!opened.get());
-        assert_eq!(std::fs::read_dir(at(&l, "/etc/maknae")).unwrap().count(), 0);
+        assert_eq!(snapshot(&p.0), before);
 
         drop(held);
         first_start(&store, &l, NOW).await.unwrap();
@@ -3164,7 +3281,7 @@ pub(crate) mod tests {
             0,
             || async { Ok(&store) },
             &l,
-            &TlsConfig::default(),
+            &read_in(l.owner),
             NOW + 4 * 31_536_000,
         )
         .await
@@ -3192,16 +3309,10 @@ pub(crate) mod tests {
             let before = snapshot(&p.0);
 
             let store = HostStore::Creds(&l);
-            let e = run_ca_renew(
-                0,
-                || async { Ok(&store) },
-                &l,
-                &TlsConfig::default(),
-                NOW + 60,
-            )
-            .await
-            .unwrap_err()
-            .to_string();
+            let e = run_ca_renew(0, || async { Ok(&store) }, &l, &read_in(l.owner), NOW + 60)
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(e.contains(&cred.display().to_string()), "{e}");
             let want = if loosened {
                 "is present but unusable, and maknae does not replace it"
@@ -3430,7 +3541,6 @@ pub(crate) mod tests {
         maknae_vault::tls_from_section(section, Path::new("/etc/maknae")).unwrap()
     }
 
-    /// An issuing CA outside Maknae, at `OUTSIDE_ANCHOR`, as PEM.
     fn place_outside_anchor(l: &Layout<'_>, contents: &[u8]) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = at(l, OUTSIDE_ANCHOR);
@@ -3476,7 +3586,10 @@ pub(crate) mod tests {
             std::fs::metadata(the_copy(&l)).unwrap().mode() & 0o777,
             0o644
         );
+    }
 
+    #[tokio::test]
+    async fn the_copy_of_a_vault_side_holds_no_role_id() {
         let p = Prefix::new("copy-vault");
         let l = layout(&p, false);
         configure(&l, VAULT_INSIDE);
@@ -3496,16 +3609,20 @@ pub(crate) mod tests {
         for yaml in [None, Some("core:\n  deployment_id: dev-01\n")] {
             let p = Prefix::new("copy-default");
             let l = layout(&p, false);
-            if let Some(yaml) = yaml {
-                configure(&l, yaml);
+            match yaml {
+                Some(yaml) => configure(&l, yaml),
+                None => {
+                    installed(&l);
+                    std::fs::remove_file(at(&l, "/etc/maknae/maknae.yaml")).unwrap();
+                }
             }
             first_start(&Recording::default(), &l, NOW).await.unwrap();
             assert_eq!(read(&the_copy(&l)), SHIPPED_COPY.as_bytes(), "{yaml:?}");
-            assert_eq!(
-                configured(&l).and_then(TlsSource::required).unwrap(),
-                TlsConfig::default(),
-                "{yaml:?}"
-            );
+            match configured(&l).unwrap() {
+                TlsSource::Read(tls) => assert_eq!(*tls, TlsConfig::default(), "{yaml:?}"),
+                TlsSource::Absent(_) => assert!(yaml.is_none()),
+                TlsSource::Unreadable(cause) => panic!("{yaml:?}: {cause}"),
+            }
         }
     }
 
@@ -3816,6 +3933,276 @@ pub(crate) mod tests {
         }
     }
 
+    struct Own(Uid, Gid);
+
+    impl OwnerResolver for Own {
+        fn resolve(&self, _: Owner) -> Result<(Option<Uid>, Option<Gid>), EnrollError> {
+            Ok((Some(self.0), Some(self.1)))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_with_the_right_bytes_and_the_wrong_mode_is_written_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let (uid, gid) = (nix::unistd::geteuid(), nix::unistd::getegid());
+        for case in ["mode"] {
+            let p = Prefix::new("metadata");
+            let own = Own(uid, gid);
+            let l = Layout {
+                resolver: &own,
+                ..layout(&p, false)
+            };
+            let store = Recording::default();
+            first_start(&store, &l, NOW).await.unwrap();
+            let copies = [
+                the_copy(&l),
+                at(&l, "/etc/maknae/egress/maknae-int-ca.crt"),
+                at(&l, "/etc/maknae/proxy/maknae-int-ca.crt"),
+                at(&l, "/etc/maknae/tls/maknae-int-ca.crt"),
+                at(&l, "/etc/pki/maknae/maknae-int-ca.crt"),
+            ];
+            let marker = at(&l, "/etc/maknae/private/posture.yaml");
+            let mode = |f: &Path| std::fs::metadata(f).unwrap().mode() & 0o7777;
+            let modes: Vec<u32> = copies.iter().chain([&marker]).map(|f| mode(f)).collect();
+            for f in copies.iter().chain([&marker]) {
+                std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+
+            let summary = first_start_raw(&store, &l, NOW + 60).await.unwrap();
+            for (f, want) in copies.iter().chain([&marker]).zip(&modes) {
+                let m = std::fs::metadata(f).unwrap();
+                assert_eq!(
+                    (m.mode() & 0o7777, m.gid()),
+                    (*want, gid.as_raw()),
+                    "{case}: {}",
+                    f.display()
+                );
+            }
+            for f in &copies {
+                assert!(
+                    summary.contains(&format!("wrote {}", f.display())),
+                    "{case}: {summary}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_differs_from_its_row_by_its_mode_owner_or_group() {
+        let row = Artifact {
+            path: PathBuf::from("/etc/maknae/egress/maknae-int-ca.crt"),
+            owner: Owner::RootMaknaeEgressGroup,
+            mode: 0o640,
+            content: ContentKind::EgressIntCaCopy,
+        };
+        let ids = (Some(Uid::from_raw(0)), Some(Gid::from_raw(70)));
+        assert!(!differs_from_row(0o640, 0, 70, &row, ids));
+        assert!(differs_from_row(0o600, 0, 70, &row, ids));
+        assert!(differs_from_row(0o644, 0, 70, &row, ids));
+        assert!(differs_from_row(0o4640, 0, 70, &row, ids));
+        assert!(differs_from_row(0o640, 501, 70, &row, ids));
+        assert!(differs_from_row(0o640, 0, 0, &row, ids));
+        assert!(!differs_from_row(0o640, 501, 20, &row, (None, None)));
+        assert!(differs_from_row(0o600, 501, 20, &row, (None, None)));
+    }
+
+    #[tokio::test]
+    async fn a_missing_configuration_keeps_what_is_in_place_and_gives_a_new_host_the_defaults() {
+        let p = Prefix::new("absent-kept");
+        let l = layout(&p, false);
+        let store = Recording::default();
+        configure(&l, VAULT_INSIDE);
+        place_outside_anchor(&l, &outside_ca());
+        first_start(&store, &l, NOW).await.unwrap();
+        let kept: Vec<PathBuf> = public_copies(&l, Ca::Internal)
+            .into_iter()
+            .chain([the_copy(&l), at(&l, "/etc/maknae/private/posture.yaml")])
+            .collect();
+        let before: Vec<Vec<u8>> = kept.iter().map(|f| read(f)).collect();
+        let file = at(&l, "/etc/maknae/maknae.yaml");
+        std::fs::remove_file(&file).unwrap();
+
+        let e = first_start_raw(&store, &l, NOW + 60).await.unwrap_err();
+        assert!(matches!(e, Error::Kept { .. }), "{e}");
+        let message = e.to_string();
+        assert!(
+            message.starts_with("/etc/maknae/maknae.yaml and its config.d cannot be read: "),
+            "{message}"
+        );
+        assert_eq!(kept.iter().map(|f| read(f)).collect::<Vec<_>>(), before);
+        assert_eq!(exit(Err(e)), ExitCode::from(10));
+        let e = renew(&store, &l, NOW + 120).await.unwrap_err();
+        assert!(e.ends_with("; nothing was written"), "{e}");
+
+        for gone in [
+            maknae_vault::HOST_EXTERNAL_PATH,
+            "/etc/maknae/tls/maknae-int-ca.crt",
+            "/etc/maknae/private/posture.yaml",
+        ] {
+            let p = Prefix::new("absent-new");
+            let l = layout(&p, false);
+            let store = Recording::default();
+            first_start(&store, &l, NOW).await.unwrap();
+            std::fs::remove_file(at(&l, "/etc/maknae/maknae.yaml")).unwrap();
+            std::fs::remove_file(at(&l, gone)).unwrap();
+            first_start(&store, &l, NOW + 60)
+                .await
+                .unwrap_or_else(|e| panic!("{gone}: {e}"));
+            assert_eq!(read(&the_copy(&l)), SHIPPED_COPY.as_bytes(), "{gone}");
+        }
+    }
+
+    const CERT_MANAGER: &str = "    ca: cert_manager\n    issuing_ca_file: /etc/maknae/tls/side-issuing-ca.crt\n    cert_manager:\n      url: https://kubernetes.default.svc\n      ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt\n      namespace: maknae\n      auth:\n        type: service_account\n        token_file: /var/run/secrets/kubernetes.io/serviceaccount/token\n      issuer:\n        name: site-issuer\n        kind: ClusterIssuer\n        group: cert-manager.io\n";
+
+    #[tokio::test]
+    async fn cert_manager_on_either_side_is_refused_before_anything_is_written() {
+        for side in ["internal", "external"] {
+            for bare in [true, false] {
+                let case = format!("{side}, bare {bare}");
+                let p = Prefix::new("cert-manager");
+                let l = layout(&p, false);
+                let store = Recording::default();
+                if !bare {
+                    first_start(&store, &l, NOW).await.unwrap();
+                    store.forget(CLIENT);
+                }
+                configure(&l, &format!("tls:\n  {side}:\n{CERT_MANAGER}"));
+                let before = snapshot(&p.0);
+                store.clear_calls();
+                for e in [
+                    first_start(&store, &l, NOW + 60).await.unwrap_err(),
+                    renew(&store, &l, NOW + 60).await.unwrap_err(),
+                ] {
+                    assert_eq!(
+                        e,
+                        format!(
+                            "tls.{side}.ca: cert_manager is not supported yet; nothing was written"
+                        ),
+                        "{case}"
+                    );
+                }
+                assert_eq!(*store.calls.borrow(), [], "{case}");
+                assert_eq!(snapshot(&p.0), before, "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_issuing_ca_file_that_first_start_writes_is_refused() {
+        for named in [
+            "/etc/maknae/tls/maknae-int-ca.crt",
+            "/etc/maknae/tls/maknae-internal-issuer.crt",
+            "/etc/maknae/egress/maknae-int-ca.crt",
+            "/etc/maknae/site/maknae-int-ca.crt",
+        ] {
+            let p = Prefix::new("own-output");
+            let l = layout(&p, false);
+            let store = Recording::default();
+            first_start(&store, &l, NOW).await.unwrap();
+            std::os::unix::fs::symlink(at(&l, "/etc/maknae/tls"), at(&l, "/etc/maknae/site"))
+                .unwrap();
+            configure(&l, &VAULT_INSIDE.replace(OUTSIDE_ANCHOR, named));
+            let before = snapshot(&p.0);
+            store.clear_calls();
+            for e in [
+                first_start(&store, &l, NOW + 60).await.unwrap_err(),
+                renew(&store, &l, NOW + 60).await.unwrap_err(),
+            ] {
+                assert!(
+                    e.starts_with(&format!(
+                        "tls.internal.issuing_ca_file {}: ",
+                        at(&l, named).display()
+                    )),
+                    "{named}: {e}"
+                );
+                assert!(
+                    e.ends_with(" is a file first start writes; nothing was written"),
+                    "{named}: {e}"
+                );
+            }
+            assert_eq!(*store.calls.borrow(), [], "{named}");
+            assert_eq!(snapshot(&p.0), before, "{named}");
+        }
+    }
+
+    #[tokio::test]
+    async fn under_another_ca_a_damaged_internal_issuer_offers_no_copy_as_good() {
+        for (outside, ca, offered) in [
+            (true, Ca::Internal, false),
+            (true, Ca::Client, true),
+            (false, Ca::Internal, true),
+        ] {
+            let case = format!("outside {outside}, {ca:?}");
+            let p = Prefix::new("damaged-outside");
+            let l = layout(&p, false);
+            let store = Recording::default();
+            if outside {
+                configure(&l, VAULT_INSIDE);
+                place_outside_anchor(&l, &outside_ca());
+            }
+            first_start(&store, &l, NOW).await.unwrap();
+            std::fs::write(tls_file(&l, ca), "not a certificate\n").unwrap();
+            for e in [
+                first_start(&store, &l, NOW + 60).await.unwrap_err(),
+                renew(&store, &l, NOW + 60).await.unwrap_err(),
+            ] {
+                assert!(e.contains("does not hold a certificate"), "{case}: {e}");
+                assert_eq!(
+                    e.contains("a good copy may still be at"),
+                    offered,
+                    "{case}: {e}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_configuration_is_read_under_the_lock() {
+        let p = Prefix::new("read-locked");
+        let l = layout(&p, false);
+        configure(&l, "tls: [internal\n");
+        let anchor = maknae_io::open_anchor(
+            &at(&l, "/etc/maknae"),
+            maknae_io::AnchorRequired {
+                owner: None,
+                mode_mask: None,
+            },
+            StrategyPref::Auto,
+        )
+        .unwrap();
+        let _held = anchor.try_lock_exclusive().unwrap();
+        let store = Recording::default();
+        let e = first_start_raw(&store, &l, NOW)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("another maknae first-start"), "{e}");
+        let e = renew(&store, &l, NOW).await.unwrap_err();
+        assert!(e.starts_with("another maknae first-start"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_tls_section_from_config_d_is_refused_by_the_file_it_came_from() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = Prefix::new("config-d");
+        let l = layout(&p, false);
+        installed(&l);
+        let dir = at(&l, "/etc/maknae/config.d");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let member = dir.join("50-tls.yaml");
+        std::fs::write(&member, "tls:\n  internal:\n    sentinel_key: 1\n").unwrap();
+        std::fs::set_permissions(&member, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let e = first_start(&Recording::default(), &l, NOW)
+            .await
+            .unwrap_err();
+        assert!(e.starts_with("the tls section of "), "{e}");
+        assert!(
+            e.contains("config.d/50-tls.yaml was refused: tls.internal.sentinel_key"),
+            "{e}"
+        );
+    }
+
     #[test]
     fn the_settings_kept_exit_is_no_other_exit_of_first_start() {
         let code = ExitCode::from(SETTINGS_KEPT_EXIT);
@@ -3877,8 +4264,9 @@ pub(crate) mod tests {
             ("two certificates", Some(two)),
             ("cut short", Some(outside[..outside.len() / 2].to_vec())),
             ("writable by its group", Some(outside.clone())),
+            ("a link", Some(outside.clone())),
             (
-                "a link into a directory anyone can write",
+                "a link to a directory anyone can write",
                 Some(outside.clone()),
             ),
         ] {
@@ -3892,7 +4280,7 @@ pub(crate) mod tests {
                     store.forget(CLIENT);
                 }
                 configure(&l, VAULT_INSIDE);
-                let path = at(&l, OUTSIDE_ANCHOR);
+                let mut path = at(&l, OUTSIDE_ANCHOR);
                 if let Some(contents) = &contents {
                     place_outside_anchor(&l, contents);
                 }
@@ -3900,15 +4288,14 @@ pub(crate) mod tests {
                     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))
                         .unwrap();
                 }
-                if case.starts_with("a link") {
-                    let elsewhere = p.0.join("elsewhere.crt");
-                    std::fs::rename(&path, &elsewhere).unwrap();
-                    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
-                    std::fs::set_permissions(
-                        p.0.join("elsewhere.crt").parent().unwrap(),
-                        std::fs::Permissions::from_mode(0o777),
-                    )
-                    .unwrap();
+                if case.starts_with("a link,") {
+                    let target = at(&l, "/etc/maknae/tls/elsewhere.crt");
+                    std::fs::rename(&path, &target).unwrap();
+                    std::os::unix::fs::symlink(&target, &path).unwrap();
+                }
+                let drop = at(&l, "/etc/maknae/drop");
+                if case.starts_with("a link to") {
+                    path = linked_through(&l, &path, &drop, 0o777);
                 }
                 let before = snapshot(&p.0);
                 store.clear_calls();
@@ -3925,11 +4312,44 @@ pub(crate) mod tests {
                         "{case}: {e}"
                     );
                     assert!(e.ends_with("; nothing was written"), "{case}: {e}");
+                    if case.starts_with("a link to") {
+                        assert!(e.contains(&drop.display().to_string()), "{case}: {e}");
+                    }
                 }
                 assert_eq!(*store.calls.borrow(), [], "{case}");
                 assert_eq!(snapshot(&p.0), before, "{case}");
             }
         }
+    }
+
+    /// Moves the anchor at `path` into `dir`, made with `mode`, and configures it as
+    /// `/etc/maknae/site/ca.crt`, where `site` is a link to `dir`.
+    fn linked_through(l: &Layout<'_>, path: &Path, dir: &Path, mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::rename(path, dir.join("ca.crt")).unwrap();
+        std::os::unix::fs::symlink(dir, at(l, "/etc/maknae/site")).unwrap();
+        configure(
+            l,
+            &VAULT_INSIDE.replace(OUTSIDE_ANCHOR, "/etc/maknae/site/ca.crt"),
+        );
+        at(l, "/etc/maknae/site/ca.crt")
+    }
+
+    #[tokio::test]
+    async fn the_same_link_to_a_directory_only_root_writes_is_read() {
+        let p = Prefix::new("link-kept");
+        let l = layout(&p, false);
+        configure(&l, VAULT_INSIDE);
+        let outside = outside_ca();
+        let path = place_outside_anchor(&l, &outside);
+        linked_through(&l, &path, &at(&l, "/etc/maknae/kept"), 0o755);
+        first_start(&Recording::default(), &l, NOW).await.unwrap();
+        assert_eq!(
+            der(&at(&l, "/etc/maknae/tls/maknae-int-ca.crt")),
+            maknae_vault::certificate_der_from_pem(&outside).unwrap()
+        );
     }
 
     #[tokio::test]
