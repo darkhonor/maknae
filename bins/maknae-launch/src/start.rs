@@ -27,12 +27,12 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
     use maknae_config::{LAUNCH_DIR, LAUNCH_FILE};
     use std::path::{Path, PathBuf};
 
-    let internal = maknae_vault::init_crypto(Path::new(maknae_vault::HOST_EXTERNAL_PATH))?.internal;
     let uid = maknae_io::effective_uid();
     let runtime_dir =
         boot::open_dir("--runtime-dir", &dirs.runtime, uid).map_err(|e| e.to_string())?;
     boot::open_dir("--socket-dir", &dirs.socket, uid).map_err(|e| e.to_string())?;
     let state_dir = boot::open_dir("--state-dir", &dirs.state, uid).map_err(|e| e.to_string())?;
+    let internal = maknae_vault::init_crypto(Path::new(maknae_vault::HOST_EXTERNAL_PATH))?.internal;
     let config_dir = Path::new("/etc/maknae");
     let site_file = Path::new(LAUNCH_DIR).join(LAUNCH_FILE);
     let site = maknae_config::load_launch_file_if_present(&site_file).map_err(|e| e.to_string())?;
