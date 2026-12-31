@@ -13,7 +13,6 @@ pub(crate) mod tui;
 pub(crate) mod viewport;
 pub(crate) mod wrap;
 
-use maknae_client::TaskLine;
 use nix::errno::Errno;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use term::TermError;
@@ -24,38 +23,77 @@ pub(crate) fn dup(fd: BorrowedFd<'_>, err: fn(Errno) -> TermError) -> Result<Own
         .map_err(|e| err(Errno::from_raw(e.raw_os_error().unwrap_or(0))))
 }
 
-/// The connection and the standing, as the header names them: one at a time.
+/// The connection, as the header names it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HeaderState {
     LoginEnded,
     Unreachable,
     Unreadable,
     Clock,
-    Removed,
-    Contained,
-    Withdrawn,
     Connecting,
     Connected,
 }
 
-/// The tasks shown and how many of them are on hold.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Counts {
-    pub tasks: usize,
-    pub held: usize,
-}
-
-/// What the header and the task line are worded from.
+/// What the header is worded from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Summary {
     pub state: HeaderState,
-    /// `None` until the whole task list was read, and once the login ended.
-    pub counts: Option<Counts>,
+    /// The agents the person may task, while the last agent list was complete.
+    pub agents: Option<usize>,
+    /// The open tasks, once every listed agent's tasks were read.
+    pub tasks: Option<usize>,
+    pub held: usize,
+    /// Reports at the kernel, behind `/inbox`.
+    pub inbox: usize,
+    /// Reports read and waiting for room in the conversation.
     pub reports_waiting: usize,
     pub notice_waiting: bool,
-    pub newest: Option<TaskLine>,
-    /// The clock reading the task's elapsed time is as of.
-    pub at_ms: u64,
+    /// The counts are as last known.
+    pub stale: bool,
+    /// A complete, current agent list gave no agent a report.
+    pub nothing_waiting: bool,
+}
+
+/// Where Enter would send what is typed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Aimed {
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 7"))]
+    Nobody,
+    /// The input begins with `@` and names no listed agent.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 7"))]
+    Unknown,
+    Agent {
+        name: String,
+        /// The agent's standing when it is not enrolled.
+        standing: Option<&'static str>,
+        /// A request sent now would be given to it.
+        sends: bool,
+    },
+}
+
+/// A list drawn above the input: `/tasks` or `/agents`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Listing {
+    pub title: String,
+    pub rows: Vec<ListRow>,
+    /// What follows "n more" when rows are left out.
+    pub more: &'static str,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct ListRow {
+    pub mark: Option<RowMark>,
+    pub text: String,
+}
+
+/// A task row's indicator.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by task 7"))]
+pub(crate) enum RowMark {
+    Held,
+    /// The spinner's frame.
+    Running(char),
+    Still,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -64,11 +102,44 @@ pub struct MenuItem {
     pub help: String,
 }
 
-/// The screen's caller: what its header and task line are worded from, and
-/// which commands a `/` offers.
+/// The screen's caller: what its header, pill, input and list are worded
+/// from, which commands a `/` offers, and what Tab adds.
 pub(crate) trait Commands {
     fn summary(&self) -> Summary;
     fn menu(&self, prefix: &str) -> Vec<MenuItem>;
+    fn aim(&self, line: &str) -> Aimed;
+    fn listing(&self) -> Option<Listing>;
+    /// The agents with reports behind `/inbox`, in list order.
+    fn waiting(&self) -> Vec<(String, u32)>;
+    fn complete(&self, line: &str) -> Option<String>;
+    /// Every agent's name, by `Who`.
+    fn names(&self) -> &[String];
+}
+
+/// What Tab adds to `line`, the start of one of `names` with no white space
+/// typed yet: the rest and a space when one matches, else what every match shares.
+pub(crate) fn complete<'n>(line: &str, names: impl IntoIterator<Item = &'n str>) -> Option<String> {
+    if line.contains(char::is_whitespace) {
+        return None;
+    }
+    let mut found = names.into_iter().filter(|name| name.starts_with(line));
+    let first = found.next()?;
+    let mut shared = first;
+    let mut several = false;
+    for name in found {
+        several = true;
+        let common = shared
+            .char_indices()
+            .zip(name.chars())
+            .find(|((_, a), b)| a != b)
+            .map_or(shared.len().min(name.len()), |((at, _), _)| at);
+        shared = &shared[..common];
+    }
+    let rest = &shared[line.len()..];
+    if several {
+        return (!rest.is_empty()).then(|| rest.into());
+    }
+    Some(format!("{rest} "))
 }
 
 #[cfg(test)]

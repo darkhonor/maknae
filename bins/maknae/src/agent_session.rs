@@ -9,21 +9,21 @@ use crate::screen::term::{both_terminals, Session, TermError};
 use crate::screen::tui::screen::ScreenError;
 use crate::screen::tui::theme::Look;
 use crate::screen::tui::view::Facts;
-use crate::screen::{Commands, MenuItem, Summary};
+use crate::screen::{Aimed, Commands, HeaderState, Listing, MenuItem, Summary};
 use crate::stderr::errln;
 use crate::tasking::session;
 use crate::tasking::text::{self, Words};
 use maknae_agent::hints::{choose, token_servers, ChooseBound, Forge, Links, RemoteUrl, Remotes};
 use maknae_client::{
-    alloc_of, Alloc, Answer, Body, Conversation, Entered, EntryId, Failure, Flow, Op, Standing,
-    Untrusted,
+    alloc_of, Alloc, Answer, Body, Conversation, Entered, EntryId, Failure, Flow, Link, Op,
+    Standing, Untrusted,
 };
 use maknae_config::{AgentId, Document, TransportConfig};
 use maknae_loop::tasker::{AgentRoster, TaskerClient, TaskerError};
 use maknae_loop::workdir::Unreadable;
 use maknae_proto::{
-    AgentStanding, Binding, BindingRequest, BoardUnseen, ForgeTokens, SecretText, StoppedAllView,
-    TaskCursor, TaskPage, TaskRef, TaskReportPage, TaskView,
+    Binding, BindingRequest, BoardUnseen, ForgeTokens, SecretText, StoppedAllView, TaskCursor,
+    TaskPage, TaskRef, TaskReportPage, TaskView,
 };
 use maknae_vault::{ControlTrust, SanRule};
 use std::path::{Path, PathBuf};
@@ -649,8 +649,6 @@ pub(crate) async fn open<T: Tasker, S: TokenSupply>(
     match io {
         Io::Screen(enter) => {
             let facts = facts(
-                &roster,
-                kernel.agent.as_str(),
                 workdir.cwd.as_deref(),
                 maknae_io::session_home().as_deref(),
                 &kernel.hints,
@@ -695,14 +693,56 @@ struct Screen {
     book: session::Session,
     ops: mpsc::UnboundedSender<Op>,
     start: Instant,
+    names: [String; 1],
 }
 
 impl Commands for Screen {
     fn summary(&self) -> Summary {
-        self.book.summary()
+        let book = self.book.book();
+        let state = match (book.stopped(), book.link()) {
+            (true, _) => HeaderState::LoginEnded,
+            (_, Link::Unreachable) => HeaderState::Unreachable,
+            (_, Link::Unreadable) => HeaderState::Unreadable,
+            (_, Link::Clock) => HeaderState::Clock,
+            (_, Link::Connecting) => HeaderState::Connecting,
+            (_, Link::Connected) => HeaderState::Connected,
+        };
+        let read = !book.stopped() && book.list_read();
+        Summary {
+            state,
+            agents: None,
+            tasks: read.then(|| book.tasks().len()),
+            held: book.held().len(),
+            inbox: 0,
+            reports_waiting: book.reports_waiting(),
+            notice_waiting: book.notices_waiting() > 0,
+            stale: !matches!(state, HeaderState::Connecting | HeaderState::Connected),
+            nothing_waiting: false,
+        }
     }
     fn menu(&self, prefix: &str) -> Vec<MenuItem> {
         text::menu(prefix)
+    }
+    fn aim(&self, _line: &str) -> Aimed {
+        let standing = self.book.book().standing();
+        Aimed::Agent {
+            name: self.names[0].clone(),
+            standing: text::standing_word(standing),
+            sends: standing == Standing::Enrolled && !self.book.stopped(),
+        }
+    }
+    fn listing(&self) -> Option<Listing> {
+        None
+    }
+    fn waiting(&self) -> Vec<(String, u32)> {
+        Vec::new()
+    }
+    fn complete(&self, line: &str) -> Option<String> {
+        let names = text::menu(line);
+        crate::screen::complete(line, names.iter().map(|item| item.name.as_str()))
+    }
+    fn names(&self) -> &[String] {
+        &self.names
     }
 }
 
@@ -774,6 +814,7 @@ async fn full_screen<T: Tasker, S: TokenSupply>(
         book,
         ops: op_tx,
         start,
+        names: [kernel.agent.as_str().to_owned()],
     };
     let page = Page::new(conversation, screen.book.words().clone());
     let look = Look::from_env(
@@ -816,28 +857,9 @@ fn screen_end(result: Result<Exit, ScreenError>, stopped: bool) -> End {
     }
 }
 
-/// What the screen says of where the session runs: the agents the person may
-/// task, the working directory with the home as `~`, and the repositories a
-/// request sent now would ask to bind.
-fn facts(
-    roster: &AgentRoster,
-    agent: &str,
-    cwd: Option<&Path>,
-    home: Option<&Path>,
-    hints: &Hints,
-) -> Facts {
-    let decided = roster.undecided == 0
-        && roster
-            .entries
-            .iter()
-            .all(|e| e.standing != AgentStanding::Undecided);
-    let agents = decided.then(|| {
-        roster
-            .entries
-            .iter()
-            .filter(|e| e.standing == AgentStanding::Enrolled)
-            .count()
-    });
+/// What the screen says of where the session runs: the working directory with
+/// the home as `~`, and the repositories a request sent now would ask to bind.
+fn facts(cwd: Option<&Path>, home: Option<&Path>, hints: &Hints) -> Facts {
     let directory = cwd.map_or_else(String::new, |cwd| {
         match home.and_then(|home| cwd.strip_prefix(home).ok()) {
             Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
@@ -853,8 +875,6 @@ fn facts(
         Some(ChooseBound::TASK),
     );
     Facts {
-        agent: agent.to_owned(),
-        agents,
         directory,
         binds: chosen
             .bindings
@@ -2462,25 +2482,14 @@ mod tests {
     }
 
     #[test]
-    fn facts_count_the_agents_a_person_may_task_and_name_what_a_request_would_bind() {
-        let roster = Fake::new(
-            &[
-                ("hobi", AgentStanding::Enrolled),
-                ("jin", AgentStanding::Withdrawn),
-                ("suga", AgentStanding::Enrolled),
-            ],
-            0,
-        )
-        .roster;
+    fn facts_name_the_directory_and_what_a_request_would_bind() {
         let hints = Hints {
             forges: Some(vec![github()]),
             remotes: remote_of("https://github.com/example/site.git"),
         };
         let home = Path::new("/home/alex");
-        let at = |cwd: Option<&str>| facts(&roster, "hobi", cwd.map(Path::new), Some(home), &hints);
+        let at = |cwd: Option<&str>| facts(cwd.map(Path::new), Some(home), &hints);
         let got = at(Some("/home/alex/src/site"));
-        assert_eq!(got.agent, "hobi");
-        assert_eq!(got.agents, Some(2));
         assert_eq!(got.directory, "~/src/site");
         assert_eq!(got.binds, ["example/site"]);
         for (cwd, shown) in [
@@ -2495,36 +2504,9 @@ mod tests {
             forges: Some(vec![github()]),
             remotes: Remotes(Vec::new()),
         };
-        assert!(facts(&roster, "hobi", None, None, &unbound)
-            .binds
-            .is_empty());
-        let homeless = facts(&roster, "hobi", Some(Path::new("/srv")), None, &hints);
+        assert!(facts(None, None, &unbound).binds.is_empty());
+        let homeless = facts(Some(Path::new("/srv")), None, &hints);
         assert_eq!(homeless.directory, "/srv");
-    }
-
-    #[test]
-    fn facts_count_no_agents_while_any_agent_is_undecided() {
-        let hints = Hints {
-            forges: None,
-            remotes: Remotes(Vec::new()),
-        };
-        let decided = [
-            ("hobi", AgentStanding::Enrolled),
-            ("jin", AgentStanding::Contained),
-        ];
-        let undecided = [
-            ("hobi", AgentStanding::Enrolled),
-            ("jin", AgentStanding::Undecided),
-        ];
-        for (entries, unnamed, want) in [
-            (&decided[..], 0, Some(1)),
-            (&decided[..], 1, None),
-            (&undecided[..], 0, None),
-        ] {
-            let roster = Fake::new(entries, unnamed).roster;
-            let got = facts(&roster, "hobi", None, None, &hints);
-            assert_eq!(got.agents, want, "{entries:?} {unnamed}");
-        }
     }
 
     #[test]

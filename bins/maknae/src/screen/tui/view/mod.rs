@@ -6,8 +6,8 @@ use crate::screen::editor::Editor;
 use crate::screen::escape::{display_piece, DISPLAY_PIECE_MAX};
 use crate::screen::rows::{draw_text, text_rows, Page, Row};
 use crate::screen::viewport::{Pos, Viewport};
-use crate::screen::{HeaderState, MenuItem, Summary};
-use crate::tasking::text::{header_state, spin, task_words, warns};
+use crate::screen::{Aimed, HeaderState, Listing, MenuItem, RowMark, Summary};
+use crate::tasking::text::{header_state, warns};
 use maknae_client::{Body, EntryId, FixedText, Flow};
 use maknae_proto::BannerSpec;
 use ratatui::buffer::Buffer;
@@ -26,7 +26,8 @@ pub(crate) const TEXT_COLS_MAX: u16 = 110;
 /// The columns of an entry's mark, between the frame's edge and the text.
 const GUTTER: u16 = 2;
 const INPUT_ROWS_MAX: usize = 3;
-const MENU_ROWS_MAX: usize = 9;
+const MENU_ROWS_MAX: usize = 10;
+const LIST_ROWS_MAX: usize = 12;
 const MENU_COLS: u16 = 62;
 /// The widest the conversation and the input are drawn, from the window's left edge.
 const BLOCK_COLS_MAX: u16 = 130;
@@ -69,13 +70,11 @@ const STICK_COLS: u16 = 11;
 const LARGE_COLS: u16 = 65;
 const SMALL_FIRST_COLS: u16 = 62;
 const TAGLINE: &str = "the youngest in the room. asks the kernel first.";
-const HINT_COLS: u16 = 7;
+const HINT_COLS: u16 = 9;
+const TOO_SHORT: &str = " the window is too short for the list ";
 
 /// What the session knows of where it runs, read once at its start.
 pub(crate) struct Facts {
-    pub agent: String,
-    /// The agents the person may task, when every agent's standing was decided.
-    pub agents: Option<usize>,
     pub directory: String,
     /// What a request sent now would ask to bind.
     pub binds: Vec<String>,
@@ -89,6 +88,10 @@ pub(crate) struct Scene<'a> {
     pub viewport: &'a mut Viewport,
     pub editor: &'a Editor,
     pub menu: &'a [MenuItem],
+    pub aim: &'a Aimed,
+    pub listing: Option<&'a Listing>,
+    /// The agents with reports behind `/inbox`, in list order.
+    pub waiting: &'a [(String, u32)],
 }
 
 /// Draws the session's regions into a buffer, every string escaped and placed by
@@ -170,7 +173,7 @@ impl View {
         }
 
         let summary = scene.summary;
-        let header = Header::new(summary, scene.facts.agents, self.look);
+        let header = Header::new(summary, scene.waiting, self.look);
         let state = header.state();
         let counts = header.counts();
         let news = header.news();
@@ -189,7 +192,6 @@ impl View {
         let state_row = take(&mut spare, state_own);
         let counts_row = take(&mut spare, counts_own);
         let news_row = take(&mut spare, !news_beside && !news.is_empty());
-        let task_row = take(&mut spare, summary.newest.is_some());
         let mut shown = 1;
         while shown < self.input.len().min(INPUT_ROWS_MAX) && take(&mut spare, true) {
             shown += 1;
@@ -230,17 +232,18 @@ impl View {
 
         let bottom = h - 1 - b;
         let input_top = bottom - u16::try_from(shown).unwrap_or(0) - 2;
+        let listing = scene.listing.filter(|_| scene.menu.is_empty());
+        let wanted = match listing {
+            Some(listing) => listing.rows.len().min(LIST_ROWS_MAX),
+            None => scene.menu.len().min(MENU_ROWS_MAX),
+        };
         let below = |tag: bool| {
             let mut spare = spare;
             let tag_row = take(&mut spare, tag);
             let items = if spare < 3 {
                 0
             } else {
-                scene
-                    .menu
-                    .len()
-                    .min(MENU_ROWS_MAX)
-                    .min(usize::from(spare - 2))
+                wanted.min(usize::from(spare - 2))
             };
             let menu_rows = if items > 0 {
                 u16::try_from(items).unwrap_or(0) + 2
@@ -248,7 +251,7 @@ impl View {
                 0
             };
             let menu_top = input_top - menu_rows;
-            let region_end = menu_top - u16::from(task_row) - u16::from(tag_row);
+            let region_end = menu_top - u16::from(tag_row);
             (tag_row, items, menu_top, region_end)
         };
         let text_cols = (col - 4).min(TEXT_COLS_MAX);
@@ -264,13 +267,17 @@ impl View {
                 viewport.fit(text_cols, region_end - region);
             }
         }
-        if task_row {
-            paint.task_line(1, menu_top - 1, col - 2, summary);
+        match listing {
+            Some(listing) if items > 0 => {
+                paint.list(0, menu_top, MENU_COLS.min(col), listing, items);
+            }
+            None if items > 0 => {
+                let more = scene.menu.len() - items;
+                paint.menu(0, menu_top, MENU_COLS.min(col), &scene.menu[..items], more);
+            }
+            _ => {}
         }
-        if items > 0 {
-            let more = scene.menu.len() - items;
-            paint.menu(0, menu_top, MENU_COLS.min(col), &scene.menu[..items], more);
-        }
+        let too_short = wanted > 0 && items == 0 && listing.is_some();
         let area = Rect::new(0, region, col, region_end - region);
         if let Some(top) = viewport.top(page) {
             self.width = text_cols;
@@ -285,18 +292,24 @@ impl View {
             if more && !(ended && start == Some(top)) {
                 paint.scroll_column(page, viewport.following(), top, area);
             }
-        } else if page.first_item().is_none() && scene.menu.is_empty() {
+        } else if page.first_item().is_none() && scene.menu.is_empty() && items == 0 {
             let area = Rect { width: w, ..area };
-            paint.first_screen(area, &scene.facts.agent);
+            paint.first_screen(area, scene.aim);
         }
-        let cursor = paint.input(0, input_top, col, scene.editor, &self.input, shown);
+        let sends = matches!(scene.aim, Aimed::Agent { sends: true, .. });
+        let role = if sends { Role::Agent } else { Role::Accent };
+        let cursor = paint.input(0, input_top, col, scene.editor, &self.input, shown, role);
         let waiting = !(one_row || news_row) && header.waiting();
-        paint.bottom_row(
-            bottom,
-            scene.facts,
-            viewport.following(),
-            waiting.then(|| header.waiting_pill()),
-        );
+        let pill = if too_short {
+            Some(Part::new(TOO_SHORT, Role::WarnPill))
+        } else {
+            waiting.then(|| header.waiting_pill())
+        };
+        let keys = Keys {
+            following: viewport.following(),
+            list: listing.is_some(),
+        };
+        paint.bottom_row(bottom, scene.facts, scene.aim, keys, pill);
         if let (Some(spec), Some(Some(x))) = (scene.banner, banner_x) {
             paint.banner(spec, x, 0);
             paint.banner(spec, x, h - 1);
@@ -357,19 +370,12 @@ fn take(spare: &mut u16, want: bool) -> bool {
     got
 }
 
-/// The connection is not known: the counts are as they were last read.
-fn stale(state: HeaderState) -> bool {
-    match state {
-        HeaderState::LoginEnded
-        | HeaderState::Unreachable
-        | HeaderState::Unreadable
-        | HeaderState::Clock => true,
-        HeaderState::Removed
-        | HeaderState::Contained
-        | HeaderState::Withdrawn
-        | HeaderState::Connecting
-        | HeaderState::Connected => false,
-    }
+/// What the bottom row's keys depend on.
+#[derive(Clone, Copy)]
+struct Keys {
+    following: bool,
+    /// A list is open, drawn or not.
+    list: bool,
 }
 
 fn gradient(at: usize, of: usize, _: char) -> Role {
@@ -393,18 +399,21 @@ struct Header {
     look: Look,
     state: HeaderState,
     stale: bool,
-    /// The task list was read, so the task counts are known.
-    counted: bool,
     agents: Option<(String, &'static str)>,
-    tasks: String,
-    tasks_word: &'static str,
+    tasks: Option<(String, &'static str)>,
     held: String,
-    news: String,
-    /// The news named shortly, with the held tasks, then without them.
-    brief: [String; 2],
+    /// Reports at the kernel: the tag, then the agents named one by one, then counted.
+    inbox: Option<(String, [String; 2])>,
+    /// What waits here, then named shortly with the held tasks, then without them.
+    local: [String; 3],
+    /// Only `nothing waiting` is to be said.
     quiet: bool,
     waiting: String,
 }
+
+/// The news's forms, longest first: how the reports at the kernel are named
+/// (by agent, counted, not at all), and which of the local forms follows.
+const FORMS: [(usize, usize); 5] = [(0, 0), (1, 0), (1, 1), (2, 1), (2, 2)];
 
 impl Header {
     const SEPARATOR: Part<'static> = Part {
@@ -412,16 +421,13 @@ impl Header {
         role: Role::Line,
     };
 
-    fn new(summary: &Summary, agents: Option<usize>, look: Look) -> Header {
-        let state = summary.state;
-        let stale = stale(state);
-        let counts = summary.counts;
-        let (tasks, held) = counts.map_or((0, 0), |c| (c.tasks, c.held));
+    fn new(summary: &Summary, waiting: &[(String, u32)], look: Look) -> Header {
+        let held = summary.held;
         let reports = summary.reports_waiting;
         let mut news = Vec::new();
         if reports > 0 {
             news.push(format!(
-                "{} waiting: scroll down to read on",
+                "{} waiting for room: scroll down to read on",
                 plural(reports, "report")
             ));
         }
@@ -431,46 +437,57 @@ impl Header {
         if held > 0 {
             news.push(format!("{} on hold", plural(held, "task")));
         }
-        let quiet = news.is_empty();
-        if quiet && !stale && counts.is_some() {
-            news.push("nothing waiting".to_string());
-        }
-        let waiting = match (reports, summary.notice_waiting) {
+        let room = match (reports, summary.notice_waiting) {
             (0, false) => String::new(),
             (0, true) => "a notice is waiting".to_string(),
             (n, false) => format!("{} waiting", plural(n, "report")),
             (n, true) => format!("{}, a notice waiting", plural(n, "report")),
         };
         let on_hold = (held > 0).then(|| format!("{} on hold", plural(held, "task")));
-        let brief = match (waiting.is_empty(), on_hold) {
+        let brief = match (room.is_empty(), on_hold) {
             (true, on_hold) => [
                 on_hold.clone().unwrap_or_default(),
                 on_hold.unwrap_or_default(),
             ],
-            (false, Some(on_hold)) => [format!("{waiting} · {on_hold}"), waiting.clone()],
-            (false, None) => [waiting.clone(), waiting.clone()],
+            (false, Some(on_hold)) => [format!("{room} · {on_hold}"), room.clone()],
+            (false, None) => [room.clone(), room.clone()],
         };
-        let waiting = if waiting.is_empty() {
-            waiting
+        let [with_held, without] = brief;
+        let inbox = (summary.inbox > 0).then(|| {
+            let named: Vec<String> = waiting
+                .iter()
+                .filter(|(_, n)| *n > 0)
+                .map(|(name, n)| format!("{name} {}", plural(*n as usize, "report")))
+                .collect();
+            let counted = format!("reports from {}", plural(named.len(), "agent"));
+            (
+                format!(" {} new ", summary.inbox),
+                [named.join(" · "), counted],
+            )
+        });
+        let waiting = if !room.is_empty() {
+            format!(" {room} ")
+        } else if summary.inbox > 0 {
+            format!(" {}: /inbox ", plural(summary.inbox, "report"))
         } else {
-            format!(" {waiting} ")
+            String::new()
         };
+        let quiet = news.is_empty() && inbox.is_none();
+        let count = |n: usize, one, many| (n.to_string(), if n == 1 { one } else { many });
         Header {
             look,
-            state,
-            stale,
-            counted: counts.is_some(),
-            agents: agents.map(|n| (n.to_string(), if n == 1 { " agent" } else { " agents" })),
-            tasks: tasks.to_string(),
-            tasks_word: if tasks == 1 { " task" } else { " tasks" },
+            state: summary.state,
+            stale: summary.stale,
+            agents: summary.agents.map(|n| count(n, " agent", " agents")),
+            tasks: summary.tasks.map(|n| count(n, " task", " tasks")),
             held: if held > 0 {
                 format!(" {held} held ")
             } else {
                 String::new()
             },
-            news: news.join(" · "),
-            brief,
-            quiet,
+            inbox,
+            local: [news.join(" · "), with_held, without],
+            quiet: quiet && summary.nothing_waiting && !summary.stale,
             waiting,
         }
     }
@@ -481,9 +498,6 @@ impl Header {
             | HeaderState::Unreachable
             | HeaderState::Unreadable
             | HeaderState::Clock => (Glyph::LinkDown, Role::Bad, Role::Bad),
-            HeaderState::Removed | HeaderState::Contained | HeaderState::Withdrawn => {
-                (Glyph::LinkUp, Role::Warn, Role::Warn)
-            }
             HeaderState::Connecting => (Glyph::LinkUp, Role::Dim, Role::Dim),
             HeaderState::Connected => (Glyph::LinkUp, Role::Good, Role::Dim),
         };
@@ -494,59 +508,75 @@ impl Header {
         ]
     }
 
-    /// Empty when no count is known.
+    /// Empty when no count is known and no task is held.
     fn counts(&self) -> Vec<Part<'_>> {
         let mut parts = Vec::new();
         if let Some((n, word)) = &self.agents {
             parts.extend([Part::new(n, Role::Agent), Part::new(word, Role::Text)]);
         }
-        if !self.counted {
-            return parts;
+        if let Some((n, word)) = &self.tasks {
+            if !parts.is_empty() {
+                parts.push(Self::SEPARATOR);
+            }
+            parts.extend([Part::new(n, Role::Agent), Part::new(word, Role::Text)]);
         }
-        if !parts.is_empty() {
-            parts.push(Self::SEPARATOR);
-        }
-        parts.extend([
-            Part::new(&self.tasks, Role::Agent),
-            Part::new(self.tasks_word, Role::Text),
-        ]);
         if !self.held.is_empty() {
-            parts.extend([
-                Part::new(" ", Role::Text),
-                Part::new(&self.held, Role::WarnPill),
-            ]);
+            if self.tasks.is_some() {
+                parts.push(Part::new(" ", Role::Text));
+            } else if !parts.is_empty() {
+                parts.push(Self::SEPARATOR);
+            }
+            parts.push(Part::new(&self.held, Role::WarnPill));
         }
-        if self.stale {
+        if self.stale && self.tasks.is_some() {
             parts.push(Part::new(" (last known)", Role::Dim));
         }
         parts
     }
 
+    /// The news in form `form` of [`FORMS`]; empty when nothing is to be said.
+    fn form(&self, (named, local): (usize, usize)) -> Vec<Part<'_>> {
+        let local = &self.local[local];
+        let Some((tag, words)) = &self.inbox else {
+            return match (local.is_empty(), self.quiet) {
+                (false, _) => vec![Part::new(local, Role::Warn)],
+                (true, true) => vec![Part::new("nothing waiting", Role::Dim)],
+                (true, false) => Vec::new(),
+            };
+        };
+        let mut parts = vec![Part::new(tag, Role::WarnPill)];
+        let words = words.get(named);
+        if let Some(words) = words {
+            parts.extend([Part::new(" ", Role::Text), Part::new(words, Role::Text)]);
+        }
+        if !local.is_empty() {
+            let gap = if words.is_some() { " · " } else { " " };
+            parts.extend([Part::new(gap, Role::Text), Part::new(local, Role::Warn)]);
+        }
+        parts.extend([
+            Part::new("  ", Role::Text),
+            Part::new("/inbox", Role::Accent),
+        ]);
+        parts
+    }
+
     /// Empty when nothing is to be said.
     fn news(&self) -> Vec<Part<'_>> {
-        if self.news.is_empty() {
-            return Vec::new();
-        }
-        let role = if self.quiet { Role::Dim } else { Role::Warn };
-        vec![Part::new(&self.news, role)]
+        self.form(FORMS[0])
     }
 
     /// The news in the first of its forms that is whole in `width` columns, else its shortest.
     fn news_in(&self, paint: &mut Paint<'_, '_>, width: u16) -> Vec<Part<'_>> {
-        let long = self.news();
-        if long.is_empty() || paint.fit(&long, width).is_some() {
-            return long;
+        let mut forms = FORMS.into_iter().map(|form| self.form(form)).peekable();
+        while let Some(form) = forms.next() {
+            if forms.peek().is_none() || paint.fit(&form, width).is_some() {
+                return form;
+            }
         }
-        let role = long[0].role;
-        let [held, short] = &self.brief;
-        let held = [Part::new(held, role)];
-        if paint.fit(&held, width).is_some() {
-            return held.to_vec();
-        }
-        vec![Part::new(short, role)]
+        Vec::new()
     }
 
-    /// Reports or a notice wait for room.
+    /// Reports or a notice wait for room, or reports at the kernel.
     fn waiting(&self) -> bool {
         !self.waiting.is_empty()
     }
@@ -732,39 +762,22 @@ impl Paint<'_, '_> {
         self.put(x, y + height - 1, width, edge(bl, br), role);
     }
 
-    /// The newest open task, and how many more there are.
-    fn task_line(&mut self, x: u16, y: u16, width: u16, summary: &Summary) {
-        let Some(task) = summary.newest else {
-            return;
-        };
-        let glyph = if task.running {
-            self.look.spinner(spin(summary.at_ms))
-        } else {
-            self.look.glyph(Glyph::Idle)
-        };
-        let words = task_words(&task);
-        let more = match summary.counts {
-            Some(counts) if counts.tasks > 1 => format!(" · {} more", counts.tasks - 1),
-            Some(_) | None => String::new(),
-        };
-        let parts = [
-            Part::new(glyph, Role::Accent),
-            Part::new(" ", Role::Text),
-            Part::new(&words, Role::Text),
-            Part::new(&more, Role::Dim),
-        ];
-        self.parts(x, y, width, &parts);
-    }
-
     /// The menu's first `items`, and on its bottom border how many `more` there are.
     fn menu(&mut self, x: u16, y: u16, width: u16, items: &[MenuItem], more: usize) {
         let height = u16::try_from(items.len()).unwrap_or(0) + 2;
         self.frame(Rect::new(x, y, width, height), Role::Accent);
         let inner = width - 4;
         self.parts(x + 2, y, inner, &[Part::new(" Commands ", Role::Accent)]);
+        let bottom = y + height - 1;
+        let count = format!(" {more} more ");
+        let mut border = vec![Part::new(" Tab completes ", Role::Dim)];
         if more > 0 {
-            let more = format!(" {more} more ");
-            self.right(x + 2, y + height - 1, inner, &[Part::new(&more, Role::Dim)]);
+            border.extend([Part::new("─", Role::Accent), Part::new(&count, Role::Dim)]);
+        }
+        if self.fit(&border, inner).is_some() {
+            self.right(x + 2, bottom, inner, &border);
+        } else if more > 0 {
+            self.right(x + 2, bottom, inner, &[Part::new(&count, Role::Dim)]);
         }
         let names = inner / 2;
         let name_cols = items
@@ -789,7 +802,43 @@ impl Paint<'_, '_> {
         }
     }
 
-    /// The input box from row `y`; where the cursor shows.
+    /// The list's first `rows` inner rows from row `y`, its last the count of
+    /// the rows left out when they do not all fit.
+    fn list(&mut self, x: u16, y: u16, width: u16, listing: &Listing, rows: usize) {
+        let height = u16::try_from(rows).unwrap_or(0) + 2;
+        self.frame(Rect::new(x, y, width, height), Role::Accent);
+        let inner = width - 4;
+        let title = format!(" {} ", listing.title);
+        self.parts(x + 2, y, inner, &[Part::new(&title, Role::Accent)]);
+        let cut = listing.rows.len() > rows;
+        let whole = rows - usize::from(cut);
+        for (row_y, row) in (y + 1..).zip(&listing.rows[..whole]) {
+            let (glyph, mark, role) = match row.mark {
+                Some(RowMark::Held) => (self.look.glyph(Glyph::Warning), Role::Warn, Role::Warn),
+                Some(RowMark::Running(frame)) => {
+                    (self.look.spinner(frame), Role::Accent, Role::Text)
+                }
+                Some(RowMark::Still) => (self.look.glyph(Glyph::Idle), Role::Dim, Role::Text),
+                None => ("", Role::Text, Role::Text),
+            };
+            let text_x = if row.mark.is_some() {
+                self.put(x + 2, row_y, 2, glyph.chars(), mark);
+                x + 4
+            } else {
+                x + 2
+            };
+            let left = x + 2 + inner - text_x;
+            self.parts(text_x, row_y, left, &[Part::new(&row.text, role)]);
+        }
+        if cut {
+            let more = format!("{} more{}", listing.rows.len() - whole, listing.more);
+            let row_y = y + u16::try_from(rows).unwrap_or(0);
+            self.parts(x + 2, row_y, inner, &[Part::new(&more, Role::Dim)]);
+        }
+    }
+
+    /// The input box from row `y`, its frame in `role`; where the cursor shows.
+    #[allow(clippy::too_many_arguments)]
     fn input(
         &mut self,
         x: u16,
@@ -798,9 +847,10 @@ impl Paint<'_, '_> {
         editor: &Editor,
         rows: &[Row],
         shown: usize,
+        role: Role,
     ) -> Position {
         let height = u16::try_from(shown).unwrap_or(0) + 2;
-        self.frame(Rect::new(x, y, width, height), Role::Agent);
+        self.frame(Rect::new(x, y, width, height), role);
         let text = editor.text();
         let cursor = editor.cursor();
         let text_x = x + 4;
@@ -834,7 +884,7 @@ impl Paint<'_, '_> {
                     row_y,
                     2,
                     self.look.glyph(Glyph::Prompt).chars(),
-                    Role::Agent,
+                    role,
                 );
             }
             let mut piece = Zeroizing::new([0; DISPLAY_PIECE_MAX]);
@@ -875,35 +925,88 @@ impl Paint<'_, '_> {
         cursor_at
     }
 
-    fn bottom_row(&mut self, y: u16, facts: &Facts, following: bool, waiting: Option<Part<'_>>) {
+    fn bottom_row(
+        &mut self,
+        y: u16,
+        facts: &Facts,
+        aim: &Aimed,
+        keys: Keys,
+        right: Option<Part<'_>>,
+    ) {
         let w = self.buf.area.width;
         self.buf
             .set_style(Rect::new(0, y, w, 1), self.look.style(Role::Surface));
         let full = w >= FULL_COLS;
-        let mut keys = vec![
+        let arrow = self.look.glyph(Glyph::Arrow);
+        let standing;
+        let pill: Vec<Part<'_>> = match aim {
+            Aimed::Agent {
+                name,
+                standing: word,
+                sends,
+            } => {
+                let role = if *sends {
+                    Role::AgentPill
+                } else {
+                    Role::WarnPill
+                };
+                standing = word.map(|word| format!(" · {word}")).unwrap_or_default();
+                [" TASK ", arrow, " ", name, &standing, " "]
+                    .into_iter()
+                    .map(|text| Part::new(text, role))
+                    .collect()
+            }
+            Aimed::Nobody => vec![Part::new(" nobody addressed ", Role::AccentPill)],
+            Aimed::Unknown => [" TASK ", arrow, " ? "]
+                .into_iter()
+                .map(|text| Part::new(text, Role::WarnPill))
+                .collect(),
+        };
+        let mut keys_shown = vec![
             Part::new("Enter", Role::Accent),
             Part::new(" send", Role::Dim),
         ];
         if full {
-            keys.extend([
+            keys_shown.extend([
                 Part::new("  Ctrl-J", Role::Accent),
                 Part::new(" new line", Role::Dim),
             ]);
         }
-        keys.extend(if following {
-            [
-                Part::new("  /", Role::Accent),
-                Part::new(" commands", Role::Dim),
-            ]
-        } else {
-            [
+        let at_keys = [
+            Part::new("  @", Role::Accent),
+            Part::new(" agent", Role::Dim),
+        ];
+        let mut tail = Vec::new();
+        if !keys.following {
+            tail.extend([
                 Part::new("  End", Role::Accent),
                 Part::new(" newest", Role::Dim),
-            ]
-        });
-        let right = match waiting {
+            ]);
+        }
+        if keys.list {
+            tail.extend([
+                Part::new("  Esc", Role::Accent),
+                Part::new(" closes", Role::Dim),
+            ]);
+        } else if keys.following {
+            tail.extend([
+                Part::new("  /", Role::Accent),
+                Part::new(" commands", Role::Dim),
+            ]);
+        }
+        let right = match right {
             Some(pill) => vec![pill],
-            None => keys,
+            None => {
+                let with_at = [&keys_shown[..], &at_keys, &tail].concat();
+                let room = self
+                    .fit(&with_at, w - 1)
+                    .map_or(0, |cols| (w - 1 - cols).saturating_sub(1));
+                if self.fit(&pill, room).is_some() {
+                    with_at
+                } else {
+                    [&keys_shown[..], &tail].concat()
+                }
+            }
         };
         let at = self.right(0, y, w - 1, &right);
         let more = facts
@@ -914,13 +1017,6 @@ impl Paint<'_, '_> {
             .map(|n| format!(" +{n}"))
             .unwrap_or_default();
         let room = at.saturating_sub(1);
-        let pill = [
-            Part::new(" TASK ", Role::AgentPill),
-            Part::new(self.look.glyph(Glyph::Arrow), Role::AgentPill),
-            Part::new(" ", Role::AgentPill),
-            Part::new(&facts.agent, Role::AgentPill),
-            Part::new(" ", Role::AgentPill),
-        ];
         let mut used = self.parts(0, y, room, &pill);
         if !full || self.fit(&pill, room).is_none() {
             return;
@@ -976,6 +1072,17 @@ impl Paint<'_, '_> {
                 }
                 if lead.head && row + 1 == lead_rows {
                     self.put(mark_x, y, 5, " you ".chars(), Role::AccentPill);
+                    if let Some((name, add)) = page.to(item) {
+                        let number = add.map(|n| format!(" #{n}")).unwrap_or_default();
+                        let to = [
+                            Part::new(self.look.glyph(Glyph::Arrow), Role::AgentStrong),
+                            Part::new(" ", Role::AgentStrong),
+                            Part::new(name, Role::AgentStrong),
+                            Part::new(&number, Role::AgentStrong),
+                        ];
+                        let x = mark_x + 6;
+                        self.parts(x, y, area.x + area.width - 1 - x, &to);
+                    }
                 }
                 y += 1;
             }
@@ -1074,12 +1181,19 @@ impl Paint<'_, '_> {
     }
 
     /// The lightstick, the logo when there is room, the tagline and the hints.
-    fn first_screen(&mut self, area: Rect, agent: &str) {
-        let hints = [
-            ("type", ["ask ", agent, " for something; it becomes a task"]),
-            ("/", ["commands", "", ""]),
-            ("/bye", ["leave; tasks keep running", "", ""]),
-        ];
+    fn first_screen(&mut self, area: Rect, aim: &Aimed) {
+        let hints = match aim {
+            Aimed::Agent { name, .. } => [
+                ("type", ["a task for ", name.as_str(), ""]),
+                ("@name", ["one task for another agent", "", ""]),
+                ("/", ["commands", "", ""]),
+            ],
+            Aimed::Nobody | Aimed::Unknown => [
+                ("@name", ["address an agent", "", ""]),
+                ("/agents", ["the agents you can task", "", ""]),
+                ("/", ["commands", "", ""]),
+            ],
+        };
         let stick = if self.look.console {
             CONSOLE_STICK
         } else {

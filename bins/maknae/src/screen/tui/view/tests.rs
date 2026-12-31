@@ -1,15 +1,16 @@
 use super::*;
 use crate::screen::editor::Editor;
 use crate::screen::keys::Key;
+use crate::screen::rows::push_desk;
 use crate::screen::rows::{push_report, push_request, Page, EARLIER_OUTPUT_DROPPED};
 use crate::screen::tui::place::unsure;
 use crate::screen::tui::theme::{Depth, Glyph, Look, Role};
 use crate::screen::viewport::{Scroll, Viewport};
-use crate::screen::{Counts, HeaderState, MenuItem, Summary};
+use crate::screen::{Aimed, HeaderState, ListRow, Listing, MenuItem, RowMark, Summary};
 use crate::tasking::session::Session;
-use crate::tasking::text::{header_state, spin, task_words, Words, CLOCK, SPINNER};
-use maknae_client::{Answer, Conversation, Failure, Op, Standing, TaskLine};
-use maknae_proto::{BannerColor, BannerSpec, TaskReportPage, TaskState};
+use crate::tasking::text::{header_state, Words, CLOCK};
+use maknae_client::{Answer, Conversation, Failure, Op, Standing};
+use maknae_proto::{BannerColor, BannerSpec, TaskReportPage};
 use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Modifier;
@@ -23,14 +24,11 @@ const CONSOLE: Look = Look {
     depth: Depth::Indexed,
     console: true,
 };
-const STATES: [HeaderState; 9] = [
+const STATES: [HeaderState; 6] = [
     HeaderState::LoginEnded,
     HeaderState::Unreachable,
     HeaderState::Unreadable,
     HeaderState::Clock,
-    HeaderState::Removed,
-    HeaderState::Contained,
-    HeaderState::Withdrawn,
     HeaderState::Connecting,
     HeaderState::Connected,
 ];
@@ -50,6 +48,9 @@ struct Fixture {
     viewport: Viewport,
     editor: Editor,
     menu: Vec<MenuItem>,
+    aim: Aimed,
+    listing: Option<Listing>,
+    waiting: Vec<(String, u32)>,
 }
 
 impl Fixture {
@@ -58,8 +59,6 @@ impl Fixture {
             view: View::new(look),
             banner: None,
             facts: Facts {
-                agent: "hobi".into(),
-                agents: Some(3),
                 directory: "~/src/site".into(),
                 binds: vec!["example/site".into()],
             },
@@ -68,6 +67,9 @@ impl Fixture {
             viewport: Viewport::new(),
             editor: Editor::new(1 << 12),
             menu: Vec::new(),
+            aim: hobi(),
+            listing: None,
+            waiting: Vec::new(),
         }
     }
 
@@ -97,6 +99,9 @@ impl Fixture {
                 viewport: &mut self.viewport,
                 editor: &self.editor,
                 menu: &self.menu,
+                aim: &self.aim,
+                listing: self.listing.as_ref(),
+                waiting: &self.waiting,
             },
             &mut buf,
         );
@@ -132,27 +137,54 @@ impl Fixture {
     }
 }
 
+/// The connection is not known, so the counts are as they were last read.
+fn stale(state: HeaderState) -> bool {
+    matches!(
+        state,
+        HeaderState::LoginEnded
+            | HeaderState::Unreachable
+            | HeaderState::Unreadable
+            | HeaderState::Clock
+    )
+}
+
 fn summary(state: HeaderState) -> Summary {
     Summary {
         state,
-        counts: counts(0, 0),
+        agents: Some(3),
+        tasks: Some(0),
+        held: 0,
+        inbox: 0,
         reports_waiting: 0,
         notice_waiting: false,
-        newest: None,
-        at_ms: 0,
+        stale: stale(state),
+        nothing_waiting: !stale(state),
     }
 }
 
-fn counts(tasks: usize, held: usize) -> Option<Counts> {
-    Some(Counts { tasks, held })
+fn hobi() -> Aimed {
+    Aimed::Agent {
+        name: "hobi".into(),
+        standing: None,
+        sends: true,
+    }
 }
 
-fn task(number: u32, running: bool) -> TaskLine {
-    TaskLine {
-        number,
-        state: Some(TaskState::Working),
-        elapsed_secs: 75,
-        running,
+/// A task list of `n` rows, `#1` to `#n`, the first held and the rest running.
+fn task_list(n: u32) -> Listing {
+    Listing {
+        title: format!("Tasks · {n} open"),
+        rows: (1..=n)
+            .map(|k| ListRow {
+                mark: Some(if k == 1 {
+                    RowMark::Held
+                } else {
+                    RowMark::Running('⠋')
+                }),
+                text: format!("#{k} hobi working 1:15"),
+            })
+            .collect(),
+        more: ": /status lists every one",
     }
 }
 
@@ -300,15 +332,12 @@ fn on_a_wide_window_everything_of_the_conversation_stays_in_the_left_130_columns
     f.scroll(Scroll::Up(10));
     f.shown(200, 46);
     f.page.store.push_note("newest").unwrap();
-    f.summary.newest = Some(task(2, false));
     f.menu(&["/stop"]);
     let (buf, _) = f.draw(200, 46);
     let menu = has_row(&buf, "Commands").unwrap();
     assert_eq!(buf[(0, menu)].symbol(), "╭");
-    let idle = TRUE.glyph(Glyph::Idle);
-    assert!(row(&buf, menu - 1).starts_with(&format!(" {idle} ")));
     let tag = has_row(&buf, "End to jump").unwrap();
-    assert_eq!(tag, menu - 2);
+    assert_eq!(tag, menu - 1);
     let text = row(&buf, tag);
     let text = text.trim();
     let at = (130 - text.chars().count() as u16 - 2) / 2;
@@ -324,18 +353,19 @@ fn on_a_wide_window_everything_of_the_conversation_stays_in_the_left_130_columns
 fn the_console_frame_has_no_bold_cell_and_none_of_the_refused_glyphs() {
     let refused = |c: char| "✦✧❯→╭╮╰╯".contains(c) || ('\u{2800}'..='\u{28ff}').contains(&c);
     let mut first = Fixture::new(CONSOLE);
-    first.summary.newest = Some(task(1, true));
-    first.summary.counts = counts(1, 0);
+    first.summary.tasks = Some(1);
     let mut busy = Fixture::said(CONSOLE);
     busy.summary = Summary {
-        counts: counts(2, 1),
+        tasks: Some(2),
+        held: 1,
         reports_waiting: 1,
-        newest: Some(task(2, true)),
         ..summary(HeaderState::Connected)
     };
     busy.menu(&["/stop", "/status"]);
     busy.typed("/");
-    for f in [&mut first, &mut busy] {
+    let mut listed = Fixture::said(CONSOLE);
+    listed.listing = Some(task_list(2));
+    for f in [&mut first, &mut busy, &mut listed] {
         let (buf, _) = f.draw(80, 25);
         for y in 0..25 {
             for x in 0..80 {
@@ -351,8 +381,10 @@ fn the_console_frame_has_no_bold_cell_and_none_of_the_refused_glyphs() {
     }
     let (buf, _) = first.draw(80, 25);
     assert!(all(&buf).contains('•'), "{}", all(&buf));
+    let (buf, _) = listed.draw(80, 25);
+    assert!(all(&buf).contains("* #2 hobi working"), "{}", all(&buf));
+    assert!(all(&buf).contains("! #1 hobi"), "{}", all(&buf));
     let (buf, _) = busy.draw(80, 25);
-    assert!(all(&buf).contains("* #2 working"), "{}", all(&buf));
     assert!(all(&buf).contains("TASK > hobi"));
 }
 
@@ -360,7 +392,7 @@ fn the_console_frame_has_no_bold_cell_and_none_of_the_refused_glyphs() {
 fn a_window_below_the_minimum_shows_only_the_notice_between_its_banners_and_growing_back_restores()
 {
     let mut f = Fixture::said(TRUE).with_banner("UNCLASSIFIED//TEST", Some(BannerColor::Green));
-    f.summary.newest = Some(task(1, true));
+    f.listing = Some(task_list(1));
     let (before, _) = f.draw(40, 12);
     let banner = centred("UNCLASSIFIED//TEST", 40);
     for (w, h) in [(40, 11), (39, 12)] {
@@ -441,7 +473,11 @@ fn a_banner_past_the_bytes_of_1022_columns_is_drawn_whole_when_too_small_at_1024
 fn the_row_buffer_holds_the_widest_row_and_never_grows() {
     let hostile = "\u{1b}".repeat(4096);
     let mut f = Fixture::new(TRUE).with_banner(&hostile[..4], None);
-    f.facts.agent = hostile.clone();
+    f.aim = Aimed::Agent {
+        name: hostile.clone(),
+        standing: None,
+        sends: true,
+    };
     f.facts.directory = hostile.clone();
     f.menu = vec![MenuItem {
         name: hostile.clone(),
@@ -575,7 +611,11 @@ fn hostile_text_in_the_header_the_bottom_row_the_menu_and_the_banner_is_escaped(
     let hostile = "\u{1b}[2J\u{202e}\n";
     let shown = "\\u{001b}[2J\\u{202e}\\u{000a}";
     let mut f = Fixture::said(TRUE).with_banner(&format!("B{hostile}"), None);
-    f.facts.agent = format!("hobi{hostile}");
+    f.aim = Aimed::Agent {
+        name: format!("hobi{hostile}"),
+        standing: None,
+        sends: true,
+    };
     f.facts.directory = format!("~/{hostile}dir");
     f.facts.binds = vec![format!("repo{hostile}"), "two".into()];
     f.menu = vec![MenuItem {
@@ -585,7 +625,7 @@ fn hostile_text_in_the_header_the_bottom_row_the_menu_and_the_banner_is_escaped(
     f.typed("/");
     let (buf, _) = f.draw(200, 46);
     let mut first = Fixture::new(TRUE).with_banner(&format!("B{hostile}"), None);
-    first.facts.agent = f.facts.agent.clone();
+    first.aim = f.aim.clone();
     let (home, _) = first.draw(200, 46);
     for buf in [&buf, &home] {
         for cell in &buf.content {
@@ -608,7 +648,7 @@ fn hostile_text_in_the_header_the_bottom_row_the_menu_and_the_banner_is_escaped(
     let text = all(&buf);
     assert!(text.contains("/x\\u{001b}[H"), "{text}");
     assert!(text.contains(&format!("help{shown}")), "{text}");
-    assert!(all(&home).contains(&format!("ask hobi{shown} for something")));
+    assert!(all(&home).contains(&format!("a task for hobi{shown}")));
 }
 
 #[test]
@@ -646,20 +686,19 @@ fn a_header_line_that_does_not_fit_beside_the_logo_gets_its_own_row() {
 }
 
 #[test]
-fn spare_rows_go_to_the_state_the_news_and_the_task_line_in_that_order() {
+fn spare_rows_go_to_the_state_then_the_news() {
     let mut f = Fixture::said(TRUE);
     f.summary = Summary {
-        counts: counts(1, 0),
+        tasks: Some(1),
         reports_waiting: 1,
-        newest: Some(task(4, false)),
         ..summary(HeaderState::Clock)
     };
-    let news = "1 report waiting: scroll down to read on";
-    for (h, state, news_row, task_line) in [
-        (10, None, None, false),
-        (11, Some(2), None, false),
-        (12, Some(2), Some(3), false),
-        (13, Some(2), Some(3), true),
+    let news = "1 report waiting for room: scroll down to read on";
+    for (h, state, news_row, conversation) in [
+        (10, None, None, 3),
+        (11, Some(2), None, 3),
+        (12, Some(2), Some(3), 3),
+        (13, Some(2), Some(3), 4),
     ] {
         let (buf, _) = f.draw(60, h);
         let own = (2..h).find(|&y| row(&buf, y).ends_with(CLOCK));
@@ -670,9 +709,7 @@ fn spare_rows_go_to_the_state_the_news_and_the_task_line_in_that_order() {
             "{h}"
         );
         let (top, _) = input_top(&buf);
-        let line = has_row(&buf, "#4 working");
-        assert_eq!(line.is_some(), task_line, "{h}");
-        assert_eq!(conversation_rows(&buf, line.unwrap_or(top)), 3, "{h}");
+        assert_eq!(conversation_rows(&buf, top), conversation, "{h}");
         assert_eq!(
             row(&buf, h - 1).ends_with(" 1 report waiting"),
             news_row.is_none(),
@@ -682,40 +719,41 @@ fn spare_rows_go_to_the_state_the_news_and_the_task_line_in_that_order() {
 }
 
 #[test]
-fn a_stale_state_marks_the_counts_last_known_and_never_says_nothing_waiting() {
-    for state in STATES {
-        let stale = matches!(
-            state,
-            HeaderState::LoginEnded
-                | HeaderState::Unreachable
-                | HeaderState::Unreadable
-                | HeaderState::Clock
-        );
+fn a_stale_summary_marks_the_counts_last_known_and_never_says_nothing_waiting() {
+    let cases = STATES
+        .map(|state| (state, stale(state)))
+        .into_iter()
+        .chain([
+            (HeaderState::Connected, true),
+            (HeaderState::Connecting, true),
+        ]);
+    for (state, stale) in cases {
         let known = !matches!(state, HeaderState::Connecting | HeaderState::LoginEnded);
-        let read = |tasks, held| counts(tasks, held).filter(|_| known);
         let mut f = Fixture::said(TRUE);
         f.summary = Summary {
-            counts: read(2, 0),
-            newest: Some(task(2, false)),
+            tasks: known.then_some(2),
+            stale,
+            nothing_waiting: known,
             ..summary(state)
         };
+        let at = format!("{state:?} {stale}");
         let (buf, _) = f.draw(200, 46);
         let header = format!("{}\n{}\n{}", row(&buf, 0), row(&buf, 1), row(&buf, 2));
-        assert!(header.contains(header_state(state)), "{state:?} {header}");
-        assert_eq!(header.contains("(last known)"), stale && known, "{state:?}");
+        assert!(header.contains(header_state(state)), "{at} {header}");
+        assert_eq!(header.contains("(last known)"), stale && known, "{at}");
         assert_eq!(
             all(&buf).contains("nothing waiting"),
             !stale && known,
-            "{state:?}"
+            "{at}"
         );
-        assert!(header.contains("3 agents"), "{state:?}");
-        assert_eq!(header.contains("2 tasks"), known, "{state:?}");
-        f.summary.counts = read(2, 1);
+        assert!(header.contains("3 agents"), "{at}");
+        assert_eq!(header.contains("2 tasks"), known, "{at}");
+        f.summary.held = 1;
         let (buf, _) = f.draw(200, 46);
         let text = all(&buf);
-        assert_eq!(text.contains(" 1 held"), known, "{state:?}");
-        assert_eq!(text.contains("1 task on hold"), known, "{state:?}");
-        assert!(!text.contains("nothing waiting"), "{state:?}");
+        assert!(text.contains(" 1 held"), "{at}");
+        assert!(text.contains("1 task on hold"), "{at}");
+        assert!(!text.contains("nothing waiting"), "{at}");
         if !known {
             assert!(
                 !text.contains("tasks") && !text.contains("(last known)"),
@@ -730,9 +768,10 @@ fn an_agent_count_not_known_is_not_shown_and_leaves_no_separator() {
     for counted in [true, false] {
         for (w, h) in [(200, 46), (80, 24), (40, 11)] {
             let mut f = Fixture::said(TRUE);
-            f.facts.agents = None;
             f.summary = Summary {
-                counts: counts(2, 0).filter(|_| counted),
+                agents: None,
+                tasks: counted.then_some(2),
+                nothing_waiting: false,
                 ..summary(HeaderState::Connected)
             };
             let (buf, _) = f.draw(w, h);
@@ -771,8 +810,8 @@ fn a_task_count_never_read_is_not_shown() {
     ] {
         let mut f = Fixture::said(TRUE);
         f.summary = Summary {
-            counts: None,
-            newest: Some(task(2, false)),
+            tasks: None,
+            nothing_waiting: false,
             ..summary(state)
         };
         for (w, h) in [(200, 46), (80, 24)] {
@@ -789,11 +828,6 @@ fn a_task_count_never_read_is_not_shown() {
             ] {
                 assert!(!text.contains(absent), "{state:?} {w} {absent:?}\n{text}");
             }
-            let (top, _) = input_top(&buf);
-            assert!(
-                row(&buf, top - 1).ends_with("#2 working 1:15"),
-                "{state:?} {w}"
-            );
         }
     }
 }
@@ -802,7 +836,7 @@ fn a_task_count_never_read_is_not_shown() {
 fn news_names_reports_a_notice_and_held_tasks() {
     let reports = |n| {
         format!(
-            "{n} report{} waiting: scroll down to read on",
+            "{n} report{} waiting for room: scroll down to read on",
             if n == 1 { "" } else { "s" }
         )
     };
@@ -823,7 +857,8 @@ fn news_names_reports_a_notice_and_held_tasks() {
     ] {
         let mut f = Fixture::said(TRUE);
         f.summary = Summary {
-            counts: counts(3, held),
+            tasks: Some(3),
+            held,
             reports_waiting: waiting,
             notice_waiting,
             ..summary(HeaderState::Connected)
@@ -845,7 +880,7 @@ fn news_names_reports_a_notice_and_held_tasks() {
 
 #[test]
 fn the_news_on_its_own_row_takes_its_long_form_only_when_that_fits_inside_the_margins() {
-    let long = "1 report waiting: scroll down to read on";
+    let long = "1 report waiting for room: scroll down to read on";
     for w in 40..100 {
         let mut f = Fixture::said(TRUE);
         f.summary.reports_waiting = 1;
@@ -874,11 +909,12 @@ fn a_waiting_notice_is_named_however_narrow_the_window() {
             80,
             1,
             false,
-            " 1 report waiting: scroll down to read on · 1 task on hold",
+            " 1 report waiting for room: scroll down to read on · 1 task on hold",
         ),
     ] {
         let mut f = Fixture::said(TRUE);
-        f.summary.counts = counts(1, 1);
+        f.summary.tasks = Some(1);
+        f.summary.held = 1;
         f.summary.reports_waiting = reports;
         f.summary.notice_waiting = notice;
         let (buf, _) = f.draw(w, 14);
@@ -934,64 +970,23 @@ fn with_no_row_for_the_news_the_bottom_row_says_what_waits() {
         row(&buf, 9)
     );
     let (buf, _) = f.draw(120, 10);
-    assert!(row(&buf, 9).ends_with("Enter send  Ctrl-J new line  End newest"));
+    assert!(row(&buf, 9).ends_with("Enter send  Ctrl-J new line  @ agent  End newest"));
 
     let mut f = Fixture::said(TRUE);
-    f.summary.counts = counts(1, 1);
+    f.summary.tasks = Some(1);
+    f.summary.held = 1;
     let (buf, _) = f.draw(60, 10);
     assert!(
         row(&buf, 1).ends_with("3 agents │ 1 task  1 held"),
         "{:?}",
         row(&buf, 1)
     );
-    assert!(row(&buf, 9).ends_with("Enter send  / commands"));
+    assert!(
+        row(&buf, 9).ends_with("Enter send  @ agent  / commands"),
+        "{:?}",
+        row(&buf, 9)
+    );
     assert!(!all(&buf).contains("on hold"));
-}
-
-#[test]
-fn the_task_line_shows_the_newest_open_task_and_counts_the_rest() {
-    for (look, running, tasks, at_ms) in [
-        (TRUE, true, 3, 250),
-        (TRUE, false, 1, 0),
-        (CONSOLE, true, 2, 0),
-    ] {
-        let mut f = Fixture::said(look);
-        let newest = task(7, running);
-        f.summary = Summary {
-            counts: counts(tasks, 0),
-            newest: Some(newest),
-            at_ms,
-            ..summary(HeaderState::Connected)
-        };
-        let glyph = match (look.console, running) {
-            (true, true) => "*".to_string(),
-            (false, true) => look.spinner(spin(at_ms)).to_string(),
-            (_, false) => "·".to_string(),
-        };
-        let more = if tasks > 1 {
-            format!(" · {} more", tasks - 1)
-        } else {
-            String::new()
-        };
-        let want = format!(" {glyph} {}{more}", task_words(&newest));
-        let (buf, _) = f.draw(80, 24);
-        let (top, _) = input_top(&buf);
-        assert_eq!(row(&buf, top - 1), want, "{tasks}");
-        assert!(SPINNER.contains(&look.spinner(spin(250))) || look.console);
-    }
-}
-
-#[test]
-fn a_task_line_longer_than_the_box_is_cut_inside_it() {
-    let mut f = Fixture::said(TRUE);
-    f.summary.counts = counts(10_000_000_000_001, 0);
-    f.summary.newest = Some(task(7, false));
-    let (buf, _) = f.draw(40, 13);
-    let (top, _) = input_top(&buf);
-    let line = row(&buf, top - 1);
-    assert!(line.starts_with(" · #7 working 1:15 · 1000"), "{line:?}");
-    assert!(line.ends_with('…'), "{line:?}");
-    assert_eq!(line.chars().count(), 39, "{line:?}");
 }
 
 #[test]
@@ -1161,7 +1156,7 @@ fn every_command_help_fits_the_menu_and_a_short_menu_says_how_many_more() {
     let (buf, _) = f.draw(80, 40);
     let (top, _) = input_top(&buf);
     let n = f.menu.len();
-    assert_eq!(n, 7);
+    assert_eq!(n, 10);
     assert!(n <= MENU_ROWS_MAX);
     let names = f.menu.iter().map(|i| i.name.chars().count()).max().unwrap();
     let room = usize::from(MENU_COLS) - 4 - names - 2;
@@ -1187,11 +1182,11 @@ fn every_command_help_fits_the_menu_and_a_short_menu_says_how_many_more() {
     let (top, _) = input_top(&buf);
     let bottom = row(&buf, top - 1);
     assert_eq!(
-        &bottom[bottom.len() - " 4 more ─╯".len()..],
-        " 4 more ─╯",
+        &bottom[bottom.len() - " 7 more ─╯".len()..],
+        " 7 more ─╯",
         "{bottom}"
     );
-    let x = u16::try_from(bottom.chars().count()).unwrap() - 2 - " 4 more ".len() as u16;
+    let x = u16::try_from(bottom.chars().count()).unwrap() - 2 - " 7 more ".len() as u16;
     for at in x..x + 8 {
         assert_eq!(
             Some(buf[(at, top - 1)].fg),
@@ -1434,9 +1429,9 @@ fn a_long_command_name_takes_half_the_menu_and_long_help_is_cut_inside_its_borde
 #[test]
 fn the_first_screen_shows_while_nothing_was_said_and_is_small_under_100_columns() {
     let hints = [
-        "type   ask hobi for something; it becomes a task",
-        "/      commands",
-        "/bye   leave; tasks keep running",
+        "type     a task for hobi",
+        "@name    one task for another agent",
+        "/        commands",
     ];
     for (w, h, small) in [
         (80, 24, true),
@@ -1486,12 +1481,12 @@ fn a_directory_never_pushes_the_bound_repository_off_the_row() {
             .find("…  binds evil/repo +1 Enter")
             .unwrap_or_else(|| panic!("{w} {bottom:?}"));
         let dir = bottom
-            .find("~/x  binds good/")
+            .find("~/x  binds goo")
             .unwrap_or_else(|| panic!("{w} {bottom:?}"));
         assert!(bottom.starts_with(" TASK → hobi   ~/x"), "{w} {bottom:?}");
         assert!(dir < real, "{w} {bottom:?}");
         assert!(
-            bottom.ends_with("Enter send  Ctrl-J new line  / commands"),
+            bottom.ends_with("Enter send  Ctrl-J new line  @ agent  / commands"),
             "{bottom:?}"
         );
     }
@@ -1580,7 +1575,11 @@ fn the_first_screen_is_centred_in_the_space_between_the_rule_and_the_input() {
     ]);
     for (w, h) in sizes {
         let mut f = Fixture::new(TRUE);
-        f.facts.agent = "a".repeat(200);
+        f.aim = Aimed::Agent {
+            name: "a".repeat(200),
+            standing: None,
+            sends: true,
+        };
         let (buf, _) = f.draw(w, h);
         let region = rule(&buf) + 1;
         let (top, _) = input_top(&buf);
@@ -1627,7 +1626,7 @@ fn the_first_screen_is_centred_in_the_space_between_the_rule_and_the_input() {
             assert_eq!(cells(&buf, text_x, y + 9, 7), "type", "{w}x{h}");
             assert_eq!(row(&buf, y + 9).chars().last(), Some('…'), "{w}x{h}");
             assert_eq!(row(&buf, y + 9).chars().count(), usize::from(w), "{w}x{h}");
-            assert_eq!(cells(&buf, text_x, y + 11, 7), "/bye", "{w}x{h}");
+            assert_eq!(cells(&buf, text_x, y + 11, 9), "/", "{w}x{h}");
         }
     }
     assert!(
@@ -1654,20 +1653,25 @@ fn an_empty_window_draws_nothing() {
 fn maknaes_own_glyphs_are_drawn_alike_everywhere() {
     for look in [TRUE, CONSOLE] {
         let mut first = Fixture::new(look).with_banner("UNCLASSIFIED", None);
-        first.summary.newest = Some(task(1, true));
         let mut busy = Fixture::said(look).with_banner("UNCLASSIFIED", None);
         busy.summary = Summary {
-            counts: counts(2, 1),
+            tasks: Some(2),
+            held: 1,
+            inbox: 3,
             reports_waiting: 2,
             notice_waiting: true,
-            newest: Some(task(2, true)),
             ..summary(HeaderState::Unreachable)
         };
+        busy.waiting = vec![("jin".into(), 3)];
         busy.menu(&["/stop", "/status"]);
         busy.typed("/");
+        let mut listed = Fixture::said(look).with_banner("UNCLASSIFIED", None);
+        listed.listing = Some(task_list(3));
+        listed.aim = Aimed::Nobody;
         for (f, sizes) in [
             (&mut first, &[(120, 40), (80, 24)][..]),
             (&mut busy, &[(120, 40)]),
+            (&mut listed, &[(120, 40), (80, 24)]),
         ] {
             for &(w, h) in sizes {
                 let (buf, _) = f.draw(w, h);
@@ -2120,16 +2124,6 @@ fn rows_skipped_by_a_jump_leave_a_tall_report_unseen() {
 }
 
 #[test]
-fn the_newest_row_sits_just_above_the_task_line() {
-    let mut f = lines(TRUE, 30);
-    f.summary.newest = Some(task(1, true));
-    let (buf, _) = f.draw(80, 24);
-    let task_y = input_top(&buf).0 - 1;
-    assert!(!row(&buf, task_y).contains("line"), "{}", all(&buf));
-    assert_eq!(text(&buf, task_y - 1), "line 29", "{}", all(&buf));
-}
-
-#[test]
 fn a_report_whose_text_reaches_the_region_is_not_counted_as_new() {
     let mut f = lines(TRUE, 30);
     let said = (0..30).map(|i| format!("r{i}")).collect::<Vec<_>>();
@@ -2165,22 +2159,6 @@ fn a_report_of_which_only_the_blank_row_before_it_shows_is_counted_as_new() {
         );
         assert_eq!(text(&buf, top - 2), "line 29", "{}", all(&buf));
     }
-}
-
-#[test]
-fn with_no_row_left_for_the_tag_the_task_line_keeps_its_row() {
-    let mut f = lines(TRUE, 30);
-    f.summary.newest = Some(task(1, true));
-    f.shown(80, 12);
-    f.scroll(Scroll::Up(3));
-    let held = f.shown(80, 12);
-    let task_y = input_top(&held).0 - 1;
-    f.page.store.push_note("fresh").unwrap();
-    let buf = f.shown(80, 12);
-    assert!(!all(&buf).contains("new ·"), "{}", all(&buf));
-    assert_eq!(input_top(&buf).0 - 1, task_y);
-    assert_eq!(row(&buf, task_y), row(&held, task_y), "{}", all(&buf));
-    assert!(row(&buf, task_y).contains("#1"), "{}", all(&buf));
 }
 
 #[test]
@@ -2445,4 +2423,471 @@ fn a_held_view_in_a_page_now_empty_shows_the_first_screen() {
     assert!(all(&buf).contains("the youngest"), "{}", all(&buf));
     assert!(has_row(&buf, "line").is_none());
     assert!(f.view.runs.0.is_empty());
+}
+
+/// The row of the list's top border, if a list is drawn.
+fn list_top(buf: &Buffer) -> Option<u16> {
+    has_row(buf, "─ Tasks")
+}
+
+/// The column at which `needle` starts in `row`.
+fn column(row: &str, needle: &str) -> u16 {
+    let at = row
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle:?} in {row:?}"));
+    u16::try_from(row[..at].chars().count()).unwrap()
+}
+
+/// A fixture whose only entry is a report of `lines` lines.
+fn reported(lines: usize) -> (Fixture, EntryId) {
+    let mut f = Fixture::new(TRUE);
+    let text: Vec<String> = (0..lines).map(|i| format!("line {i}")).collect();
+    let id = push_report(&mut f.page.store, &text.join("\n"));
+    (f, id)
+}
+
+#[test]
+fn the_list_pushes_the_conversation_up_and_no_row_under_it_is_marked_shown() {
+    let whole = (1..40)
+        .take_while(|&lines| {
+            let (mut f, id) = reported(lines);
+            f.shown(80, 24);
+            seen(&f, id) == Some(true)
+        })
+        .last()
+        .unwrap();
+    let (mut f, id) = reported(whole);
+    f.listing = Some(task_list(3));
+    let buf = f.shown(80, 24);
+    assert_eq!(
+        seen(&f, id),
+        Some(false),
+        "a row under the list counted as shown"
+    );
+    let top = list_top(&buf).unwrap_or_else(|| panic!("{}", all(&buf)));
+    let (input, _) = input_top(&buf);
+    assert_eq!(top + 5, input, "{}", all(&buf));
+    let last = has_row(&buf, &format!("line {}", whole - 1)).unwrap();
+    assert_eq!(last + 1, top, "{}", all(&buf));
+    assert!(has_row(&buf, "line 0").is_none(), "{}", all(&buf));
+    f.listing = None;
+    f.shown(80, 24);
+    assert_eq!(seen(&f, id), Some(true));
+}
+
+#[test]
+fn a_window_with_no_spare_row_draws_no_list_and_the_bottom_row_says_so() {
+    let short = " the window is too short for the list ";
+    let mut f = Fixture::said(TRUE);
+    f.listing = Some(task_list(3));
+    let (buf, _) = f.draw(40, 10);
+    assert!(list_top(&buf).is_none(), "{}", all(&buf));
+    assert!(!all(&buf).contains("#2 hobi"), "{}", all(&buf));
+    assert!(
+        row(&buf, 9).ends_with(short.trim_end()),
+        "{:?}",
+        row(&buf, 9)
+    );
+    let (buf, _) = f.draw(80, 24);
+    assert!(list_top(&buf).is_some());
+    assert!(!all(&buf).contains(short.trim()));
+    f.listing = None;
+    let (buf, _) = f.draw(40, 10);
+    assert!(!all(&buf).contains(short.trim()));
+}
+
+#[test]
+fn a_list_longer_than_its_rows_says_how_many_more() {
+    let listed = |buf: &Buffer| {
+        rows(buf)
+            .iter()
+            .filter(|r| r.contains(" hobi working"))
+            .count()
+    };
+    let mut f = Fixture::said(TRUE);
+    f.listing = Some(task_list(12));
+    let (buf, _) = f.draw(80, 40);
+    assert_eq!(listed(&buf), 12);
+    assert!(!all(&buf).contains(" more"), "{}", all(&buf));
+    f.listing = Some(task_list(20));
+    let (buf, _) = f.draw(80, 40);
+    let top = list_top(&buf).unwrap();
+    assert_eq!(listed(&buf), 11);
+    assert_eq!(
+        cells(&buf, 2, top + 12, 58),
+        "9 more: /status lists every one"
+    );
+    assert!(row(&buf, top + 13).starts_with("╰─"));
+    let (buf, _) = f.draw(80, 16);
+    let top = list_top(&buf).unwrap_or_else(|| panic!("{}", all(&buf)));
+    let (input, _) = input_top(&buf);
+    let inside = usize::from(input - top - 2);
+    assert!(inside < 12, "{inside}");
+    assert_eq!(listed(&buf), inside - 1);
+    assert_eq!(
+        cells(&buf, 2, input - 2, 58),
+        format!("{} more: /status lists every one", 20 - (inside - 1))
+    );
+}
+
+#[test]
+fn a_list_row_longer_than_the_box_is_cut_inside_it() {
+    for w in [80, 50] {
+        let mut f = Fixture::said(TRUE);
+        let mut listing = task_list(1);
+        listing.rows[0].text = format!("#1 {}", "x".repeat(200));
+        f.listing = Some(listing);
+        let (buf, _) = f.draw(w, 24);
+        let y = list_top(&buf).unwrap() + 1;
+        let right = 62.min(w) - 1;
+        assert_eq!(buf[(right, y)].symbol(), "│", "{w} {:?}", row(&buf, y));
+        assert_eq!(buf[(right - 1, y)].symbol(), " ", "{w} {:?}", row(&buf, y));
+        assert_eq!(buf[(right - 2, y)].symbol(), "…", "{w} {:?}", row(&buf, y));
+        assert_eq!(cells(&buf, right + 1, y, w - right - 1), "", "{w}");
+    }
+}
+
+#[test]
+fn held_rows_are_drawn_as_held() {
+    for look in [TRUE, CONSOLE] {
+        let mut f = Fixture::said(look);
+        let mut listing = task_list(2);
+        listing.rows.push(ListRow {
+            mark: Some(RowMark::Still),
+            text: "#3 hobi queued".into(),
+        });
+        listing.rows.push(ListRow {
+            mark: None,
+            text: "jin: tasks not read yet".into(),
+        });
+        f.listing = Some(listing);
+        let (buf, _) = f.draw(80, 24);
+        let top = list_top(&buf).unwrap();
+        let fg = |role| look.style(role).fg.unwrap();
+        for (y, glyph, mark, text) in [
+            (top + 1, look.glyph(Glyph::Warning), Role::Warn, Role::Warn),
+            (top + 2, look.spinner('⠋'), Role::Accent, Role::Text),
+            (top + 3, look.glyph(Glyph::Idle), Role::Dim, Role::Text),
+        ] {
+            assert_eq!(cells(&buf, 2, y, 2), glyph.trim_end(), "{y}");
+            assert_eq!(buf[(2, y)].fg, fg(mark), "{y}");
+            assert_eq!(buf[(4, y)].symbol(), "#", "{y}");
+            assert_eq!(buf[(4, y)].fg, fg(text), "{y}");
+        }
+        assert_eq!(cells(&buf, 2, top + 4, 58), "jin: tasks not read yet");
+        assert_ne!(fg(Role::Warn), fg(Role::Text));
+    }
+}
+
+/// The bottom row's pill: its text, and the style of its first cell.
+fn pill(buf: &Buffer, y: u16) -> (String, ratatui::style::Style) {
+    let text = row(buf, y);
+    let end = text
+        .find("   ")
+        .or_else(|| text.find("  "))
+        .unwrap_or(text.len());
+    (text[..end].to_string(), buf[(0, y)].style())
+}
+
+/// The style of the input box's top-left corner.
+fn input_frame(buf: &Buffer) -> Option<ratatui::style::Color> {
+    let (top, x) = input_top(buf);
+    Some(buf[(x, top)].fg)
+}
+
+#[test]
+fn the_pill_names_the_agent_enter_would_send_to_and_its_standing() {
+    let agent = |look: Look| look.style(Role::AgentPill);
+    for (aim, want, sends) in [
+        (hobi(), " TASK → hobi", true),
+        (
+            Aimed::Agent {
+                name: "jin".into(),
+                standing: Some("on hold"),
+                sends: false,
+            },
+            " TASK → jin · on hold",
+            false,
+        ),
+        (
+            Aimed::Agent {
+                name: "jin".into(),
+                standing: Some("no longer yours to task"),
+                sends: false,
+            },
+            " TASK → jin · no longer yours to task",
+            false,
+        ),
+    ] {
+        let mut f = Fixture::said(TRUE);
+        f.aim = aim;
+        let (buf, _) = f.draw(120, 24);
+        let (text, style) = pill(&buf, 23);
+        assert_eq!(text, want);
+        let role = if sends {
+            Role::AgentPill
+        } else {
+            Role::WarnPill
+        };
+        assert_eq!(
+            (style.fg, style.bg),
+            (TRUE.style(role).fg, TRUE.style(role).bg)
+        );
+        assert_eq!(
+            sends,
+            (style.fg, style.bg) == (agent(TRUE).fg, agent(TRUE).bg)
+        );
+        let frame = if sends { Role::Agent } else { Role::Accent };
+        assert_eq!(input_frame(&buf), TRUE.style(frame).fg, "{want}");
+    }
+}
+
+#[test]
+fn with_nobody_addressed_the_pill_says_so_and_the_input_is_not_gold() {
+    let mut f = Fixture::said(TRUE);
+    f.aim = Aimed::Nobody;
+    let (buf, _) = f.draw(120, 24);
+    let (text, style) = pill(&buf, 23);
+    assert_eq!(text, " nobody addressed");
+    assert_eq!(style.bg, TRUE.style(Role::AccentPill).bg);
+    assert_eq!(input_frame(&buf), TRUE.style(Role::Accent).fg);
+    assert_ne!(input_frame(&buf), TRUE.style(Role::Agent).fg);
+    let mut first = Fixture::new(TRUE);
+    first.aim = Aimed::Nobody;
+    let text = all(&first.draw(120, 32).0);
+    assert!(text.contains("@name    address an agent"), "{text}");
+    assert!(text.contains("/agents  the agents you can task"), "{text}");
+    assert!(!text.contains("a task for"), "{text}");
+}
+
+#[test]
+fn an_at_name_not_on_the_list_shows_a_question_mark() {
+    let mut f = Fixture::said(TRUE);
+    f.aim = Aimed::Unknown;
+    f.typed("@zed hello");
+    let (buf, _) = f.draw(120, 24);
+    let (text, style) = pill(&buf, 23);
+    assert_eq!(text, " TASK → ?");
+    assert_eq!(style.bg, TRUE.style(Role::WarnPill).bg);
+    assert_eq!(input_frame(&buf), TRUE.style(Role::Accent).fg);
+    assert!(!row(&buf, 23).contains("zed"));
+}
+
+/// A page in the session's words, holding what [`push_desk`] put there.
+fn desked(names: [&str; 2]) -> (Fixture, crate::screen::rows::Desked) {
+    let mut f = Fixture::new(TRUE);
+    f.page = Page::new(Conversation::new(1 << 16, 4096), Words::desk(&[]));
+    let desked = push_desk(&mut f.page.store, names);
+    f.page.learn(&desked.names);
+    (f, desked)
+}
+
+#[test]
+fn a_request_head_names_its_agent_and_an_add_its_task() {
+    let (mut f, _) = desked(["hobi", "jin"]);
+    let (buf, _) = f.draw(120, 40);
+    let heads: Vec<String> = rows(&buf)
+        .into_iter()
+        .filter(|r| r.trim_start().starts_with("you "))
+        .collect();
+    assert_eq!(heads.len(), 2, "{}", all(&buf));
+    assert!(heads[0].ends_with(" you  → jin"), "{:?}", heads[0]);
+    assert!(heads[1].ends_with(" you  → jin #1"), "{:?}", heads[1]);
+    let y = has_row(&buf, " you  → jin #1").unwrap();
+    let x = column(&row(&buf, y), "→");
+    let strong = TRUE.style(Role::AgentStrong);
+    assert_eq!(Some(buf[(x, y)].fg), strong.fg);
+    assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
+
+    let mut line = Fixture::new(TRUE);
+    push_request(&mut line.page.store, "do it");
+    let (buf, _) = line.draw(120, 40);
+    let y = has_row(&buf, "  you").unwrap_or_else(|| panic!("{}", all(&buf)));
+    assert_eq!(row(&buf, y), "  you");
+}
+
+#[test]
+fn the_news_names_each_agent_with_reports_and_shortens_when_it_does_not_fit() {
+    let mut f = Fixture::said(TRUE);
+    f.summary.inbox = 3;
+    f.waiting = vec![("hobi".into(), 1), ("ji".into(), 0), ("jin".into(), 2)];
+    let long = " 3 new  hobi 1 report · jin 2 reports  /inbox";
+    let counted = " 3 new  reports from 2 agents  /inbox";
+    for (w, want) in [(200, long), (80, long), (46, counted), (40, counted)] {
+        let (buf, _) = f.draw(w, 24);
+        let y = has_row(&buf, "/inbox").unwrap_or_else(|| panic!("{w}\n{}", all(&buf)));
+        let news = row(&buf, y);
+        assert!(news.ends_with(want), "{w} {news:?}");
+        assert!(!news.contains('…'), "{w} {news:?}");
+        let x = column(&news, " 3 new ");
+        assert_eq!(Some(buf[(x, y)].bg), TRUE.style(Role::WarnPill).bg, "{w}");
+        assert!(!all(&buf).contains("nothing waiting"), "{w}");
+    }
+    let (buf, _) = f.draw(46, 24);
+    assert!(!all(&buf).contains("hobi 1 report"));
+    let mut many = Fixture::said(TRUE);
+    many.summary.inbox = 100;
+    many.waiting = (0..12).map(|i| (format!("a{i}"), 9)).collect();
+    for (w, want) in [
+        (42, " 100 new  reports from 12 agents  /inbox"),
+        (41, " 100 new   /inbox"),
+    ] {
+        let (buf, _) = many.draw(w, 24);
+        let y = has_row(&buf, "/inbox").unwrap_or_else(|| panic!("{w}\n{}", all(&buf)));
+        assert!(row(&buf, y).ends_with(want), "{w} {:?}", row(&buf, y));
+    }
+    f.summary.held = 1;
+    let (buf, _) = f.draw(200, 24);
+    assert!(
+        row(&buf, 1).ends_with(" 3 new  hobi 1 report · jin 2 reports · 1 task on hold  /inbox"),
+        "{:?}",
+        row(&buf, 1)
+    );
+}
+
+#[test]
+fn reports_at_the_kernel_and_reports_waiting_for_room_are_worded_apart() {
+    let mut f = Fixture::said(TRUE);
+    f.summary.inbox = 3;
+    f.summary.reports_waiting = 2;
+    f.waiting = vec![("jin".into(), 3)];
+    let (buf, _) = f.draw(200, 46);
+    assert!(
+        row(&buf, 1).ends_with(
+            " 3 new  jin 3 reports · 2 reports waiting for room: scroll down to read on  /inbox"
+        ),
+        "{:?}",
+        row(&buf, 1)
+    );
+    let (buf, _) = f.draw(60, 10);
+    assert!(
+        row(&buf, 9).ends_with(" 2 reports waiting"),
+        "{:?}",
+        row(&buf, 9)
+    );
+    f.summary.reports_waiting = 0;
+    let (buf, _) = f.draw(60, 10);
+    assert!(
+        row(&buf, 9).ends_with(" 3 reports: /inbox"),
+        "{:?}",
+        row(&buf, 9)
+    );
+    f.summary.inbox = 1;
+    f.waiting = vec![("jin".into(), 1)];
+    let (buf, _) = f.draw(60, 10);
+    assert!(
+        row(&buf, 9).ends_with(" 1 report: /inbox"),
+        "{:?}",
+        row(&buf, 9)
+    );
+    f.summary.inbox = 0;
+    f.waiting.clear();
+    let (buf, _) = f.draw(60, 10);
+    assert!(!all(&buf).contains("/inbox"), "{}", all(&buf));
+}
+
+#[test]
+fn a_task_count_not_known_is_not_shown_and_held_tasks_still_are() {
+    for (agents, want) in [(Some(3), "3 agents │  2 held"), (None, " 2 held")] {
+        let mut f = Fixture::said(TRUE);
+        f.summary = Summary {
+            agents,
+            tasks: None,
+            held: 2,
+            nothing_waiting: false,
+            ..summary(HeaderState::Connected)
+        };
+        let (buf, _) = f.draw(200, 46);
+        let y = has_row(&buf, " 2 held").unwrap_or_else(|| panic!("{}", all(&buf)));
+        let counts = row(&buf, y);
+        assert!(counts.ends_with(want), "{counts:?}");
+        assert!(!counts.contains("task"), "{counts:?}");
+        let x = column(&counts, " 2 held");
+        assert_eq!(Some(buf[(x, y)].bg), TRUE.style(Role::WarnPill).bg);
+    }
+}
+
+#[test]
+fn hostile_names_in_the_pill_the_list_and_a_head_row_are_escaped() {
+    for (hostile, shown) in [
+        ('\t', "\\u{0009}"),
+        ('\n', "\\u{000a}"),
+        ('\u{1b}', "\\u{001b}"),
+        ('\u{200b}', "\\u{200b}"),
+        ('\u{202e}', "\\u{202e}"),
+    ] {
+        let mut f = Fixture::said(TRUE);
+        f.aim = Aimed::Agent {
+            name: format!("ji{hostile}n"),
+            standing: None,
+            sends: true,
+        };
+        let mut listing = task_list(1);
+        listing.title = format!("Tasks{hostile}");
+        listing.rows[0].text = format!("#1 ji{hostile}n working");
+        f.listing = Some(listing);
+        let (buf, _) = f.draw(120, 24);
+        assert!(
+            row(&buf, 23).contains(&format!("TASK → ji{shown}n")),
+            "{:?}",
+            row(&buf, 23)
+        );
+        assert!(
+            all(&buf).contains(&format!("#1 ji{shown}n working")),
+            "{}",
+            all(&buf)
+        );
+        assert!(
+            all(&buf).contains(&format!(" Tasks{shown} ")),
+            "{}",
+            all(&buf)
+        );
+
+        for cell in &buf.content {
+            assert!(!cell.symbol().chars().any(maknae_proto::is_display_unsafe));
+        }
+        if hostile.is_whitespace() {
+            continue;
+        }
+        let name = format!("ji{hostile}n");
+        let (mut f, _) = desked(["hobi", &name]);
+        let (buf, _) = f.draw(120, 40);
+        assert!(
+            all(&buf).contains(&format!(" you  → ji{shown}n #1")),
+            "{}",
+            all(&buf)
+        );
+        assert!(
+            all(&buf).contains(&format!("ji{shown}n #3 · while")),
+            "{}",
+            all(&buf)
+        );
+        for cell in &buf.content {
+            assert!(!cell.symbol().chars().any(maknae_proto::is_display_unsafe));
+        }
+    }
+}
+
+#[test]
+fn the_menu_holds_all_ten_commands() {
+    let mut f = Fixture::said(TRUE);
+    f.menu = crate::tasking::text::menu("/");
+    f.typed("/");
+    let (buf, _) = f.draw(80, 40);
+    let shown: Vec<String> = rows(&buf)
+        .into_iter()
+        .filter_map(|r| {
+            r.strip_prefix("│ /")
+                .map(|r| format!("/{}", r.split(' ').next().unwrap()))
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "/tasks", "/inbox", "/agents", "/add", "/stop", "/drop", "/status", "/list", "/help",
+            "/bye"
+        ]
+    );
+    assert!(!all(&buf).contains(" more "), "{}", all(&buf));
+    assert!(all(&buf).contains(" Tab completes "), "{}", all(&buf));
 }

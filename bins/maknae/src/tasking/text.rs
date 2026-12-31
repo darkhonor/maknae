@@ -4,8 +4,8 @@ use crate::screen::escape::Safe;
 use crate::screen::escape::DISPLAY_PIECE_MAX;
 use crate::screen::{HeaderState, MenuItem};
 use maknae_client::{
-    Body, Cause, Command, Escaper, Failure, Notice, Reason, Repo, Sent, Steer, Subject, TaskLine,
-    Unbound, Untrusted,
+    Body, Cause, Command, Escaper, Failure, Notice, Reason, Repo, Sent, Standing, Steer, Subject,
+    TaskLine, Unbound, Untrusted, Who,
 };
 use maknae_proto::{
     Addressee, AgentEntry, AgentStanding, Attachment, Author, BoardDefect, BoardEntry, BoardHold,
@@ -39,6 +39,46 @@ const COMMANDS: [(&str, &str); 7] = [
     ("/help", "the commands and keys"),
 ];
 
+const SESSION_COMMANDS: [(&str, &str); 12] = [
+    ("@name <text>", "give name one task; the address stays"),
+    (
+        "@name",
+        "address name: plain text is then a task for that agent",
+    ),
+    ("/tasks", "your open tasks with every agent, held first"),
+    ("/inbox", "read the reports that are waiting"),
+    ("/agents", "the agents you can task"),
+    (
+        "/add",
+        "[n] <text>: add to task n, or the addressed agent's newest one",
+    ),
+    (
+        "/stop",
+        "[n | all]: stop task n, the addressed agent's newest one, or all your work",
+    ),
+    (
+        "/drop",
+        "[n]: drop task n, or the addressed agent's newest open task",
+    ),
+    ("/status", "[n]: one task in full, or every open task"),
+    ("/list", "every task you have with the addressed agent"),
+    ("/bye", "leave; tasks keep running and their reports wait"),
+    ("/help", "the commands and keys"),
+];
+
+const MENU: [(&str, &str); 10] = [
+    ("/tasks", "your open tasks with every agent, held first"),
+    ("/inbox", "read the reports that are waiting"),
+    ("/agents", "the agents you can task"),
+    ("/add", "[n] <text>: add to task n, or the newest one"),
+    ("/stop", "[n | all]: stop task n, the newest one, or all"),
+    ("/drop", "[n]: drop task n, or the newest open task"),
+    ("/status", "[n]: one task in full, or every open task"),
+    ("/list", "every task you have with the addressed agent"),
+    ("/help", "the commands and keys"),
+    ("/bye", "leave; tasks keep running and their reports wait"),
+];
+
 const KEYS: [&str; 6] = [
     "Enter sends; Ctrl-J starts a new line; plain text starts a new task",
     "Up/Down and the wheel scroll a line, PgUp/PgDn a page, Home/End the top and bottom",
@@ -67,9 +107,6 @@ pub(crate) fn header_state(state: HeaderState) -> &'static str {
         HeaderState::Unreachable => UNREACHABLE,
         HeaderState::Unreadable => UNREADABLE,
         HeaderState::Clock => CLOCK,
-        HeaderState::Removed => "removed",
-        HeaderState::Contained => "on hold (contained)",
-        HeaderState::Withdrawn => "you can no longer task this agent",
         HeaderState::Connecting => CONNECTING,
         HeaderState::Connected => CONNECTED,
     }
@@ -148,6 +185,16 @@ pub(crate) fn warns(notice: &Notice) -> bool {
         | Notice::Help
         | Notice::UnknownCommand
         | Notice::Usage(_) => false,
+    }
+}
+
+/// The pill's word for an agent's standing, when it is not enrolled.
+pub(crate) fn standing_word(standing: Standing) -> Option<&'static str> {
+    match standing {
+        Standing::Enrolled => None,
+        Standing::Removed => Some("removed"),
+        Standing::Contained => Some("on hold"),
+        Standing::Withdrawn => Some("no longer yours to task"),
     }
 }
 
@@ -417,8 +464,8 @@ impl Out<'_> {
         }
     }
 
-    fn help(&mut self) {
-        for (i, (name, help)) in COMMANDS.iter().enumerate() {
+    fn help(&mut self, commands: &[(&str, &str)]) {
+        for (i, (name, help)) in commands.iter().enumerate() {
             if i > 0 {
                 self.put("\n");
             }
@@ -443,47 +490,84 @@ pub(super) fn collect(write: impl FnOnce(&mut Out<'_>)) -> String {
 /// What the terminal writes for each entry, beside the entry's own text.
 #[derive(Clone, Debug)]
 pub(crate) struct Words {
-    agent: String,
+    /// Every agent's name by `Who`, made safe to display.
+    names: Vec<String>,
+    /// A session over every agent, with the session's `/help`.
+    desk: bool,
 }
 
 impl Words {
+    /// Line mode's: one agent, line mode's `/help`.
     pub(crate) fn new(agent: &str) -> Words {
-        Words { agent: safe(agent) }
+        Words {
+            names: vec![safe(agent)],
+            desk: false,
+        }
+    }
+
+    /// The session's over every agent in `names`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 7"))]
+    pub(crate) fn desk(names: &[String]) -> Words {
+        let mut words = Words {
+            names: Vec::new(),
+            desk: true,
+        };
+        words.learn(names);
+        words
+    }
+
+    /// Takes the names in `names` past those it has.
+    pub(crate) fn learn(&mut self, names: &[String]) {
+        let known = self.names.len();
+        self.names
+            .extend(names.iter().skip(known).map(|name| safe(name)));
     }
 
     /// The agent's name, made safe to display.
     pub(crate) fn agent(&self) -> &str {
-        &self.agent
+        self.name(None)
+    }
+
+    fn name(&self, who: Option<Who>) -> &str {
+        let name = match who {
+            Some(who) => self.names.get(usize::from(who.0)),
+            None if self.desk => None,
+            None => self.names.first(),
+        };
+        name.map_or("", String::as_str)
+    }
+
+    /// Whom a request is for, as its head row names them: the agent and, for
+    /// an add, its task; only over every agent.
+    pub(crate) fn to(&self, who: Option<Who>, body: &Body) -> Option<(&str, Option<u32>)> {
+        match body {
+            Body::Request { add_to } if self.desk => who.map(|who| (self.name(Some(who)), *add_to)),
+            Body::Request { .. }
+            | Body::Report { .. }
+            | Body::Closed { .. }
+            | Body::Notice(_)
+            | Body::Note => None,
+        }
     }
 
     /// Hands `to` the line written for `body`, in order: a notice or a close
-    /// whole, the head of a report, nothing for a request or a note. Text
-    /// Maknae did not write goes through [`Safe`].
-    pub(crate) fn line(&self, body: &Body, to: &mut dyn FnMut(&str)) {
+    /// whole, the head of a report, nothing for a request or a note. An agent
+    /// it names is `who`'s. Text Maknae did not write goes through [`Safe`].
+    pub(crate) fn line(&self, who: Option<Who>, body: &Body, to: &mut dyn FnMut(&str)) {
         let mut out = Out(to);
+        let agent = self.name(who);
         match body {
             Body::Request { .. } | Body::Note => {}
-            Body::Report { task, away } => self.head(&mut out, *task, *away),
+            Body::Report { task, away } => head(&mut out, agent, *task, *away),
             Body::Closed { task, away, close } => {
-                self.head(&mut out, *task, *away);
+                head(&mut out, agent, *task, *away);
                 out.put(close_line(*close));
             }
-            Body::Notice(notice) => self.notice(&mut out, notice),
+            Body::Notice(notice) => self.notice(&mut out, agent, notice),
         }
     }
 
-    fn head(&self, out: &mut Out<'_>, task: u32, away: bool) {
-        out.put(&self.agent);
-        out.put(" ");
-        out.task(task);
-        if away {
-            out.put(" · ");
-            out.put(AWAY);
-        }
-        out.put("\n");
-    }
-
-    fn notice(&self, out: &mut Out<'_>, notice: &Notice) {
+    fn notice(&self, out: &mut Out<'_>, agent: &str, notice: &Notice) {
         match notice {
             Notice::Submitted(n) => {
                 out.task(*n);
@@ -537,7 +621,7 @@ impl Words {
             Notice::Listed { task, state, close } => out.state(*task, *state, *close),
             Notice::NoTasks => {
                 out.put("you have no tasks with ");
-                out.put(&self.agent);
+                out.put(agent);
             }
             Notice::NoOpenTasks => out.put("no open tasks"),
             Notice::State { task, state } => out.state(*task, *state, None),
@@ -560,14 +644,14 @@ impl Words {
             }
             Notice::Withdrawn => {
                 out.put("you can no longer task ");
-                out.put(&self.agent);
+                out.put(agent);
             }
             Notice::AgentRemoved => {
-                out.put(&self.agent);
+                out.put(agent);
                 out.put(" was removed");
             }
             Notice::AgentContained => {
-                out.put(&self.agent);
+                out.put(agent);
                 out.put(" is on hold because it was contained");
             }
             Notice::ConversationFull => out.put(CONVERSATION_FULL),
@@ -582,15 +666,15 @@ impl Words {
             }
             Notice::InboxFailed(failure) => {
                 out.put("could not read ");
-                out.put(&self.agent);
+                out.put(agent);
                 out.put("'s reports: ");
                 out.read_failed(failure);
             }
             Notice::Addressing => {
                 out.put("addressing ");
-                out.put(&self.agent);
+                out.put(agent);
                 out.put(": plain text is now a task for ");
-                out.put(&self.agent);
+                out.put(agent);
             }
             Notice::NobodyAddressed(None) => out.put(
                 "not sent: nobody is addressed; begin with @name, or enter @name alone to address an agent",
@@ -609,11 +693,11 @@ impl Words {
             }
             Notice::Undecided => {
                 out.put("not sent: the kernel could not decide whether you can task ");
-                out.put(&self.agent);
+                out.put(agent);
                 out.put("; try again");
             }
             Notice::NoLongerListed => {
-                out.put(&self.agent);
+                out.put(agent);
                 out.put(" is no longer on your agent list; nobody is addressed");
             }
             Notice::NoReports => out.put("no reports are waiting"),
@@ -633,7 +717,8 @@ impl Words {
             Notice::BoardUnseen(unseen) => out.board_unseen(*unseen),
             Notice::SignedOut => out.put(crate::agent::LOGIN_EXPIRED),
             Notice::MoreNotShown => out.put(MORE_NOTICES),
-            Notice::Help => out.help(),
+            Notice::Help if self.desk => out.help(&SESSION_COMMANDS),
+            Notice::Help => out.help(&COMMANDS),
             Notice::UnknownCommand => out.put(UNKNOWN_COMMAND),
             Notice::Usage(command) => out.put(match command {
                 Command::Add => ADD_USAGE,
@@ -650,6 +735,18 @@ impl Words {
             }),
         }
     }
+}
+
+/// A report's or a close's head: its agent and task.
+fn head(out: &mut Out<'_>, agent: &str, task: u32, away: bool) {
+    out.put(agent);
+    out.put(" ");
+    out.task(task);
+    if away {
+        out.put(" · ");
+        out.put(AWAY);
+    }
+    out.put("\n");
 }
 
 /// What a stop of all the person's own work did.
@@ -977,9 +1074,9 @@ fn empty_reason(why: EmptyReason) -> &'static str {
     }
 }
 
+/// The session's ten slash commands that begin with `prefix`.
 pub fn menu(prefix: &str) -> Vec<MenuItem> {
-    COMMANDS
-        .iter()
+    MENU.iter()
         .filter(|(name, _)| name.starts_with(prefix))
         .map(|(name, help)| MenuItem {
             name: (*name).into(),
@@ -1001,7 +1098,7 @@ mod tests {
 
     fn notice_line(notice: &Notice) -> String {
         let mut line = String::new();
-        Words::new("hobi").line(&Body::Notice(notice.clone()), &mut |piece| {
+        Words::new("hobi").line(None, &Body::Notice(notice.clone()), &mut |piece| {
             line.push_str(piece)
         });
         line
@@ -1450,7 +1547,7 @@ mod tests {
         let words = Words::new("j\u{1b}in");
         let said = |notice: &Notice| {
             let mut line = String::new();
-            words.line(&Body::Notice(notice.clone()), &mut |piece| {
+            words.line(None, &Body::Notice(notice.clone()), &mut |piece| {
                 line.push_str(piece)
             });
             line
@@ -1699,7 +1796,10 @@ mod tests {
         let names: Vec<_> = menu("/").into_iter().map(|m| m.name).collect();
         assert_eq!(
             names,
-            ["/add", "/stop", "/drop", "/status", "/list", "/bye", "/help"]
+            [
+                "/tasks", "/inbox", "/agents", "/add", "/stop", "/drop", "/status", "/list",
+                "/help", "/bye"
+            ]
         );
         let names: Vec<_> = menu("/s").into_iter().map(|m| m.name).collect();
         assert_eq!(names, ["/stop", "/status"]);
@@ -1707,6 +1807,76 @@ mod tests {
         let help = notice_line(&Notice::Help);
         assert_eq!(help.split('\n').count(), 13);
         assert!(help.starts_with("/add "));
+    }
+
+    #[test]
+    fn a_name_learned_later_is_kept_escaped_and_a_known_one_is_never_renamed() {
+        let request = Body::Request { add_to: Some(4) };
+        let mut words = Words::desk(&["hobi".into()]);
+        words.learn(&["hobi".into(), "jin\u{1b}[2J".into()]);
+        assert_eq!(
+            words.to(Some(Who(1)), &request),
+            Some(("jin\\u{001b}[2J", Some(4)))
+        );
+        words.learn(&["x".into(), "y".into(), "z\u{202e}".into()]);
+        assert_eq!(words.to(Some(Who(0)), &request), Some(("hobi", Some(4))));
+        assert_eq!(
+            words.to(Some(Who(1)), &request),
+            Some(("jin\\u{001b}[2J", Some(4)))
+        );
+        assert_eq!(
+            words.to(Some(Who(2)), &request),
+            Some(("z\\u{202e}", Some(4)))
+        );
+        assert_eq!(words.to(Some(Who(3)), &request), Some(("", Some(4))));
+        assert_eq!(Words::new("hobi").to(Some(Who(0)), &request), None);
+    }
+
+    #[test]
+    fn the_session_help_lists_the_at_forms_and_line_mode_help_is_unchanged() {
+        let said = |words: &Words| {
+            let mut line = String::new();
+            words.line(None, &Body::Notice(Notice::Help), &mut |piece| {
+                line.push_str(piece)
+            });
+            line
+        };
+        let session = said(&Words::desk(&["hobi".into()]));
+        let rows: Vec<&str> = session.split('\n').collect();
+        assert_eq!(
+            rows[..12],
+            [
+                "@name <text> give name one task; the address stays",
+                "@name address name: plain text is then a task for that agent",
+                "/tasks your open tasks with every agent, held first",
+                "/inbox read the reports that are waiting",
+                "/agents the agents you can task",
+                "/add [n] <text>: add to task n, or the addressed agent's newest one",
+                "/stop [n | all]: stop task n, the addressed agent's newest one, or all your work",
+                "/drop [n]: drop task n, or the addressed agent's newest open task",
+                "/status [n]: one task in full, or every open task",
+                "/list every task you have with the addressed agent",
+                "/bye leave; tasks keep running and their reports wait",
+                "/help the commands and keys",
+            ]
+        );
+        assert_eq!(rows[12..], KEYS);
+        let line = said(&Words::new("hobi"));
+        assert_eq!(
+            line.split('\n').collect::<Vec<_>>(),
+            [
+                "/add [n] <text>: add to task n, or the newest one",
+                "/stop [n | all]: stop task n, the newest one, or all",
+                "/drop [n]: drop task n, or the newest open task",
+                "/status [n]: one task in full, or every open task",
+                "/list every task you have with this agent",
+                "/bye leave; tasks keep running and their reports wait",
+                "/help the commands and keys",
+            ]
+            .into_iter()
+            .chain(KEYS)
+            .collect::<Vec<_>>()
+        );
     }
 
     fn sealed(server: &str, base: &str, change: Option<u64>) -> Binding {
@@ -1949,7 +2119,9 @@ mod tests {
         let words = Words::new("h\u{1b}obi");
         let said = |notice: Notice| {
             let mut line = String::new();
-            words.line(&Body::Notice(notice), &mut |piece| line.push_str(piece));
+            words.line(None, &Body::Notice(notice), &mut |piece| {
+                line.push_str(piece)
+            });
             line
         };
         let repo = |server: &str, base: &str, change| Repo {
@@ -2342,7 +2514,7 @@ mod tests {
         let words = Words::new("ho\u{1b}bi");
         let line = |body: Body| {
             let mut line = String::new();
-            words.line(&body, &mut |piece| line.push_str(piece));
+            words.line(None, &body, &mut |piece| line.push_str(piece));
             line
         };
         assert_eq!(
@@ -2392,9 +2564,6 @@ mod tests {
                 HeaderState::Clock,
                 "the system clock reads before 1970; set the clock",
             ),
-            (HeaderState::Removed, "removed"),
-            (HeaderState::Contained, "on hold (contained)"),
-            (HeaderState::Withdrawn, "you can no longer task this agent"),
             (HeaderState::Connecting, "connecting"),
             (HeaderState::Connected, "connected"),
         ] {

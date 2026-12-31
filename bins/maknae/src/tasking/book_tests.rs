@@ -1,10 +1,9 @@
-use super::session::{Session, SPIN_MS};
+use super::session::Session;
 use super::testing::{outcome_unknown_line, untrusted};
 use super::text;
 use crate::screen::rows::{shown, Page};
-use crate::screen::{Counts, HeaderState, Summary};
 use maknae_client::{
-    Answer, Body, Conversation, Entered, Failure, Flow, Op, Sent, Standing, TaskLine, Unbound,
+    Answer, Body, Conversation, Entered, Failure, Flow, Op, Sent, Standing, Unbound,
     COLLECT_IDLE_MS, COLLECT_OPEN_MS, POLL_EVERY_MS, SWEEP_PAGES, UNSAID_CAP,
 };
 use maknae_proto::{
@@ -60,22 +59,23 @@ fn page(entries: Vec<TaskView>, next: Option<u64>) -> Result<Answer, Failure> {
 
 /// The header's state line, as the agent's name and the state word.
 fn header(book: &Session) -> String {
-    format!(
-        "{} · {}",
-        book.agent(),
-        text::header_state(book.summary().state)
-    )
+    let state = if book.stopped() {
+        text::LOGIN_ENDED
+    } else {
+        book.link()
+    };
+    format!("{} · {state}", book.agent())
 }
 
 /// The reports and whether a notice wait beyond the screen.
 fn waiting(book: &Session) -> (usize, bool) {
-    let summary = book.summary();
-    (summary.reports_waiting, summary.notice_waiting)
+    let book = book.book();
+    (book.reports_waiting(), book.notices_waiting() > 0)
 }
 
-/// Each shown task's indicator and words, as the task line draws them.
+/// Each shown task's indicator and words, as a task row draws them.
 fn status(book: &Session) -> Vec<String> {
-    let at = book.summary().at_ms;
+    let at = book.now();
     book.tasks()
         .iter()
         .map(|task| {
@@ -733,16 +733,14 @@ fn an_unreachable_kernel_changes_only_the_header_and_resumes() {
 
 #[test]
 fn a_removed_contained_or_withdrawn_session_refuses_tasking_locally() {
-    for (standing, state, refusal) in [
-        (Standing::Removed, "hobi · removed", "hobi was removed"),
+    for (standing, refusal) in [
+        (Standing::Removed, "hobi was removed"),
         (
             Standing::Contained,
-            "hobi · on hold (contained)",
             "hobi is on hold because it was contained",
         ),
     ] {
         let mut run = Run::with(standing, false, vec![], vec![view(1, 1, TaskState::Held)]);
-        assert_eq!(header(&run.book), state);
         for line in ["do it", "/add more", "/stop", "/drop 1"] {
             run.enter(line);
             run.nothing_queued();
@@ -754,10 +752,6 @@ fn a_removed_contained_or_withdrawn_session_refuses_tasking_locally() {
         false,
         vec![],
         vec![view(1, 1, TaskState::Working)],
-    );
-    assert_eq!(
-        header(&run.book),
-        "hobi · you can no longer task this agent"
     );
     for line in ["do it", "/add more"] {
         run.enter(line);
@@ -1614,16 +1608,6 @@ fn a_read_that_fails_says_why_and_to_try_again() {
 }
 
 #[test]
-fn a_tick_reports_a_change_only_when_the_screen_changed() {
-    let mut run = Run::new(Standing::Enrolled);
-    assert!(!run.book.tick(run.now, &mut run.conv));
-    run.submit("one", 1, 1);
-    assert!(!run.book.tick(run.now, &mut run.conv));
-    run.now += SPIN_MS;
-    assert!(run.book.tick(run.now, &mut run.conv), "the spinner turned");
-}
-
-#[test]
 fn a_session_without_a_screen_is_not_settled_while_a_request_waits_or_is_in_flight() {
     let mut run = Run::with(Standing::Enrolled, true, vec![], vec![]);
     run.enter("one");
@@ -1975,95 +1959,4 @@ fn stopping_clears_the_status_rows_before_any_tick() {
     assert_eq!(status(&run.book), ["⠋ #1 working 0:00"]);
     run.book.stop(&mut run.conv);
     assert!(status(&run.book).is_empty(), "{:?}", status(&run.book));
-}
-
-#[test]
-fn the_summary_counts_tasks_and_held_and_names_the_newest() {
-    let mut run = Run::with(
-        Standing::Enrolled,
-        false,
-        vec![],
-        vec![
-            view(1, 1, TaskState::Working),
-            view(2, 2, TaskState::Held),
-            view(3, 3, TaskState::Queued),
-        ],
-    );
-    run.wait(1_200);
-    assert_eq!(
-        run.book.summary(),
-        Summary {
-            state: HeaderState::Connected,
-            counts: Some(Counts { tasks: 3, held: 1 }),
-            reports_waiting: 0,
-            notice_waiting: false,
-            newest: Some(TaskLine {
-                number: 3,
-                state: Some(TaskState::Queued),
-                elapsed_secs: 1,
-                running: true,
-            }),
-            at_ms: 1_200,
-        }
-    );
-}
-
-#[test]
-fn the_summary_counts_no_task_until_the_list_was_read() {
-    let mut run = Run {
-        book: Session::new("hobi", Standing::Enrolled, false),
-        conv: Conversation::new(1 << 20, 4096),
-        now: 0,
-    };
-    assert_eq!(run.book.summary().counts, None);
-    assert!(matches!(
-        run.op(),
-        Op::Collect {
-            after: None,
-            task: None
-        }
-    ));
-    run.answer(Err(Failure::Unreachable { maybe_sent: false }));
-    let summary = run.book.summary();
-    assert_eq!(
-        (summary.state, summary.counts),
-        (HeaderState::Unreachable, None)
-    );
-    assert!(matches!(run.op(), Op::ListAll));
-    run.answer(Ok(Answer::Tasks(vec![view(1, 1, TaskState::Held)])));
-    assert_eq!(
-        run.book.summary().counts,
-        Some(Counts { tasks: 1, held: 1 })
-    );
-    run.book.stop(&mut run.conv);
-    let summary = run.book.summary();
-    assert_eq!(
-        (summary.state, summary.counts),
-        (HeaderState::LoginEnded, None)
-    );
-}
-
-#[test]
-fn the_summary_reports_what_waits_for_room() {
-    let mut run = full_run();
-    let waiting = |run: &Run| {
-        let summary = run.book.summary();
-        (summary.reports_waiting, summary.notice_waiting)
-    };
-    assert_eq!(waiting(&run), (0, false));
-    run.enter(&format!("/add 1 {}", "m".repeat(100)));
-    assert_eq!(waiting(&run), (0, true));
-    run.now = COLLECT_IDLE_MS;
-    assert!(matches!(
-        run.op(),
-        Op::Collect {
-            after: None,
-            task: None
-        }
-    ));
-    run.answer(reports(vec![
-        report(1, 2, &"b".repeat(100), None),
-        report(1, 3, &"c".repeat(100), None),
-    ]));
-    assert_eq!(waiting(&run), (2, true));
 }

@@ -17,6 +17,8 @@ pub enum Key {
     Alt(char),
     PasteStart,
     PasteEnd,
+    /// A lone ESC, nothing following it in time.
+    Escape,
     #[cfg(test)]
     Resize,
     Unknown,
@@ -67,12 +69,13 @@ impl Decoder {
         }
     }
 
-    /// For the driver once no more bytes follow in time: an incomplete front
-    /// (a lone ESC, a cut sequence) is one `Unknown`.
+    /// For the driver once no more bytes follow in time: a lone ESC is
+    /// `Escape`, any other incomplete front (a cut sequence) one `Unknown`.
     pub fn flush(&mut self, input: &[u8]) -> (Option<Key>, usize) {
         match self.next(input) {
             (None, 0) if input.is_empty() => (None, 0),
             (None, 0) if self.in_paste && input[0] == ESC => (Some(Key::Char('\x1b')), 1),
+            (None, 0) if input == [ESC] => (Some(Key::Escape), 1),
             (None, 0) => (Some(Key::Unknown), input.len()),
             done => done,
         }
@@ -367,7 +370,7 @@ mod tests {
     #[test]
     fn flush_turns_an_incomplete_front_into_one_unknown() {
         let mut d = Decoder::new();
-        assert_eq!(d.flush(b"\x1b"), (Some(Key::Unknown), 1));
+        assert_eq!(d.flush(b"\x1b"), (Some(Key::Escape), 1));
         assert_eq!(d.flush(b"\x1b[1"), (Some(Key::Unknown), 3));
         assert_eq!(d.flush(b"\x1b[A"), (Some(Key::Up), 3));
         assert_eq!(d.flush(b""), (None, 0));
@@ -376,6 +379,21 @@ mod tests {
         assert!(p.in_paste());
         assert_eq!(p.next(b"\x1b[20"), (None, 0));
         assert_eq!(p.flush(b"\x1b[20"), (Some(Key::Char('\x1b')), 1));
+    }
+
+    #[test]
+    fn a_lone_escape_is_its_own_key_and_an_unfinished_sequence_is_unknown() {
+        let mut d = Decoder::new();
+        assert_eq!(d.next(b"\x1b"), (None, 0), "more may follow in time");
+        assert_eq!(d.flush(b"\x1b"), (Some(Key::Escape), 1));
+        for cut in [&b"\x1b["[..], b"\x1bO", b"\x1b[12;"] {
+            assert_eq!(d.flush(cut), (Some(Key::Unknown), cut.len()), "{cut:?}");
+        }
+        assert_eq!(d.next(b"\x1bx"), (Some(Key::Alt('x')), 2));
+        assert_eq!(d.next(b"\x1b\x1b"), (Some(Key::Unknown), 1));
+        assert_eq!(d.flush(b"\x1b"), (Some(Key::Escape), 1));
+        assert_eq!(d.next(b"\x1b[200~"), (Some(Key::PasteStart), 6));
+        assert_eq!(d.flush(b"\x1b"), (Some(Key::Char('\x1b')), 1), "pasted");
     }
 
     #[test]
