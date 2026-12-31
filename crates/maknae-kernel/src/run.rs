@@ -10124,7 +10124,7 @@ impl Revocation {
         self.desired.leaves_changed();
         if let Err(e) = self.publish() {
             journal(format!(
-                "maknaed: crl: a removed agent's leaves are revoked but the list was not published: {e}"
+                "maknaed: crl: withdrawn leaves are revoked but the list was not published: {e}"
             ));
         }
         for (name, reason) in gone {
