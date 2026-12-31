@@ -1343,7 +1343,7 @@ mod tests {
         })
         .unwrap();
         let reply = ToolCatalogReply {
-            digest: CatalogDigest(maknae_crypto::sha256(&bytes)),
+            digest: CatalogDigest(maknae_crypto::sha384(&bytes)),
             graph: Bytes::new(Zeroizing::new(bytes)),
         };
         let fake = FakeKernel::stamped(vec![
@@ -1400,7 +1400,7 @@ mod tests {
             })
             .unwrap();
             ToolCatalogReply {
-                digest: CatalogDigest(maknae_crypto::sha256(&bytes)),
+                digest: CatalogDigest(maknae_crypto::sha384(&bytes)),
                 graph: Bytes::new(Zeroizing::new(bytes)),
             }
         };
@@ -1478,7 +1478,7 @@ mod tests {
         })
         .unwrap();
         let one = ToolCatalogReply {
-            digest: CatalogDigest(maknae_crypto::sha256(&bytes)),
+            digest: CatalogDigest(maknae_crypto::sha384(&bytes)),
             graph: Bytes::new(Zeroizing::new(bytes)),
         };
         let idle = || {
@@ -1534,7 +1534,7 @@ mod tests {
     async fn a_malformed_catalog_reply_is_not_refetched_for_the_same_digest() {
         use crate::plane::fake::{FakeKernel, Scripted};
         use maknae_proto::{CatalogDigest, Payload, RespResult, Verb};
-        let stamp = CatalogDigest([7; 32]);
+        let stamp = CatalogDigest([7; 48]);
         let idle = || Scripted::Answer(Box::new((RespResult::Ok(Payload::TaskIdle), Some(stamp))));
         let fake = FakeKernel::scripted(vec![idle(), Scripted::Garbage, idle(), idle()]);
         let lp = LoopPlane::with_dial(
@@ -1591,10 +1591,10 @@ mod tests {
         })
         .unwrap();
         let one = ToolCatalogReply {
-            digest: CatalogDigest(maknae_crypto::sha256(&bytes)),
+            digest: CatalogDigest(maknae_crypto::sha384(&bytes)),
             graph: Bytes::new(Zeroizing::new(bytes)),
         };
-        let two = CatalogDigest([9; 32]);
+        let two = CatalogDigest([9; 48]);
         let idle = |d: CatalogDigest| (RespResult::Ok(Payload::TaskIdle), Some(d));
         let fake = FakeKernel::stamped(vec![
             idle(one.digest),
@@ -1658,7 +1658,7 @@ mod tests {
         })
         .unwrap();
         let view = ToolCatalogReply {
-            digest: CatalogDigest(maknae_crypto::sha256(&bytes)),
+            digest: CatalogDigest(maknae_crypto::sha384(&bytes)),
             graph: Bytes::new(Zeroizing::new(bytes)),
         };
         let fake = FakeKernel::stamped(vec![

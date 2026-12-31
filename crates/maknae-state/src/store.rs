@@ -224,7 +224,7 @@ pub struct StateDir {
 }
 
 struct Persisted {
-    digest: [u8; 32],
+    digest: [u8; 48],
     durability_error: Option<String>,
 }
 
@@ -496,15 +496,15 @@ pub enum BootOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Migration {
-    pub from: Option<[u8; 32]>,
-    pub to: [u8; 32],
+    pub from: Option<[u8; 48]>,
+    pub to: [u8; 48],
     pub unbound: Vec<u32>,
 }
 
 #[derive(Debug)]
 pub struct BootReport {
     pub revision: u64,
-    pub digest: [u8; 32],
+    pub digest: [u8; 48],
     pub outcome: BootOutcome,
     pub graph: Graph,
     pub marker_ignored: Option<String>,
@@ -522,7 +522,7 @@ pub struct BootReport {
 /// its `bindings:` key lists nobody.
 pub struct BootInputs<'a> {
     pub compiled: &'a CompiledSet,
-    pub vocabulary_sha256: [u8; 32],
+    pub vocabulary_sha384: [u8; 48],
     pub identity: &'a IdentityLayer,
     pub unresolved_adversaries: &'a [String],
     pub bindings_missing: bool,
@@ -530,7 +530,7 @@ pub struct BootInputs<'a> {
     /// The baseline this boot runs and persists.
     pub baseline: &'a BaselineLayer,
     /// The digest of the accepted baseline the caller read before deciding, `None` when it read none.
-    pub accepted_seen: Option<[u8; 32]>,
+    pub accepted_seen: Option<[u8; 48]>,
     /// Written ahead of a persist that changes the baseline, one record each.
     pub baseline_events: &'a [String],
     /// The merged identity sync state this boot persists.
@@ -545,7 +545,7 @@ pub struct BootInputs<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Committed {
     pub revision: u64,
-    pub digest: [u8; 32],
+    pub digest: [u8; 48],
     pub durability_error: Option<String>,
     pub checkpoint_error: Option<String>,
 }
@@ -559,14 +559,14 @@ pub trait BootAudit {
     fn checkpoint(
         &mut self,
         revision: u64,
-        digest: [u8; 32],
+        digest: [u8; 48],
         anchor: &str,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
     fn intent_migrate(
         &mut self,
         revision: u64,
-        from: Option<[u8; 32]>,
-        to: [u8; 32],
+        from: Option<[u8; 48]>,
+        to: [u8; 48],
         unbound: &[u32],
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
     fn intent_transition(
@@ -733,7 +733,7 @@ fn build(
         sync,
         control,
         inputs.compiled,
-        inputs.vocabulary_sha256,
+        inputs.vocabulary_sha384,
         revision,
         initiator,
     )
@@ -910,19 +910,19 @@ async fn load(
         }
     }
     let stored_baseline = extracted.baseline;
-    if stored_baseline.as_ref().map(|b| b.sha256) != inputs.accepted_seen {
+    if stored_baseline.as_ref().map(|b| b.sha384) != inputs.accepted_seen {
         return Err(StoreError::BaselineUnseen {
-            stored: stored_baseline.as_ref().map(|b| identity::hex(&b.sha256)),
+            stored: stored_baseline.as_ref().map(|b| identity::hex(&b.sha384)),
             seen: inputs.accepted_seen.map(|d| identity::hex(&d)),
         });
     }
     if stored_sync.as_ref() != inputs.sync_seen {
         return Err(StoreError::SyncUnseen);
     }
-    let to = inputs.vocabulary_sha256;
+    let to = inputs.vocabulary_sha384;
     let mut layer = extracted.layer;
     let mut revision = facts.revision;
-    let migration = match vocabulary::assess(extracted.vocabulary_sha256, &stored, to) {
+    let migration = match vocabulary::assess(extracted.vocabulary_sha384, &stored, to) {
         Assessment::Forged(why) => return Err(StoreError::Vocabulary(why)),
         Assessment::Current => None,
         Assessment::Upgrade { from } => {
@@ -1125,7 +1125,7 @@ pub async fn commit_control(
     let identity = |e: &Extracted| {
         (
             e.layer.clone(),
-            e.vocabulary_sha256,
+            e.vocabulary_sha384,
             e.unbound.clone(),
             e.baseline.clone(),
             e.sync.clone(),
@@ -1388,7 +1388,7 @@ mod tests {
             agents: Default::default(),
             source: "/etc/maknae/authz.yaml".into(),
             label: "UNOFFICIAL".into(),
-            bindings_sha256: Some([1; 32]),
+            bindings_sha384: Some([1; 48]),
             subjects: vec![subject(0, "admin")],
         }
     }
@@ -1405,7 +1405,7 @@ mod tests {
             .collect(),
             system: "US".into(),
             ceiling: "SECRET".into(),
-            sha256: [7; 32],
+            sha384: [7; 48],
             moved_from: None,
         };
         let graph = identity::build(
@@ -1414,14 +1414,14 @@ mod tests {
             None,
             &ControlLayer::default(),
             &persisted_compiled_set("UNOFFICIAL"),
-            [9; 32],
+            [9; 48],
             1,
             ProvenanceKind::RootFile,
         )
         .unwrap();
         let report = BootReport {
             revision: 1,
-            digest: [0; 32],
+            digest: [0; 48],
             outcome: BootOutcome::Loaded(crate::anchor::AnchorState::Verified),
             graph,
             marker_ignored: None,
@@ -1452,7 +1452,7 @@ mod tests {
                 agents: Default::default(),
                 source: "/etc/maknae/authz.yaml".into(),
                 label: "UNOFFICIAL".into(),
-                bindings_sha256: None,
+                bindings_sha384: None,
                 subjects: vec![],
             }
         );
@@ -1466,7 +1466,7 @@ mod tests {
             agents: Default::default(),
             source: "/old/authz.yaml".into(),
             label: "UNCLASSIFIED".into(),
-            bindings_sha256: Some([2; 32]),
+            bindings_sha384: Some([2; 48]),
             subjects: vec![
                 subject(0, "user"),
                 subject(666, "adversary"),
@@ -1536,7 +1536,7 @@ mod tests {
             None,
             &ControlLayer::default(),
             &compiled,
-            [0; 32],
+            [0; 48],
             1,
             maknae_graph::record::ProvenanceKind::Seed,
         )

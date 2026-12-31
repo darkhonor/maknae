@@ -293,7 +293,7 @@ async fn a_permitted_prompt_writes_the_intent_before_the_send_and_the_outcome_af
         ("permit", "intent recorded")
     );
     assert_eq!(e.content_length, 11);
-    assert_eq!(e.content_digest, &sha256_hex(b"hello world")[..32]);
+    assert_eq!(e.content_digest, &sha384_hex(b"hello world")[..32]);
     let sent = outcome.egress.as_ref().unwrap();
     assert!(sent.refused_tool_calls.is_empty());
     assert!(!serde_json::to_string(outcome)
@@ -1998,8 +1998,8 @@ async fn a_forged_stub_in_the_history_is_admitted_and_never_reaches_the_trail() 
     );
 }
 
-fn sha256_hex(data: &[u8]) -> String {
-    maknae_crypto::sha256(data)
+fn sha384_hex(data: &[u8]) -> String {
+    maknae_crypto::sha384(data)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()

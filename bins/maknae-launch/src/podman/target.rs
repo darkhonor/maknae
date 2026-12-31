@@ -1136,7 +1136,7 @@ impl<L: LaunchLayout> Podman<L> {
         let paths = list_param(req.signed, tool_launch::FILES_PATH, TargetError::Placement)?;
         let digests = list_param(
             req.signed,
-            tool_launch::FILES_SHA256,
+            tool_launch::FILES_SHA384,
             TargetError::Placement,
         )?;
         let mut files = Vec::new();
@@ -2432,8 +2432,8 @@ mod tests {
                 ("mode", s("open")),
                 (tool_launch::PROXY_ADDRESS, s(PROXY)),
                 (
-                    "stdin.sha256",
-                    s(&hex_of(&maknae_crypto::sha256(b"sentinel-807-stdin"))),
+                    "stdin.sha384",
+                    s(&hex_of(&maknae_crypto::sha384(b"sentinel-807-stdin"))),
                 ),
             ] {
                 ob.params.insert(k.into(), v);
@@ -2474,7 +2474,7 @@ mod tests {
                 ob.params.insert((*k).into(), v.clone());
             }
             if !stdin {
-                ob.params.remove("stdin.sha256");
+                ob.params.remove("stdin.sha384");
             }
             let signed = self.rig.sign(ob);
             let inputs = LaunchInputs {
@@ -4097,11 +4097,11 @@ mod tests {
     async fn a_signed_input_file_is_placed_under_its_digest() {
         let b = bench();
         let body = b"sentinel-807-input";
-        let digest = hex_of(&maknae_crypto::sha256(body));
+        let digest = hex_of(&maknae_crypto::sha384(body));
         let r = b.request_with(
             &[
                 ("files.path", l(&["/run/maknae/slots/body"])),
-                ("files.sha256", l(&[&digest])),
+                ("files.sha384", l(&[&digest])),
             ],
             false,
             vec![(
@@ -4139,7 +4139,7 @@ mod tests {
         let mut bad_digest = undigested.clone();
         bad_digest
             .params
-            .insert("files.sha256".into(), l(&["NOT-SHA-256"]));
+            .insert("files.sha384".into(), l(&["NOT-SHA-384"]));
         for (signed, inputs) in [
             (&r.signed, &unnamed),
             (&undigested, &named),
@@ -6304,11 +6304,11 @@ mod tests {
         let f = rootful_bench(93);
         let b = &f.b;
         let body = Zeroizing::new(b"sentinel-845-input".to_vec());
-        let digest = hex_of(&maknae_crypto::sha256(&body));
+        let digest = hex_of(&maknae_crypto::sha384(&body));
         let r = b.request_with(
             &[
                 ("files.path", l(&["/run/maknae/slots/body"])),
-                ("files.sha256", l(&[&digest])),
+                ("files.sha384", l(&[&digest])),
             ],
             true,
             vec![("/run/maknae/slots/body".into(), body)],

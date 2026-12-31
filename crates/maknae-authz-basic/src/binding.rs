@@ -1227,7 +1227,7 @@ mod tests {
             agents: Default::default(),
             source: SOURCE.into(),
             label: "UNCLASSIFIED".into(),
-            bindings_sha256: Some([3; 32]),
+            bindings_sha384: Some([3; 48]),
             subjects: r
                 .subjects
                 .iter()
@@ -1260,7 +1260,7 @@ mod tests {
             agents: Default::default(),
             source: SOURCE.into(),
             label: "UNCLASSIFIED".into(),
-            bindings_sha256: explicit.then_some([3; 32]),
+            bindings_sha384: explicit.then_some([3; 48]),
             subjects: subjects
                 .iter()
                 .map(|(uid, name, role)| SubjectEntry {
@@ -1280,7 +1280,7 @@ mod tests {
                 None,
                 &maknae_graph::control::ControlLayer::default(),
                 compiled,
-                [1; 32],
+                [1; 48],
                 5,
                 ProvenanceKind::Seed,
             )

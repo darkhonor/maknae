@@ -609,7 +609,7 @@ fn site() -> &'static Site {
             "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.crt",
         ]);
         fs::set_permissions(tls.join("server.key"), fs::Permissions::from_mode(0o644)).unwrap();
-        let salt: String = maknae_crypto::sha256(format!("{:?}", Instant::now()).as_bytes())
+        let salt: String = maknae_crypto::sha384(format!("{:?}", Instant::now()).as_bytes())
             .iter()
             .take(8)
             .map(|b| format!("{b:02x}"))

@@ -8,7 +8,7 @@ use maknae_graph::identity::{
     BINDINGS_MISSING, BINDINGS_NOT_MOVED,
 };
 use maknae_graph::kernel::{
-    persisted_compiled_set, ATTR_SHA256, ROLE, SCHEMA, SUBJECT, VOCABULARY_SOURCE_KEY,
+    persisted_compiled_set, ATTR_SHA384, ROLE, SCHEMA, SUBJECT, VOCABULARY_SOURCE_KEY,
 };
 use maknae_graph::record::{AttrValue, Attrs, GraphSpace, NodeRecord, ProvenanceKind};
 use maknae_graph::schema::{CompiledNode, CompiledSet};
@@ -36,8 +36,8 @@ const NOW: u64 = 1_760_000_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Event {
     Intent(u64, bool),
-    Checkpoint(u64, [u8; 32], String),
-    Migrate(u64, Option<[u8; 32]>, [u8; 32], Vec<u32>),
+    Checkpoint(u64, [u8; 48], String),
+    Migrate(u64, Option<[u8; 48]>, [u8; 48], Vec<u32>),
     Transition(u64, String),
     Released(u64, Vec<Released>),
     Agents(u64, Vec<maknae_graph::identity::AgentChange>),
@@ -86,7 +86,7 @@ impl BootAudit for Recorder {
     fn checkpoint(
         &mut self,
         revision: u64,
-        digest: [u8; 32],
+        digest: [u8; 48],
         anchor: &str,
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
         self.events
@@ -98,8 +98,8 @@ impl BootAudit for Recorder {
     fn intent_migrate(
         &mut self,
         revision: u64,
-        from: Option<[u8; 32]>,
-        to: [u8; 32],
+        from: Option<[u8; 48]>,
+        to: [u8; 48],
         unbound: &[u32],
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
         self.events
@@ -163,7 +163,7 @@ const MOVED_FROM: &str = "/etc/maknae/authz.yaml";
 
 struct Inputs {
     compiled: CompiledSet,
-    digest: [u8; 32],
+    digest: [u8; 48],
     layer: IdentityLayer,
     unresolved: Vec<String>,
     missing: bool,
@@ -196,7 +196,7 @@ fn synced(section: &str) -> SyncBase {
 enum Seen {
     /// What the kernel does: read the store's baseline first.
     Peek,
-    Exactly(Option<[u8; 32]>),
+    Exactly(Option<[u8; 48]>),
 }
 
 const SEEDED: &str = "baseline seeded from maknae.yaml and config.d (no accepted baseline yet)";
@@ -208,7 +208,7 @@ fn bl(core: &str) -> BaselineLayer {
             .collect(),
         system: "US".into(),
         ceiling: "UNCLASSIFIED".into(),
-        sha256: maknae_crypto::sha256(core.as_bytes()),
+        sha384: maknae_crypto::sha384(core.as_bytes()),
         moved_from: None,
     }
 }
@@ -219,12 +219,12 @@ const B: &str = r#"{"deployment_id":"b"}"#;
 impl Inputs {
     fn boot<'a>(
         &'a self,
-        seen: Option<[u8; 32]>,
+        seen: Option<[u8; 48]>,
         sync_seen: Option<&'a SyncBase>,
     ) -> BootInputs<'a> {
         BootInputs {
             compiled: &self.compiled,
-            vocabulary_sha256: self.digest,
+            vocabulary_sha384: self.digest,
             identity: &self.layer,
             unresolved_adversaries: &self.unresolved,
             bindings_missing: self.missing,
@@ -246,7 +246,7 @@ fn layer_at(label: &str, bindings: Option<&[u8]>, subjects: &[(u32, &str, &str)]
         agents: Default::default(),
         source: SOURCE.into(),
         label: label.into(),
-        bindings_sha256: bindings.map(maknae_crypto::sha256),
+        bindings_sha384: bindings.map(maknae_crypto::sha384),
         subjects: subjects
             .iter()
             .map(|(uid, name, role)| SubjectEntry {
@@ -265,7 +265,7 @@ fn layer(bindings: Option<&[u8]>, subjects: &[(u32, &str, &str)]) -> IdentityLay
 fn inputs_with(layer: IdentityLayer) -> Inputs {
     let compiled = persisted_compiled_set(&layer.label);
     let digest = vocabulary::digest(&compiled).unwrap();
-    let section = if layer.bindings_sha256.is_some() {
+    let section = if layer.bindings_sha384.is_some() {
         ADMIN_ROOT
     } else {
         "null"
@@ -496,18 +496,18 @@ async fn run_with(
     (r, audit.events)
 }
 
-fn peeked(fx: &Fixture, k: &WrappingKey) -> Option<[u8; 32]> {
+fn peeked(fx: &Fixture, k: &WrappingKey) -> Option<[u8; 48]> {
     maknae_state::store::peek_baseline(&fx.dir(), k)
         .unwrap()
-        .map(|b| b.sha256)
+        .map(|b| b.sha384)
 }
 
-fn seen(dir: &StateDir, k: &WrappingKey, i: &Inputs) -> Option<[u8; 32]> {
+fn seen(dir: &StateDir, k: &WrappingKey, i: &Inputs) -> Option<[u8; 48]> {
     match i.seen {
         Seen::Peek => maknae_state::store::peek_baseline(dir, k)
             .ok()
             .flatten()
-            .map(|b| b.sha256),
+            .map(|b| b.sha384),
         Seen::Exactly(d) => d,
     }
 }
@@ -692,7 +692,7 @@ async fn missing_store_with_checkpoint_refuses() {
     let k = key(1);
     let cp = Some(Checkpoint {
         revision: 3,
-        digest: [7; 32],
+        digest: [7; 48],
     });
     let (r, events) = run(&fx.dir(), &k, cp).await;
     assert_eq!(
@@ -897,7 +897,7 @@ async fn reseed_floor_uses_the_checkpoint_over_a_lower_store() {
     fx.mark(0o644);
     let cp = Some(Checkpoint {
         revision: 5,
-        digest: [0; 32],
+        digest: [0; 48],
     });
     let (r, _) = run(&fx.dir(), &k, cp).await;
     assert_eq!(r.unwrap().revision, 6);
@@ -912,7 +912,7 @@ async fn reseed_preserves_an_undecryptable_store() {
     fx.mark(0o644);
     let cp = Some(Checkpoint {
         revision: 4,
-        digest: [0; 32],
+        digest: [0; 48],
     });
     let (r, _) = run(&fx.dir(), &k, cp).await;
     let r = r.unwrap();
@@ -1419,7 +1419,7 @@ async fn reseed_over_a_newer_store_preserves_it_and_seeds_past_the_checkpoint() 
     fx.mark(0o644);
     let cp = Some(Checkpoint {
         revision: 3,
-        digest: [0; 32],
+        digest: [0; 48],
     });
     let r = run(&fx.dir(), &k, cp).await.0.unwrap();
     let name = rejected_name(&file);
@@ -1699,7 +1699,7 @@ async fn first_boot_seeds_the_identity_layer_and_the_digest_node() {
     let r = run_with(&dir, &k, None, &i).await.0.unwrap();
     let e = extracted(&r.graph);
     assert_eq!(e.layer, i.layer);
-    assert_eq!(e.vocabulary_sha256, Some(i.digest));
+    assert_eq!(e.vocabulary_sha384, Some(i.digest));
     assert!(e.unbound.is_empty());
     assert_eq!(r.graph.nodes().iter().filter(|n| n.kind == ROLE).count(), 4);
     assert_eq!(subject_provenance(&r.graph), [ProvenanceKind::Seed]);
@@ -1830,7 +1830,7 @@ async fn boot_over_a_store_from_before_identity(
     Fixture,
     Result<BootReport, StoreError>,
     Vec<Event>,
-    [u8; 32],
+    [u8; 48],
 ) {
     let fx = Fixture::new();
     let k = key(1);
@@ -1840,7 +1840,7 @@ async fn boot_over_a_store_from_before_identity(
     (fx, r, events, ciphertext_digest(&old))
 }
 
-fn migrated_digest(events: &[Event]) -> [u8; 32] {
+fn migrated_digest(events: &[Event]) -> [u8; 48] {
     match &events[2] {
         Event::Checkpoint(_, d, anchor) if anchor == "migrated" => *d,
         other => panic!("expected the migrated checkpoint, got {other:?}"),
@@ -1906,7 +1906,7 @@ async fn a_store_from_before_identity_without_bindings_migrates_then_gains_the_b
     );
     let e = extracted(&graph_of(&fx.store(), &key(1)));
     assert_eq!(e.layer, i.layer);
-    assert_eq!(e.vocabulary_sha256, Some(i.digest));
+    assert_eq!(e.vocabulary_sha384, Some(i.digest));
 }
 
 #[tokio::test]
@@ -2016,7 +2016,7 @@ async fn forged_vocabulary_refuses() {
         None,
         &ControlLayer::default(),
         &wider(),
-        [7; 32],
+        [7; 48],
         1,
         ProvenanceKind::Seed,
     )
@@ -2039,7 +2039,7 @@ async fn forged_vocabulary_refuses() {
             let mut n = n.clone();
             if n.key == VOCABULARY_SOURCE_KEY {
                 n.attrs
-                    .insert(ATTR_SHA256.into(), AttrValue::Str("AB".repeat(32)));
+                    .insert(ATTR_SHA384.into(), AttrValue::Str("AB".repeat(48)));
             }
             Some(n)
         },
@@ -2672,7 +2672,7 @@ impl BootAudit for Racer<'_> {
     fn checkpoint(
         &mut self,
         revision: u64,
-        digest: [u8; 32],
+        digest: [u8; 48],
         anchor: &str,
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
         self.inner.checkpoint(revision, digest, anchor)
@@ -2681,8 +2681,8 @@ impl BootAudit for Racer<'_> {
     fn intent_migrate(
         &mut self,
         revision: u64,
-        from: Option<[u8; 32]>,
-        to: [u8; 32],
+        from: Option<[u8; 48]>,
+        to: [u8; 48],
         unbound: &[u32],
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
         self.inner.intent_migrate(revision, from, to, unbound)
@@ -3164,13 +3164,13 @@ async fn a_seed_without_a_baseline_record_persists_nothing() {
 #[tokio::test]
 async fn a_first_boot_decided_from_an_accepted_baseline_is_refused() {
     let fx = Fixture::new();
-    let i = with_baseline(inputs(), bl(A), Seen::Exactly(Some(bl(A).sha256)), &["x"]);
+    let i = with_baseline(inputs(), bl(A), Seen::Exactly(Some(bl(A).sha384)), &["x"]);
     let (r, events) = run_with(&fx.dir(), &key(1), None, &i).await;
     assert_eq!(
         r.unwrap_err(),
         StoreError::BaselineUnseen {
             stored: None,
-            seen: Some(identity::hex(&bl(A).sha256)),
+            seen: Some(identity::hex(&bl(A).sha384)),
         }
     );
     assert!(events.is_empty(), "{events:?}");
@@ -3289,7 +3289,7 @@ async fn a_recorded_baseline_change_persists_the_new_baseline_once() {
     let i = with_baseline(
         inputs(),
         bl(B),
-        Seen::Exactly(Some(bl(A).sha256)),
+        Seen::Exactly(Some(bl(A).sha384)),
         &["core follows"],
     );
     let (r, events) = run_with(&fx.dir(), &k, checkpoint_of(&first), &i).await;
@@ -3336,7 +3336,7 @@ async fn a_boot_writes_releases_then_the_baseline_then_the_sync_record_before_th
     let mut i = with_baseline(
         edit,
         bl(B),
-        Seen::Exactly(Some(bl(A).sha256)),
+        Seen::Exactly(Some(bl(A).sha384)),
         &["one", "two"],
     );
     i.sync = synced(r#"{"user":["bob"]}"#);
@@ -3395,7 +3395,7 @@ async fn a_baseline_change_without_its_record_persists_nothing() {
     let k = key(1);
     let first = run(&fx.dir(), &k, None).await.0.unwrap();
     let before = fx.store();
-    let i = with_baseline(inputs(), bl(B), Seen::Exactly(Some(bl(A).sha256)), &[]);
+    let i = with_baseline(inputs(), bl(B), Seen::Exactly(Some(bl(A).sha384)), &[]);
     let (r, events) = run_with(&fx.dir(), &k, checkpoint_of(&first), &i).await;
     assert!(matches!(r, Err(StoreError::BaselineUnrecorded)), "{r:?}");
     assert!(!events.iter().any(|e| matches!(e, Event::Transition(..))));
@@ -3411,7 +3411,7 @@ async fn a_failed_baseline_record_persists_nothing() {
     let i = with_baseline(
         inputs(),
         bl(B),
-        Seen::Exactly(Some(bl(A).sha256)),
+        Seen::Exactly(Some(bl(A).sha384)),
         &["vault follows maknae.yaml at start"],
     );
     let mut audit = Recorder {
@@ -3425,7 +3425,7 @@ async fn a_failed_baseline_record_persists_nothing() {
         checkpoint_of(&first),
         &mut audit,
         NOW,
-        &i.boot(Some(bl(A).sha256), sync_seen.as_ref()),
+        &i.boot(Some(bl(A).sha384), sync_seen.as_ref()),
     )
     .await;
     assert!(matches!(r, Err(StoreError::Audit(_))), "{r:?}");
@@ -3442,7 +3442,7 @@ async fn a_boot_decided_from_another_baseline_is_refused() {
     let k = key(1);
     let first = run(&fx.dir(), &k, None).await.0.unwrap();
     let before = fx.store();
-    for seen in [None, Some(bl(r#"{"deployment_id":"c"}"#).sha256)] {
+    for seen in [None, Some(bl(r#"{"deployment_id":"c"}"#).sha384)] {
         let i = with_baseline(inputs(), bl(B), Seen::Exactly(seen), &["x"]);
         let (r, events) = run_with(&fx.dir(), &k, checkpoint_of(&first), &i).await;
         let e = r.unwrap_err();
@@ -3471,13 +3471,13 @@ async fn an_upgrade_store_read_as_having_a_baseline_is_refused() {
     .unwrap();
     fx.write(STORE_FILE, &seal_graph(&old, &k), 0o600);
     let before = fx.store();
-    let i = with_baseline(inputs(), bl(A), Seen::Exactly(Some(bl(A).sha256)), &["x"]);
+    let i = with_baseline(inputs(), bl(A), Seen::Exactly(Some(bl(A).sha384)), &["x"]);
     let (r, _) = run_with(&fx.dir(), &k, None, &i).await;
     assert_eq!(
         r.unwrap_err(),
         StoreError::BaselineUnseen {
             stored: None,
-            seen: Some(identity::hex(&bl(A).sha256)),
+            seen: Some(identity::hex(&bl(A).sha384)),
         }
     );
     assert_eq!(fx.store(), before);
@@ -3523,7 +3523,7 @@ async fn a_migration_carries_the_stored_baseline_not_the_input() {
     let mut i = with_baseline(
         inputs(),
         bl(B),
-        Seen::Exactly(Some(bl(A).sha256)),
+        Seen::Exactly(Some(bl(A).sha384)),
         &["core follows"],
     );
     i.compiled = wider();
@@ -3539,7 +3539,7 @@ async fn a_migration_carries_the_stored_baseline_not_the_input() {
         checkpoint_of(&first),
         &mut audit,
         NOW,
-        &i.boot(Some(bl(A).sha256), sync_seen.as_ref()),
+        &i.boot(Some(bl(A).sha384), sync_seen.as_ref()),
     )
     .await;
     assert_eq!(r.unwrap_err(), StoreError::Audit("baseline refused".into()));
@@ -3867,7 +3867,7 @@ async fn a_supplied_sync_event_is_written_ahead_even_when_the_sync_base_is_uncha
         ..with_baseline(
             inputs(),
             bl(B),
-            Seen::Exactly(Some(bl(A).sha256)),
+            Seen::Exactly(Some(bl(A).sha384)),
             &["baseline changed"],
         )
     };
@@ -4862,7 +4862,7 @@ fn over(g: &Graph, control: &ControlLayer, revision: u64, by: ProvenanceKind) ->
         e.sync.as_ref(),
         control,
         &inputs().compiled,
-        e.vocabulary_sha256.unwrap(),
+        e.vocabulary_sha384.unwrap(),
         revision,
         by,
     )
@@ -4979,7 +4979,7 @@ async fn commit_control_refuses_a_changed_identity_layer_baseline_or_sync_base()
     let i = inputs();
     let stored = extracted(&first.graph);
     let with_digest =
-        |layer: &IdentityLayer, baseline: &BaselineLayer, sync: &SyncBase, digest: [u8; 32]| {
+        |layer: &IdentityLayer, baseline: &BaselineLayer, sync: &SyncBase, digest: [u8; 48]| {
             identity::build(
                 layer,
                 Some(baseline),
@@ -5017,7 +5017,7 @@ async fn commit_control_refuses_a_changed_identity_layer_baseline_or_sync_base()
             StoreError::IdentityChanged,
         ),
         (
-            with_digest(&stored.layer, &base, &sync, [0x81; 32]),
+            with_digest(&stored.layer, &base, &sync, [0x81; 48]),
             StoreError::IdentityChanged,
         ),
     ];

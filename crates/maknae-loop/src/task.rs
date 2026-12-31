@@ -107,7 +107,6 @@ pub fn verify_class(e: TaskSignatureError) -> VerifyClass {
         TaskSignatureError::TaskMismatch => VerifyClass::Task,
         TaskSignatureError::Algorithm => VerifyClass::Algorithm,
         TaskSignatureError::NotKernel => VerifyClass::NotKernel,
-        TaskSignatureError::KeyMismatch => VerifyClass::Key,
         TaskSignatureError::BadSignature => VerifyClass::Signature,
         TaskSignatureError::Encoding => VerifyClass::Encoding,
     }
@@ -371,7 +370,6 @@ mod tests {
             TaskSignatureError::TaskMismatch,
             TaskSignatureError::Algorithm,
             TaskSignatureError::NotKernel,
-            TaskSignatureError::KeyMismatch,
             TaskSignatureError::BadSignature,
             TaskSignatureError::Encoding,
         ];
@@ -381,7 +379,6 @@ mod tests {
                 TaskSignatureError::TaskMismatch => (VerifyClass::Task, "task"),
                 TaskSignatureError::Algorithm => (VerifyClass::Algorithm, "algorithm"),
                 TaskSignatureError::NotKernel => (VerifyClass::NotKernel, "not-kernel"),
-                TaskSignatureError::KeyMismatch => (VerifyClass::Key, "key"),
                 TaskSignatureError::BadSignature => (VerifyClass::Signature, "signature"),
                 TaskSignatureError::Encoding => (VerifyClass::Encoding, "encoding"),
             };

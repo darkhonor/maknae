@@ -822,7 +822,7 @@ mod tests {
         ) -> Result<maknae_proto::SignedAddendum, TaskRefusal> {
             Err(TaskRefusal::Unsigned)
         }
-        fn current_leaf(&self) -> Option<[u8; 32]> {
+        fn current_leaf(&self) -> Option<[u8; 48]> {
             None
         }
     }

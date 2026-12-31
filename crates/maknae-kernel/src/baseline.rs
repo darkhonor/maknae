@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use maknae_config::{canonical_json, value_from_canonical_json, BaselineSections, Value};
-use maknae_crypto::sha256;
+use maknae_crypto::sha384;
 use maknae_graph::identity::hex;
 use maknae_proto::BaselineView;
 
@@ -16,10 +16,10 @@ pub const SEEDED_EVENT: &str =
 
 const SHORT_HEX: usize = 12;
 
-pub fn reseeded_event(replaced: &[u8; 32]) -> String {
+pub fn reseeded_event(replaced: &[u8; 48]) -> String {
     let full = hex(replaced);
     format!(
-        "baseline replaced by an authorized reseed from maknae.yaml and config.d; the accepted baseline sha256:{} is set aside",
+        "baseline replaced by an authorized reseed from maknae.yaml and config.d; the accepted baseline sha384:{} is set aside",
         short(&full)
     )
 }
@@ -110,7 +110,7 @@ impl std::fmt::Debug for PendingSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingSet")
             .field("source", &self.source)
-            .field("hash", &format_args!("sha256:{}", short(&self.hash)))
+            .field("hash", &format_args!("sha384:{}", short(&self.hash)))
             .field("state", &self.state)
             .finish()
     }
@@ -154,8 +154,8 @@ fn sections_value(s: &BaselineSections) -> Value {
     )
 }
 
-pub fn accepted_digest(s: &BaselineSections) -> [u8; 32] {
-    sha256(canonical_json(&sections_value(s)).as_bytes())
+pub fn accepted_digest(s: &BaselineSections) -> [u8; 48] {
+    sha384(canonical_json(&sections_value(s)).as_bytes())
 }
 
 pub fn change_set_hash(accepted: &BaselineSections, state: &PendingState) -> String {
@@ -177,7 +177,7 @@ pub fn change_set_hash(accepted: &BaselineSections, state: &PendingState) -> Str
         doc.push(("proposed".to_string(), sections_value(p)));
     }
     let doc = Value::Map(doc);
-    hex(&sha256(canonical_json(&doc).as_bytes()))
+    hex(&sha384(canonical_json(&doc).as_bytes()))
 }
 
 pub fn changed_sections(a: &BaselineSections, b: &BaselineSections) -> Vec<String> {
@@ -388,7 +388,7 @@ pub fn decide_accept(
     current: Option<&PendingSet>,
     named: &str,
 ) -> Result<AcceptPlan, AcceptRefusal> {
-    let well_formed = named.len() == 64
+    let well_formed = named.len() == 96
         && named
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
@@ -435,7 +435,7 @@ pub fn record_fields(p: &PendingSet) -> (&'static str, String, &'static str) {
         PendingState::Valid { sections, .. } => (
             "deny",
             format!(
-                "baseline change pending acceptance: {} sha256:{} (apply: {}; sections: {})",
+                "baseline change pending acceptance: {} sha384:{} (apply: {}; sections: {})",
                 p.source,
                 short(&p.hash),
                 class(p),
@@ -530,7 +530,7 @@ pub fn refused_view(r: &AcceptRefusal, current: Option<&PendingSet>) -> (Baselin
             "stale",
             "the named change set is not the pending one; show it again",
         ),
-        AcceptRefusal::Malformed => ("stale", "the hash is not 64 lowercase hex characters"),
+        AcceptRefusal::Malformed => ("stale", "the hash is not 96 lowercase hex characters"),
         AcceptRefusal::NothingPending => ("none", "nothing is pending"),
         AcceptRefusal::Invalid => ("invalid", "the pending change set does not validate"),
     };
@@ -645,13 +645,13 @@ mod tests {
         );
         let set = PendingSet {
             source: ROOT_FILE,
-            hash: "ab".repeat(32),
+            hash: "ab".repeat(48),
             state: valid.clone(),
         };
         assert_eq!(
             format!("{set:?}"),
             format!(
-                r#"PendingSet {{ source: "root-file", hash: sha256:{}, state: {valid:?} }}"#,
+                r#"PendingSet {{ source: "root-file", hash: sha384:{}, state: {valid:?} }}"#,
                 "ab".repeat(6)
             )
         );
@@ -1026,7 +1026,7 @@ mod tests {
         assert_eq!(h(&a, &b), h(&a, &b));
         assert_ne!(h(&a, &b), h(&b, &a));
         assert_ne!(h(&a, &b), h(&s(&[("core", CORE), ("lake", "{}")]), &b));
-        assert_eq!(h(&a, &b).len(), 64);
+        assert_eq!(h(&a, &b).len(), 96);
         assert!(h(&a, &b)
             .bytes()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
@@ -1035,7 +1035,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hash_is_sha256_of_the_canonical_change_document() {
+    fn the_hash_is_sha384_of_the_canonical_change_document() {
         let a = s(&[("core", CORE)]);
         let acc = hex(&accepted_digest(&a));
         let valid = pending(&a, &Ok(s(&[("core", CORE_SECRET)]))).unwrap();
@@ -1043,10 +1043,10 @@ mod tests {
             r#"{{"accepted":"{acc}","proposed":{{"core":"{}"}},"source":"root-file"}}"#,
             CORE_SECRET.replace('"', "\\\"")
         );
-        assert_eq!(valid.hash, hex(&sha256(doc.as_bytes())));
+        assert_eq!(valid.hash, hex(&sha384(doc.as_bytes())));
         let invalid = pending(&a, &Err("bad".into())).unwrap();
         let doc = format!(r#"{{"accepted":"{acc}","invalid":"bad","source":"root-file"}}"#);
-        assert_eq!(invalid.hash, hex(&sha256(doc.as_bytes())));
+        assert_eq!(invalid.hash, hex(&sha384(doc.as_bytes())));
     }
 
     #[test]
@@ -1072,7 +1072,7 @@ mod tests {
             r#"{{"accepted":"{acc}","invalid":"same","proposed":{{"core":"{}"}},"source":"root-file"}}"#,
             CORE_SECRET.replace('"', "\\\"")
         );
-        assert_eq!(one, hex(&sha256(doc.as_bytes())));
+        assert_eq!(one, hex(&sha384(doc.as_bytes())));
     }
 
     #[test]
@@ -1127,7 +1127,7 @@ mod tests {
         let p = pending(&s(&[("core", CORE)]), &Ok(s(&[("core", CORE_SECRET)]))).unwrap();
         assert_eq!(
             p.hash,
-            "900f017f9f6980cec7e8331657da437eb8d72ded7fc6cd2fd14833db89b3c07f"
+            "4f0bc58e052b4fd3d85689c0bf6847aa320859dcd379e75f95123a084823a4ec2b08efd9a6e9229507d549eee2d7e829"
         );
     }
 
@@ -1140,7 +1140,7 @@ mod tests {
         ]);
         assert_eq!(
             hex(&accepted_digest(&fixed)),
-            "435326f94e81c0ddecb9eb8770589e9af94e55d7b62cac53e6d3a536d486f0c0"
+            "43a4d43f2f013e45fbd5206827d702dd962e44932487c2d5a42018ab88f2691017a3bb73c24b9fb32051e0f4e58bc2d4"
         );
     }
 
@@ -1317,8 +1317,26 @@ mod tests {
         let d = accepted_digest(&s(&[("core", CORE)]));
         let e = reseeded_event(&d);
         let hex = maknae_graph::identity::hex(&d);
-        assert_eq!(e, format!("baseline replaced by an authorized reseed from maknae.yaml and config.d; the accepted baseline sha256:{} is set aside", &hex[..12]));
+        assert_eq!(e, format!("baseline replaced by an authorized reseed from maknae.yaml and config.d; the accepted baseline sha384:{} is set aside", &hex[..12]));
         assert!(!e.contains(&hex));
+    }
+
+    #[test]
+    fn an_accept_naming_64_hex_is_malformed() {
+        let a = s(&[("core", CORE)]);
+        let p = pending(&a, &Ok(s(&[("core", CORE_SECRET)]))).unwrap();
+        assert_eq!(
+            decide_accept(Some(&p), &"0".repeat(64)),
+            Err(AcceptRefusal::Malformed)
+        );
+        assert_eq!(
+            decide_accept(Some(&p), &p.hash[..64]),
+            Err(AcceptRefusal::Malformed)
+        );
+        assert_eq!(
+            decide_accept(Some(&p), &"0".repeat(96)),
+            Err(AcceptRefusal::Stale)
+        );
     }
 
     #[test]
@@ -1340,7 +1358,7 @@ mod tests {
             Err(AcceptRefusal::Stale)
         );
         assert_eq!(
-            decide_accept(Some(&p), &"0".repeat(64)),
+            decide_accept(Some(&p), &"0".repeat(96)),
             Err(AcceptRefusal::Stale)
         );
         assert_eq!(
@@ -1348,7 +1366,7 @@ mod tests {
             Err(AcceptRefusal::Malformed)
         );
         assert_eq!(
-            decide_accept(Some(&p), &p.hash[..63]),
+            decide_accept(Some(&p), &p.hash[..95]),
             Err(AcceptRefusal::Malformed)
         );
         assert_eq!(
@@ -1495,7 +1513,7 @@ mod tests {
         assert_eq!(
             reason,
             format!(
-                "baseline change pending acceptance: root-file sha256:{} (apply: restart; sections: core)",
+                "baseline change pending acceptance: root-file sha384:{} (apply: restart; sections: core)",
                 &p.hash[..12]
             )
         );
@@ -1669,7 +1687,7 @@ mod tests {
         let current = pending(&acc, &Ok(s(&[("core", CORE_SECRET)]))).unwrap();
         for (r, state, why) in [
             (AcceptRefusal::Stale, "stale", "show it again"),
-            (AcceptRefusal::Malformed, "stale", "64 lowercase hex"),
+            (AcceptRefusal::Malformed, "stale", "96 lowercase hex"),
             (AcceptRefusal::NothingPending, "none", "nothing is pending"),
             (AcceptRefusal::Invalid, "invalid", "does not validate"),
         ] {

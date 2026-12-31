@@ -1705,7 +1705,7 @@ mod tests {
                 regular_file: true,
                 max_bytes: None,
             },
-            maknae_crypto::sha256,
+            maknae_crypto::sha384,
         )
         .unwrap();
         crate::Composition::new(baseline, ceiling)
@@ -3657,7 +3657,7 @@ mod tests {
                 regular_file: true,
                 max_bytes: None,
             },
-            maknae_crypto::sha256,
+            maknae_crypto::sha384,
         )
         .unwrap();
         baseline.set_hosts(maknae_authz_basic::HostLookups {

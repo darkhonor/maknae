@@ -2256,7 +2256,7 @@ mod tests {
     }
 
     fn delivery_envelope(bindings: Vec<Binding>, reach: Vec<BindingReach>) -> usize {
-        const CATALOG_DIGEST_ENCODED_MAX: usize = 49;
+        const CATALOG_DIGEST_ENCODED_MAX: usize = 65;
         let prompt_max = 1 << 20;
         let agent = "a".repeat(32);
         let alg = "ml-dsa-87";
@@ -2296,7 +2296,7 @@ mod tests {
             )
         };
         let bare = crate::encode_response(&response(None)).unwrap().len();
-        let stamped = crate::encode_response(&response(Some(crate::CatalogDigest([0xff; 32]))))
+        let stamped = crate::encode_response(&response(Some(crate::CatalogDigest([0xff; 48]))))
             .unwrap()
             .len();
         assert_eq!(stamped - bare, CATALOG_DIGEST_ENCODED_MAX);
@@ -2924,7 +2924,7 @@ mod tests {
             ..crate::Response::new(
                 crate::PROTOCOL_VERSION,
                 crate::RespResult::Ok(payload),
-                Some(crate::CatalogDigest([0xff; 32])),
+                Some(crate::CatalogDigest([0xff; 48])),
             )
         }
     }
@@ -4222,7 +4222,7 @@ mod tests {
                     items,
                     addendum: Some(Bytes::new(enc(&signed).into())),
                 })),
-                Some(crate::CatalogDigest([0xff; 32])),
+                Some(crate::CatalogDigest([0xff; 48])),
             );
             let len = crate::encode_response(&response).unwrap().len();
             assert!(

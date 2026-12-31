@@ -19,5 +19,5 @@ mod policy;
 
 pub use policy::{
     admitted, assert_fips_provider, control_policy, init, policy, sha256, sha256_hasher, sha384,
-    sha384_hasher, signature_policy,
+    sha384_hasher,
 };

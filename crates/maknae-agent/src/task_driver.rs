@@ -50,7 +50,6 @@ pub enum VerifyClass {
     Task,
     Algorithm,
     NotKernel,
-    Key,
     Signature,
     Encoding,
 }
@@ -62,7 +61,6 @@ impl VerifyClass {
             VerifyClass::Task => "task",
             VerifyClass::Algorithm => "algorithm",
             VerifyClass::NotKernel => "not-kernel",
-            VerifyClass::Key => "key",
             VerifyClass::Signature => "signature",
             VerifyClass::Encoding => "encoding",
         }
@@ -2050,7 +2048,6 @@ mod tests {
             (VerifyClass::Agent, "agent"),
             (VerifyClass::Algorithm, "algorithm"),
             (VerifyClass::NotKernel, "not-kernel"),
-            (VerifyClass::Key, "key"),
             (VerifyClass::Signature, "signature"),
             (VerifyClass::Encoding, "encoding"),
         ];
@@ -2952,7 +2949,7 @@ mod tests {
 
         for fixed in [Err(Unverified::Failed {
             task: id(9),
-            class: VerifyClass::Key,
+            class: VerifyClass::Signature,
         })] {
             let mut f = fake();
             f.tasks.insert(9, fixed);
@@ -2964,7 +2961,7 @@ mod tests {
                 "claim",
                 "verify",
                 "cite t9",
-                "report refused: this task's kernel signature did not verify (key)",
+                "report refused: this task's kernel signature did not verify (signature)",
                 "beat 0",
                 "uncite",
                 "sleep 990",
@@ -3944,7 +3941,7 @@ mod tests {
             8,
             Err(Unverified::Failed {
                 task: id(1),
-                class: VerifyClass::Key,
+                class: VerifyClass::NotKernel,
             }),
         );
         f.beats.push_back(Ok(BeatAnswer::Refused(refused())));
@@ -3955,7 +3952,7 @@ mod tests {
         let log = w.lock().unwrap().log.clone();
         assert_eq!(
             reports(&log),
-            strs(&["report refused: this task's kernel signature did not verify (key)"])
+            strs(&["report refused: this task's kernel signature did not verify (not-kernel)"])
         );
         let at = log.iter().rposition(|l| l == "verify").unwrap();
         assert_eq!(

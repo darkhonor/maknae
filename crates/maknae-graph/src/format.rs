@@ -583,14 +583,14 @@ mod tests {
                 agents: Default::default(),
                 source: "p".into(),
                 label: "UNCLASSIFIED".into(),
-                bindings_sha256: None,
+                bindings_sha384: None,
                 subjects: vec![],
             },
             None,
             None,
             &crate::control::ControlLayer::default(),
             &roles,
-            [1; 32],
+            [1; 48],
             3,
             ProvenanceKind::Seed,
         )
@@ -621,7 +621,7 @@ mod tests {
             agents: Default::default(),
             source: "p".into(),
             label: "UNCLASSIFIED".into(),
-            bindings_sha256: None,
+            bindings_sha384: None,
             subjects: vec![],
         };
         let g = build(
@@ -630,7 +630,7 @@ mod tests {
             None,
             &crate::control::ControlLayer::default(),
             &roles,
-            [1; 32],
+            [1; 48],
             3,
             ProvenanceKind::Seed,
         )
@@ -665,7 +665,7 @@ mod tests {
                 agents: Default::default(),
                 source: "p".into(),
                 label: "UNCLASSIFIED".into(),
-                bindings_sha256: Some([3; 32]),
+                bindings_sha384: Some([3; 48]),
                 subjects: vec![SubjectEntry {
                     uid: 7,
                     name: "a".into(),
@@ -676,7 +676,7 @@ mod tests {
             None,
             &crate::control::ControlLayer::default(),
             &roles,
-            [1; 32],
+            [1; 48],
             3,
             ProvenanceKind::Seed,
         )

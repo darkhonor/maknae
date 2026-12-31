@@ -8,7 +8,7 @@ use crate::{IdentityProblem, PolicySource};
 use maknae_graph::graph::{Graph, GraphBuilder};
 use maknae_graph::identity::{extract, hex};
 use maknae_graph::kernel::{
-    ATTR_SHA256, CLASS, CONFIG_SOURCE, DECLARED_BY, DENIES, MATCHES, MEMBER_OF, PART_OF, PERMITS,
+    ATTR_SHA384, CLASS, CONFIG_SOURCE, DECLARED_BY, DENIES, MATCHES, MEMBER_OF, PART_OF, PERMITS,
     ROLE, RULE, SCHEMA, SECTION, TERM,
 };
 use maknae_graph::record::{
@@ -52,7 +52,7 @@ pub struct Snapshot {
     persisted: Arc<Graph>,
     loaded: LoadedPolicy,
     index: BTreeMap<Cited, RuleCitation>,
-    sections: BTreeMap<String, [u8; 32]>,
+    sections: BTreeMap<String, [u8; 48]>,
     problems: Arc<[IdentityProblem]>,
     catalogs: Mutex<CatalogCache>,
     #[cfg(test)]
@@ -195,7 +195,7 @@ impl Snapshot {
         uid: u32,
         principal_uid: u32,
         forges: &maknae_config::ForgeSet,
-        digest: fn(&[u8]) -> [u8; 32],
+        digest: fn(&[u8]) -> [u8; 48],
     ) -> Result<Arc<SubjectCatalog>, CatalogError> {
         let key = (uid, principal_uid);
         // A value is inserted whole, so a poisoned cache holds no partial entry.
@@ -221,7 +221,7 @@ impl Snapshot {
 
     /// The policy digest, in hex: `digest` over one `<section>=<hex digest>\n`
     /// line per section this snapshot was compiled from, in section order.
-    pub fn policy_sha256(&self, digest: fn(&[u8]) -> [u8; 32]) -> String {
+    pub fn policy_sha384(&self, digest: fn(&[u8]) -> [u8; 48]) -> String {
         let lines: String = self
             .sections
             .iter()
@@ -295,7 +295,7 @@ impl Compiler {
     fn section(
         &mut self,
         name: &str,
-        digests: &BTreeMap<String, [u8; 32]>,
+        digests: &BTreeMap<String, [u8; 48]>,
         parent: &str,
     ) -> Result<(NodeId, String), CompileError> {
         let (source_id, source) = (self.source_id, self.source.clone());
@@ -307,7 +307,7 @@ impl Compiler {
         source_id: NodeId,
         source: &str,
         name: &str,
-        digests: &BTreeMap<String, [u8; 32]>,
+        digests: &BTreeMap<String, [u8; 48]>,
         parent: &str,
     ) -> Result<(NodeId, String), CompileError> {
         let d = digests
@@ -315,7 +315,7 @@ impl Compiler {
             .ok_or_else(|| CompileError::Policy(format!("no digest for section `{parent}`")))?;
         let key = format!("{source}#{name}");
         let mut attrs = Attrs::new();
-        attrs.insert(ATTR_SHA256.into(), AttrValue::Str(hex(d)));
+        attrs.insert(ATTR_SHA384.into(), AttrValue::Str(hex(d)));
         let id = self.add_node(SECTION, key.clone(), attrs);
         self.add_edge(id, PART_OF, source_id);
         Ok((id, key))
@@ -377,11 +377,11 @@ pub fn compile(
     persisted: Arc<Graph>,
     source: &PolicySource,
     vocabulary: &CompiledSet,
-    section_sha256: &BTreeMap<String, [u8; 32]>,
+    section_sha384: &BTreeMap<String, [u8; 48]>,
 ) -> Result<Snapshot, CompileError> {
     let stored = extract(&persisted).map_err(|e| CompileError::Identity(e.to_string()))?;
     let (declared, carried) = maknae_graph::identity::carry_forward(
-        &source.identity_layer(&stored.layer.label, section_sha256.get("bindings").copied()),
+        &source.identity_layer(&stored.layer.label, section_sha384.get("bindings").copied()),
         &source.unresolved_adversaries(),
         &stored.layer,
     );
@@ -459,7 +459,7 @@ pub fn compile(
         policy.deny_sources(),
         policy.allow_sources(),
     )? {
-        let sec = c.section("permissions", section_sha256, "permissions")?;
+        let sec = c.section("permissions", section_sha384, "permissions")?;
         for (effect, entries) in [
             (Effect::Deny, policy.deny_sources()),
             (Effect::Allow, policy.allow_sources()),
@@ -486,7 +486,7 @@ pub fn compile(
     for (role, grants) in &policy.action_grants {
         let role_key = static_role(role)?;
         let role_id = c.id_of(ROLE, role_key)?;
-        let sec = c.section(&format!("roles.{role}"), section_sha256, "roles")?;
+        let sec = c.section(&format!("roles.{role}"), section_sha384, "roles")?;
         for (effect, entries) in [(Effect::Deny, &grants.deny), (Effect::Allow, &grants.allow)] {
             let (edge, word) = effect_attrs(effect);
             for (i, entry) in entries.iter().enumerate() {
@@ -541,7 +541,7 @@ pub fn compile(
         let role_id = c.id_of(ROLE, role_key)?;
         let sec = c.section(
             &format!("destinations.{role}"),
-            section_sha256,
+            section_sha384,
             "destinations",
         )?;
         for (i, d) in allowed.iter().enumerate() {
@@ -566,7 +566,7 @@ pub fn compile(
         .filter_map(|(name, entry)| entry.permissions.as_ref().map(|p| (name, p)))
         .collect();
     if !limited.is_empty() {
-        let sec = c.section("subjects", section_sha256, "subjects")?;
+        let sec = c.section("subjects", section_sha384, "subjects")?;
         for (name, permissions) in limited {
             for (effect, entries) in [
                 (Effect::Deny, permissions.deny_sources()),
@@ -598,7 +598,7 @@ pub fn compile(
         })?;
         let source_id = c.add_node(CONFIG_SOURCE, path.clone(), Attrs::new());
         let name = format!("agents.{id}");
-        let sec = c.section_of(source_id, &path, &name, section_sha256, &name)?;
+        let sec = c.section_of(source_id, &path, &name, section_sha384, &name)?;
         let Some(permissions) = p.entry.permissions.as_ref() else {
             continue;
         };
@@ -640,7 +640,7 @@ pub fn compile(
                 source_id,
                 TASKS_RIGHT_SOURCE,
                 &name,
-                section_sha256,
+                section_sha384,
                 &digest_key,
             )?;
             let word = effect_attrs(Effect::Allow).1;
@@ -689,7 +689,7 @@ pub fn compile(
         persisted,
         loaded,
         index: c.index,
-        sections: section_sha256.clone(),
+        sections: section_sha384.clone(),
         problems: carried_problems(source.identity_problems(), &carried, source.bindings()).into(),
         catalogs: Mutex::new(BTreeMap::new()),
         #[cfg(test)]
@@ -815,7 +815,7 @@ mod tests {
         .unwrap()
     }
 
-    fn digests(s: &PolicySource) -> BTreeMap<String, [u8; 32]> {
+    fn digests(s: &PolicySource) -> BTreeMap<String, [u8; 48]> {
         s.section_digests(test_digest)
     }
 
@@ -827,7 +827,7 @@ mod tests {
                 None,
                 &maknae_graph::control::ControlLayer::default(),
                 &persisted_compiled_set(LABEL),
-                [1; 32],
+                [1; 48],
                 5,
                 ProvenanceKind::Seed,
             )
@@ -864,7 +864,7 @@ mod tests {
         assert!(lines.starts_with("bindings="), "{lines}");
         assert!(lines.contains("\npermissions="), "{lines}");
         assert_eq!(
-            snap(&s).policy_sha256(test_digest),
+            snap(&s).policy_sha384(test_digest),
             hex(&test_digest(lines.as_bytes()))
         );
         let edited = source_with(
@@ -872,8 +872,8 @@ mod tests {
             Some(BINDINGS),
         );
         assert_ne!(
-            snap(&edited).policy_sha256(test_digest),
-            snap(&s).policy_sha256(test_digest)
+            snap(&edited).policy_sha384(test_digest),
+            snap(&s).policy_sha384(test_digest)
         );
     }
 
@@ -911,7 +911,7 @@ mod tests {
             Some(src.id)
         );
         assert_eq!(
-            str_attr(sec, ATTR_SHA256),
+            str_attr(sec, ATTR_SHA384),
             Some(
                 hex(&test_digest(
                     s.policy()
@@ -1408,14 +1408,14 @@ mod tests {
         ));
         for key in ["roles.admin", "roles.user"] {
             let sec = g.lookup(SECTION, &format!("{PATH}#{key}")).unwrap();
-            assert_eq!(str_attr(sec, ATTR_SHA256), Some(roles_digest.as_str()));
+            assert_eq!(str_attr(sec, ATTR_SHA384), Some(roles_digest.as_str()));
             assert_eq!(g.out_edges(sec.id, PART_OF).count(), 1);
         }
         let dsec = g
             .lookup(SECTION, &format!("{PATH}#destinations.user"))
             .unwrap();
         assert_eq!(
-            str_attr(dsec, ATTR_SHA256),
+            str_attr(dsec, ATTR_SHA384),
             Some(
                 hex(&test_digest(
                     s.policy()
@@ -1463,7 +1463,7 @@ mod tests {
             .unwrap()
             .role = "user".into();
         let mut other_hash = good.clone();
-        other_hash.bindings_sha256 = Some([2; 32]);
+        other_hash.bindings_sha384 = Some([2; 48]);
         for l in [other_source, other_subjects, other_hash] {
             assert!(matches!(
                 compile(persisted_layer(&l), &s, &vocab, &d),
@@ -1480,7 +1480,7 @@ mod tests {
         let bad = rebuilt(&g, &persisted_compiled_set(LABEL), |mut n| {
             if n.key == maknae_graph::kernel::VOCABULARY_SOURCE_KEY {
                 n.attrs
-                    .insert(ATTR_SHA256.into(), AttrValue::Str("zz".into()));
+                    .insert(ATTR_SHA384.into(), AttrValue::Str("zz".into()));
             }
             n
         });
@@ -1699,7 +1699,7 @@ mod tests {
     #[test]
     fn an_alias_uid_twice_under_one_role_keeps_the_first_name() {
         let same_role = alias_source("  admin: [\"root\", \"toor\"]\n");
-        let layer = same_role.identity_layer(LABEL, Some([1; 32]));
+        let layer = same_role.identity_layer(LABEL, Some([1; 48]));
         assert_eq!(layer.subjects.len(), 1);
         assert_eq!(
             (

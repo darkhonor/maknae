@@ -282,7 +282,7 @@ mod tests {
             agents: Default::default(),
             source: "/etc/maknae/authz.yaml".into(),
             label: "UNCLASSIFIED".into(),
-            bindings_sha256: Some([7; 32]),
+            bindings_sha384: Some([7; 48]),
             subjects: subjects
                 .iter()
                 .map(|(uid, role)| SubjectEntry {
@@ -308,12 +308,12 @@ mod tests {
             agents: Default::default(),
             source: "/etc/maknae/bindings.yaml".into(),
             label: "U".into(),
-            bindings_sha256: Some([1; 32]),
+            bindings_sha384: Some([1; 48]),
             subjects: vec![mallory.clone()],
         };
         let file = IdentityLayer {
             subjects: vec![],
-            bindings_sha256: Some([2; 32]),
+            bindings_sha384: Some([2; 48]),
             ..persisted.clone()
         };
         let moved = IdentityLayer {
@@ -423,7 +423,7 @@ mod tests {
     fn a_different_bindings_hash_persists() {
         let a = layer(&[(0, "admin")]);
         let mut b = a.clone();
-        b.bindings_sha256 = None;
+        b.bindings_sha384 = None;
         assert_eq!(
             plan((&a, Some(&sync())), (&b, &sync()), 9),
             Plan::Persist { revision: 10 }

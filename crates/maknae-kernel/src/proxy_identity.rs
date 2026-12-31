@@ -1,5 +1,5 @@
 //! The per-invocation proxy identity (#566): minted when a proxy-network launch is signed,
-//! resolved by the proxy socket. Only `sha256(raw)` is kept.
+//! resolved by the proxy socket. Only `sha384(raw)` is kept.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
@@ -88,7 +88,7 @@ pub enum MintRefusal {
 /// The map is replaced entry by entry under one lock hold, so a holder that panicked leaves
 /// it valid and the lock is recovered.
 pub struct ProxyIdentities {
-    grants: Mutex<HashMap<[u8; 32], ProxyGrant>>,
+    grants: Mutex<HashMap<[u8; 48], ProxyGrant>>,
     max_total: usize,
     max_per_subject: usize,
 }
@@ -99,7 +99,7 @@ impl std::fmt::Debug for ProxyIdentities {
     }
 }
 
-fn digest_of_hex(text: &str) -> Option<[u8; 32]> {
+fn digest_of_hex(text: &str) -> Option<[u8; 48]> {
     let text = text.as_bytes();
     let nibble = |b: u8| match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -113,10 +113,10 @@ fn digest_of_hex(text: &str) -> Option<[u8; 32]> {
     for (out, pair) in raw.iter_mut().zip(text.as_chunks::<2>().0) {
         *out = (nibble(pair[0])? << 4) + nibble(pair[1])?;
     }
-    Some(maknae_crypto::sha256(raw.as_slice()))
+    Some(maknae_crypto::sha384(raw.as_slice()))
 }
 
-fn draw() -> Result<([u8; 32], ProxyIdentityHex), MintRefusal> {
+fn draw() -> Result<([u8; 48], ProxyIdentityHex), MintRefusal> {
     let mut raw = Zeroizing::new([0u8; RAW_LEN]);
     maknae_crypto::random::fill(raw.as_mut_slice()).map_err(|_| MintRefusal::Random)?;
     let mut hex = Zeroizing::new(String::with_capacity(2 * RAW_LEN));
@@ -124,7 +124,7 @@ fn draw() -> Result<([u8; 32], ProxyIdentityHex), MintRefusal> {
         hex.push(char::from(LOWER_HEX[usize::from(b >> 4)]));
         hex.push(char::from(LOWER_HEX[usize::from(b & 0x0f)]));
     }
-    let digest = maknae_crypto::sha256(raw.as_slice());
+    let digest = maknae_crypto::sha384(raw.as_slice());
     let identity = ProxyIdentityHex::new(hex).map_err(|_| MintRefusal::Random)?;
     Ok((digest, identity))
 }
@@ -138,7 +138,7 @@ impl ProxyIdentities {
         }
     }
 
-    fn locked(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], ProxyGrant>> {
+    fn locked(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 48], ProxyGrant>> {
         self.grants.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -200,7 +200,7 @@ impl ProxyIdentities {
     }
 
     #[cfg(test)]
-    fn digests(&self) -> Vec<[u8; 32]> {
+    fn digests(&self) -> Vec<[u8; 48]> {
         self.locked().keys().copied().collect()
     }
 }
@@ -297,7 +297,7 @@ mod tests {
         let good = "ab".repeat(32);
         assert_eq!(
             digest_of_hex(&good),
-            Some(maknae_crypto::sha256(&[0xab; 32]))
+            Some(maknae_crypto::sha384(&[0xab; 32]))
         );
         assert_eq!(digest_of_hex(&good[..62]), None);
         assert_eq!(digest_of_hex(&format!("{good}00")), None);
@@ -362,7 +362,7 @@ mod tests {
         let raw = raw_of(&id);
         assert_eq!(raw.len(), 32);
         let keys = ids.digests();
-        assert_eq!(keys, vec![maknae_crypto::sha256(&raw)]);
+        assert_eq!(keys, vec![maknae_crypto::sha384(&raw)]);
         assert_ne!(keys[0].as_slice(), raw.as_slice());
     }
 

@@ -1,7 +1,7 @@
 use crate::graph::Graph;
 use crate::identity::{unhex, IdentityError};
 use crate::kernel::{
-    ATTR_SHA256, ATTR_VALUE, CLASSIFICATION_SYSTEM, CONFIG_SOURCE, DECLARES, INSTANCE, LEVEL,
+    ATTR_SHA384, ATTR_VALUE, CLASSIFICATION_SYSTEM, CONFIG_SOURCE, DECLARES, INSTANCE, LEVEL,
     LEVEL_OF, PART_OF, SECTION,
 };
 use crate::record::{AttrValue, NodeKind, NodeRecord};
@@ -19,7 +19,7 @@ pub struct BaselineLayer {
     pub system: String,
     pub ceiling: String,
     /// The accepted digest; the caller computes it.
-    pub sha256: [u8; 32],
+    pub sha384: [u8; 48],
     /// The previously accepted audit trail path, set by an accept that moved it and
     /// cleared by the boot that performs the move.
     pub moved_from: Option<String>,
@@ -77,7 +77,7 @@ pub fn extract(g: &Graph) -> Result<Option<BaselineLayer>, IdentityError> {
             None => Ok(None),
         };
     };
-    let sha256 = unhex(str_attr(src, ATTR_SHA256)?).ok_or_else(|| bad(src, ATTR_SHA256))?;
+    let sha384 = unhex(str_attr(src, ATTR_SHA384)?).ok_or_else(|| bad(src, ATTR_SHA384))?;
     let moved_from = match src.attrs.get(ATTR_MOVED_FROM) {
         None => None,
         Some(AttrValue::Str(s)) => Some(s.clone()),
@@ -126,7 +126,7 @@ pub fn extract(g: &Graph) -> Result<Option<BaselineLayer>, IdentityError> {
         sections,
         system: sys.key.clone(),
         ceiling: ceiling.to_string(),
-        sha256,
+        sha384,
         moved_from,
     }))
 }
@@ -154,7 +154,7 @@ mod tests {
         IdentityLayer {
             source: "/etc/maknae/bindings.yaml".into(),
             label: "UNCLASSIFIED".into(),
-            bindings_sha256: Some([1; 32]),
+            bindings_sha384: Some([1; 48]),
             subjects: vec![SubjectEntry {
                 uid: 0,
                 name: "root".into(),
@@ -216,7 +216,7 @@ mod tests {
             .collect(),
             system: "US".into(),
             ceiling: "UNCLASSIFIED".into(),
-            sha256: [7; 32],
+            sha384: [7; 48],
             moved_from: None,
         }
     }
@@ -228,7 +228,7 @@ mod tests {
             None,
             &crate::control::ControlLayer::default(),
             &persisted_compiled_set("UNCLASSIFIED"),
-            [9; 32],
+            [9; 48],
             3,
             ProvenanceKind::RootFile,
         )
@@ -241,7 +241,7 @@ mod tests {
         let e = extract(&g).unwrap();
         assert_eq!(e.baseline, Some(baseline()));
         assert_eq!(e.layer, layer());
-        assert_eq!(e.vocabulary_sha256, Some([9; 32]));
+        assert_eq!(e.vocabulary_sha384, Some([9; 48]));
         assert!(e.unbound.is_empty());
     }
 
@@ -340,11 +340,11 @@ mod tests {
         let g = decoded(&bytes);
         let e = extract(&g).unwrap();
         assert_eq!(e.baseline, None);
-        assert_eq!(e.vocabulary_sha256, Some([9; 32]));
+        assert_eq!(e.vocabulary_sha384, Some([9; 48]));
         let want = IdentityLayer {
             source: "/etc/maknae/authz.yaml".into(),
             label: "UNCLASSIFIED".into(),
-            bindings_sha256: Some([1; 32]),
+            bindings_sha384: Some([1; 48]),
             subjects: vec![
                 SubjectEntry {
                     uid: 0,
@@ -368,7 +368,7 @@ mod tests {
             None,
             &crate::control::ControlLayer::default(),
             &persisted_compiled_set("UNCLASSIFIED"),
-            [9; 32],
+            [9; 48],
             3,
             ProvenanceKind::RootFile,
         )
@@ -720,8 +720,8 @@ mod tests {
         for (at, attr, v, want) in [
             (audit, ATTR_VALUE, None, "value"),
             (audit, ATTR_VALUE, Some(AttrValue::U64(1)), "value"),
-            (src, "sha256", None, "sha256"),
-            (src, "sha256", Some(AttrValue::Str("07".into())), "sha256"),
+            (src, "sha384", None, "sha384"),
+            (src, "sha384", Some(AttrValue::Str("07".into())), "sha384"),
             (src, ATTR_MOVED_FROM, Some(AttrValue::U64(1)), "moved_from"),
         ] {
             assert_eq!(
@@ -770,7 +770,7 @@ mod tests {
             None,
             &crate::control::ControlLayer::default(),
             &persisted_compiled_set("UNCLASSIFIED"),
-            [9; 32],
+            [9; 48],
             3,
             ProvenanceKind::RootFile,
         ) {

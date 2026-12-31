@@ -174,7 +174,7 @@ systemd and launchd retry every 5 seconds, and each attempt writes a denied `aut
 2. Cut the whole `bindings:` block from `authz.yaml` and paste it, unchanged, under `schema_version: 1` in `bindings.yaml`. Save both.
 3. Restart: `sudo systemctl restart maknaed` (Linux) or `sudo launchctl kickstart -k system/io.maknae.maknaed` (macOS).
 
-The first start then records one `graph.transition` (`root-file`) and a `graph.checkpoint` (`transitioned`) at the next store revision. Every containment stays, and nothing is released. `policy_sha256` is unchanged, because the block's canonical form is the same in either file.
+The first start then records one `graph.transition` (`root-file`) and a `graph.checkpoint` (`transitioned`) at the next store revision. Every containment stays, and nothing is released. `policy_sha384` is unchanged, because the block's canonical form is the same in either file.
 
 **Do not delete the block without pasting it.** If you remove it from `authz.yaml` and `bindings.yaml` still has no `bindings:` key, the new daemon refuses to start (exit 3) rather than release every containment and make the enrolled principal admin:
 

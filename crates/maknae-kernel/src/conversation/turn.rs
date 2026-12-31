@@ -1,5 +1,5 @@
 use super::bounds::{check_turn, BoundRefusal};
-use super::chain::{self, ChainHead, Extends};
+use super::chain::{self, ChainHead, Extends, ReplyDigest};
 use super::record::ConversationRecord;
 use super::store::{ConversationStore, StoreError};
 use maknae_proto::{ConversationId, PromptReply, Turn};
@@ -20,7 +20,7 @@ pub struct RequestStep {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplyStep {
-    digest: [u8; 32],
+    digest: ReplyDigest,
     add: u64,
 }
 
@@ -151,7 +151,7 @@ mod tests {
         let mut rec = fresh();
         rec.turns = 1;
         rec.bytes = 9;
-        rec.last_reply = Some([4; 32]);
+        rec.last_reply = ReplyDigest::from_hex(&"04".repeat(48));
         assert_eq!(request_step(&rec, Extends::Retry, &[user("a")]), Ok(None));
         let before = rec.clone();
         apply_request(&mut rec, None, 77);
@@ -185,7 +185,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut next = rec.clone();
-        next.last_reply = Some([1; 32]);
+        next.last_reply = ReplyDigest::from_hex(&"01".repeat(48));
         apply_request(&mut next, Some(&step), 9);
         assert_eq!(next.chain, chain::advance(&rec.chain, &req).unwrap());
         assert_eq!(next.turns, 2);
@@ -201,7 +201,7 @@ mod tests {
         rec.chain = chain::advance(&rec.chain, &first).unwrap();
         rec.turns = 1;
         rec.bytes = 100;
-        rec.last_reply = Some([2; 32]);
+        rec.last_reply = ReplyDigest::from_hex(&"02".repeat(48));
         let req = [user("a"), assistant("r"), user("b")];
         let step = request_step(&rec, Extends::Advance { new: 2 }, &req)
             .unwrap()

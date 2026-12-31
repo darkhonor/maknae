@@ -12,9 +12,9 @@ use maknae_security::{
     combine, decode_git_bound, encode_git_bound, finalize, Action, AttrValue, Attributes, Context,
     Decision, GitBoundValues, Obligation, Request, Resource, Verdict, RESOURCE_BINDING_KINDS,
     RESOURCE_REACH_GIT_BASE, RESOURCE_REACH_GIT_HEAD, RESOURCE_TOOL_ARGV, RESOURCE_TOOL_BINDING,
-    RESOURCE_TOOL_CLASS, RESOURCE_TOOL_ENTRY, RESOURCE_TOOL_FILES_SHA256, RESOURCE_TOOL_FORGE_BASE,
+    RESOURCE_TOOL_CLASS, RESOURCE_TOOL_ENTRY, RESOURCE_TOOL_FILES_SHA384, RESOURCE_TOOL_FORGE_BASE,
     RESOURCE_TOOL_FORGE_HEAD, RESOURCE_TOOL_LABELS, RESOURCE_TOOL_MODE, RESOURCE_TOOL_PROGRAM,
-    RESOURCE_TOOL_SHAPE, RESOURCE_TOOL_STDIN_SHA256, TOOL_MODE_OPEN, TOOL_MODE_POSITIONAL,
+    RESOURCE_TOOL_SHAPE, RESOURCE_TOOL_STDIN_SHA384, TOOL_MODE_OPEN, TOOL_MODE_POSITIONAL,
     TOOL_MODE_SHAPE,
 };
 
@@ -26,7 +26,7 @@ use crate::reach::WorkBound;
 use crate::task::CitedTask;
 use crate::tool_invoke::SlotText;
 use crate::tool_launch::{
-    launch_obligation, ops, sha256_hex, Launch, LaunchCall, PerCall, Unlaunchable,
+    launch_obligation, ops, sha384_hex, Launch, LaunchCall, PerCall, Unlaunchable,
 };
 use crate::workspace::{
     Citation, MountDecision, MountMode, PinnedPolicy, SubjectFacts, MASK, PATTERNS,
@@ -265,18 +265,18 @@ fn stamp_shape(resource: &mut Attributes, name: &str, shape: &Shape, rendered: &
     resource.insert(RESOURCE_TOOL_ARGV, AttrValue::List(rendered.argv.clone()));
     if let Some(stdin) = &rendered.stdin {
         resource.insert(
-            RESOURCE_TOOL_STDIN_SHA256,
-            AttrValue::Str(sha256_hex(stdin)),
+            RESOURCE_TOOL_STDIN_SHA384,
+            AttrValue::Str(sha384_hex(stdin)),
         );
     }
     if !rendered.files.is_empty() {
         resource.insert(
-            RESOURCE_TOOL_FILES_SHA256,
+            RESOURCE_TOOL_FILES_SHA384,
             AttrValue::List(
                 rendered
                     .files
                     .iter()
-                    .map(|f| sha256_hex(&f.content))
+                    .map(|f| sha384_hex(&f.content))
                     .collect(),
             ),
         );
@@ -1334,8 +1334,8 @@ mod tests {
         assert_eq!(r.get("tool.forge.base"), Some(&set(&["read"])));
         assert_eq!(r.get("tool.forge.head"), Some(&set(&[])));
         assert_eq!(r.get("tool.labels"), Some(&set(&[])));
-        assert_eq!(r.get("tool.stdin.sha256"), None);
-        assert_eq!(r.get("tool.files.sha256"), None);
+        assert_eq!(r.get("tool.stdin.sha384"), None);
+        assert_eq!(r.get("tool.files.sha384"), None);
         assert_eq!(
             req.subject.0.get("uid"),
             Some(&AttrValue::Int(i64::from(AGENT_UID)))
@@ -1347,7 +1347,7 @@ mod tests {
     }
 
     fn hex(bytes: &[u8]) -> String {
-        crate::run::lower_hex(&maknae_crypto::sha256(bytes))
+        crate::run::lower_hex(&maknae_crypto::sha384(bytes))
     }
 
     #[test]
@@ -1371,17 +1371,17 @@ mod tests {
         let comment = &comment.resource.0;
         assert_eq!(comment.str("tool.class"), Some("write"));
         assert_eq!(
-            comment.str("tool.stdin.sha256"),
+            comment.str("tool.stdin.sha384"),
             Some(hex(b"sentinel-674 body").as_str())
         );
-        assert_eq!(comment.get("tool.files.sha256"), None);
+        assert_eq!(comment.get("tool.files.sha384"), None);
         assert_eq!(comment.get("tool.forge.base"), Some(&set(&["review"])));
         assert_eq!(comment.get("tool.binding"), Some(&AttrValue::Int(0)));
         assert_eq!(comment.get("reach.git.base"), Some(&set(&[])));
         assert_eq!(comment.get("reach.git.head"), Some(&set(&[])));
         let note = &note.resource.0;
-        assert_eq!(note.get("tool.stdin.sha256"), None);
-        assert_eq!(note.get("tool.files.sha256"), Some(&list(&[&hex(b"note")])));
+        assert_eq!(note.get("tool.stdin.sha384"), None);
+        assert_eq!(note.get("tool.files.sha384"), Some(&list(&[&hex(b"note")])));
         assert_eq!(note.get("tool.forge.base"), Some(&set(&["issue-write"])));
         assert_eq!(note.get("tool.forge.head"), Some(&set(&["read"])));
     }
@@ -1412,8 +1412,8 @@ mod tests {
                 "tool.binding",
                 "tool.forge.base",
                 "tool.forge.head",
-                "tool.stdin.sha256",
-                "tool.files.sha256",
+                "tool.stdin.sha384",
+                "tool.files.sha384",
             ] {
                 assert_eq!(r.get(absent), None, "{absent}");
             }
@@ -1616,8 +1616,8 @@ mod tests {
             Some(&set(&["env:GH_TOKEN"]))
         );
         assert_eq!(
-            person.str("shape.sha256"),
-            agent.str("shape.sha256"),
+            person.str("shape.sha384"),
+            agent.str("shape.sha384"),
             "the digest never covers the per-call credential keys"
         );
     }

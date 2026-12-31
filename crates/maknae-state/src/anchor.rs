@@ -5,7 +5,7 @@ pub const CHECKPOINT_ACTION: &str = "graph.checkpoint";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Checkpoint {
     pub revision: u64,
-    pub digest: [u8; 32],
+    pub digest: [u8; 48],
 }
 
 /// The checkpoint with the higher revision; on a tie, `b`'s.
@@ -20,7 +20,7 @@ pub fn newer(a: Option<Checkpoint>, b: Option<Checkpoint>) -> Option<Checkpoint>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreFacts {
     pub revision: u64,
-    pub digest: [u8; 32],
+    pub digest: [u8; 48],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,15 +132,15 @@ pub fn parse_checkpoint(line: &[u8]) -> Option<Checkpoint> {
     }
     let graph = v.get("graph")?;
     let revision = graph.get("revision")?.as_u64()?;
-    let hex = graph.get("ciphertext_sha256")?.as_str()?;
-    if hex.len() != 64
+    let hex = graph.get("ciphertext_sha384")?.as_str()?;
+    if hex.len() != 96
         || !hex
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
         return None;
     }
-    let mut digest = [0u8; 32];
+    let mut digest = [0u8; 48];
     for (i, out) in digest.iter_mut().enumerate() {
         *out = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
     }
@@ -155,7 +155,7 @@ mod tests {
     fn newer_takes_the_higher_revision_and_the_second_on_a_tie() {
         let c = |r: u64, d: u8| Checkpoint {
             revision: r,
-            digest: [d; 32],
+            digest: [d; 48],
         };
         assert_eq!(newer(None, None), None);
         assert_eq!(newer(Some(c(3, 1)), None), Some(c(3, 1)));
@@ -165,12 +165,12 @@ mod tests {
         assert_eq!(newer(Some(c(3, 1)), Some(c(3, 2))), Some(c(3, 2)));
     }
 
-    const D1: [u8; 32] = [1; 32];
-    const D2: [u8; 32] = [2; 32];
-    fn s(revision: u64, digest: [u8; 32]) -> Option<StoreFacts> {
+    const D1: [u8; 48] = [1; 48];
+    const D2: [u8; 48] = [2; 48];
+    fn s(revision: u64, digest: [u8; 48]) -> Option<StoreFacts> {
         Some(StoreFacts { revision, digest })
     }
-    fn c(revision: u64, digest: [u8; 32]) -> Option<Checkpoint> {
+    fn c(revision: u64, digest: [u8; 48]) -> Option<Checkpoint> {
         Some(Checkpoint { revision, digest })
     }
 
@@ -274,8 +274,8 @@ mod tests {
 
     #[test]
     fn only_the_spelling_the_sink_writes_passes_the_prefilter() {
-        let hex = "01".repeat(32);
-        let graph = format!(r#"{{"revision":7,"ciphertext_sha256":"{hex}"}}"#);
+        let hex = "01".repeat(48);
+        let graph = format!(r#"{{"revision":7,"ciphertext_sha384":"{hex}"}}"#);
         let canonical = line(CHECKPOINT_ACTION, &graph);
         assert!(may_be_checkpoint(&canonical));
         assert!(is_checkpoint(&canonical));
@@ -292,10 +292,10 @@ mod tests {
 
     #[test]
     fn a_large_trail_of_other_records_is_scanned_without_parsing_them() {
-        let hex = "01".repeat(32);
+        let hex = "01".repeat(48);
         let mut trail = line(
             CHECKPOINT_ACTION,
-            &format!(r#"{{"revision":7,"ciphertext_sha256":"{hex}"}}"#),
+            &format!(r#"{{"revision":7,"ciphertext_sha384":"{hex}"}}"#),
         );
         trail.push(b'\n');
         for seq in 0..100_000u64 {
@@ -321,10 +321,10 @@ mod tests {
 
     #[test]
     fn checkpoint_parsing() {
-        let hex = "01".repeat(32);
+        let hex = "01".repeat(48);
         let ok = line(
             CHECKPOINT_ACTION,
-            &format!(r#"{{"revision":7,"ciphertext_sha256":"{hex}"}}"#),
+            &format!(r#"{{"revision":7,"ciphertext_sha384":"{hex}"}}"#),
         );
         assert_eq!(
             parse_checkpoint(&ok),
@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(
             parse_checkpoint(&line(
                 "graph.seed",
-                &format!(r#"{{"revision":7,"ciphertext_sha256":"{hex}"}}"#)
+                &format!(r#"{{"revision":7,"ciphertext_sha384":"{hex}"}}"#)
             )),
             None
         );
@@ -347,40 +347,51 @@ mod tests {
         assert_eq!(
             parse_checkpoint(&line(
                 CHECKPOINT_ACTION,
-                &format!(r#"{{"ciphertext_sha256":"{hex}"}}"#)
+                &format!(r#"{{"ciphertext_sha384":"{hex}"}}"#)
             )),
             None
         );
         assert_eq!(
             parse_checkpoint(&line(
                 CHECKPOINT_ACTION,
-                &format!(r#"{{"revision":-1,"ciphertext_sha256":"{hex}"}}"#)
+                &format!(r#"{{"revision":-1,"ciphertext_sha384":"{hex}"}}"#)
             )),
             None
         );
         assert_eq!(
             parse_checkpoint(&line(
                 CHECKPOINT_ACTION,
-                r#"{"revision":7,"ciphertext_sha256":"zz"}"#
+                r#"{"revision":7,"ciphertext_sha384":"zz"}"#
             )),
             None
         );
-        let upper = "AB".repeat(32);
+        for width in [32, 47, 49] {
+            let other = "01".repeat(width);
+            assert_eq!(
+                parse_checkpoint(&line(
+                    CHECKPOINT_ACTION,
+                    &format!(r#"{{"revision":7,"ciphertext_sha384":"{other}"}}"#)
+                )),
+                None,
+                "{width} bytes"
+            );
+        }
+        let upper = "AB".repeat(48);
         assert_eq!(
             parse_checkpoint(&line(
                 CHECKPOINT_ACTION,
-                &format!(r#"{{"revision":7,"ciphertext_sha256":"{upper}"}}"#)
+                &format!(r#"{{"revision":7,"ciphertext_sha384":"{upper}"}}"#)
             )),
             None
         );
-        let seq: String = (0..32u8).map(|b| format!("{b:02x}")).collect();
+        let seq: String = (0..48u8).map(|b| format!("{b:02x}")).collect();
         let asym = line(
             CHECKPOINT_ACTION,
-            &format!(r#"{{"revision":7,"ciphertext_sha256":"{seq}"}}"#),
+            &format!(r#"{{"revision":7,"ciphertext_sha384":"{seq}"}}"#),
         );
         assert_eq!(
             parse_checkpoint(&asym).unwrap().digest,
-            core::array::from_fn::<u8, 32, _>(|i| i as u8)
+            core::array::from_fn::<u8, 48, _>(|i| i as u8)
         );
         assert_eq!(parse_checkpoint(b"not json"), None);
         assert_eq!(parse_checkpoint(br#"{"action":"graph.checkpoint"}"#), None);

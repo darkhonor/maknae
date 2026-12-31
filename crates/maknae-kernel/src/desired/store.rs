@@ -846,7 +846,7 @@ mod tests {
                 Issued {
                     name: "maknae-helper-hobi".into(),
                     until: 1_767_000_000,
-                    identity: [0x5c; 32],
+                    identity: [0x5c; 48],
                 },
             )]
             .into(),
