@@ -354,7 +354,8 @@ pub struct RevokeAnswer {
     pub unsaved: Option<String>,
     /// No list naming the serial is installed.
     pub unlisted: Option<String>,
-    /// The serial was the kernel's own leaf, and no new one could be made.
+    /// The serial was the kernel's own leaf, and its new one was not made by the answer; the
+    /// kernel keeps trying.
     pub unrenewed: Option<String>,
     /// Its `cert.revoke` record is not on the trail yet; it stays queued for the next settle.
     pub unrecorded: Option<String>,
@@ -377,7 +378,7 @@ impl RevokeAnswer {
         }
         if let Some(w) = &self.unrenewed {
             why.push(format!(
-                "it was the kernel's own leaf, and no new one could be made: {w}"
+                "it was the kernel's own leaf, and its new one is still being made: {w}; the kernel keeps trying"
             ));
         }
         if let Some(w) = &self.unrecorded {
@@ -402,7 +403,7 @@ impl RevokeAnswer {
         }
         if self.unrenewed.is_some() {
             reply.push_str(
-                "; it was the kernel's own leaf and no new one could be made, so components refuse the kernel until it has one",
+                "; it was the kernel's own leaf and its new one is still being made; the kernel keeps trying, and components refuse the kernel until it has one",
             );
         }
         Some((
@@ -10147,16 +10148,16 @@ impl Revocation {
 
     /// Stores `serial` as revoked by the admin `by` until its leaf's end when the kernel holds
     /// it, else the longest a leaf lives, saves it, publishes the list whether or not the save
-    /// is confirmed, makes the kernel a new leaf when the listed serial is its own, and records
-    /// what happened. A record its handler did not write is left on the queue in its last
-    /// wording.
+    /// is confirmed, records what happened, and then, when the listed serial is the kernel's
+    /// own, has it make a new leaf, waiting `renewal` for it. A record its handler did not write
+    /// is left on the queue in its last wording.
     pub(crate) async fn revoke_by_admin<E: AuditEmit>(
         &self,
         serial: &[u8],
         by: u32,
         sink: &E,
         ctx: &BootCtx<'_>,
-        bound: Duration,
+        (bound, renewal): (Duration, Duration),
     ) -> RevokeAnswer {
         let now = unix_now();
         let (name, ends) = match self.issuer.held_as(serial) {
@@ -10213,24 +10214,49 @@ impl Revocation {
             reason.push_str("; it was the kernel's own leaf");
         }
         self.reword(id, &reason);
-        let renewed = if own {
-            let renewed = self.presented.renew().await;
-            match &renewed {
-                Ok(()) => reason.push_str(", and the kernel made itself a new one"),
-                Err(why) => reason.push_str(&format!(", and no new one could be made: {why}")),
-            }
-            self.reword(id, &reason);
-            Some(renewed)
-        } else {
-            None
-        };
         let unrecorded = self.write(claim, sink, ctx, bound).await.err();
+        let unrenewed = match own {
+            true => self.renew_own(serial, renewal).await,
+            false => None,
+        };
         RevokeAnswer {
             until,
             unsaved,
             unlisted,
-            unrenewed: renewed.and_then(Result::err),
+            unrenewed,
             unrecorded,
+        }
+    }
+
+    /// Has the kernel make a new leaf in place of its revoked `serial`, trying again until it
+    /// presents another; why none was made within `wait`, if none was.
+    async fn renew_own(&self, serial: &[u8], wait: Duration) -> Option<String> {
+        let presented = Arc::clone(&self.presented);
+        let revoked = serial.to_vec();
+        let (told, first) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut told = Some(told);
+            let mut again = maknae_vault::LEAF_WAIT_FIRST;
+            loop {
+                let renewed = presented.renew().await;
+                let done = presented
+                    .serial()
+                    .is_some_and(|presenting| presenting != revoked);
+                if let Some(told) = told.take() {
+                    let _ = told.send(renewed);
+                }
+                if done {
+                    return;
+                }
+                tokio::time::sleep(again).await;
+                again = maknae_vault::next_leaf_wait(again);
+            }
+        });
+        match tokio::time::timeout(wait, first).await {
+            Ok(Ok(Ok(()))) => None,
+            Ok(Ok(Err(why))) => Some(why),
+            Ok(Err(_)) => Some("the renewal ended without an answer".to_string()),
+            Err(_) => Some(format!("none was made within {} ms", wait.as_millis())),
         }
     }
 
@@ -12089,6 +12115,10 @@ fn held_agent(agent: &str) -> Result<HeldWho, ContainAnswer> {
         })
 }
 
+/// How long an admin's revocation of the kernel's own leaf waits for its new one before it
+/// answers: one stage of `CERT_REVOKE_REPLY_STAGES`.
+const OWN_RENEWAL_WAIT: Duration = crate::blocking_guard::BLOCKING_OPERATION_TIMEOUT;
+
 const HELD_TASK_WRITE_BOUND: Duration =
     Duration::from_millis(maknae_config::BLOCKING_STAGE_TIMEOUT_MS);
 
@@ -12110,7 +12140,13 @@ where
                 au3_1: &self.au3_1,
             };
             self.revocation
-                .revoke_by_admin(serial, by, self.sink.as_ref(), &ctx, self.append_bound)
+                .revoke_by_admin(
+                    serial,
+                    by,
+                    self.sink.as_ref(),
+                    &ctx,
+                    (self.append_bound, OWN_RENEWAL_WAIT),
+                )
                 .await
         })
     }
@@ -15159,6 +15195,7 @@ fn serve_issue_socket<B: maknae_authz_basic::Baseline, E>(
         os_peer: crate::issue_socket::os_peer_of,
         handshake: Duration::from_millis(transport.handshake_timeout_ms),
         io: Duration::from_millis(transport.read_timeout_ms),
+        answer_within: maknae_vault::ISSUE_WITHIN,
     };
     let stop = Arc::new(tokio::sync::Notify::new());
     Some((
@@ -35358,7 +35395,7 @@ mod revocation_tests {
             ..Kept::default()
         };
         tokio::select! {
-            _ = r.revoke_by_admin(&serial, 0, &stalled, &ctx, Duration::from_secs(60)) => {
+            _ = r.revoke_by_admin(&serial, 0, &stalled, &ctx, (Duration::from_secs(60), Duration::from_secs(60))) => {
                 unreachable!("the append never finishes")
             }
             () = stalled.entered.notified() => {}
@@ -35416,7 +35453,13 @@ mod revocation_tests {
             ..Kept::default()
         };
         let answer = r
-            .revoke_by_admin(&[0x2f; 8], 0, &failing, &ctx, Duration::from_secs(60))
+            .revoke_by_admin(
+                &[0x2f; 8],
+                0,
+                &failing,
+                &ctx,
+                (Duration::from_secs(60), Duration::from_secs(60)),
+            )
             .await;
         assert_eq!(
             answer.unrecorded.as_deref(),
@@ -35562,8 +35605,14 @@ mod revocation_tests {
         std::thread::scope(|scope| {
             let revoking = scope.spawn(|| {
                 block_on(Box::pin(async {
-                    r.revoke_by_admin(&serial, 0, &handler, &ctx, Duration::from_secs(60))
-                        .await;
+                    r.revoke_by_admin(
+                        &serial,
+                        0,
+                        &handler,
+                        &ctx,
+                        (Duration::from_secs(60), Duration::from_secs(60)),
+                    )
+                    .await;
                 }));
             });
             entered.recv().unwrap();
@@ -44206,7 +44255,7 @@ mod cert_tests {
                 0,
                 fx.reloader.sink.as_ref(),
                 &ctx,
-                Duration::from_secs(30),
+                (Duration::from_secs(30), Duration::from_secs(30)),
             )
             .await;
         assert_eq!(answer.shortfall_or_until(), Ok(answer.until));
@@ -44217,9 +44266,9 @@ mod cert_tests {
         let written = cert_revokes(&fx);
         assert_eq!(written.len(), 1);
         assert!(
-            written[0].0.ends_with(
-                "; it is listed; it was the kernel's own leaf, and the kernel made itself a new one"
-            ),
+            written[0]
+                .0
+                .ends_with("; it is listed; it was the kernel's own leaf"),
             "{:?}",
             written[0].0
         );
@@ -44231,7 +44280,7 @@ mod cert_tests {
                 0,
                 fx.reloader.sink.as_ref(),
                 &ctx,
-                Duration::from_secs(30),
+                (Duration::from_secs(30), Duration::from_secs(30)),
             )
             .await;
         assert_eq!(
@@ -44241,36 +44290,62 @@ mod cert_tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_own_leaf_that_cannot_be_renewed_is_told_so() {
-        let fx = revoking("cert-revoke-unrenewed").await;
-        let own = vec![0x42; 8];
-        let r = &fx.reloader.revocation;
-        let shown = own.clone();
-        let revocation = Revocation::new(
-            Arc::clone(&r.crl),
-            Arc::clone(&r.issuer),
-            Arc::clone(&r.desired),
-            Arc::new(move || Some(shown.clone())),
-            Arc::new(crate::issue_socket::NoKeys),
-        );
-        let (seq, au3) = (Seq::new(), serde_json::json!({}));
-        let ctx = BootCtx {
+    /// The kernel's leaf `serial`, which no attempt renews; each attempt is counted.
+    struct Unrenewable {
+        serial: Vec<u8>,
+        tries: std::sync::atomic::AtomicUsize,
+        tried: tokio::sync::Notify,
+    }
+
+    impl Presenting for Unrenewable {
+        fn serial(&self) -> Option<Vec<u8>> {
+            Some(self.serial.clone())
+        }
+
+        fn renew(&self) -> BoxFuture<'_, Result<(), String>> {
+            self.tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.tried.notify_one();
+            Box::pin(async { Err("this presenter makes no leaf".to_string()) })
+        }
+    }
+
+    fn cert_ctx<'a>(seq: &'a Seq, au3: &'a serde_json::Value) -> BootCtx<'a> {
+        BootCtx {
             event: "cert",
             host: "h",
             socket: "s",
             euid: 0,
             session_id: 1,
-            seq: &seq,
-            au3_1: &au3,
-        };
+            seq,
+            au3_1: au3,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_leaf_that_cannot_be_renewed_is_told_so_and_the_kernel_keeps_trying() {
+        let fx = revoking("cert-revoke-unrenewed").await;
+        let own = vec![0x42; 8];
+        let r = &fx.reloader.revocation;
+        let presenter = Arc::new(Unrenewable {
+            serial: own.clone(),
+            tries: std::sync::atomic::AtomicUsize::new(0),
+            tried: tokio::sync::Notify::new(),
+        });
+        let revocation = Revocation::new(
+            Arc::clone(&r.crl),
+            Arc::clone(&r.issuer),
+            Arc::clone(&r.desired),
+            Arc::clone(&presenter) as Arc<dyn Presenting>,
+            Arc::new(crate::issue_socket::NoKeys),
+        );
+        let (seq, au3) = (Seq::new(), serde_json::json!({}));
         let answer = revocation
             .revoke_by_admin(
                 &own,
                 0,
                 fx.reloader.sink.as_ref(),
-                &ctx,
-                Duration::from_secs(30),
+                &cert_ctx(&seq, &au3),
+                (Duration::from_secs(30), Duration::from_secs(30)),
             )
             .await;
         assert_eq!(
@@ -44281,17 +44356,164 @@ mod cert_tests {
         assert_eq!(
             why,
             format!(
-                "the serial is revoked until {}; it was the kernel's own leaf, and no new one could be made: this presenter makes no leaf",
+                "the serial is revoked until {}; it was the kernel's own leaf, and its new one is still being made: this presenter makes no leaf; the kernel keeps trying",
                 answer.until
             )
         );
         assert_eq!(
             reply,
-            "the revocation is in force; it was the kernel's own leaf and no new one could be made, so components refuse the kernel until it has one"
+            "the revocation is in force; it was the kernel's own leaf and its new one is still being made; the kernel keeps trying, and components refuse the kernel until it has one"
         );
-        assert!(cert_revokes(&fx)[0].0.ends_with(
-            "; it was the kernel's own leaf, and no new one could be made: this presenter makes no leaf"
-        ));
+        let written = cert_revokes(&fx);
+        assert_eq!(written.len(), 1);
+        assert!(written[0]
+            .0
+            .ends_with("; it is listed; it was the kernel's own leaf"));
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while presenter.tries.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                presenter.tried.notified().await;
+            }
+        })
+        .await
+        .expect("a second attempt");
+        assert_eq!(cert_revokes(&fx).len(), 1, "no second cert.revoke");
+    }
+
+    /// The kernel's own client, its leaves signed through `ca` and recorded on the fixture's trail,
+    /// and the revocation that presents it.
+    async fn kernel_signed_by(
+        fx: &Fx,
+        ca: &Arc<crate::issuer::outside_ca::TestCa>,
+    ) -> (Arc<PlaneClient>, Arc<Revocation>) {
+        let r = &fx.reloader.revocation;
+        let issuer = ca.issuer_over(TD, r.desired.leaves());
+        let trail = crate::issuer::IssueTrail {
+            emit: Arc::clone(&fx.reloader.sink),
+            host: "h".into(),
+            socket: "s".into(),
+            euid: 0,
+            au3_1: serde_json::json!({}),
+            session_ids: Arc::new(maknae_audit_append::SessionIds::with_nonce(1)),
+            append_bound: Duration::from_secs(30),
+        };
+        let leaves = crate::issuer::KernelLeaves::new(Arc::clone(&issuer), trail);
+        let kernel = Arc::new(
+            PlaneClient::with_source(PlaneSubject::Fixed(Plane::Kernel), TD, Arc::new(leaves))
+                .unwrap(),
+        );
+        kernel.mint().await.unwrap();
+        let revocation = Revocation::new(
+            Arc::clone(&r.crl),
+            issuer,
+            Arc::clone(&r.desired),
+            Arc::clone(&kernel) as Arc<dyn Presenting>,
+            Arc::new(crate::issue_socket::NoKeys),
+        );
+        (kernel, revocation)
+    }
+
+    fn kernel_issues(fx: &Fx) -> Vec<(String, String)> {
+        fx.records()
+            .into_iter()
+            .filter(|r| r.action == crate::issuer::ISSUE_ACTION)
+            .map(|r| (r.outcome.result, r.outcome.reason))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_revocation_of_the_kernels_own_leaf_is_recorded_before_its_new_one_is_signed() {
+        use crate::issuer::outside_ca::{Answer, Gate, TestCa};
+        let fx = revoking("cert-revoke-own-outside").await;
+        let ca = TestCa::at(unix_now());
+        let (kernel, revocation) = kernel_signed_by(&fx, &ca).await;
+        let own = kernel.leaf_serial().unwrap();
+        let gate = Arc::new(Gate::default());
+        ca.then(Answer::Waits(Arc::clone(&gate)));
+        let revoking = tokio::spawn({
+            let (revocation, own, sink) = (
+                Arc::clone(&revocation),
+                own.clone(),
+                Arc::clone(&fx.reloader.sink),
+            );
+            async move {
+                let (seq, au3) = (Seq::new(), serde_json::json!({}));
+                revocation
+                    .revoke_by_admin(
+                        &own,
+                        0,
+                        sink.as_ref(),
+                        &cert_ctx(&seq, &au3),
+                        (Duration::from_secs(30), Duration::from_secs(3_600)),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(60), gate.entered.notified())
+            .await
+            .expect("the new leaf is asked for");
+        let written = cert_revokes(&fx);
+        assert_eq!(written.len(), 1, "recorded before the signing ends");
+        assert!(written[0]
+            .0
+            .ends_with("; it is listed; it was the kernel's own leaf"));
+        revoking.abort();
+        assert!(revoking.await.unwrap_err().is_cancelled());
+        assert!(revocation.crl.lists(&own));
+        assert!(stored(&fx, &own).is_some());
+        assert_eq!(cert_revokes(&fx), written, "the dropped run lost nothing");
+
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while kernel.leaf_serial().as_deref() == Some(own.as_slice()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the kernel goes on to make its new leaf");
+        let renewed = kernel.leaf_serial().unwrap();
+        let issues = kernel_issues(&fx);
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        assert_eq!(issues[1].0, "permit");
+        assert!(issues[1]
+            .1
+            .starts_with(&format!("issued: serial {}, ", lower_hex(&renewed))));
+        assert_eq!(cert_revokes(&fx).len(), 1, "no second cert.revoke");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_own_leaf_not_made_in_time_is_answered_as_still_being_made() {
+        use crate::issuer::outside_ca::{Answer, Gate, TestCa};
+        let fx = revoking("cert-revoke-own-waiting").await;
+        let ca = TestCa::at(unix_now());
+        let (kernel, revocation) = kernel_signed_by(&fx, &ca).await;
+        let own = kernel.leaf_serial().unwrap();
+        let gate = Arc::new(Gate::default());
+        ca.then(Answer::Waits(Arc::clone(&gate)));
+        let (seq, au3) = (Seq::new(), serde_json::json!({}));
+        let answer = revocation
+            .revoke_by_admin(
+                &own,
+                0,
+                fx.reloader.sink.as_ref(),
+                &cert_ctx(&seq, &au3),
+                (Duration::from_secs(30), Duration::ZERO),
+            )
+            .await;
+        assert_eq!(
+            answer.unrenewed.as_deref(),
+            Some("none was made within 0 ms")
+        );
+        let (_, reply) = answer.shortfall_or_until().unwrap_err();
+        assert!(reply.starts_with("the revocation is in force; it was the kernel's own leaf and its new one is still being made; the kernel keeps trying"), "{reply}");
+        assert_eq!(kernel.leaf_serial(), Some(own.clone()));
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while kernel.leaf_serial().as_deref() == Some(own.as_slice()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the kernel goes on to make its new leaf");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

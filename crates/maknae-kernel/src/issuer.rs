@@ -25,11 +25,12 @@ const HELD_PAST_END: u64 = crate::desired::REVOKED_KEPT_SECS;
 /// many unexpired is refused another.
 pub(crate) const LEAVES_PER_NAME: usize = 256;
 
-/// Why a leaf was not issued: its name holds its bound of unexpired leaves, it could not be
-/// signed, the outside CA did not sign it or signed one its check refuses, the graph did not
+/// Why a leaf was not issued: its component stopped waiting before its turn to be signed, its
+/// name holds its bound of unexpired leaves, it could not be signed, the outside CA did not sign it or signed one its check refuses, the graph did not
 /// store it, or its record was not appended.
 #[derive(Debug)]
 pub(crate) enum Withheld {
+    Stale,
     LeafLimit,
     Signing(CaError),
     Outside(String),
@@ -65,11 +66,13 @@ impl OutsideCa for maknae_vault::VaultCa {
     }
 }
 
-/// A component's request: the CSR, and the raw ML-DSA-87 key its own signature verified under.
+/// A component's request: the CSR, the raw ML-DSA-87 key its own signature verified under, and
+/// the latest its component still waits for the answer; none for the kernel's own.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Request<'a> {
     pub csr_der: &'a [u8],
     pub public_key: &'a [u8],
+    pub answer_by: Option<tokio::time::Instant>,
 }
 
 /// A leaf signed and held: its serial in `maknae_proto::cert_serial`'s form, and its end.
@@ -312,6 +315,7 @@ impl KernelIssuer {
         let request = Request {
             csr_der: &[],
             public_key,
+            answer_by: None,
         };
         let signing = tokio::task::unconstrained(self.sign_for(subject, identity, &request, now));
         let polled = std::pin::pin!(signing).poll(&mut Context::from_waker(Waker::noop()));
@@ -333,6 +337,12 @@ impl KernelIssuer {
         now: u64,
     ) -> Result<IssuedLeaf, Withheld> {
         let _one = self.signing.lock().await;
+        if request
+            .answer_by
+            .is_some_and(|by| tokio::time::Instant::now() >= by)
+        {
+            return Err(Withheld::Stale);
+        }
         self.room_for(subject, now)?;
         let issued = match &self.signer {
             Signer::Here(issuer) => self.signed_here(issuer, subject, request.public_key, now)?,
@@ -684,8 +694,10 @@ impl<E: AuditEmit + Send + Sync + 'static> LeafSource for KernelLeaves<E> {
             let request = Request {
                 csr_der,
                 public_key: &key,
+                answer_by: None,
             };
-            self.trail
+            let issued = self
+                .trail
                 .issue_unless(
                     &self.issuer,
                     &PlaneSubject::Fixed(Plane::Kernel),
@@ -694,16 +706,41 @@ impl<E: AuditEmit + Send + Sync + 'static> LeafSource for KernelLeaves<E> {
                     crate::run::unix_now(),
                     async || Ok(true),
                 )
-                .await
-                .map_err(|withheld| match withheld {
-                    Withheld::LeafLimit => {
-                        VaultError::Issue("the kernel's own leaves are at their bound".into())
-                    }
-                    Withheld::Signing(e) => VaultError::Issue(e.to_string()),
-                    Withheld::Outside(why) | Withheld::Unsaved(why) => VaultError::Issue(why),
-                    Withheld::Record(e) => e,
-                })?
-                .ok_or_else(|| VaultError::Issue("the kernel's own leaf was withdrawn".into()))
+                .await;
+            let why = match issued {
+                Ok(Some(leaf)) => return Ok(leaf),
+                Ok(None) => {
+                    return Err(VaultError::Issue(
+                        "the kernel's own leaf was withdrawn".into(),
+                    ))
+                }
+                Err(Withheld::Record(e)) => {
+                    crate::run::journal(format!(
+                        "maknaed: the kernel's own leaf was not issued: {e}"
+                    ));
+                    return Err(e);
+                }
+                Err(Withheld::Stale) => "its request was no longer waited for".to_string(),
+                Err(Withheld::LeafLimit) => {
+                    "the kernel's own leaves are at their bound".to_string()
+                }
+                Err(Withheld::Signing(e)) => e.to_string(),
+                Err(Withheld::Outside(why) | Withheld::Unsaved(why)) => why,
+            };
+            crate::run::journal(format!(
+                "maknaed: the kernel's own leaf could not be signed: {why}"
+            ));
+            let rec = self.trail.refused(
+                self.trail.euid,
+                Some(&PlaneSubject::Fixed(Plane::Kernel).identity_name()),
+                "issuer; the kernel's own leaf",
+            );
+            if let Err(e) = self.trail.record(&rec).await {
+                crate::run::journal(format!(
+                    "maknaed: AUDIT WRITE FAILED on the refusal of the kernel's own leaf: {e}"
+                ));
+            }
+            Err(VaultError::Issue(why))
         })
     }
 }
@@ -1231,6 +1268,7 @@ mod tests {
                     &Request {
                         csr_der: &[],
                         public_key: &identity_key(),
+                        answer_by: None,
                     },
                 ),
                 2001,
@@ -1434,6 +1472,7 @@ mod tests {
         let request = Request {
             csr_der: csr,
             public_key: key,
+            answer_by: None,
         };
         let issued = trail
             .issue_unless(
@@ -1702,15 +1741,91 @@ mod tests {
         );
         assert!(reasons(&recorder)[0].ends_with(&format!(", by {}", outside_ca::NAME)));
         ca.then(Answer::Away);
+        let from = crate::run::journal_capture::since(0, "").1;
         let why = client.rotate_leaf().await.err().unwrap().to_string();
-        assert!(
-            why.contains(&format!(
-                "{}: Vault PKI sign failed: connection refused",
-                outside_ca::NAME
-            )),
-            "{why}"
+        let failed = format!(
+            "{}: Vault PKI sign failed: connection refused",
+            outside_ca::NAME
         );
-        assert_eq!(recorder.records().len(), 1);
+        assert!(why.contains(&failed), "{why}");
+        let recs = recorder.records();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(
+            (
+                recs[1].action.as_str(),
+                recs[1].outcome.result.as_str(),
+                recs[1].object.as_deref(),
+                recs[1].outcome.reason.as_str(),
+            ),
+            (
+                ISSUE_ACTION,
+                "deny",
+                Some("maknae-kernel"),
+                "refused: issuer; the kernel's own leaf"
+            )
+        );
+        assert_eq!(
+            crate::run::journal_capture::on_this_thread(from, "the kernel's own leaf"),
+            [format!(
+                "maknaed: the kernel's own leaf could not be signed: {failed}"
+            )]
+        );
+    }
+
+    async fn answered_by(
+        trail: &IssueTrail<Recorder>,
+        issuer: &KernelIssuer,
+        (csr, key): &(Vec<u8>, Vec<u8>),
+        answer_by: Option<tokio::time::Instant>,
+    ) -> Result<Vec<u8>, Withheld> {
+        let request = Request {
+            csr_der: csr,
+            public_key: key,
+            answer_by,
+        };
+        let issued = trail
+            .issue_unless(
+                issuer,
+                &hobi(),
+                (Some([7; 48]), &request),
+                2001,
+                AT,
+                async || Ok(true),
+            )
+            .await?;
+        Ok(issued.expect("kept"))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_no_longer_waited_for_is_withheld_before_the_ca_is_asked() {
+        let ca = TestCa::at(AT);
+        let issuer = ca.issuer(TD);
+        let recorder = Arc::new(Recorder::default());
+        let trail = Arc::new(trail(&recorder));
+        let asked = Arc::new(outside_ca::request());
+        let gate = Arc::new(outside_ca::Gate::default());
+        ca.then(Answer::Waits(Arc::clone(&gate)));
+        let by = tokio::time::Instant::now() + maknae_vault::ISSUE_WITHIN;
+        let ask = |answer_by| {
+            let (trail, issuer, asked) =
+                (Arc::clone(&trail), Arc::clone(&issuer), Arc::clone(&asked));
+            tokio::spawn(async move { answered_by(&trail, &issuer, &asked, answer_by).await })
+        };
+        let first = ask(Some(by));
+        gate.entered.notified().await;
+        let on_time = ask(Some(by));
+        let late = ask(Some(by - Duration::from_secs(1)));
+        let own = ask(None);
+        tokio::task::yield_now().await;
+        tokio::time::advance(maknae_vault::ISSUE_WITHIN - Duration::from_secs(1)).await;
+        gate.release.notify_one();
+        first.await.unwrap().unwrap();
+        on_time.await.unwrap().unwrap();
+        assert!(matches!(late.await.unwrap(), Err(Withheld::Stale)));
+        own.await.unwrap().unwrap();
+        assert_eq!(ca.asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(issuer.held("maknae-agent-hobi", AT).len(), 3);
+        assert_eq!(recorder.records().len(), 3);
     }
 
     #[tokio::test]
@@ -1723,6 +1838,7 @@ mod tests {
         let request = Request {
             csr_der: &csr,
             public_key: &key,
+            answer_by: None,
         };
         let reached = tokio::sync::Notify::new();
         let subject = hobi();
@@ -1783,7 +1899,13 @@ mod tests {
             au3_1: &au3,
         };
         let answer = revocation
-            .revoke_by_admin(&serial, 0, &*recorder, &ctx, Duration::from_secs(60))
+            .revoke_by_admin(
+                &serial,
+                0,
+                &*recorder,
+                &ctx,
+                (Duration::from_secs(60), Duration::from_secs(60)),
+            )
             .await;
         assert_eq!(answer.until, AT + 3_600);
         assert!(revocation.crl.lists(&serial));

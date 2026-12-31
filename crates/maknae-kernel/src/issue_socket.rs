@@ -48,6 +48,7 @@ pub(crate) enum Refusal {
     Proof,
     LeafLimit,
     Issuer,
+    Stale,
 }
 
 impl Refusal {
@@ -61,6 +62,7 @@ impl Refusal {
             Refusal::Proof => "proof",
             Refusal::LeafLimit => "leaf-limit",
             Refusal::Issuer => "issuer",
+            Refusal::Stale => "stale",
         }
     }
 }
@@ -327,6 +329,8 @@ pub(crate) struct Issuing<E> {
     pub(crate) os_peer: OsPeerOf,
     pub(crate) handshake: Duration,
     pub(crate) io: Duration,
+    /// How long a component waits for its answer once its connection is accepted.
+    pub(crate) answer_within: Duration,
 }
 
 fn context_line(peer: &OsPeer) -> String {
@@ -386,6 +390,7 @@ pub(crate) async fn serve_issue<E: AuditEmit + Send + Sync + 'static>(
             () = stop.notified() => break,
             accepted = listener.accept_raw() => accepted,
         };
+        let answer_by = tokio::time::Instant::now() + issuing.answer_within;
         let (raw, creds) = match accepted {
             Ok(accepted) => accepted,
             Err(RawAcceptError::Accept(e)) => {
@@ -432,7 +437,7 @@ pub(crate) async fn serve_issue<E: AuditEmit + Send + Sync + 'static>(
                 .finish_handshake(raw, creds, issuing.handshake)
                 .await
             {
-                Ok(stream) => serve_connection(stream, &issuing).await,
+                Ok(stream) => serve_connection(stream, &issuing, answer_by).await,
                 Err(rejection) => {
                     let rec = crate::run::make_record(
                         "connection",
@@ -466,6 +471,7 @@ pub(crate) async fn serve_issue<E: AuditEmit + Send + Sync + 'static>(
 async fn serve_connection<E: AuditEmit + Send + Sync>(
     mut stream: AuthenticatedStream,
     issuing: &Issuing<E>,
+    answer_by: tokio::time::Instant,
 ) {
     let peer = (issuing.os_peer)(&stream);
     let read = tokio::time::timeout(issuing.io, read_framed::<IssueUp, _>(&mut stream)).await;
@@ -494,7 +500,7 @@ async fn serve_connection<E: AuditEmit + Send + Sync>(
             refuse(issuing, &peer, claimed, refusal).await;
             IssueReply::Refused
         }
-        Ok(proved) => match issue(issuing, &peer, &proved).await {
+        Ok(proved) => match issue(issuing, &peer, &proved, answer_by).await {
             Ok(leaf) => IssueReply::Issued {
                 leaf: maknae_proto::Bytes::new(leaf.into()),
             },
@@ -517,6 +523,7 @@ async fn issue<E: AuditEmit + Send + Sync>(
     issuing: &Issuing<E>,
     peer: &OsPeer,
     proved: &Proved,
+    answer_by: tokio::time::Instant,
 ) -> Result<Vec<u8>, Option<Refusal>> {
     let Proved {
         subject,
@@ -552,6 +559,7 @@ async fn issue<E: AuditEmit + Send + Sync>(
                 &Request {
                     csr_der: csr,
                     public_key: public,
+                    answer_by: Some(answer_by),
                 },
             ),
             peer.uid,
@@ -572,6 +580,7 @@ async fn issue<E: AuditEmit + Send + Sync>(
     match leaf {
         Ok(Some(leaf)) => Ok(leaf),
         Ok(None) => Err(Some(Refusal::NotEnrolled)),
+        Err(Withheld::Stale) => Err(Some(Refusal::Stale)),
         Err(Withheld::LeafLimit) => Err(Some(Refusal::LeafLimit)),
         Err(Withheld::Signing(e)) => Err(unsigned(&e)),
         Err(Withheld::Outside(why)) => Err(unsigned(&why)),
@@ -1052,6 +1061,7 @@ mod tests {
             Refusal::Proof,
             Refusal::LeafLimit,
             Refusal::Issuer,
+            Refusal::Stale,
         ]
         .into_iter()
         .map(Refusal::as_str)
@@ -1066,7 +1076,8 @@ mod tests {
                 "peer",
                 "proof",
                 "leaf-limit",
-                "issuer"
+                "issuer",
+                "stale"
             ]
         );
     }
@@ -1330,6 +1341,20 @@ mod tests {
         signing: Option<Arc<KernelIssuer>>,
         control: &MemControl,
     ) -> Served {
+        let signer = (signing, maknae_vault::ISSUE_WITHIN);
+        serving_answering(accounts, view, trail, os_peer, signer, control).await
+    }
+
+    /// As [`serving_signing`], a request answered only when it is signed within `answer_within`
+    /// of its acceptance.
+    async fn serving_answering(
+        accounts: Accounts,
+        view: impl EnrollmentView + 'static,
+        trail: &Arc<Trail>,
+        os_peer: OsPeerOf,
+        (signing, answer_within): (Option<Arc<KernelIssuer>>, Duration),
+        control: &MemControl,
+    ) -> Served {
         maknae_crypto::init().unwrap();
         let (cert, key) = crate::test_fixtures::issuer_material();
         let own_issuer = KernelIssuer::from_parts(cert, key, TD).unwrap();
@@ -1378,6 +1403,7 @@ mod tests {
             os_peer,
             handshake: Duration::from_secs(60),
             io: Duration::from_secs(60),
+            answer_within,
         });
         let stop = Arc::new(tokio::sync::Notify::new());
         let task = tokio::spawn(serve_issue(listener, issuing, Arc::clone(&stop)));
@@ -1862,6 +1888,39 @@ mod tests {
             )
         );
         assert_eq!(ca.asked.load(Ordering::SeqCst), 1);
+        assert!(s.issuer.names().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_no_longer_waited_for_is_refused_as_stale_and_never_reaches_the_ca() {
+        let trail = Trail::new();
+        let ca = TestCa::at(crate::run::unix_now());
+        let s = serving_answering(
+            as_egress(),
+            nobody_enrolled(),
+            &trail,
+            uid_only,
+            (Some(ca.issuer(TD)), Duration::ZERO),
+            &MemControl::default(),
+        )
+        .await;
+        let client = component(&s, egress(), s.keys.register(&egress()));
+        assert!(client.mint().await.is_err());
+        until("one record", || trail.issues().len() == 1).await;
+        let rec = &trail.issues()[0];
+        assert_eq!(
+            (
+                rec.outcome.result.as_str(),
+                rec.object.as_deref(),
+                rec.outcome.reason.as_str()
+            ),
+            (
+                "deny",
+                Some("maknae-egress"),
+                "refused: stale; no peer context"
+            )
+        );
+        assert_eq!(ca.asked.load(Ordering::SeqCst), 0);
         assert!(s.issuer.names().is_empty());
     }
 
