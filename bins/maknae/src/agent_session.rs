@@ -1822,6 +1822,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&checkout, std::fs::Permissions::from_mode(0o777)).unwrap();
         let workdir = Workdir::read(&checkout, nix::unistd::geteuid().as_raw());
+        assert_eq!(workdir.cwd.as_deref(), Some(checkout.as_path()));
         assert!(workdir.remotes.is_empty());
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         let mut io = pipes("see o/r\n");
