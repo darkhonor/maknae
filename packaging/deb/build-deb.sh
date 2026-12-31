@@ -79,6 +79,7 @@ cat > "$PKG_ROOT/DEBIAN/conffiles" <<'CONF'
 /etc/maknae/maknae.yaml
 /etc/maknae/sensitive.yaml
 /etc/maknae/proxy.yaml
+/etc/maknae-external/external.yaml
 /etc/apparmor.d/usr.bin.maknaed
 /etc/apparmor.d/usr.bin.maknae-egress
 /etc/apparmor.d/usr.bin.maknae-proxy
@@ -154,6 +155,9 @@ install -D -m 0640 "$COMMON/bindings.yaml" "$PKG_ROOT/etc/maknae/bindings.yaml"
 install -D -m 0640 "$COMMON/maknae.yaml" "$PKG_ROOT/etc/maknae/maknae.yaml"
 install -D -m 0640 "$COMMON/sensitive.yaml" "$PKG_ROOT/etc/maknae/sensitive.yaml"
 install -D -m 0640 "$COMMON/proxy.yaml" "$PKG_ROOT/etc/maknae/proxy.yaml"
+# Read by every account: the CLI, the Agent Daemon and the Egress Daemon open it.
+install -d -m 0755 "$PKG_ROOT/etc/maknae-external"
+install -m 0644 "$COMMON/external.yaml" "$PKG_ROOT/etc/maknae-external/external.yaml"
 install -D -m 0644 "$COMMON/tools-homelab.yaml" "$PKG_ROOT/usr/share/maknae/tools-homelab.yaml"
 install -D -m 0644 "$COMMON/grammars/gh.yaml" "$PKG_ROOT/usr/share/maknae/grammars/gh.yaml"
 install -D -m 0644 "$COMMON/tools.d/gh.yaml" "$PKG_ROOT/usr/share/maknae/tools.d/gh.yaml"

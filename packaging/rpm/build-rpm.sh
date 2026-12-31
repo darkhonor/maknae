@@ -82,6 +82,7 @@ install -m 0644 "$COMMON/tools.d/gh.yaml"         "$TOP/SOURCES/tools.d-gh.yaml"
 install -m 0644 "$COMMON/maknae-proxy.service"    "$TOP/SOURCES/"
 install -m 0644 "$COMMON/maknae-proxy-control.socket" "$TOP/SOURCES/"
 install -m 0644 "$COMMON/proxy.yaml"              "$TOP/SOURCES/"
+install -m 0644 "$COMMON/external.yaml"           "$TOP/SOURCES/"
 install -m 0644 "$LAUNCH/maknae-launch@.service"  "$TOP/SOURCES/"
 for u in maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket \
     maknae-tool-run.service maknae-tool-run-agent.service maknae-launch-order@.socket maknae-launch-relay@.socket; do

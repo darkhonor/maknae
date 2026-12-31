@@ -24,6 +24,8 @@ profile maknae-egress /usr/bin/maknae-egress {
   # needs `/etc/maknae/** r` — the narrower grant here is the point.
   /etc/maknae/                           r,
   /etc/maknae/egress-bounds.yaml         r,
+  /etc/maknae-external/                  r,
+  /etc/maknae-external/external.yaml     r,
 
   # The decrypted seal key systemd places in $CREDENTIALS_DIRECTORY (memory
   # backed, 0400, this account only). The SEALED .cred under /etc/maknae/private

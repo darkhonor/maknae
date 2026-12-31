@@ -444,6 +444,7 @@ phase1() {
                 "./usr/local/share/maknae/defaults/maknae.yaml" \
                 "./usr/local/share/maknae/defaults/sensitive.yaml" \
                 "./usr/local/share/maknae/defaults/proxy.yaml" \
+                "./usr/local/share/maknae/defaults/external.yaml" \
                 "./usr/local/share/maknae/tools-homelab.yaml" \
                 "./usr/local/share/maknae/grammars" \
                 "./usr/local/share/maknae/grammars/gh.yaml" \
@@ -634,6 +635,8 @@ REFUSE
     check_mode "drwxr-x--- root _maknae"    /etc/maknae
     check_mode "-rw-r----- root _maknae"    /etc/maknae/bindings.yaml
     check_mode "-rw-r----- root _maknae"    /etc/maknae/sensitive.yaml
+    check_mode "drwxr-xr-x root wheel"      /etc/maknae-external
+    check_mode "-rw-r--r-- root wheel"      /etc/maknae-external/external.yaml
     check_mode "drwx------ _maknae _maknae" /var/log/maknae
     [ "$(ls -led /var/log/maknae | wc -l)" -eq 1 ] \
         && ok "a reader-free install leaves no ACE on /var/log/maknae" \
@@ -850,6 +853,8 @@ PROBE
         fi
     done
     [ -d /etc/maknae ] && ok "config RETAINED (correct)" || fail "uninstall removed /etc/maknae"
+    [ -f /etc/maknae-external/external.yaml ] && ok "outgoing-connection setting RETAINED (correct)" \
+        || fail "uninstall removed /etc/maknae-external/external.yaml"
     local led lrc=0
     led="$(ls -led /etc/maknae 2>/dev/null)" || lrc=$?
     if [ "$lrc" -ne 0 ]; then

@@ -192,6 +192,8 @@ The tree shows the files this reference covers; `private/` also holds `maknaed`'
 
 The launch helper's site settings are not in `<config-dir>`. The `maknae-launch` package installs them in `/etc/maknae-launch/` (`root:root 0755`), which every account that launches can read: `launch.yaml` (`root:root 0644`, §2.11) and `keys/` (`root:root 0755`), the public image keys `launch.yaml` names.
 
+The setting for connections to services outside Maknae is not in `<config-dir>` either, because an ordinary user cannot open `/etc/maknae`. The base packages install `/etc/maknae-external/external.yaml` (`root:root 0644` in a `root:root 0755` directory, §2.12), which every account can read.
+
 The macOS pointer is named `maknae-egress-secret-id.keychain` although it now names the seal key, not a SecretID; the name is a named residual (`KeychainPlane::Egress.pointer_file()`).
 
 On macOS the deputy's seal key is two System-keychain items under the service `io.maknae.maknae-egress`, because its 6336 hex characters do not fit one line of `security -i`: the first 3168 characters under the account `secret-id`, the rest under `secret-id-2`. The key is present only when both items are, and the deputy refuses to start with one alone. `maknae first-start` and `maknae enroll --rotate-seal-key` write both, and delete both when the second cannot be written. First start refuses to add the key while one item is there alone, and names `sudo maknae enroll --rotate-seal-key`, which deletes both before it writes either. Uninstall deletes both.
@@ -812,6 +814,25 @@ registries:
 - A loopback registry (`localhost`, `127.0.0.0/8`) is refused in a ref, a key and an endpoint (`... is loopback, which is not reached through maknae-proxy`), because Podman and cosign would reach it without the proxy.
 - `configs.<host>.auth` is refused by name: registry credentials are not read from `launch.yaml`; an entry's `image.credential` (§2.8) is the login, and it is sent to the ref's own registry only. A mirror endpoint that needs a login has no credential (#765).
 - Host `/etc/containers/certs.d` and `/etc/docker/certs.d` still apply, because Podman reads them: they can only add trust, and they are root-owned.
+
+### 2.12 `external.yaml`
+
+`/etc/maknae-external/external.yaml` sets the TLS profile of every connection Maknae makes to a service outside it: Vault, the model providers, the forges and the web. One setting covers them all, Vault included; there is no setting per destination. Connections between Maknae's own components are always on `cnsa2` and have no setting.
+
+```yaml
+external:
+  profile: preferred            # or fips1403
+  refuse_256_bit_curves: false  # true refuses P-256, X25519 and Ed25519
+```
+
+| Key | Type | Required | Meaning |
+|---|---|---|---|
+| `external.profile` | string | no, default `preferred` | `preferred` or `fips1403`, the crypto-profile profiles of those names. `fips1403` also offers TLS 1.2, its four ECDHE suites and the RSA PKCS#1 v1.5 handshake signatures. Any other name, `cnsa2` included, refuses the file: ``unknown profile `cnsa2` in external.profile: it is preferred or fips1403``. |
+| `external.refuse_256_bit_curves` | boolean | no, default `false` | With `true`, a connection offers no P-256 or X25519 key exchange and accepts no P-256 or Ed25519 signature or certificate key, so a service whose certificate chain uses one is refused before anything is sent. The hybrid post-quantum groups stay. OpenAI, Anthropic, OpenRouter, Mistral, GitHub, npm and Docker's login server refuse a client that offers no P-256, so with `true` they cannot be reached. A value that is not `true` or `false` refuses the file. |
+
+The file must be a regular file owned by root and not writable by group or other. An absent file, an empty one and an absent key take the defaults; a file that cannot be read, any other key at either level, and a value of the wrong type refuse it. It holds no secret.
+
+Each process that opens an outgoing connection reads it once, at its own start: the CLI wherever it reaches the kernel or Vault (`maknae login`, `maknae enroll` and `maknae first-start` included), each Agent Daemon and the Egress Daemon. A refused file stops that process from starting and names the file. A change takes a restart of each process. `maknaed` opens no outgoing connection: it reads the file at its start, refuses to start on a file it refuses, and reports what it read. `maknae status` prints it as `external_at_start     profile=<name> refuse_256_bit_curves=<true|false>`, the setting as it stood when `maknaed` started, or `external_at_start     not reported` from a kernel that does not report it.
 
 ## 3. Sections and precedence
 
