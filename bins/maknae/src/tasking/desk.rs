@@ -52,8 +52,7 @@ pub(crate) fn waiting(desk: &Desk) -> Vec<(String, u32)> {
         .collect()
 }
 
-/// Whom Enter would give `line` to, as the pill names them; a command line
-/// names the addressed agent.
+/// Whom Enter would give `line` to, as the pill names them.
 pub(crate) fn aimed(desk: &Desk, line: &str) -> Aimed {
     let who = match desk.aim(line) {
         Aim::Nobody => return Aimed::Nobody,

@@ -50,8 +50,7 @@ impl Screen {
     }
 
     /// Sends the desk's next call, if one is due; a call that cannot be sent is
-    /// answered as a failure, so the desk never waits on it.
-    /// Sends the desk's next call; true when the desk answered it itself.
+    /// answered as a failure, so the desk never waits on it. True then.
     fn pump(&mut self, now: u64, conv: &mut Conversation) -> bool {
         let Some(call) = self.desk.next_op(now, conv) else {
             return false;
