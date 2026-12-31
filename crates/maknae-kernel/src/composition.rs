@@ -1802,7 +1802,7 @@ mod tests {
                                 key::MODE,
                                 key::SHAPE,
                                 key::ARGV,
-                                key::STDIN_SHA256,
+                                key::STDIN_SHA384,
                                 key::CREDENTIAL,
                                 key::CREDENTIAL_SOURCE,
                                 key::CREDENTIAL_SERVER,
@@ -1812,8 +1812,8 @@ mod tests {
                                 key::TASK,
                                 key::FORGE_BASE,
                                 key::FORGE_HEAD,
-                                key::GRAMMAR_SHA256,
-                                key::SHAPE_SHA256,
+                                key::GRAMMAR_SHA384,
+                                key::SHAPE_SHA384,
                                 key::EXECUTES_WORKSPACE,
                             ]
                         };

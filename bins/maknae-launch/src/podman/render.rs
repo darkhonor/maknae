@@ -41,9 +41,9 @@ pub const RENDERED: [&str; 22] = [
     tool_launch::RESOURCES_MEMORY,
     tool_launch::PROGRAM,
     tool_launch::ARGV,
-    tool_launch::STDIN_SHA256,
+    tool_launch::STDIN_SHA384,
     tool_launch::FILES_PATH,
-    tool_launch::FILES_SHA256,
+    tool_launch::FILES_SHA384,
     tool_launch::VOLUMES_NAME,
     tool_launch::VOLUMES_ACCESS,
     tool_launch::VOLUMES_SCOPE,
@@ -76,8 +76,8 @@ pub const NOT_RENDERED: [&str; 16] = [
     tool_launch::ENTRY,
     tool_launch::MODE,
     tool_launch::SHAPE,
-    tool_launch::GRAMMAR_SHA256,
-    tool_launch::SHAPE_SHA256,
+    tool_launch::GRAMMAR_SHA384,
+    tool_launch::SHAPE_SHA384,
     tool_launch::FORGE_BASE,
     tool_launch::FORGE_HEAD,
     tool_launch::LIFETIME_MAX,
@@ -475,9 +475,9 @@ fn input_args<'a>(
     args: &mut Vec<OsString>,
 ) -> Result<(), RenderRefusal> {
     let paths = p.list(tool_launch::FILES_PATH)?;
-    let hashes = p.list(tool_launch::FILES_SHA256)?;
+    let hashes = p.list(tool_launch::FILES_SHA384)?;
     if paths.len() != hashes.len() {
-        return Err(RenderRefusal::Malformed(tool_launch::FILES_SHA256));
+        return Err(RenderRefusal::Malformed(tool_launch::FILES_SHA384));
     }
     for (path, hash) in paths.iter().zip(hashes) {
         let path = input_path(path, workspace, &taken)?;
@@ -486,7 +486,7 @@ fn input_args<'a>(
             .inputs
             .iter()
             .find(|(digest, _)| digest == hash)
-            .ok_or(RenderRefusal::Malformed(tool_launch::FILES_SHA256))?;
+            .ok_or(RenderRefusal::Malformed(tool_launch::FILES_SHA384))?;
         args.push(bind(placed, Path::new(path), READ_ONLY)?);
     }
     if let Some(dir) = &placement.credentials {
@@ -1003,7 +1003,7 @@ pub fn render(
     args.extend(baseline_args(base, layout, name, network));
     args.extend(confine_args(layout, placement)?);
     args.extend(proxy_socket);
-    match (p.str(tool_launch::STDIN_SHA256)?, &placement.stdin) {
+    match (p.str(tool_launch::STDIN_SHA384)?, &placement.stdin) {
         (Some(_), Some(_)) => args.push("--interactive".into()),
         (None, None) => {}
         _ => return Err(RenderRefusal::Stdin),
@@ -1043,6 +1043,7 @@ mod tests {
     use maknae_io::{MaknaeSecretBytes, RamLocks, Zeroizing};
 
     const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const INPUT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const WS: &str = "/home/alice/ws";
 
     fn image() -> String {
@@ -1285,8 +1286,8 @@ mod tests {
             netrc: Some("/run/maknae-launch/1000/l-1/placed/netrc".into()),
             stdin: None,
             inputs: vec![(
-                DIGEST.to_string(),
-                format!("/run/maknae-launch/1000/l-1/placed/inputs/{DIGEST}").into(),
+                INPUT.to_string(),
+                format!("/run/maknae-launch/1000/l-1/placed/inputs/{INPUT}").into(),
             )],
         }
     }
@@ -1317,9 +1318,9 @@ mod tests {
 
     fn fixtures() -> Vec<(WireObligation, Baseline, Layout, PlacementView, MaskSet)> {
         let shaped = launch(&[
-            ("stdin.sha256", s(DIGEST)),
+            ("stdin.sha384", s(INPUT)),
             ("files.path", l(&["/run/maknae/slots/body"])),
-            ("files.sha256", l(&[DIGEST])),
+            ("files.sha384", l(&[INPUT])),
             ("workspace.mode", s("ro")),
             ("executes_workspace", WireAttr::Bool(true)),
         ]);
@@ -1441,9 +1442,9 @@ mod tests {
     #[test]
     fn the_whole_launch_renders_in_order() {
         let ob = launch(&[
-            ("stdin.sha256", s(DIGEST)),
+            ("stdin.sha384", s(INPUT)),
             ("files.path", l(&["/run/maknae/slots/body"])),
-            ("files.sha256", l(&[DIGEST])),
+            ("files.sha384", l(&[INPUT])),
             ("volumes.name", l(&["cargo_registry", "cargo_target"])),
             ("volumes.access", l(&["ro", "rw"])),
             ("volumes.scope", l(&["tasker", "task"])),
@@ -1470,7 +1471,7 @@ mod tests {
                 "--volume=/run/maknae-launch/1000/empty:/home/alice/ws/.env:ro",
                 "--volume=/run/maknae-launch/1000/empty:/home/alice/ws/app/.env:ro",
                 "--volume=/run/maknae-launch/1000/empty:/home/alice/ws/run/sock:ro",
-                &format!("--volume=/run/maknae-launch/1000/l-1/placed/inputs/{DIGEST}:/run/maknae/slots/body:ro,noexec,nosuid,nodev"),
+                &format!("--volume=/run/maknae-launch/1000/l-1/placed/inputs/{INPUT}:/run/maknae/slots/body:ro,noexec,nosuid,nodev"),
                 "--volume=/run/maknae-launch/1000/l-1/placed/credentials:/run/maknae/credentials:ro,noexec,nosuid,nodev",
                 "--volume=/run/maknae-launch/1000/l-1/placed/netrc:/home/maknae/.netrc:ro,noexec,nosuid,nodev",
                 "--env-file=/run/maknae-launch/1000/l-1/placed/env",
@@ -2962,7 +2963,7 @@ mod tests {
             );
         }
         let files =
-            |path: &str| launch(&[("files.path", l(&[path])), ("files.sha256", l(&[DIGEST]))]);
+            |path: &str| launch(&[("files.path", l(&[path])), ("files.sha384", l(&[INPUT]))]);
         assert_eq!(
             go_with(
                 &files("/run/maknae/slots/a:b"),
@@ -3031,10 +3032,10 @@ mod tests {
                 "files.path",
                 l(&["/run/maknae/slots/body", "/run/maknae/slots/notes"]),
             ),
-            ("files.sha256", l(&[DIGEST, DIGEST])),
+            ("files.sha384", l(&[INPUT, INPUT])),
         ]);
         let got = go_with(&ob, &base(), &layout(), &placed(), &MaskSet::default()).unwrap();
-        let input = format!("/run/maknae-launch/1000/l-1/placed/inputs/{DIGEST}");
+        let input = format!("/run/maknae-launch/1000/l-1/placed/inputs/{INPUT}");
         assert_eq!(
             volumes(&got)[1..3],
             [
@@ -3042,24 +3043,24 @@ mod tests {
                 format!("{input}:/run/maknae/slots/notes:ro,noexec,nosuid,nodev"),
             ]
         );
-        let other = "f".repeat(64);
+        let other = "f".repeat(96);
         for (ob, why) in [
             (
-                launch(&[("files.path", l(&["/a"])), ("files.sha256", l(&[]))]),
-                "files.sha256",
+                launch(&[("files.path", l(&["/a"])), ("files.sha384", l(&[]))]),
+                "files.sha384",
             ),
             (
-                launch(&[("files.path", l(&["/a"])), ("files.sha256", l(&[&other]))]),
-                "files.sha256",
+                launch(&[("files.path", l(&["/a"])), ("files.sha384", l(&[&other]))]),
+                "files.sha384",
             ),
             (
-                launch(&[("files.path", l(&["a"])), ("files.sha256", l(&[DIGEST]))]),
+                launch(&[("files.path", l(&["a"])), ("files.sha384", l(&[INPUT]))]),
                 "files.path",
             ),
             (
                 launch(&[
                     ("files.path", l(&["/a/../b"])),
-                    ("files.sha256", l(&[DIGEST])),
+                    ("files.sha384", l(&[INPUT])),
                 ]),
                 "files.path",
             ),
@@ -3079,8 +3080,8 @@ mod tests {
     #[test]
     fn an_input_over_a_reserved_or_mounted_path_is_refused() {
         let input = |paths: &[&str], extra: &[(&str, WireAttr)]| {
-            let hashes: Vec<&str> = paths.iter().map(|_| DIGEST).collect();
-            let mut pairs = vec![("files.path", l(paths)), ("files.sha256", l(&hashes))];
+            let hashes: Vec<&str> = paths.iter().map(|_| INPUT).collect();
+            let mut pairs = vec![("files.path", l(paths)), ("files.sha384", l(&hashes))];
             pairs.extend(extra.iter().cloned());
             go_with(
                 &launch(&pairs),
@@ -3160,7 +3161,7 @@ mod tests {
 
     #[test]
     fn a_stdin_digest_and_a_placed_stdin_go_together() {
-        let fed_ob = launch(&[("stdin.sha256", s(DIGEST))]);
+        let fed_ob = launch(&[("stdin.sha384", s(INPUT))]);
         assert_eq!(
             go_with(&fed_ob, &base(), &layout(), &placed(), &MaskSet::default()),
             Err(RenderRefusal::Stdin)
@@ -3214,7 +3215,7 @@ mod tests {
         }
         let locked = lc.lock_in_ram(&RamLocks::traced(None).0).unwrap();
         let body: &[u8] = b"sentinel-807-input";
-        let digest = DIGEST;
+        let digest = INPUT;
         let placement = maknae_io::placement::place(
             &anchor,
             "l-1",
@@ -3226,9 +3227,9 @@ mod tests {
         .unwrap();
         let view = placement.view();
         let ob = launch(&[
-            ("stdin.sha256", s(DIGEST)),
+            ("stdin.sha384", s(INPUT)),
             ("files.path", l(&["/run/maknae/slots/body"])),
-            ("files.sha256", l(&[digest])),
+            ("files.sha384", l(&[digest])),
         ]);
         let got = render(&ob, &base(), &layout(), &view, &masks(), "maknae-l-1", None).unwrap();
         let needle = b"sentinel-807";
@@ -3359,16 +3360,16 @@ mod tests {
             [image(), "--".to_string(), "cargo".to_string()]
         );
         assert_eq!(
-            go(&launch(&[("stdin.sha256", WireAttr::Bool(true))])),
-            Err(RenderRefusal::Malformed("stdin.sha256"))
+            go(&launch(&[("stdin.sha384", WireAttr::Bool(true))])),
+            Err(RenderRefusal::Malformed("stdin.sha384"))
         );
     }
 
     fn golden_renders() -> Vec<(&'static str, Vec<String>)> {
         let shaped = launch(&[
-            ("stdin.sha256", s(DIGEST)),
+            ("stdin.sha384", s(INPUT)),
             ("files.path", l(&["/run/maknae/slots/body"])),
-            ("files.sha256", l(&[DIGEST])),
+            ("files.sha384", l(&[INPUT])),
             ("workspace.mode", s("ro")),
             ("executes_workspace", WireAttr::Bool(true)),
         ]);
@@ -3377,9 +3378,9 @@ mod tests {
             &["workspace.root", "workspace.dev", "workspace.ino"],
         );
         let whole = launch(&[
-            ("stdin.sha256", s(DIGEST)),
+            ("stdin.sha384", s(INPUT)),
             ("files.path", l(&["/run/maknae/slots/body"])),
-            ("files.sha256", l(&[DIGEST])),
+            ("files.sha384", l(&[INPUT])),
             ("volumes.name", l(&["cargo_registry", "cargo_target"])),
             ("volumes.access", l(&["ro", "rw"])),
             ("volumes.scope", l(&["tasker", "task"])),

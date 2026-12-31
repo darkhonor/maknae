@@ -1100,11 +1100,11 @@ async fn a_signed_stdin_reaches_the_tool() {
     let h = live();
     let mut body = b"sentinel-807-stdin\n\x00\xff".to_vec();
     body.extend((0..200_000u32).map(|i| (i % 251) as u8));
-    let digest: String = maknae_crypto::sha256(&body)
+    let digest: String = maknae_crypto::sha384(&body)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let launch = h.launch(61, "cat > got-stdin", &[("stdin.sha256", s(&digest))]);
+    let launch = h.launch(61, "cat > got-stdin", &[("stdin.sha384", s(&digest))]);
     let inputs = LaunchInputs {
         stdin: Some(Zeroizing::new(body.clone())),
         files: Vec::new(),

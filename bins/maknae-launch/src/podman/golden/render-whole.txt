@@ -36,7 +36,7 @@ create
 --volume=/run/maknae-launch/1000/empty:/home/alice/ws/.env:ro
 --volume=/run/maknae-launch/1000/empty:/home/alice/ws/app/.env:ro
 --volume=/run/maknae-launch/1000/empty:/home/alice/ws/run/sock:ro
---volume=/run/maknae-launch/1000/l-1/placed/inputs/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:/run/maknae/slots/body:ro,noexec,nosuid,nodev
+--volume=/run/maknae-launch/1000/l-1/placed/inputs/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:/run/maknae/slots/body:ro,noexec,nosuid,nodev
 --volume=/run/maknae-launch/1000/l-1/placed/credentials:/run/maknae/credentials:ro,noexec,nosuid,nodev
 --volume=/run/maknae-launch/1000/l-1/placed/netrc:/home/maknae/.netrc:ro,noexec,nosuid,nodev
 --env-file=/run/maknae-launch/1000/l-1/placed/env

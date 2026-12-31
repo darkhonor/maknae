@@ -1379,8 +1379,8 @@ async fn the_relayed_inputs_reach_the_launch() {
     let h = harness(Options::default()).await;
     let mut ob = h.rig.unsigned(30, None);
     ob.params.insert(
-        "stdin.sha256".into(),
-        WireAttr::Str(crate::gate::sha256_hex(b"sentinel-874-stdin")),
+        "stdin.sha384".into(),
+        WireAttr::Str(crate::gate::sha384_hex(b"sentinel-874-stdin")),
     );
     let ob = h.rig.sign(ob);
     let id = invocation_of(&ob).unwrap();

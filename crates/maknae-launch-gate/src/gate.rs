@@ -10,8 +10,8 @@ use maknae_proto::desired::{
     ApplyFailure, Resource, State as StopState, TaskRun, WorkScope, APPLY_WITHIN,
 };
 use maknae_proto::launch::{
-    CREDENTIAL_DELIVERY, DEADLINE, FILES_PATH, FILES_SHA256, IMAGE_CREDENTIAL,
-    IMAGE_CREDENTIAL_DELIVERY, INVOCATION_ID, ISSUED, NETWORK_VIA, PULL, SINCE, STDIN_SHA256,
+    CREDENTIAL_DELIVERY, DEADLINE, FILES_PATH, FILES_SHA384, IMAGE_CREDENTIAL,
+    IMAGE_CREDENTIAL_DELIVERY, INVOCATION_ID, ISSUED, NETWORK_VIA, PULL, SINCE, STDIN_SHA384,
     SUBJECT_UID, VIA_PROXY, WORKSPACE_DEV, WORKSPACE_INO, WORKSPACE_ROOT,
 };
 use maknae_proto::launch_wire::LaunchRefusalCode;
@@ -873,8 +873,8 @@ fn same_directory(signed: &WireObligation, workspace: Option<&OwnedFd>) -> bool 
     signed_int(signed, WORKSPACE_DEV) == Some(dev) && signed_int(signed, WORKSPACE_INO) == Some(ino)
 }
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    maknae_crypto::sha256(bytes)
+pub(crate) fn sha384_hex(bytes: &[u8]) -> String {
+    maknae_crypto::sha384(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -889,14 +889,14 @@ fn signed_list<'a>(signed: &'a WireObligation, key: &str) -> Option<&'a [String]
 }
 
 fn inputs_match(signed: &WireObligation, inputs: &LaunchInputs) -> bool {
-    let stdin = match (signed.params.get(STDIN_SHA256), &inputs.stdin) {
+    let stdin = match (signed.params.get(STDIN_SHA384), &inputs.stdin) {
         (None, None) => true,
-        (Some(WireAttr::Str(want)), Some(got)) => *want == sha256_hex(got),
+        (Some(WireAttr::Str(want)), Some(got)) => *want == sha384_hex(got),
         _ => false,
     };
     let (Some(paths), Some(hashes)) = (
         signed_list(signed, FILES_PATH),
-        signed_list(signed, FILES_SHA256),
+        signed_list(signed, FILES_SHA384),
     ) else {
         return false;
     };
@@ -908,7 +908,7 @@ fn inputs_match(signed: &WireObligation, inputs: &LaunchInputs) -> bool {
     let given: BTreeMap<&str, String> = inputs
         .files
         .iter()
-        .map(|(path, got)| (path.as_str(), sha256_hex(got)))
+        .map(|(path, got)| (path.as_str(), sha384_hex(got)))
         .collect();
     stdin
         && paths.len() == hashes.len()

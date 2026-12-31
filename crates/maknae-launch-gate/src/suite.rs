@@ -1,7 +1,7 @@
 //! The launch helper's behaviour suite (#771, #806): every case the stand-in met, as one
 //! `pub async fn` each, run against any [`Harness`]. A case takes the harness's start function,
 //! since several cases restart the helper over the same state or begin from damaged state.
-use crate::gate::{invocation_of, sha256_hex};
+use crate::gate::{invocation_of, sha384_hex};
 use crate::records::{span_ms, SEEN_FILE};
 use crate::{
     Admitted, Clock, CutHandle, Gate, GateError, LaunchEnd, LaunchError, LaunchExit, LaunchInputs,
@@ -1097,14 +1097,14 @@ pub async fn mismatched_inputs_are_refused<H: Harness>(start: &impl Fn(&Rig) -> 
     let mut l = h.launcher();
     let mut ob = r.unsigned(1, None);
     ob.params.insert(
-        "stdin.sha256".into(),
-        WireAttr::Str(sha256_hex(b"sentinel-771-right")),
+        "stdin.sha384".into(),
+        WireAttr::Str(sha384_hex(b"sentinel-771-right")),
     );
     ob.params
         .insert("files.path".into(), WireAttr::List(vec![BODY.into()]));
     ob.params.insert(
-        "files.sha256".into(),
-        WireAttr::List(vec![sha256_hex(b"sentinel-771-body")]),
+        "files.sha384".into(),
+        WireAttr::List(vec![sha384_hex(b"sentinel-771-body")]),
     );
     let ob = r.sign(ob);
     let inputs = |stdin: &[u8], body: &[u8]| LaunchInputs {
@@ -1181,10 +1181,10 @@ pub async fn files_are_matched_by_their_signed_path_not_their_order<H: Harness>(
             WireAttr::List(vec![BODY.into(), NOTES.into()]),
         );
         ob.params.insert(
-            "files.sha256".into(),
+            "files.sha384".into(),
             WireAttr::List(vec![
-                sha256_hex(b"sentinel-771-body"),
-                sha256_hex(b"sentinel-771-notes"),
+                sha384_hex(b"sentinel-771-body"),
+                sha384_hex(b"sentinel-771-notes"),
             ]),
         );
         r.sign(ob)

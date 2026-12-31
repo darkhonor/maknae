@@ -173,8 +173,8 @@ pub const TOOL_MODE_OPEN: &str = "open";
 pub const TOOL_MODE_POSITIONAL: &str = "positional";
 pub const RESOURCE_TOOL_SHAPE: &str = "tool.shape";
 pub const RESOURCE_TOOL_CLASS: &str = "tool.class";
-pub const RESOURCE_TOOL_STDIN_SHA256: &str = "tool.stdin.sha256";
-pub const RESOURCE_TOOL_FILES_SHA256: &str = "tool.files.sha256";
+pub const RESOURCE_TOOL_STDIN_SHA384: &str = "tool.stdin.sha384";
+pub const RESOURCE_TOOL_FILES_SHA384: &str = "tool.files.sha384";
 pub const RESOURCE_TOOL_FORGE_BASE: &str = "tool.forge.base";
 pub const RESOURCE_TOOL_FORGE_HEAD: &str = "tool.forge.head";
 pub const RESOURCE_TOOL_BINDING: &str = "tool.binding";
@@ -381,8 +381,8 @@ mod tests {
                 RESOURCE_TOOL_MODE,
                 RESOURCE_TOOL_SHAPE,
                 RESOURCE_TOOL_CLASS,
-                RESOURCE_TOOL_STDIN_SHA256,
-                RESOURCE_TOOL_FILES_SHA256,
+                RESOURCE_TOOL_STDIN_SHA384,
+                RESOURCE_TOOL_FILES_SHA384,
                 RESOURCE_TOOL_FORGE_BASE,
                 RESOURCE_TOOL_FORGE_HEAD,
                 RESOURCE_TOOL_BINDING,
@@ -398,8 +398,8 @@ mod tests {
                 "tool.mode",
                 "tool.shape",
                 "tool.class",
-                "tool.stdin.sha256",
-                "tool.files.sha256",
+                "tool.stdin.sha384",
+                "tool.files.sha384",
                 "tool.forge.base",
                 "tool.forge.head",
                 "tool.binding",

@@ -82,8 +82,8 @@ pub(crate) fn ops(ops: ForgeOps) -> AttrValue {
     )
 }
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    lower_hex(&maknae_crypto::sha256(bytes))
+pub(crate) fn sha384_hex(bytes: &[u8]) -> String {
+    lower_hex(&maknae_crypto::sha384(bytes))
 }
 
 fn fixed(launch: &Launch) -> Result<Attributes, NoImage> {
@@ -206,7 +206,7 @@ fn digest(fixed: &Attributes, call: &LaunchCall) -> String {
         )),
         LaunchCall::Open { .. } | LaunchCall::Positional { .. } => {}
     }
-    sha256_hex(canonical_json(&Value::Map(doc)).as_bytes())
+    sha384_hex(canonical_json(&Value::Map(doc)).as_bytes())
 }
 
 fn server_in_sites(sites: &[Site], server: &str) -> bool {
@@ -292,7 +292,7 @@ pub(crate) fn launch_obligation(
     per_call: &PerCall,
 ) -> Result<Obligation, Unlaunchable> {
     let mut p = fixed(launch).map_err(|NoImage| Unlaunchable::NoImage)?;
-    p.insert(key::SHAPE_SHA256, text(digest(&p, &launch.call)));
+    p.insert(key::SHAPE_SHA384, text(digest(&p, &launch.call)));
     match &launch.call {
         LaunchCall::Shape {
             shape,
@@ -301,12 +301,12 @@ pub(crate) fn launch_obligation(
             ..
         } => {
             p.insert(
-                key::GRAMMAR_SHA256,
-                text(sha256_hex(grammar_canonical.as_bytes())),
+                key::GRAMMAR_SHA384,
+                text(sha384_hex(grammar_canonical.as_bytes())),
             );
             p.insert(key::ARGV, AttrValue::List(rendered.argv.clone()));
             if let Some(stdin) = &rendered.stdin {
-                p.insert(key::STDIN_SHA256, text(sha256_hex(stdin)));
+                p.insert(key::STDIN_SHA384, text(sha384_hex(stdin)));
             }
             if !rendered.files.is_empty() {
                 p.insert(
@@ -314,12 +314,12 @@ pub(crate) fn launch_obligation(
                     list(rendered.files.iter().map(|f| f.path.as_str())),
                 );
                 p.insert(
-                    key::FILES_SHA256,
+                    key::FILES_SHA384,
                     AttrValue::List(
                         rendered
                             .files
                             .iter()
-                            .map(|f| sha256_hex(&f.content))
+                            .map(|f| sha384_hex(&f.content))
                             .collect(),
                     ),
                 );
@@ -426,7 +426,7 @@ mod tests {
 
     const GRAMMAR: &str = include_str!("testdata/tool_launch_grammar.yaml");
 
-    fn shape_sha256(launch: &Launch) -> Result<String, NoImage> {
+    fn shape_sha384(launch: &Launch) -> Result<String, NoImage> {
         Ok(digest(&fixed(launch)?, &launch.call))
     }
 
@@ -544,7 +544,7 @@ mod tests {
     }
 
     fn hex(bytes: &[u8]) -> String {
-        maknae_crypto::sha256(bytes)
+        maknae_crypto::sha384(bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()
@@ -589,7 +589,7 @@ mod tests {
             ("forge.base", set(&["read", "review"])),
             ("forge.head", set(&["push-head"])),
             (
-                "grammar.sha256",
+                "grammar.sha384",
                 str_(&hex(c_grammar_canonical(&c).as_bytes())),
             ),
             ("image.ref", str_(IMAGE)),
@@ -604,9 +604,9 @@ mod tests {
             ("resources.cpus", str_("2")),
             ("resources.memory", str_("1Gi")),
             ("shape", str_("pr.comment")),
-            ("shape.sha256", str_(&shape_sha256(&call).unwrap())),
+            ("shape.sha384", str_(&shape_sha384(&call).unwrap())),
             ("since", AttrValue::Int(17)),
-            ("stdin.sha256", str_(&hex(b"LGTM"))),
+            ("stdin.sha384", str_(&hex(b"LGTM"))),
             ("subject.uid", AttrValue::Int(1000)),
             ("task", str_("t-7")),
             ("timeout", str_("2m")),
@@ -622,9 +622,9 @@ mod tests {
         }
         expected.insert("workspace.root", str_("/home/alice/projects/x"));
         assert_eq!(p, &expected);
-        assert_eq!(p.str("shape.sha256").unwrap().len(), 64);
+        assert_eq!(p.str("shape.sha384").unwrap().len(), 96);
         assert!(p
-            .str("shape.sha256")
+            .str("shape.sha384")
             .unwrap()
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
@@ -649,7 +649,7 @@ mod tests {
             ("network.via", str_("none")),
             ("output_to_model", str_("status_only")),
             ("program", str_("cargo")),
-            ("shape.sha256", str_(&shape_sha256(&open).unwrap())),
+            ("shape.sha384", str_(&shape_sha384(&open).unwrap())),
             ("since", AttrValue::Int(17)),
             ("subject.uid", AttrValue::Int(1001)),
             ("volumes.access", s(&[])),
@@ -773,13 +773,13 @@ mod tests {
         assert_eq!(ob.get("argv"), Some(&s(&["fetch", "origin"])));
         assert_eq!(ob.get("forge.base"), Some(&set(&[])));
         assert_eq!(ob.get("forge.head"), Some(&set(&[])));
-        assert_eq!(ob.get("grammar.sha256"), None);
+        assert_eq!(ob.get("grammar.sha384"), None);
         assert_eq!(keys(&ob), keys(&open_ob));
-        let digest = shape_sha256(&positional).unwrap();
-        assert_eq!(ob.str("shape.sha256"), Some(digest.as_str()));
-        assert_ne!(Some(digest.as_str()), open_ob.str("shape.sha256"));
+        let digest = shape_sha384(&positional).unwrap();
+        assert_eq!(ob.str("shape.sha384"), Some(digest.as_str()));
+        assert_ne!(Some(digest.as_str()), open_ob.str("shape.sha384"));
         for (k, v) in open_ob.iter() {
-            if !matches!(k, "mode" | "shape.sha256") {
+            if !matches!(k, "mode" | "shape.sha384") {
                 assert_eq!(ob.get(k), Some(v), "{k}");
             }
         }
@@ -842,7 +842,7 @@ mod tests {
             launch_obligation(&open, &per_call("/w", None, 1)).map(|o| o.id),
             Err(Unlaunchable::NoImage)
         );
-        assert_eq!(shape_sha256(&open), Err(NoImage));
+        assert_eq!(shape_sha384(&open), Err(NoImage));
     }
 
     #[test]
@@ -850,20 +850,20 @@ mod tests {
         let c = catalog();
         let a = comment(&c, "first body", "1");
         let b = comment(&c, "a different body", "999");
-        let digest = shape_sha256(&a).unwrap();
-        assert_eq!(shape_sha256(&b).unwrap(), digest);
+        let digest = shape_sha384(&a).unwrap();
+        assert_eq!(shape_sha384(&b).unwrap(), digest);
         let one = launch_obligation(&a, &per_call("/w/a", Some("t-1"), 1000)).unwrap();
         let two = launch_obligation(&b, &per_call("/w/b", None, 2000)).unwrap();
-        assert_eq!(one.params.str("shape.sha256"), Some(digest.as_str()));
-        assert_eq!(two.params.str("shape.sha256"), Some(digest.as_str()));
+        assert_eq!(one.params.str("shape.sha384"), Some(digest.as_str()));
+        assert_eq!(two.params.str("shape.sha384"), Some(digest.as_str()));
         assert_ne!(one.params, two.params);
 
         let scratch = c.entry("scratch").unwrap();
         let x = ["build".to_string()];
         let y = ["test".to_string(), "--all".to_string()];
         assert_eq!(
-            shape_sha256(&open_call(scratch, "cargo", &x)),
-            shape_sha256(&open_call(scratch, "cargo", &y))
+            shape_sha384(&open_call(scratch, "cargo", &x)),
+            shape_sha384(&open_call(scratch, "cargo", &y))
         );
     }
 
@@ -876,7 +876,7 @@ mod tests {
         let bare = launch_obligation(&call, &pc).unwrap().params;
         assert_eq!(bare.get("image.verify.signature"), None);
         assert_eq!(bare.get("image.verify.sbom"), None);
-        let mut seen = vec![bare.str("shape.sha256").unwrap().to_string()];
+        let mut seen = vec![bare.str("shape.sha384").unwrap().to_string()];
         for (k, signature, sbom) in [
             ("image.verify.signature", Some(ToolVerify::Required), None),
             ("image.verify.signature", Some(ToolVerify::Optional), None),
@@ -890,8 +890,8 @@ mod tests {
             let p = launch_obligation(&on(&call, &e), &pc).unwrap().params;
             let want = signature.or(sbom).unwrap().as_str();
             assert_eq!(p.str(k), Some(want), "{k}");
-            let digest = p.str("shape.sha256").unwrap().to_string();
-            assert_eq!(shape_sha256(&on(&call, &e)).unwrap(), digest);
+            let digest = p.str("shape.sha384").unwrap().to_string();
+            assert_eq!(shape_sha384(&on(&call, &e)).unwrap(), digest);
             assert!(!seen.contains(&digest), "{k} {want}");
             seen.push(digest);
         }
@@ -964,16 +964,16 @@ mod tests {
         let c = catalog();
         let entry = c.entry("gh-post").unwrap();
         let call = comment(&c, "b", "1");
-        let base = shape_sha256(&call).unwrap();
+        let base = shape_sha384(&call).unwrap();
 
         let moved = catalog_with(OTHER_IMAGE, GRAMMAR);
         let other = comment(&moved, "b", "1");
-        assert_ne!(shape_sha256(&other).unwrap(), base);
+        assert_ne!(shape_sha384(&other).unwrap(), base);
 
         let edited = GRAMMAR.replace("--body-file, \"-\"]", "--body-file, \"-\", --edit-last]");
         let retemplated = catalog_with(IMAGE, &edited);
         let call2 = comment(&retemplated, "b", "1");
-        assert_ne!(shape_sha256(&call2).unwrap(), base);
+        assert_ne!(shape_sha384(&call2).unwrap(), base);
 
         let created = shape_call(
             &c,
@@ -981,22 +981,22 @@ mod tests {
             &[("title", "t"), ("body", "b"), ("notes", "n")],
             "1",
         );
-        let created_digest = shape_sha256(&created).unwrap();
+        let created_digest = shape_sha384(&created).unwrap();
         assert_ne!(created_digest, base);
 
         let scratch = c.entry("scratch").unwrap();
-        let open_digest = shape_sha256(&open_call(scratch, "cargo", &[])).unwrap();
+        let open_digest = shape_sha384(&open_call(scratch, "cargo", &[])).unwrap();
         let mut renamed = scratch.clone();
         renamed.name = "scratch-2".into();
         assert_ne!(
-            shape_sha256(&open_call(&renamed, "cargo", &[])).unwrap(),
+            shape_sha384(&open_call(&renamed, "cargo", &[])).unwrap(),
             open_digest
         );
         let mut reprogrammed = scratch.clone();
         let cmd = reprogrammed.commands.remove("cargo").unwrap();
         reprogrammed.commands.insert("rustc".into(), cmd);
         assert_ne!(
-            shape_sha256(&open_call(&reprogrammed, "rustc", &[])).unwrap(),
+            shape_sha384(&open_call(&reprogrammed, "rustc", &[])).unwrap(),
             open_digest
         );
 
@@ -1004,7 +1004,7 @@ mod tests {
         let mut variant = |f: &dyn Fn(&mut ToolEntry)| {
             let mut e = entry.clone();
             f(&mut e);
-            each.push(shape_sha256(&on(&call, &e)).unwrap());
+            each.push(shape_sha384(&on(&call, &e)).unwrap());
         };
         variant(&|e| e.isolation = maknae_config::ToolIsolation::Container);
         variant(&|e| e.executes_workspace = true);
@@ -1056,13 +1056,13 @@ mod tests {
         );
         let ob = launch_obligation(&call, &per_call("/w", None, 1)).unwrap();
         let p = &ob.params;
-        assert_eq!(p.get("stdin.sha256"), None);
+        assert_eq!(p.get("stdin.sha384"), None);
         assert_eq!(
             p.get("files.path"),
             Some(&s(&["/run/maknae/slots/body", "/run/maknae/slots/notes"]))
         );
         assert_eq!(
-            p.get("files.sha256"),
+            p.get("files.sha384"),
             Some(&s(&[&hex(b"the body"), &hex(b"some notes")]))
         );
         assert_eq!(
@@ -1082,20 +1082,20 @@ mod tests {
 
         let ob = launch_obligation(&comment(&c, "héllo\n", "1"), &per_call("/w", None, 1)).unwrap();
         assert_eq!(
-            ob.params.str("stdin.sha256"),
+            ob.params.str("stdin.sha384"),
             Some(hex("héllo\n".as_bytes()).as_str())
         );
         assert_eq!(ob.params.get("files.path"), None);
-        assert_eq!(ob.params.get("files.sha256"), None);
+        assert_eq!(ob.params.get("files.sha384"), None);
     }
 
     #[test]
-    fn the_hash_spelling_is_lowercase_hex_of_sha256() {
+    fn the_hash_spelling_is_lowercase_hex_of_sha384() {
         let c = catalog();
         let ob = launch_obligation(&comment(&c, "abc", "1"), &per_call("/w", None, 1)).unwrap();
         assert_eq!(
-            ob.params.str("stdin.sha256"),
-            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            ob.params.str("stdin.sha384"),
+            Some("cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
         );
     }
 
@@ -1176,8 +1176,8 @@ mod tests {
         assert!(!flipped.executes_workspace);
         flipped.executes_workspace = true;
         assert_ne!(
-            shape_sha256(&on(&call, &flipped)).unwrap(),
-            shape_sha256(&call).unwrap()
+            shape_sha384(&on(&call, &flipped)).unwrap(),
+            shape_sha384(&call).unwrap()
         );
     }
 
