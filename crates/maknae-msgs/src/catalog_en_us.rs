@@ -89,6 +89,12 @@ pub(crate) fn text(id: MsgId) -> &'static str {
         MsgId::EnrollMintingWithdrawn => {
             "minting.yaml configures no GitHub App: removed the Egress Daemon's minting login, and none of its {count} SecretID(s) remains in Vault"
         }
+        MsgId::EnrollDaemonLoginWithdrawn => {
+            "tls.internal.ca is not vault: removed maknaed's Vault login, and none of its {count} SecretID(s) remains in Vault"
+        }
+        MsgId::EnrollDaemonLoginRestartMacos => {
+            "maknaed reads its Vault login when it starts; if it is running, restart it: {command}"
+        }
         MsgId::EnrollAgentRetired => "Destroyed {count} earlier SecretID(s) of this agent",
         MsgId::EnrollAgentReload => {
             "If maknaed is running, reload it so it sees this enrollment: {command}"

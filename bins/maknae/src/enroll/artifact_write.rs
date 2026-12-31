@@ -314,6 +314,8 @@ fn replaced_by_rename(kind: &ContentKind) -> bool {
         | ContentKind::Posture
         | ContentKind::MintRoleId
         | ContentKind::SealedEgressSecretId
+        | ContentKind::SealedDaemonSecretId
+        | ContentKind::DaemonEnrollState
         | ContentKind::AgentSealPub
         | ContentKind::SealedAgentSealKey
         | ContentKind::EgressVaultCaCopy

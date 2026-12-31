@@ -84,6 +84,11 @@ pub enum ContentKind {
     MintRoleId,
     /// The Egress Daemon's AppRole SecretID, sealed by `systemd-creds`.
     SealedEgressSecretId,
+    /// `maknaed`'s AppRole SecretID when Vault is the internal CA: a `systemd-creds` credential
+    /// on Linux, a System keychain pointer on macOS.
+    SealedDaemonSecretId,
+    /// The root-owned record of `maknaed`'s login: its accessors and the Vault that holds them.
+    DaemonEnrollState,
     /// An Agent Daemon's public seal key, read by the Egress Daemon.
     AgentSealPub,
     /// An Agent Daemon's private seal key, sealed by `systemd-creds`.
@@ -562,6 +567,34 @@ pub fn minting_rows() -> Vec<Artifact> {
     ]
 }
 
+/// The rows `maknae enroll` writes for `maknaed`'s login when Vault is the internal CA.
+pub fn daemon_login_rows(macos: bool) -> Vec<Artifact> {
+    let etc = Path::new("/etc/maknae");
+    vec![
+        if macos {
+            row(
+                maknae_vault::daemon_keychain_pointer(etc),
+                Owner::RootMaknaeGroup,
+                0o640,
+                ContentKind::SealedDaemonSecretId,
+            )
+        } else {
+            row(
+                maknae_vault::daemon_sealed_credential(etc),
+                Owner::RootRoot,
+                0o400,
+                ContentKind::SealedDaemonSecretId,
+            )
+        },
+        row(
+            etc.join("private/maknaed-enroll-state.yaml"),
+            Owner::RootRoot,
+            0o600,
+            ContentKind::DaemonEnrollState,
+        ),
+    ]
+}
+
 /// The proxy's directory and its plane facts.
 pub fn proxy_rows() -> Vec<Artifact> {
     let dir = Path::new("/etc/maknae/proxy");
@@ -983,6 +1016,44 @@ mod tests {
             )
         );
         assert_eq!(rows.len(), 3);
+    }
+
+    #[test]
+    fn maknaeds_login_is_a_root_only_credential_or_a_pointer_its_group_reads() {
+        let find = |macos, k| {
+            let r: Artifact = daemon_login_rows(macos)
+                .into_iter()
+                .find(|a| a.content == k)
+                .unwrap();
+            (r.path.display().to_string(), r.owner, r.mode)
+        };
+        assert_eq!(
+            find(false, ContentKind::SealedDaemonSecretId),
+            (
+                "/etc/maknae/private/maknaed-secret-id.cred".to_string(),
+                Owner::RootRoot,
+                0o400
+            )
+        );
+        assert_eq!(
+            find(true, ContentKind::SealedDaemonSecretId),
+            (
+                "/etc/maknae/private/maknaed-secret-id.keychain".to_string(),
+                Owner::RootMaknaeGroup,
+                0o640
+            )
+        );
+        for macos in [false, true] {
+            assert_eq!(
+                find(macos, ContentKind::DaemonEnrollState),
+                (
+                    "/etc/maknae/private/maknaed-enroll-state.yaml".to_string(),
+                    Owner::RootRoot,
+                    0o600
+                )
+            );
+            assert_eq!(daemon_login_rows(macos).len(), 2);
+        }
     }
 
     #[test]

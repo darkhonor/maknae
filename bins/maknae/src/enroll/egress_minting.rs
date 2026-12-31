@@ -303,7 +303,7 @@ impl MintingFiles {
     }
 }
 
-fn root_anchor(
+pub(super) fn root_anchor(
     dir: &Path,
     owner: u32,
     mode_mask: u32,
@@ -373,7 +373,7 @@ fn drop_in_text() -> String {
     )
 }
 
-struct AsOwner(FileOwner);
+pub(super) struct AsOwner(pub(super) FileOwner);
 
 impl OwnerResolver for AsOwner {
     fn resolve(
@@ -386,7 +386,7 @@ impl OwnerResolver for AsOwner {
                 Some(nix::unistd::Gid::from_raw(self.0.gid)),
             )),
             other => Err(EnrollError::Owner(format!(
-                "the Egress Daemon's drop-in is not written as {other:?}"
+                "a unit's drop-in is not written as {other:?}"
             ))),
         }
     }
@@ -395,7 +395,7 @@ impl OwnerResolver for AsOwner {
 const SYSTEMCTL_NO_SUCH_UNIT: i32 = 5;
 
 /// "Restart if running": a unit that is not installed is not running, so exit 5 is success.
-fn try_restart(run: &dyn Run, unit: &str) -> Result<(), EnrollError> {
+pub(super) fn try_restart(run: &dyn Run, unit: &str) -> Result<(), EnrollError> {
     let args = vec!["try-restart".to_string(), unit.to_string()];
     match run.run(Program::Systemctl, &args) {
         Ok(out) if out.ok || out.code == Some(SYSTEMCTL_NO_SUCH_UNIT) => Ok(()),
@@ -643,6 +643,7 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::super::agent::tests::{scratch_anchor, strings, Scratch};
     use super::super::agent_access::Ran;
+    use super::super::daemon_login;
     use super::*;
     use maknae_io::program::Program;
     use std::cell::{Cell, RefCell};
@@ -1220,9 +1221,28 @@ mod tests {
         )
     }
 
+    fn open_minting(
+        minting: bool,
+        intake: impl FnOnce() -> Result<MaknaeSecret, EnrollError>,
+    ) -> Result<Option<()>, EnrollError> {
+        let enroll = daemon_login::VaultAt {
+            url: VAULT_AT.into(),
+            namespace: None,
+            ca: PathBuf::from("/etc/maknae/tls/vault-ca.crt"),
+        };
+        let i = daemon_login::Intake {
+            minting,
+            enroll,
+            daemon: None,
+            terminal: false,
+            token_file: None,
+        };
+        daemon_login::open_vaults(&i, intake, |_| panic!(), |_, _| Ok(())).map(|(m, _)| m)
+    }
+
     fn token_asked(step: Option<MintingStep>) -> u32 {
         let calls = Cell::new(0);
-        let token = super::super::token_for(step, || {
+        let token = open_minting(step.is_some(), || {
             calls.set(calls.get() + 1);
             Ok(MaknaeSecret::new(Zeroizing::new("t".to_string())).unwrap())
         })
@@ -1256,7 +1276,7 @@ mod tests {
             .next()
             .is_none());
         assert!(matches!(
-            super::super::token_for(Some(()), || Err(EnrollError::MissingToken)),
+            open_minting(true, || Err(EnrollError::MissingToken)),
             Err(EnrollError::MissingToken)
         ));
     }

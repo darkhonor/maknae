@@ -94,6 +94,12 @@ pub(crate) fn text(id: MsgId) -> &'static str {
         MsgId::EnrollMintingWithdrawn => {
             "minting.yaml에 GitHub App이 없어요. Egress Daemon의 발급 로그인을 지웠고, SecretID {count}개 중 Vault에 남은 것은 없어요"
         }
+        MsgId::EnrollDaemonLoginWithdrawn => {
+            "tls.internal.ca가 vault가 아니에요. maknaed의 Vault 로그인을 지웠고, SecretID {count}개 중 Vault에 남은 것은 없어요"
+        }
+        MsgId::EnrollDaemonLoginRestartMacos => {
+            "maknaed는 시작할 때 Vault 로그인을 읽어요. 실행 중이라면 다시 시작하세요: {command}"
+        }
         MsgId::EnrollAgentRetired => "이 에이전트의 이전 SecretID {count}개를 폐기했어요",
         MsgId::EnrollAgentReload => {
             "maknaed가 실행 중이라면 다시 불러와서 이 등록을 반영하세요: {command}"

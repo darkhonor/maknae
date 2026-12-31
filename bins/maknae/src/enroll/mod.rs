@@ -27,6 +27,7 @@ mod agent_seal;
 mod agent_unit;
 pub mod artifact_table;
 pub mod artifact_write;
+mod daemon_login;
 mod egress_minting;
 mod helper;
 #[cfg(any(target_os = "macos", test))]
@@ -193,6 +194,10 @@ pub enum EnrollError {
     MintingFailed(Box<EnrollError>),
     /// The host's enrollment completed; taking back a minting login no longer configured did not.
     MintingWithdrawFailed(Box<EnrollError>),
+    /// The host's enrollment completed; placing `maknaed`'s Vault login did not.
+    DaemonLoginFailed(Box<EnrollError>),
+    /// The host's enrollment completed; taking back `maknaed`'s Vault login did not.
+    DaemonLoginWithdrawFailed(Box<EnrollError>),
     /// `bindings.yaml` could not be read, planned or written.
     Bindings(String),
     Agent(maknae_vault::agent_enroll::AgentEnrollError),
@@ -418,6 +423,14 @@ impl std::fmt::Display for EnrollError {
             EnrollError::MintingWithdrawFailed(e) => write!(
                 f,
                 "the host is enrolled; minting.yaml configures no GitHub App, and taking back the Egress Daemon's minting login failed: {e}"
+            ),
+            EnrollError::DaemonLoginFailed(e) => write!(
+                f,
+                "the host is enrolled; placing maknaed's Vault login failed: {e}"
+            ),
+            EnrollError::DaemonLoginWithdrawFailed(e) => write!(
+                f,
+                "the host is enrolled; tls.internal.ca is not vault, and taking back maknaed's Vault login failed: {e}"
             ),
             EnrollError::Bindings(m) => f.write_str(m),
             EnrollError::Agent(e) => write!(f, "{e}"),
@@ -752,8 +765,8 @@ pub struct EnrollArgs {
     #[arg(long)]
     pub user_prefix: Option<String>,
     /// Read the Vault token from this file instead of an interactive prompt; it is read only
-    /// when the Egress Daemon's minting login is to be placed (`minting.yaml` configures a
-    /// GitHub App) or taken back (it no longer does).
+    /// when the Egress Daemon's minting login, or `maknaed`'s login in `--vault-url`'s Vault, is
+    /// to be placed or taken back, and is never sent to another Vault.
     #[arg(long)]
     pub token_file: Option<PathBuf>,
     /// Override the CLI config directory (default: `<passwd-home>/.maknae`).
@@ -1176,6 +1189,27 @@ pub(crate) fn config_d(
     };
     maknae_config::config_d_section(etc, section, &required)
         .map_err(|e| unusable(&dir, &e.to_string()))
+}
+
+/// The `tls` section `maknaed` reads from `etc`, a `config.d/` member's in place of
+/// `maknae.yaml`'s, refused as `maknaed` would refuse it.
+fn host_tls(etc: &Path, owner: u32) -> Result<maknae_vault::TlsConfig, EnrollError> {
+    let base = etc.join("maknae.yaml");
+    let (section, from) = match config_d(etc, owner, maknae_config::TLS_SECTION)? {
+        Some(section) => (Some(section), etc.join("config.d")),
+        None => {
+            let doc = read_config_file(&base, config_file_required(owner))?;
+            let section = match doc {
+                Some(Value::Map(entries)) => entries
+                    .into_iter()
+                    .find(|(k, _)| k == maknae_config::TLS_SECTION)
+                    .map(|(_, v)| v),
+                _ => None,
+            };
+            (section, base)
+        }
+    };
+    maknae_vault::tls_from_section(section.as_ref(), etc).map_err(|why| unusable(&from, &why))
 }
 
 pub(crate) fn config_file_required(owner: u32) -> maknae_io::TargetRequired {
@@ -1675,7 +1709,10 @@ fn intake_token_from(
             trimmed.to_string(),
         ))?);
     }
-    let prompt = msg(locale, MsgId::EnrollTokenPrompt);
+    prompt_token(msg(locale, MsgId::EnrollTokenPrompt))
+}
+
+fn prompt_token(prompt: &str) -> Result<MaknaeSecret, EnrollError> {
     let raw = rpassword::prompt_password(prompt).map_err(|e| EnrollError::Io {
         path: PathBuf::from("<tty>"),
         source: e.to_string(),
@@ -2860,17 +2897,23 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
             detail: e.to_string(),
         })?;
 
+    let selinux = maknae_policy_enforced(
+        maknae_io::presence(Path::new(agent_unit::SELINUX_ENFORCE)),
+        maknae_io::presence(Path::new(agent_unit::SELINUX_POLICY_PACKAGE)),
+    );
     reach_vault(
         vault_url,
-        maknae_policy_enforced(
-            maknae_io::presence(Path::new(agent_unit::SELINUX_ENFORCE)),
-            maknae_io::presence(Path::new(agent_unit::SELINUX_POLICY_PACKAGE)),
-        ),
+        selinux,
         |port| vault_port_label_command(port).output(),
         check_vault_reachable,
     )?;
     let minting = minting_plan(&operator, vault_url)
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
+    let daemon = daemon_login::plan(
+        &host_tls(Path::new(agent::ETC_DIR), 0)?,
+        daemon_login::DaemonFiles::host(macos),
+    )
+    .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
 
     // Graph-key gate: macOS's release checks; Linux's TPM2 round-trip.
     #[cfg(target_os = "macos")]
@@ -2885,6 +2928,9 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
             let mut items = vec![maknae_vault::KeychainPlane::Graph];
             if args.rotate_seal_key {
                 items.push(maknae_vault::KeychainPlane::Egress);
+            }
+            if matches!(daemon, Some(daemon_login::DaemonStep::Place(..))) {
+                items.push(maknae_vault::KeychainPlane::Daemon);
             }
             for item in items {
                 let bin = keychain_write::trusted_binary(item);
@@ -2916,12 +2962,49 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
         });
     }
 
-    // ---- Step 2: token intake, only to place or take back a minting login ---
-    let minting = token_for(minting, || intake_token(args, locale))?
-        .map(|(plan, t)| {
-            maknae_vault::OperatorClient::new(vault_url, vault_ca_path, t).map(|c| (plan, c))
-        })
+    // ---- Step 2: token intake, only to place or take back a login ---------
+    let daemon_vault = daemon
+        .as_ref()
+        .map(|step| daemon_login::vault_at(step, vault_ca_path, maknae_io::presence))
         .transpose()?;
+    let (minting_client, daemon_client) = daemon_login::open_vaults(
+        &daemon_login::Intake {
+            minting: minting.is_some(),
+            enroll: daemon_login::VaultAt {
+                url: vault_url.to_string(),
+                namespace: None,
+                ca: vault_ca_path.to_path_buf(),
+            },
+            daemon: daemon_vault,
+            terminal: crate::tty::stdin_is_terminal(),
+            token_file: args.token_file.as_deref(),
+        },
+        || intake_token(args, locale),
+        |at| prompt_token(&daemon_login::prompt(locale, at)),
+        |at, t| {
+            Ok(maknae_vault::OperatorClient::in_namespace(
+                &at.url,
+                &at.ca,
+                t,
+                at.namespace.as_deref(),
+            )?)
+        },
+    )?;
+    let minting = minting.zip(minting_client);
+    let daemon = daemon.zip(daemon_client);
+    if let Some((step, client)) = &daemon {
+        let ops = daemon_login::RealDaemonOps {
+            client,
+            #[cfg(not(target_os = "macos"))]
+            verbose: args.verbose,
+            #[cfg(target_os = "macos")]
+            team: &release_team,
+        };
+        daemon_login::check(step, &ops, |url| {
+            label_vault_port(url, selinux, |port| vault_port_label_command(port).output())
+        })
+        .await?;
+    }
 
     // ---- Steps 3-7: write, seal, group, provision, summarize -----------------
     let summary = finish_enrollment(
@@ -2937,10 +3020,25 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
         &bindings_owners,
     )
     .await?;
+    if minting.is_some() || daemon.is_some() {
+        println!("{}", msg(locale, MsgId::EnrollVaultOpsStarted));
+    }
+    let summary = match &daemon {
+        Some((step, client)) => {
+            let ops = daemon_login::RealDaemonOps {
+                client,
+                #[cfg(not(target_os = "macos"))]
+                verbose: args.verbose,
+                #[cfg(target_os = "macos")]
+                team: &release_team,
+            };
+            daemon_login::apply(locale, step, &agent_access::Host, &ops, summary).await?
+        }
+        None => summary,
+    };
     let Some((step, client)) = minting else {
         return Ok(summary);
     };
-    println!("{}", msg(locale, MsgId::EnrollVaultOpsStarted));
     let ops = egress_minting::RealMintingOps {
         client: &client,
         verbose: args.verbose,
@@ -2986,15 +3084,6 @@ fn check_first_start(issuer: &Path) -> Result<(), EnrollError> {
             source: e.to_string(),
         }),
     }
-}
-
-/// The operator's Vault token, read only when the Egress Daemon's minting login is to be placed
-/// or taken back.
-fn token_for<P>(
-    plan: Option<P>,
-    intake: impl FnOnce() -> Result<MaknaeSecret, EnrollError>,
-) -> Result<Option<(P, MaknaeSecret)>, EnrollError> {
-    plan.map(|p| intake().map(|t| (p, t))).transpose()
 }
 
 #[cfg(any(test, not(target_os = "macos")))]
@@ -3428,6 +3517,19 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "the host is enrolled; enrolling the Egress Daemon's minting login failed: boom"
+        );
+    }
+
+    #[test]
+    fn a_daemon_login_failure_says_the_host_is_enrolled() {
+        let boom = || Box::new(EnrollError::State("boom".into()));
+        assert_eq!(
+            EnrollError::DaemonLoginFailed(boom()).to_string(),
+            "the host is enrolled; placing maknaed's Vault login failed: boom"
+        );
+        assert_eq!(
+            EnrollError::DaemonLoginWithdrawFailed(boom()).to_string(),
+            "the host is enrolled; tls.internal.ca is not vault, and taking back maknaed's Vault login failed: boom"
         );
     }
 
@@ -4633,13 +4735,17 @@ mod tests {
         assert!(at("args.host_required()?") < check);
         let ca = at("check_vault_ca(vault_ca_path, &vault_ca_bytes)?;");
         assert!(ca < check);
-        assert!(at("minting_plan(&operator, vault_url)") < at("token_for("));
-        assert!(at("token_for(") < at("finish_enrollment("));
+        assert!(at("minting_plan(&operator, vault_url)") < at("open_vaults("));
+        assert!(at("daemon_login::plan(") < at("open_vaults("));
+        assert!(at("open_vaults(") < at("daemon_login::check("));
+        assert!(at("daemon_login::check(") < at("finish_enrollment("));
+        assert!(at("finish_enrollment(") < at("daemon_login::apply("));
         for later in [
             "plan_bindings(",
             "reach_vault(",
             "minting_plan(",
-            "token_for(",
+            "daemon_login::plan(",
+            "open_vaults(",
             "finish_enrollment(",
             "place_minting(",
         ] {
@@ -6397,6 +6503,48 @@ mod settings_tests {
                 .unwrap()
                 .account_source_none
         );
+    }
+
+    const TLS_VAULT: &str = "tls:\n  internal:\n    ca: vault\n    issuing_ca_file: ETC/tls/internal-issuing-ca.crt\n    vault:\n      url: https://ca.example:8200\n      ca_file: ETC/tls/vault-ca.crt\n      auth:\n        type: approle\n        mount: maknae-approle\n        role_id: 0b7e6f2a-role\n      pki_mount: maknae-pki-int\n      pki_role: maknae-plane\n";
+
+    #[test]
+    fn the_tls_enroll_reads_is_the_one_maknaed_reads_and_a_refused_one_stops_it() {
+        let (etc, _) = agent::tests::scratch_anchor("host-tls");
+        assert_eq!(
+            host_tls(&etc, me()).unwrap().internal.ca,
+            maknae_vault::CaChoice::Maknae
+        );
+        write(
+            &etc.join("maknae.yaml"),
+            &TLS_VAULT.replace("ETC", &etc.display().to_string()),
+            0o640,
+        );
+        let tls = host_tls(&etc, me()).unwrap();
+        assert_eq!(tls.internal.ca, maknae_vault::CaChoice::Vault);
+        assert_eq!(tls.internal.vault.unwrap().url, "https://ca.example:8200");
+        config_d_supplies(&etc, "tls:\n  internal:\n    ca: maknae\n");
+        assert_eq!(
+            host_tls(&etc, me()).unwrap().internal.ca,
+            maknae_vault::CaChoice::Maknae
+        );
+        config_d_supplies(&etc, "tls:\n  internal:\n    ca: vault\n");
+        let e = host_tls(&etc, me()).unwrap_err().to_string();
+        assert!(
+            e.contains("config.d") && e.contains("correct the file"),
+            "{e}"
+        );
+        std::fs::remove_file(etc.join("config.d/10-site.yaml")).unwrap();
+        write(
+            &etc.join("maknae.yaml"),
+            "tls:\n  internal:\n    ca: vault\n",
+            0o640,
+        );
+        let e = host_tls(&etc, me()).unwrap_err().to_string();
+        assert!(
+            e.contains(&etc.join("maknae.yaml").display().to_string()),
+            "{e}"
+        );
+        assert!(host_tls(&etc, me().wrapping_add(1)).is_err());
     }
 
     #[test]

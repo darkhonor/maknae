@@ -94,11 +94,17 @@ pub enum MsgId {
     EnrollAgentRetired,
     /// `maknaed` must be reloaded to see the enrollment. Carries `{command}`.
     EnrollAgentReload,
-    /// The Egress Daemon's minting SecretID is sealed. Carries `{member}`, `{mount}` and `{count}`.
+    /// A daemon's SecretID is sealed: the Egress Daemon's minting one, or `maknaed`'s. Carries
+    /// `{member}`, `{mount}` and `{count}`.
     EnrollMintingEnrolled,
     /// The Egress Daemon's minting login, no longer configured, was taken back, and none of its
     /// SecretIDs remains in Vault. Carries `{count}`.
     EnrollMintingWithdrawn,
+    /// `maknaed`'s Vault login, no longer configured, was taken back, and none of its SecretIDs
+    /// remains in Vault. Carries `{count}`.
+    EnrollDaemonLoginWithdrawn,
+    /// On macOS `maknaed` reads its Vault login when it starts. Carries `{command}`.
+    EnrollDaemonLoginRestartMacos,
     /// An enrolled agent's read access was granted again. Carries `{agent}` and `{account}`.
     EnrollAgentAccessRefreshed,
     /// `maknae enroll remove-agent` started. Carries `{agent}`.
@@ -163,6 +169,8 @@ pub const ALL: &[MsgId] = &[
     MsgId::EnrollAgentReload,
     MsgId::EnrollMintingEnrolled,
     MsgId::EnrollMintingWithdrawn,
+    MsgId::EnrollDaemonLoginWithdrawn,
+    MsgId::EnrollDaemonLoginRestartMacos,
     MsgId::EnrollAgentAccessRefreshed,
     MsgId::EnrollAgentRemoveStarted,
     MsgId::EnrollAgentRemoved,
@@ -351,6 +359,8 @@ mod tests {
                 | MsgId::EnrollAgentReload
                 | MsgId::EnrollMintingEnrolled
                 | MsgId::EnrollMintingWithdrawn
+                | MsgId::EnrollDaemonLoginWithdrawn
+                | MsgId::EnrollDaemonLoginRestartMacos
                 | MsgId::EnrollAgentAccessRefreshed
                 | MsgId::EnrollAgentRemoveStarted
                 | MsgId::EnrollAgentRemoved
@@ -361,7 +371,7 @@ mod tests {
                 | MsgId::CryptoPolicyDrift => {}
             }
         }
-        const VARIANT_COUNT: usize = 50;
+        const VARIANT_COUNT: usize = 52;
         assert_eq!(ALL.len(), VARIANT_COUNT);
         for &id in ALL {
             assert_covered(id);

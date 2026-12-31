@@ -378,6 +378,15 @@ pub(crate) async fn seal_secret_macos(
     replace_plane_items(&Security::of(plane, binary, team), plane, secret).await
 }
 
+/// Deletes every item of the plane; an absent item is no error.
+#[cfg(target_os = "macos")]
+pub(crate) async fn delete_plane_items_macos(plane: KeychainPlane) -> Result<(), EnrollError> {
+    for account in plane.accounts() {
+        delete_item(plane.service(), account).await?;
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 async fn find_item(service: &str, account: &str) -> Result<bool, EnrollError> {
     let out = run(Program::Security, &find_args(service, account)).await?;
