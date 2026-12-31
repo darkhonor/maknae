@@ -1036,7 +1036,6 @@ pub(crate) fn daemon_specs() -> [maknae_config::SectionSpec; maknae_config::DAEM
 pub(crate) enum TlsSource {
     Read(Box<TlsConfig>),
     Unreadable(String),
-    Absent(String),
 }
 
 impl TlsSource {
@@ -1044,9 +1043,10 @@ impl TlsSource {
     pub(crate) fn required(self) -> Result<TlsConfig, Error> {
         match self {
             TlsSource::Read(tls) => Ok(*tls),
-            TlsSource::Unreadable(cause) | TlsSource::Absent(cause) => Err(Error::Refused(
-                format!("{}; {NOTHING_WRITTEN}", unreadable(&cause)),
-            )),
+            TlsSource::Unreadable(cause) => Err(Error::Refused(format!(
+                "{}; {NOTHING_WRITTEN}",
+                unreadable(&cause)
+            ))),
         }
     }
 }
@@ -1060,9 +1060,7 @@ pub(crate) fn settings(config_dir: &Path, read: ConfigReader<'_>) -> Result<TlsS
     let source = configured_tls(read(config_dir))?;
     let external = match &source {
         TlsSource::Read(tls) => maknae_vault::settings_of(tls).external,
-        TlsSource::Unreadable(_) | TlsSource::Absent(_) => {
-            maknae_vault::settings_of(&TlsConfig::default()).external
-        }
+        TlsSource::Unreadable(_) => maknae_vault::settings_of(&TlsConfig::default()).external,
     };
     maknae_crypto::init_with(external)
         .map_err(|e| Error::Refused(maknae_vault::crypto_refusal_message(&e)))?;
@@ -1094,9 +1092,6 @@ pub(crate) fn configured_tls(
             maknae_vault::unsupported_ca(&tls)
                 .map_err(|e| Error::Refused(format!("{e}; {NOTHING_WRITTEN}")))?;
             Ok(TlsSource::Read(Box::new(tls)))
-        }
-        Err(e @ maknae_config::ConfigError::NotFound { .. }) => {
-            Ok(TlsSource::Absent(e.to_string()))
         }
         Err(e) => Ok(TlsSource::Unreadable(e.to_string())),
     }
@@ -1213,7 +1208,6 @@ async fn first_start_on(
     now: u64,
     locale: Locale,
 ) -> Result<String, Error> {
-    let defaults = TlsConfig::default();
     let (tls, kept) = match source {
         TlsSource::Read(tls) => (Some(tls.as_ref()), None),
         TlsSource::Unreadable(cause) => match first_missing(layout)? {
@@ -1224,10 +1218,6 @@ async fn first_start_on(
                     path.display()
                 )))
             }
-            None => (None, Some(cause)),
-        },
-        TlsSource::Absent(cause) => match first_missing(layout)? {
-            Some(_) => (Some(&defaults), None),
             None => (None, Some(cause)),
         },
     };
@@ -3652,25 +3642,16 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn with_no_configuration_the_copy_is_the_shipped_default() {
-        for yaml in [None, Some("core:\n  deployment_id: dev-01\n")] {
-            let p = Prefix::new("copy-default");
-            let l = layout(&p, false);
-            match yaml {
-                Some(yaml) => configure(&l, yaml),
-                None => {
-                    installed(&l);
-                    std::fs::remove_file(at(&l, "/etc/maknae/maknae.yaml")).unwrap();
-                }
-            }
-            first_start(&Recording::default(), &l, NOW).await.unwrap();
-            assert_eq!(read(&the_copy(&l)), SHIPPED_COPY.as_bytes(), "{yaml:?}");
-            match configured(&l).unwrap() {
-                TlsSource::Read(tls) => assert_eq!(*tls, TlsConfig::default(), "{yaml:?}"),
-                TlsSource::Absent(_) => assert!(yaml.is_none()),
-                TlsSource::Unreadable(cause) => panic!("{yaml:?}: {cause}"),
-            }
-        }
+    async fn with_no_tls_section_the_copy_is_the_shipped_default() {
+        let p = Prefix::new("copy-default");
+        let l = layout(&p, false);
+        configure(&l, "core:\n  deployment_id: dev-01\n");
+        first_start(&Recording::default(), &l, NOW).await.unwrap();
+        assert_eq!(read(&the_copy(&l)), SHIPPED_COPY.as_bytes());
+        let TlsSource::Read(tls) = configured(&l).unwrap() else {
+            panic!("the configuration was not read")
+        };
+        assert_eq!(*tls, TlsConfig::default());
     }
 
     #[tokio::test]
@@ -4054,7 +4035,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_configuration_keeps_what_is_in_place_and_gives_a_new_host_the_defaults() {
+    async fn a_missing_configuration_keeps_what_is_in_place_and_refuses_otherwise() {
         let p = Prefix::new("absent-kept");
         let l = layout(&p, false);
         let store = Recording::default();
@@ -4086,17 +4067,43 @@ pub(crate) mod tests {
             "/etc/maknae/tls/maknae-int-ca.crt",
             "/etc/maknae/private/posture.yaml",
         ] {
-            let p = Prefix::new("absent-new");
+            let p = Prefix::new("absent-vault");
             let l = layout(&p, false);
             let store = Recording::default();
+            configure(&l, VAULT_INSIDE);
+            place_outside_anchor(&l, &outside_ca());
             first_start(&store, &l, NOW).await.unwrap();
             std::fs::remove_file(at(&l, "/etc/maknae/maknae.yaml")).unwrap();
             std::fs::remove_file(at(&l, gone)).unwrap();
-            first_start(&store, &l, NOW + 60)
-                .await
-                .unwrap_or_else(|e| panic!("{gone}: {e}"));
-            assert_eq!(read(&the_copy(&l)), SHIPPED_COPY.as_bytes(), "{gone}");
+            let before = snapshot(&p.0);
+            store.clear_calls();
+            let e = first_start_raw(&store, &l, NOW + 60).await.unwrap_err();
+            assert!(matches!(e, Error::Refused(_)), "{gone}: {e}");
+            assert_eq!(
+                e.to_string(),
+                format!(
+                    "/etc/maknae/maknae.yaml and its config.d cannot be read: config file not found: {}; {} is missing, and first start writes it only from the tls section; nothing was written",
+                    at(&l, "/etc/maknae/maknae.yaml").display(),
+                    at(&l, gone).display()
+                ),
+                "{gone}"
+            );
+            assert_eq!(exit(Err(e)), ExitCode::FAILURE, "{gone}");
+            assert_eq!(snapshot(&p.0), before, "{gone}");
+            assert_eq!(store.stored(), [], "{gone}");
         }
+
+        let p = Prefix::new("absent-new");
+        let l = layout(&p, false);
+        let store = Recording::default();
+        installed(&l);
+        std::fs::remove_file(at(&l, "/etc/maknae/maknae.yaml")).unwrap();
+        let before = snapshot(&p.0);
+        let e = first_start_raw(&store, &l, NOW).await.unwrap_err();
+        assert!(matches!(e, Error::Refused(_)), "{e}");
+        assert!(e.to_string().ends_with("; nothing was written"), "{e}");
+        assert_eq!(snapshot(&p.0), before);
+        assert_eq!(store.stored(), []);
     }
 
     const CERT_MANAGER: &str = "    ca: cert_manager\n    issuing_ca_file: /etc/maknae/tls/side-issuing-ca.crt\n    cert_manager:\n      url: https://kubernetes.default.svc\n      ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt\n      namespace: maknae\n      auth:\n        type: service_account\n        token_file: /var/run/secrets/kubernetes.io/serviceaccount/token\n      issuer:\n        name: site-issuer\n        kind: ClusterIssuer\n        group: cert-manager.io\n";
