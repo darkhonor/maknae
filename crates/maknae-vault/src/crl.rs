@@ -52,7 +52,7 @@ fn webpki_parses(der: &[u8]) -> Result<(), VaultError> {
     };
     maknae_crypto::tls::client_cert_verifier_builder(
         Arc::new(unused),
-        &maknae_crypto::policy()?.tls,
+        &maknae_crypto::control_policy()?.tls,
     )?
     .with_crls([CertificateRevocationListDer::from(der.to_vec())])
     .build()
