@@ -77,6 +77,8 @@ mod web;
 
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use loader::load_config_root_owned_with_requirement;
+#[cfg(unix)]
+pub use loader::{config_d_section, CONFIG_ARTIFACT};
 pub use loader::{load_config, load_config_root_owned};
 
 #[cfg(unix)]
