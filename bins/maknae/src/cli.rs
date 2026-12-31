@@ -139,6 +139,11 @@ fn route(cli: Cli) -> Option<Route> {
     }
 }
 
+/// `maknae` with no argument, on a terminal: the session over every agent.
+fn bare(args: usize, terminals: bool) -> bool {
+    args == 1 && terminals
+}
+
 #[cfg(test)]
 pub(crate) fn is_tools(cli: &Cli) -> bool {
     matches!(
@@ -2188,6 +2193,12 @@ pub(crate) fn print_payload_for_verb(verb: Verb, payload: Payload) -> Result<(),
 /// (`ping`/`whoami`) or `enroll`/`enroll-helper`, map the outcome to an exit
 /// code. Fail-closed — any error prints to stderr and exits non-zero.
 pub async fn run_cli() -> ExitCode {
+    if bare(
+        std::env::args_os().len(),
+        crate::screen::term::both_terminals(),
+    ) {
+        return crate::agent_session::run_bare().await;
+    }
     let Some(route) = route(Cli::parse()) else {
         errln!("maknae: give -p <PROMPT> or a command; see maknae --help");
         return ExitCode::from(2);
@@ -2464,6 +2475,14 @@ mod tests {
         assert_eq!(agent_exit(Err("boom".into()), &mut err), ExitCode::from(1));
         assert_eq!(err, b"maknae: boom\n");
         assert_eq!(agent_exit(Ok(2), &mut ClosedStderr), ExitCode::from(2));
+    }
+
+    #[test]
+    fn bare_is_only_the_program_name_on_a_terminal() {
+        assert!(bare(1, true));
+        assert!(!bare(1, false), "off a terminal it asks for -p or a command");
+        assert!(!bare(2, true));
+        assert!(!bare(0, true));
     }
 
     fn board_sub(args: &[&str]) -> BoardSub {

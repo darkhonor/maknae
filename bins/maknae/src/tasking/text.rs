@@ -28,6 +28,11 @@ pub const AWAY: &str = "while you were away";
 pub const UNKNOWN_COMMAND: &str = "unknown command; /help lists them";
 pub const CONVERSATION_FULL: &str =
     "unread reports fill the conversation: scroll down to read them, then send this again";
+pub(crate) const NO_OPEN_TASKS: &str = "no open tasks";
+pub(crate) const NOT_READ: &str = "tasks not read yet";
+pub(crate) const MORE_TASKS: &str = ": /status lists every one";
+pub(crate) const NOT_CHECKED: &str = "not checked";
+pub(crate) const AN_AGENT: &str = "an agent";
 
 const COMMANDS: [(&str, &str); 7] = [
     ("/add", "[n] <text>: add to task n, or the newest one"),
@@ -127,6 +132,11 @@ pub(crate) fn task_words(task: &TaskLine) -> String {
         out.put(" ");
         out.elapsed(task.elapsed_secs);
     })
+}
+
+/// `m:ss`, or `h:mm:ss` from an hour.
+pub(crate) fn elapsed(secs: u64) -> String {
+    collect(|out| out.elapsed(secs))
 }
 
 /// A notice that needs the person: one the screen marks as a warning.
@@ -507,7 +517,6 @@ impl Words {
     }
 
     /// The session's over every agent in `names`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 7"))]
     pub(crate) fn desk(names: &[String]) -> Words {
         let mut words = Words {
             names: Vec::new(),
@@ -624,7 +633,7 @@ impl Words {
                 out.put("you have no tasks with ");
                 out.put(agent);
             }
-            Notice::NoOpenTasks => out.put("no open tasks"),
+            Notice::NoOpenTasks => out.put(NO_OPEN_TASKS),
             Notice::State { task, state } => out.state(*task, *state, None),
             Notice::Held(n) => {
                 out.task(*n);
@@ -796,28 +805,7 @@ pub fn one_line(s: &str) -> String {
 pub fn agent_list_lines(entries: &[AgentEntry], undecided: u32) -> Vec<String> {
     let mut lines: Vec<String> = entries
         .iter()
-        .map(|e| {
-            let mut line = safe(&e.agent);
-            if e.board {
-                line.push_str("  board on");
-            }
-            let standing = match e.standing {
-                AgentStanding::Enrolled => None,
-                AgentStanding::Removed => Some("removed"),
-                AgentStanding::Contained => Some("on hold: contained"),
-                AgentStanding::Withdrawn => Some("you can no longer task this agent"),
-                AgentStanding::Undecided => Some("could not be checked right now"),
-            };
-            if let Some(standing) = standing {
-                line.push_str(&format!("  ({standing})"));
-            }
-            match e.waiting {
-                0 => {}
-                1 => line.push_str("  1 report waiting"),
-                n => line.push_str(&format!("  {n} reports waiting")),
-            }
-            line
-        })
+        .map(|e| safe(&e.agent) + &agent_words(e.standing, e.board, e.waiting))
         .collect();
     if undecided > 0 {
         lines.push(LIST_INCOMPLETE.into());
@@ -825,6 +813,30 @@ pub fn agent_list_lines(entries: &[AgentEntry], undecided: u32) -> Vec<String> {
         lines.push(NO_AGENTS.into());
     }
     lines
+}
+
+/// What `maknae agent list` says of an agent after its name.
+pub(crate) fn agent_words(standing: AgentStanding, board: bool, waiting: u32) -> String {
+    let mut words = String::new();
+    if board {
+        words.push_str("  board on");
+    }
+    let standing = match standing {
+        AgentStanding::Enrolled => None,
+        AgentStanding::Removed => Some("removed"),
+        AgentStanding::Contained => Some("on hold: contained"),
+        AgentStanding::Withdrawn => Some("you can no longer task this agent"),
+        AgentStanding::Undecided => Some("could not be checked right now"),
+    };
+    if let Some(standing) = standing {
+        words.push_str(&format!("  ({standing})"));
+    }
+    match waiting {
+        0 => {}
+        1 => words.push_str("  1 report waiting"),
+        n => words.push_str(&format!("  {n} reports waiting")),
+    }
+    words
 }
 
 pub fn board_settings_lines(s: &BoardSettings) -> Vec<String> {
@@ -1099,11 +1111,6 @@ mod tests {
     use super::super::testing::{outcome_unknown_line, untrusted};
     use super::*;
     use maknae_proto::Binding;
-
-    /// `m:ss`, or `h:mm:ss` from an hour.
-    fn elapsed(secs: u64) -> String {
-        collect(|out| out.elapsed(secs))
-    }
 
     fn notice_line(notice: &Notice) -> String {
         let mut line = String::new();

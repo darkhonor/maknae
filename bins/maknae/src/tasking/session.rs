@@ -42,6 +42,7 @@ impl Session {
         self.book.tasks()
     }
 
+    #[cfg(test)]
     pub(crate) fn book(&self) -> &Book {
         &self.book
     }
@@ -74,6 +75,7 @@ impl Session {
         entered
     }
 
+    #[cfg(test)]
     pub(crate) fn leave(&mut self, conv: &mut Conversation) -> Entered {
         self.book.leave(conv)
     }
@@ -106,6 +108,7 @@ impl Session {
         self.book.signed_out(conv);
     }
 
+    #[cfg(test)]
     pub(crate) fn animating(&self) -> bool {
         self.book.animating()
     }

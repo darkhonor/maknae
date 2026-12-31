@@ -57,10 +57,8 @@ pub(crate) struct Summary {
 /// Where Enter would send what is typed.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Aimed {
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 7"))]
     Nobody,
     /// The input begins with `@` and names no listed agent.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 7"))]
     Unknown,
     Agent {
         name: String,
@@ -88,7 +86,6 @@ pub(crate) struct ListRow {
 
 /// A task row's indicator.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "used by task 7"))]
 pub(crate) enum RowMark {
     Held,
     /// The spinner's frame.
