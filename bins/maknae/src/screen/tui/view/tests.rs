@@ -3161,3 +3161,25 @@ fn the_bottom_rows_message_takes_exactly_the_columns_the_pill_leaves() {
     let (buf, _) = f.draw(40, 10);
     assert_eq!(row(&buf, 9), format!(" TASK → {}…", "j".repeat(30)));
 }
+
+#[test]
+fn a_cut_message_at_full_width_keeps_the_directory_and_the_binds_off_it() {
+    let said = " the window is too short for the list ";
+    let mut f = Fixture::said(TRUE);
+    f.listing = Some(task_list(3));
+    f.facts.binds = vec!["a/b".into()];
+    f.aim = Aimed::Agent {
+        name: "j".repeat(73),
+        standing: None,
+        sends: true,
+    };
+    let (buf, _) = f.draw(100, 10);
+    let bottom = row(&buf, 9);
+    let pill = format!(" TASK → {} ", "j".repeat(73));
+    let shown = format!("{}…", &said[..15]);
+    assert_eq!(bottom, format!("{pill} {}", shown.trim_end()));
+    assert_eq!(cells(&buf, 83, 9, 16), shown.trim_end(), "{bottom:?}");
+    let warn = TRUE.style(Role::WarnPill).bg.unwrap();
+    assert_ne!(buf[(82, 9)].bg, warn, "{bottom:?}");
+    assert_eq!(buf[(83, 9)].bg, warn, "{bottom:?}");
+}
