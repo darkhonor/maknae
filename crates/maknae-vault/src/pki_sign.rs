@@ -655,7 +655,8 @@ mod tests {
     fn a_returned_leafs_serial_is_held_without_its_leading_zero_byte() {
         let f = Fixture::new();
         let der = f.leaf(&vault_leaf());
-        let raw = crate::test_pki::serial(&der);
+        let (_, cert) = x509_parser::parse_x509_certificate(&der).unwrap();
+        let raw = cert.tbs_certificate.raw_serial();
         assert_eq!((raw.len(), raw[0], raw[1]), (21, 0x00, 0xc3));
         assert_eq!(f.check_der(&der, END).unwrap().serial, vec![0xc3; 20]);
         let short = edited(|p| p.serial_number = Some(SerialNumber::from_slice(&[0x01])));
