@@ -8855,7 +8855,7 @@ pub fn run(config_dir: &Path) -> ExitCode {
         },
         external: ExternalSeam {
             path: |_| PathBuf::from(maknae_vault::HOST_EXTERNAL_PATH),
-            load: maknae_vault::load_external,
+            load: maknae_vault::load_settings,
         },
     };
     let code = runtime.block_on(async move {
@@ -12784,7 +12784,7 @@ impl LaunchSeam {
 #[derive(Clone, Copy)]
 struct ExternalSeam {
     path: fn(&Path) -> PathBuf,
-    load: fn(&Path) -> Result<maknae_crypto::External, maknae_vault::ExternalError>,
+    load: fn(&Path) -> Result<maknae_vault::Settings, maknae_vault::ExternalError>,
 }
 
 impl ExternalSeam {
@@ -12792,7 +12792,7 @@ impl ExternalSeam {
     fn read_at_start(&self, config_dir: &Path) -> Result<Vec<String>, String> {
         let path = (self.path)(config_dir);
         (self.load)(&path)
-            .map(maknae_vault::external_status)
+            .map(|settings| external_status(settings.external))
             .map_err(|e| {
                 format!(
                     "the outgoing-connection settings file {} was refused: {e}",
@@ -12800,6 +12800,16 @@ impl ExternalSeam {
                 )
             })
     }
+}
+
+/// `side_status` without its `ca=` line, which the settings file does not carry for this side.
+fn external_status(external: maknae_crypto::External) -> Vec<String> {
+    maknae_vault::side_status(
+        maknae_vault::CaChoice::default().as_str(),
+        external.profile.as_str(),
+        external.refuse_256_bit_curves,
+    )
+    .split_off(1)
 }
 
 type ConversationsOpener =
@@ -21712,13 +21722,13 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     /// Reads `external.yaml` from a directory the test owns.
     pub(super) fn owned_external(
         path: &Path,
-    ) -> Result<maknae_crypto::External, maknae_vault::ExternalError> {
+    ) -> Result<maknae_vault::Settings, maknae_vault::ExternalError> {
         match std::fs::read_to_string(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
             Err(e) => Err(maknae_vault::ExternalError::Read(
                 maknae_config::ConfigError::Io(e.to_string()),
             )),
-            Ok(text) => maknae_vault::external_from_document(
+            Ok(text) => maknae_vault::settings_from_document(
                 &maknae_config::load_str(&text).map_err(maknae_vault::ExternalError::Read)?,
             ),
         }
@@ -24028,7 +24038,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         put(
             &d.0,
             "external.yaml",
-            "external:\n  profile: cnsa2\n",
+            "tls:\n  external:\n    profile: cnsa2\n",
             0o644,
         );
         let r = boot(&d);
@@ -24036,7 +24046,8 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             panic!("expected the start refusal, got {r:?}");
         };
         assert!(
-            m.contains(&path.display().to_string()) && m.contains("unknown profile `cnsa2`"),
+            m.contains(&path.display().to_string())
+                && m.contains("tls.external.profile: \"cnsa2\" is not one of"),
             "{m}"
         );
         assert_eq!(refusal_exit_code(e), 1);
@@ -43267,7 +43278,7 @@ mod notice_verb_tests {
 
     #[tokio::test]
     async fn status_reports_the_file_the_kernel_read() {
-        let file = "external:\n  profile: fips1403\n  refuse_256_bit_curves: true\n";
+        let file = "tls:\n  external:\n    profile: fips1403\n    refuse_256_bit_curves: true\n";
         assert_eq!(
             external_at_start("external-file", Some(file)).await,
             ["profile=fips1403", "refuse_256_bit_curves=true"]

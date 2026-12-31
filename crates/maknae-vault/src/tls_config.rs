@@ -10,7 +10,9 @@ use std::path::{Component, Path, PathBuf};
 
 const SERVICE_ACCOUNT_AUTH_TYPE: &str = "service_account";
 
-const TLS_KEYS: [&str; 2] = ["internal", "external"];
+pub(crate) const TLS_KEYS: [&str; 2] = ["internal", "external"];
+pub(crate) const INTERNAL_PROFILES: &str = "cnsa2, preferred or fips1403";
+pub(crate) const EXTERNAL_PROFILES: &str = "preferred or fips1403";
 const SIDE_KEYS: [&str; 6] = [
     "profile",
     "refuse_256_bit_curves",
@@ -137,13 +139,13 @@ pub struct IssuerRef {
 }
 
 /// One mapping of the section, and the dotted path its refusals name.
-struct Table<'a> {
+pub(crate) struct Table<'a> {
     path: String,
     entries: &'a [(String, Value)],
 }
 
 impl<'a> Table<'a> {
-    fn open(path: String, value: &'a Value, keys: &[&str]) -> Result<Self, String> {
+    pub(crate) fn open(path: String, value: &'a Value, keys: &[&str]) -> Result<Self, String> {
         let Value::Map(entries) = value else {
             return Err(format!("{path}: not a map"));
         };
@@ -170,7 +172,7 @@ impl<'a> Table<'a> {
         self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
-    fn table(&self, key: &str, keys: &[&str]) -> Result<Option<Table<'a>>, String> {
+    pub(crate) fn table(&self, key: &str, keys: &[&str]) -> Result<Option<Table<'a>>, String> {
         self.get(key)
             .map(|value| Table::open(self.at(key), value, keys))
             .transpose()
@@ -231,6 +233,39 @@ impl<'a> Table<'a> {
             return Err(self.refuse(key, "not a DNS name in lowercase"));
         }
         Ok(text.to_string())
+    }
+
+    pub(crate) fn profile<P>(
+        &self,
+        unset: P,
+        parse: fn(&str) -> Option<P>,
+        names: &str,
+    ) -> Result<P, String> {
+        match self.text("profile")? {
+            None => Ok(unset),
+            Some(name) => parse(name)
+                .ok_or_else(|| self.refuse("profile", format!("{name:?} is not one of {names}"))),
+        }
+    }
+
+    pub(crate) fn refuse_256_bit_curves(&self, unset: bool) -> Result<bool, String> {
+        match self.get("refuse_256_bit_curves") {
+            None => Ok(unset),
+            Some(Value::Bool(refuse)) => Ok(*refuse),
+            Some(_) => Err(self.refuse("refuse_256_bit_curves", "must be true or false")),
+        }
+    }
+
+    pub(crate) fn ca(&self, unset: CaChoice) -> Result<CaChoice, String> {
+        match self.text("ca")? {
+            None => Ok(unset),
+            Some(name) => CaChoice::parse(name).ok_or_else(|| {
+                self.refuse(
+                    "ca",
+                    format!("{name:?} is not one of maknae, vault or cert_manager"),
+                )
+            }),
+        }
     }
 
     fn login_type(&self, want: &str) -> Result<(), String> {
@@ -329,25 +364,9 @@ fn side<P>(
     let Some(table) = top.table(key, &SIDE_KEYS)? else {
         return Ok(unset);
     };
-    let profile = match table.text("profile")? {
-        None => unset.profile,
-        Some(name) => profile(name)
-            .ok_or_else(|| table.refuse("profile", format!("{name:?} is not one of {profiles}")))?,
-    };
-    let refuse_256_bit_curves = match table.get("refuse_256_bit_curves") {
-        None => unset.refuse_256_bit_curves,
-        Some(Value::Bool(refuse)) => *refuse,
-        Some(_) => return Err(table.refuse("refuse_256_bit_curves", "must be true or false")),
-    };
-    let ca = match table.text("ca")? {
-        None => unset.ca,
-        Some(name) => CaChoice::parse(name).ok_or_else(|| {
-            table.refuse(
-                "ca",
-                format!("{name:?} is not one of maknae, vault or cert_manager"),
-            )
-        })?,
-    };
+    let profile = table.profile(unset.profile, profile, profiles)?;
+    let refuse_256_bit_curves = table.refuse_256_bit_curves(unset.refuse_256_bit_curves)?;
+    let ca = table.ca(unset.ca)?;
     let side = TlsSide {
         profile,
         refuse_256_bit_curves,
@@ -390,7 +409,7 @@ pub fn tls_from_section(section: Option<&Value>, config_dir: &Path) -> Result<Tl
             config_dir,
             defaults.internal,
             InternalProfile::parse,
-            "cnsa2, preferred or fips1403",
+            INTERNAL_PROFILES,
         )?,
         external: side(
             &top,
@@ -398,7 +417,7 @@ pub fn tls_from_section(section: Option<&Value>, config_dir: &Path) -> Result<Tl
             config_dir,
             defaults.external,
             ExternalProfile::parse,
-            "preferred or fips1403",
+            EXTERNAL_PROFILES,
         )?,
     })
 }

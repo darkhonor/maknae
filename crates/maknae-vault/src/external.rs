@@ -1,111 +1,133 @@
-//! `/etc/maknae-external/external.yaml`: the admin's setting for every connection to a service
-//! outside Maknae, read by each service that opens one, once, at its own start.
+//! `/etc/maknae-external/external.yaml`: the copy of the `tls` settings that every account can
+//! read. Each program reads it once, at its own start.
 
-use maknae_config::{ConfigError, Value};
-use maknae_crypto::{External, ExternalProfile};
+use crate::tls_config::{
+    CaChoice, Table, TlsConfig, EXTERNAL_PROFILES, INTERNAL_PROFILES, TLS_KEYS,
+};
+use maknae_config::{ConfigError, Value, TLS_SECTION};
+use maknae_crypto::{External, ExternalProfile, Internal, InternalProfile};
 use std::path::Path;
 
 pub const HOST_EXTERNAL_PATH: &str = "/etc/maknae-external/external.yaml";
 
-const SECTION: &str = "external";
-const PROFILE: &str = "profile";
-const REFUSE: &str = "refuse_256_bit_curves";
+const INTERNAL_KEYS: [&str; 3] = ["ca", "profile", "refuse_256_bit_curves"];
+const EXTERNAL_KEYS: [&str; 2] = ["profile", "refuse_256_bit_curves"];
+
+/// What the file holds: each side's setting, as [`maknae_crypto`] takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Settings {
+    pub external: External,
+    pub internal: Internal,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalError {
     Read(ConfigError),
-    UnknownKey(String),
-    UnknownProfile(String),
-    NotABoolean,
-    Shape(&'static str),
+    Refused(String),
 }
 
 impl std::fmt::Display for ExternalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Read(e) => write!(f, "cannot read it: {e}"),
-            Self::UnknownKey(key) => write!(f, "unknown key `{key}`"),
-            Self::UnknownProfile(name) => write!(
-                f,
-                "unknown profile `{name}` in {SECTION}.{PROFILE}: it is {} or {}",
-                ExternalProfile::Preferred.as_str(),
-                ExternalProfile::Fips1403.as_str()
-            ),
-            Self::NotABoolean => write!(f, "{SECTION}.{REFUSE} must be true or false"),
-            Self::Shape(why) => f.write_str(why),
+            Self::Refused(why) => f.write_str(why),
         }
     }
 }
 
 impl std::error::Error for ExternalError {}
 
-fn unknown_key(
-    map: &[(String, Value)],
-    allowed: &[&str],
-    prefix: &str,
-) -> Result<(), ExternalError> {
-    match map.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
-        Some((k, _)) => Err(ExternalError::UnknownKey(format!("{prefix}{k}"))),
-        None => Ok(()),
+pub fn settings_of(tls: &TlsConfig) -> Settings {
+    Settings {
+        external: External {
+            profile: tls.external.profile,
+            refuse_256_bit_curves: tls.external.refuse_256_bit_curves,
+        },
+        internal: Internal {
+            profile: tls.internal.profile,
+            refuse_256_bit_curves: tls.internal.refuse_256_bit_curves,
+            own_ca: tls.internal.ca == CaChoice::Maknae,
+        },
     }
 }
 
-pub fn external_from_document(v: &Value) -> Result<External, ExternalError> {
-    let top = match v {
-        Value::Null => return Ok(External::default()),
-        Value::Map(map) => map,
-        _ => return Err(ExternalError::Shape("the document must be a mapping")),
-    };
-    unknown_key(top, &[SECTION], "")?;
-    let section = match top.iter().find(|(k, _)| k == SECTION).map(|(_, v)| v) {
-        None | Some(Value::Null) => return Ok(External::default()),
-        Some(Value::Map(map)) => map,
-        Some(_) => return Err(ExternalError::Shape("external must be a mapping")),
-    };
-    unknown_key(section, &[PROFILE, REFUSE], "external.")?;
-    let get = |key: &str| section.iter().find(|(k, _)| k == key).map(|(_, v)| v);
-    let profile = match get(PROFILE) {
-        None => ExternalProfile::default(),
-        Some(Value::Str(name)) => ExternalProfile::parse(name)
-            .ok_or_else(|| ExternalError::UnknownProfile(name.clone()))?,
-        Some(_) => return Err(ExternalError::Shape("external.profile must be a string")),
-    };
-    let refuse_256_bit_curves = match get(REFUSE) {
-        None => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return Err(ExternalError::NotABoolean),
-    };
-    Ok(External {
-        profile,
-        refuse_256_bit_curves,
-    })
+/// The text of the file for `tls`.
+pub fn render_settings(tls: &TlsConfig) -> String {
+    format!(
+        "# Written by `maknae first-start` from the `tls` section of maknae.yaml; \
+         it replaces a hand edit.\n\
+         tls:\n  \
+         internal: {{ ca: {}, profile: {}, refuse_256_bit_curves: {} }}\n  \
+         external: {{ profile: {}, refuse_256_bit_curves: {} }}\n",
+        tls.internal.ca.as_str(),
+        tls.internal.profile.as_str(),
+        tls.internal.refuse_256_bit_curves,
+        tls.external.profile.as_str(),
+        tls.external.refuse_256_bit_curves,
+    )
 }
 
-fn from_loaded(loaded: Result<Value, ConfigError>) -> Result<External, ExternalError> {
+fn copied(section: &Value) -> Result<TlsConfig, String> {
+    let mut tls = TlsConfig::default();
+    let top = Table::open(TLS_SECTION.to_string(), section, &TLS_KEYS)?;
+    if let Some(side) = top.table("internal", &INTERNAL_KEYS)? {
+        let unset = &mut tls.internal;
+        unset.ca = side.ca(unset.ca)?;
+        unset.profile = side.profile(unset.profile, InternalProfile::parse, INTERNAL_PROFILES)?;
+        unset.refuse_256_bit_curves = side.refuse_256_bit_curves(unset.refuse_256_bit_curves)?;
+    }
+    if let Some(side) = top.table("external", &EXTERNAL_KEYS)? {
+        let unset = &mut tls.external;
+        unset.profile = side.profile(unset.profile, ExternalProfile::parse, EXTERNAL_PROFILES)?;
+        unset.refuse_256_bit_curves = side.refuse_256_bit_curves(unset.refuse_256_bit_curves)?;
+    }
+    Ok(tls)
+}
+
+pub fn settings_from_document(v: &Value) -> Result<Settings, ExternalError> {
+    let refused = |why: String| Err(ExternalError::Refused(why));
+    let top = match v {
+        Value::Null => return Ok(Settings::default()),
+        Value::Map(map) => map,
+        _ => return refused("the document must be a mapping".to_string()),
+    };
+    if let Some((key, _)) = top.iter().find(|(k, _)| k != TLS_SECTION) {
+        return refused(format!("{key}: unknown key"));
+    }
+    match top.first() {
+        None => Ok(Settings::default()),
+        Some((_, section)) => copied(section)
+            .map(|tls| settings_of(&tls))
+            .map_err(ExternalError::Refused),
+    }
+}
+
+fn from_loaded(loaded: Result<Value, ConfigError>) -> Result<Settings, ExternalError> {
     match loaded {
-        Ok(doc) => external_from_document(&doc),
-        Err(ConfigError::NotFound { .. }) => Ok(External::default()),
+        Ok(doc) => settings_from_document(&doc),
+        Err(ConfigError::NotFound { .. }) => Ok(Settings::default()),
         Err(e) => Err(ExternalError::Read(e)),
     }
 }
 
-/// The setting in the root-owned file at `path`; the default when there is none.
-pub fn load_external(path: &Path) -> Result<External, ExternalError> {
+/// The settings in the root-owned file at `path`; the defaults when there is none.
+pub fn load_settings(path: &Path) -> Result<Settings, ExternalError> {
     from_loaded(maknae_config::load_root_file(path))
 }
 
-/// [`load_external`], then [`maknae_crypto::init_with`] under what it read.
-pub fn init_crypto(path: &Path) -> Result<External, String> {
-    let external = load_external(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    maknae_crypto::init_with(external).map_err(|e| crate::crypto_refusal_message(&e))?;
-    Ok(external)
+/// [`load_settings`], then [`maknae_crypto::init_with`] under its external setting.
+pub fn init_crypto(path: &Path) -> Result<Settings, String> {
+    let settings = load_settings(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    maknae_crypto::init_with(settings.external).map_err(|e| crate::crypto_refusal_message(&e))?;
+    Ok(settings)
 }
 
-/// `admin.status`'s lines for `e`.
-pub fn external_status(e: External) -> Vec<String> {
+/// `admin.status`'s lines for one side.
+pub fn side_status(ca: &str, profile: &str, refuse_256_bit_curves: bool) -> Vec<String> {
     vec![
-        format!("{PROFILE}={}", e.profile.as_str()),
-        format!("{REFUSE}={}", e.refuse_256_bit_curves),
+        format!("ca={ca}"),
+        format!("profile={profile}"),
+        format!("refuse_256_bit_curves={refuse_256_bit_curves}"),
     ]
 }
 
@@ -113,92 +135,206 @@ pub fn external_status(e: External) -> Vec<String> {
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
-    use maknae_crypto::ExternalProfile;
 
     const SHIPPED: &str = include_str!("../../../packaging/common/external.yaml");
 
-    fn parsed(text: &str) -> Result<External, ExternalError> {
-        external_from_document(&maknae_config::load_str(text).unwrap())
+    fn parsed(text: &str) -> Result<Settings, ExternalError> {
+        settings_from_document(&maknae_config::load_str(text).unwrap())
+    }
+
+    fn refusal(text: &str) -> String {
+        match parsed(text) {
+            Ok(settings) => panic!("{text:?} was accepted: {settings:?}"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    fn fips_outside_vault_inside() -> TlsConfig {
+        let mut tls = TlsConfig::default();
+        tls.internal.ca = CaChoice::Vault;
+        tls.internal.profile = InternalProfile::Fips1403;
+        tls.internal.refuse_256_bit_curves = false;
+        tls.external.profile = ExternalProfile::Fips1403;
+        tls.external.refuse_256_bit_curves = true;
+        tls
     }
 
     #[test]
-    fn the_documented_section_parses() {
+    fn settings_of_takes_each_value_from_its_own_side() {
+        assert_eq!(settings_of(&TlsConfig::default()), Settings::default());
         assert_eq!(
-            parsed("external:\n  profile: fips1403\n  refuse_256_bit_curves: true\n"),
-            Ok(External {
-                profile: ExternalProfile::Fips1403,
-                refuse_256_bit_curves: true,
-            })
+            Settings::default(),
+            Settings {
+                external: External::default(),
+                internal: Internal::default(),
+            }
+        );
+        let mut tls = fips_outside_vault_inside();
+        tls.external.ca = CaChoice::Maknae;
+        assert_eq!(
+            settings_of(&tls),
+            Settings {
+                external: External {
+                    profile: ExternalProfile::Fips1403,
+                    refuse_256_bit_curves: true,
+                },
+                internal: Internal {
+                    profile: InternalProfile::Fips1403,
+                    refuse_256_bit_curves: false,
+                    own_ca: false,
+                },
+            }
+        );
+        let mut tls = TlsConfig::default();
+        tls.external.ca = CaChoice::Vault;
+        assert!(settings_of(&tls).internal.own_ca);
+    }
+
+    #[test]
+    fn what_first_start_renders_loads_back_as_the_same_settings() {
+        let internal = [
+            InternalProfile::Cnsa2,
+            InternalProfile::Preferred,
+            InternalProfile::Fips1403,
+        ];
+        let external = [ExternalProfile::Preferred, ExternalProfile::Fips1403];
+        let cas = [CaChoice::Maknae, CaChoice::Vault, CaChoice::CertManager];
+        let bools = [false, true];
+        for (inside, ca, inside_refuses) in internal
+            .into_iter()
+            .flat_map(|p| cas.map(|ca| (p, ca)))
+            .flat_map(|(p, ca)| bools.map(|b| (p, ca, b)))
+        {
+            for (outside, outside_refuses) in
+                external.into_iter().flat_map(|p| bools.map(|b| (p, b)))
+            {
+                let mut tls = TlsConfig::default();
+                tls.internal.profile = inside;
+                tls.internal.ca = ca;
+                tls.internal.refuse_256_bit_curves = inside_refuses;
+                tls.external.profile = outside;
+                tls.external.refuse_256_bit_curves = outside_refuses;
+                let text = render_settings(&tls);
+                assert_eq!(parsed(&text), Ok(settings_of(&tls)), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_rendered_file_says_who_writes_it_and_names_each_value() {
+        let text = render_settings(&fips_outside_vault_inside());
+        let (first, shape) = text.split_once('\n').unwrap();
+        assert!(
+            first.starts_with('#')
+                && first.contains("maknae first-start")
+                && first.contains("hand edit"),
+            "{first}"
         );
         assert_eq!(
-            parsed("external:\n  profile: preferred\n  refuse_256_bit_curves: false\n"),
-            Ok(External::default())
+            shape,
+            "tls:\n  \
+             internal: { ca: vault, profile: fips1403, refuse_256_bit_curves: false }\n  \
+             external: { profile: fips1403, refuse_256_bit_curves: true }\n"
         );
+    }
+
+    #[test]
+    fn vault_or_cert_manager_in_the_copy_is_an_outside_ca() {
+        for (ca, own) in [("maknae", true), ("vault", false), ("cert_manager", false)] {
+            let text = format!("tls:\n  internal:\n    ca: {ca}\n");
+            assert_eq!(parsed(&text).map(|s| s.internal.own_ca), Ok(own), "{ca}");
+        }
     }
 
     #[test]
     fn absent_keys_take_their_defaults() {
-        for text in ["", "external:\n", "external: {}\n"] {
-            assert_eq!(parsed(text), Ok(External::default()), "{text:?}");
+        for text in [
+            "",
+            "{}",
+            "tls: {}\n",
+            "tls: { internal: {}, external: {} }\n",
+        ] {
+            assert_eq!(parsed(text), Ok(Settings::default()), "{text:?}");
         }
+        let one = parsed("tls:\n  external:\n    refuse_256_bit_curves: true\n").unwrap();
         assert_eq!(
-            parsed("external:\n  refuse_256_bit_curves: true\n"),
-            Ok(External {
-                profile: ExternalProfile::Preferred,
-                refuse_256_bit_curves: true,
-            })
+            one,
+            Settings {
+                external: External {
+                    profile: ExternalProfile::Preferred,
+                    refuse_256_bit_curves: true,
+                },
+                internal: Internal::default(),
+            }
         );
+        let other = parsed("tls:\n  internal:\n    profile: preferred\n").unwrap();
         assert_eq!(
-            parsed("external:\n  profile: fips1403\n"),
-            Ok(External {
-                profile: ExternalProfile::Fips1403,
-                refuse_256_bit_curves: false,
-            })
-        );
-    }
-
-    #[test]
-    fn an_unknown_profile_is_refused_by_name() {
-        let e = parsed("external:\n  profile: cnsa2\n").unwrap_err();
-        assert_eq!(e, ExternalError::UnknownProfile("cnsa2".into()));
-        assert_eq!(
-            e.to_string(),
-            "unknown profile `cnsa2` in external.profile: it is preferred or fips1403"
-        );
-        assert_eq!(
-            parsed("external:\n  profile: 3\n"),
-            Err(ExternalError::Shape("external.profile must be a string"))
+            other,
+            Settings {
+                external: External::default(),
+                internal: Internal {
+                    profile: InternalProfile::Preferred,
+                    ..Internal::default()
+                },
+            }
         );
     }
 
     #[test]
-    fn an_unknown_key_is_refused() {
-        let e = parsed("external:\n  internal: cnsa2\n").unwrap_err();
-        assert_eq!(e, ExternalError::UnknownKey("external.internal".into()));
-        assert_eq!(e.to_string(), "unknown key `external.internal`");
-        assert_eq!(
-            parsed("external: {}\nvault: {}\n"),
-            Err(ExternalError::UnknownKey("vault".into()))
-        );
-        assert_eq!(
-            parsed("- external\n"),
-            Err(ExternalError::Shape("the document must be a mapping"))
-        );
-        assert_eq!(
-            parsed("external: preferred\n"),
-            Err(ExternalError::Shape("external must be a mapping"))
-        );
-    }
-
-    #[test]
-    fn a_refusal_flag_that_is_not_a_boolean_is_refused() {
-        for value in ["\"yes\"", "1", "yes", "\"true\""] {
-            let text = format!("external:\n  refuse_256_bit_curves: {value}\n");
-            assert_eq!(parsed(&text), Err(ExternalError::NotABoolean), "{value}");
+    fn an_unknown_key_or_profile_or_ca_is_refused() {
+        for (text, why) in [
+            ("vault: {}\n", "vault: unknown key"),
+            ("tls: { proxy: {} }\n", "tls.proxy: unknown key"),
+            (
+                "tls: { internal: { issuing_ca_file: /etc/maknae/a.crt } }\n",
+                "tls.internal.issuing_ca_file: unknown key",
+            ),
+            (
+                "tls: { external: { ca: maknae } }\n",
+                "tls.external.ca: unknown key",
+            ),
+            (
+                "tls: { external: { profile: cnsa2 } }\n",
+                "tls.external.profile: \"cnsa2\" is not one of preferred or fips1403",
+            ),
+            (
+                "tls: { internal: { profile: fips1402 } }\n",
+                "tls.internal.profile: \"fips1402\" is not one of cnsa2, preferred or fips1403",
+            ),
+            (
+                "tls: { internal: { ca: cert-manager } }\n",
+                "tls.internal.ca: \"cert-manager\" is not one of maknae, vault or cert_manager",
+            ),
+            (
+                "tls: { internal: { profile: 3 } }\n",
+                "tls.internal.profile: not a string",
+            ),
+            (
+                "tls: { internal: { ca: true } }\n",
+                "tls.internal.ca: not a string",
+            ),
+            (
+                "tls: { internal: { refuse_256_bit_curves: \"true\" } }\n",
+                "tls.internal.refuse_256_bit_curves: must be true or false",
+            ),
+            (
+                "tls: { external: { refuse_256_bit_curves: 1 } }\n",
+                "tls.external.refuse_256_bit_curves: must be true or false",
+            ),
+            ("- tls\n", "the document must be a mapping"),
+            ("tls: preferred\n", "tls: not a map"),
+            ("tls:\n", "tls: not a map"),
+            ("tls: { internal: cnsa2 }\n", "tls.internal: not a map"),
+        ] {
+            assert_eq!(refusal(text), why, "{text:?}");
         }
+    }
+
+    #[test]
+    fn the_old_top_level_external_key_is_refused() {
         assert_eq!(
-            ExternalError::NotABoolean.to_string(),
-            "external.refuse_256_bit_curves must be true or false"
+            refusal("external:\n  profile: preferred\n  refuse_256_bit_curves: false\n"),
+            "external: unknown key"
         );
     }
 
@@ -207,7 +343,7 @@ mod tests {
         let absent = Err(maknae_config::ConfigError::NotFound {
             path: "external.yaml".into(),
         });
-        assert_eq!(from_loaded(absent), Ok(External::default()));
+        assert_eq!(from_loaded(absent), Ok(Settings::default()));
         let refused = maknae_config::ConfigError::Io("sentinel-external-io".into());
         assert_eq!(
             from_loaded(Err(refused.clone())),
@@ -217,16 +353,20 @@ mod tests {
             ExternalError::Read(refused.clone()).to_string(),
             format!("cannot read it: {refused}")
         );
-        let doc = maknae_config::load_str("external:\n  profile: fips1403\n");
-        assert_eq!(from_loaded(doc).unwrap().profile, ExternalProfile::Fips1403);
+        let file = "tls:\n  external:\n    profile: fips1403\n";
+        let doc = maknae_config::load_str(file);
+        assert_eq!(
+            from_loaded(doc).unwrap().external.profile,
+            ExternalProfile::Fips1403
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let gone = dir.path().join("external.yaml");
-        assert_eq!(load_external(&gone), Ok(External::default()));
-        std::fs::write(&gone, "external:\n  profile: fips1403\n").unwrap();
-        let own = load_external(&gone);
+        assert_eq!(load_settings(&gone), Ok(Settings::default()));
+        std::fs::write(&gone, file).unwrap();
+        let own = load_settings(&gone);
         if nix::unistd::geteuid().is_root() {
-            assert_eq!(own.unwrap().profile, ExternalProfile::Fips1403);
+            assert_eq!(own.unwrap().external.profile, ExternalProfile::Fips1403);
         } else {
             assert!(matches!(own, Err(ExternalError::Read(_))), "{own:?}");
         }
@@ -236,15 +376,13 @@ mod tests {
     fn init_crypto_installs_the_default_when_there_is_no_file_and_names_one_it_refuses() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("external.yaml");
-        assert_eq!(init_crypto(&path), Ok(External::default()));
-        std::fs::write(&path, "external:\n  profile: cnsa2\n").unwrap();
+        assert_eq!(init_crypto(&path), Ok(Settings::default()));
+        std::fs::write(&path, "tls:\n  external:\n    profile: cnsa2\n").unwrap();
         let e = init_crypto(&path).unwrap_err();
         assert!(e.starts_with(&format!("{}: ", path.display())), "{e}");
         if nix::unistd::geteuid().is_root() {
             assert!(
-                e.ends_with(
-                    "unknown profile `cnsa2` in external.profile: it is preferred or fips1403"
-                ),
+                e.ends_with("tls.external.profile: \"cnsa2\" is not one of preferred or fips1403"),
                 "{e}"
             );
         } else {
@@ -253,27 +391,24 @@ mod tests {
     }
 
     #[test]
-    fn the_status_lines_name_both_values() {
+    fn the_status_lines_name_the_ca_the_profile_and_the_curve_setting() {
         assert_eq!(
-            external_status(External::default()),
-            ["profile=preferred", "refuse_256_bit_curves=false"]
+            side_status("vault", "fips1403", true),
+            ["ca=vault", "profile=fips1403", "refuse_256_bit_curves=true"]
         );
         assert_eq!(
-            external_status(External {
-                profile: ExternalProfile::Fips1403,
-                refuse_256_bit_curves: true,
-            }),
-            ["profile=fips1403", "refuse_256_bit_curves=true"]
+            side_status("maknae", "preferred", false),
+            [
+                "ca=maknae",
+                "profile=preferred",
+                "refuse_256_bit_curves=false"
+            ]
         );
     }
 
     #[test]
     fn the_shipped_file_is_the_default() {
-        assert_eq!(parsed(SHIPPED), Ok(External::default()));
-        assert!(SHIPPED.contains("  profile: preferred"), "{SHIPPED}");
-        assert!(
-            SHIPPED.contains("  refuse_256_bit_curves: false"),
-            "{SHIPPED}"
-        );
+        assert_eq!(parsed(SHIPPED), Ok(Settings::default()));
+        assert_eq!(SHIPPED, render_settings(&TlsConfig::default()));
     }
 }

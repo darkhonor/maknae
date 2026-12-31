@@ -192,7 +192,7 @@ The tree shows the files this reference covers; `private/` also holds `maknaed`'
 
 The launch helper's site settings are not in `<config-dir>`. The `maknae-launch` package installs them in `/etc/maknae-launch/` (`root:root 0755`), which every account that launches can read: `launch.yaml` (`root:root 0644`, §2.11) and `keys/` (`root:root 0755`), the public image keys `launch.yaml` names.
 
-The setting for connections to services outside Maknae is not in `<config-dir>` either, because an ordinary user cannot open `/etc/maknae`. The base packages install `/etc/maknae-external/external.yaml` (`root:root 0644` in a `root:root 0755` directory, §2.12), which every account can read.
+The TLS settings every program reads are not in `<config-dir>` either, because an ordinary user cannot open `/etc/maknae`. The base packages install `/etc/maknae-external/external.yaml` (`root:root 0644` in a `root:root 0755` directory, §2.12), which every account can read.
 
 The macOS pointer is named `maknae-egress-secret-id.keychain` although it now names the seal key, not a SecretID; the name is a named residual (`KeychainPlane::Egress.pointer_file()`).
 
@@ -817,18 +817,24 @@ registries:
 
 ### 2.12 `external.yaml`
 
-`/etc/maknae-external/external.yaml` sets the TLS profile of every connection Maknae's own programs make to a service outside it: Vault, the model providers, the forges and the web. One setting covers them all, Vault included; there is no setting per destination. It does not reach the TLS of other programs: Podman and cosign, which pull and check container images, and the tools an agent or a person runs. Connections between Maknae's own components are always on `cnsa2` and have no setting.
+`/etc/maknae-external/external.yaml` holds what every program needs of the [`tls` section](#610-the-tls-section), in a file every account can read. It has two sides:
+
+- `tls.external` sets the TLS profile of every connection Maknae's own programs make to a service outside it: Vault, the model providers, the forges and the web. One setting covers them all, Vault included; there is no setting per destination. It does not reach the TLS of other programs: Podman and cosign, which pull and check container images, and the tools an agent or a person runs.
+- `tls.internal` names the internal CA, profile and curve refusal. Each program that reads the file checks them; connections between Maknae's own components are on `cnsa2` with the 256-bit curves refused.
 
 ```yaml
-external:
-  profile: preferred            # or fips1403
-  refuse_256_bit_curves: false  # true refuses P-256, X25519 and Ed25519
+tls:
+  internal: { ca: maknae, profile: cnsa2, refuse_256_bit_curves: true }
+  external: { profile: preferred, refuse_256_bit_curves: false }
 ```
 
 | Key | Type | Required | Meaning |
 |---|---|---|---|
-| `external.profile` | string | no, default `preferred` | `preferred` or `fips1403`, the crypto-profile profiles of those names. `fips1403` also offers TLS 1.2, its four ECDHE suites and the RSA PKCS#1 v1.5 handshake signatures. Any other name, `cnsa2` included, refuses the file: ``unknown profile `cnsa2` in external.profile: it is preferred or fips1403``. |
-| `external.refuse_256_bit_curves` | boolean | no, default `false` | With `true`, a connection offers no P-256 or X25519 key exchange and accepts no P-256 or Ed25519 signature or certificate key, so a service whose certificate chain uses one is refused before anything is sent. On Linux the refusal covers the whole chain. On macOS it does so for Vault only: for the model providers, the forges and the web, macOS itself checks the chain, so the refusal applies to the handshake and the server's own key but not to a signature by a certificate authority above it. The hybrid post-quantum groups stay. OpenAI, Anthropic, OpenRouter, Mistral, GitHub, npm and Docker's login server refuse a client that offers no P-256, so with `true` they cannot be reached. A value that is not `true` or `false` refuses the file. |
+| `tls.internal.ca` | string | no, default `maknae` | `maknae`, `vault` or `cert_manager`. |
+| `tls.internal.profile` | string | no, default `cnsa2` | `cnsa2`, `preferred` or `fips1403`. |
+| `tls.internal.refuse_256_bit_curves` | boolean | no, default `true` | `true` or `false`. |
+| `tls.external.profile` | string | no, default `preferred` | `preferred` or `fips1403`, the crypto-profile profiles of those names. `fips1403` also offers TLS 1.2, its four ECDHE suites and the RSA PKCS#1 v1.5 handshake signatures. Any other name, `cnsa2` included, refuses the file: ``tls.external.profile: "cnsa2" is not one of preferred or fips1403``. |
+| `tls.external.refuse_256_bit_curves` | boolean | no, default `false` | With `true`, a connection offers no P-256 or X25519 key exchange and accepts no P-256 or Ed25519 signature or certificate key, so a service whose certificate chain uses one is refused before anything is sent. On Linux the refusal covers the whole chain. On macOS it does so for Vault only: for the model providers, the forges and the web, macOS itself checks the chain, so the refusal applies to the handshake and the server's own key but not to a signature by a certificate authority above it. The hybrid post-quantum groups stay. OpenAI, Anthropic, OpenRouter, Mistral, GitHub, npm and Docker's login server refuse a client that offers no P-256, so with `true` they cannot be reached. A value that is not `true` or `false` refuses the file. |
 
 The file must be a regular file owned by root and not writable by group or other. An absent file, an empty one and an absent key take the defaults; a file that cannot be read, any other key at either level, and a value of the wrong type refuse it. It holds no secret.
 

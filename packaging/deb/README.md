@@ -27,7 +27,7 @@ maintainer scripts (`postinst`/`prerm`/`postrm`).
 | `/etc/apparmor.d/tunables/maknae-agents.d/` | directory; `maknae enroll agent` writes one file per agent | `0755 root:root` |
 | `/usr/libexec/maknae/maknae-selinux-ports.sh` | `common/maknae-selinux-ports.sh` | `0750` |
 | `/etc/maknae/authz.yaml`, `/etc/maknae/bindings.yaml`, `/etc/maknae/maknae.yaml`, `/etc/maknae/sensitive.yaml` | `common/` (conffiles) | `root:_maknae 0640` (set in postinst) |
-| `/etc/maknae-external/external.yaml` | `common/external.yaml` (conffile) | `root:root 0644`; the profile and curve refusal of Maknae's own outgoing connections, read by every account |
+| `/etc/maknae-external/external.yaml` | `common/external.yaml` (conffile) | `root:root 0644`; the TLS settings every program reads (the profile and curve refusal of Maknae's own outgoing connections, and the internal CA, profile and curve refusal) |
 | `/etc/maknae-external/` | directory | `root:root 0755` |
 | `/usr/share/maknae/tools-homelab.yaml` | `common/tools-homelab.yaml` | `root:root 0644`; the inactive HomeLab tools baseline, never read by `maknaed` and copied by no maintainer script |
 | `/usr/share/maknae/grammars/gh.yaml` | `common/grammars/gh.yaml` | `root:root 0644`; the vendor grammar `maknae tools enable` links to; `maknaed` reads it through that link (AppArmor `r` rule) |
