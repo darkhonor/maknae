@@ -700,7 +700,7 @@ mod tests {
         }
 
         fn complete(&self, line: &str) -> Option<String> {
-            crate::screen::complete(line, ["/help", "/tasks", "@jin", "@jimin"])
+            crate::screen::complete(line, ["/help", "/tasks", "/stop", "/status"])
         }
 
         fn names(&self) -> &[String] {
@@ -1114,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_completes_a_command_or_a_name_at_the_end_of_the_input_and_a_pasted_tab_is_text() {
+    fn tab_adds_what_the_caller_completes_at_the_end_of_the_input_and_a_pasted_tab_is_text() {
         let _one = one_session();
         let mut pty = pty(24, 80);
         let (caller, seen) = Fake::new(Pace::Idle, Step::Unchanged);
@@ -1131,14 +1131,14 @@ mod tests {
         pty.type_keys(b"\x05\x15/help x");
         assert!(model.until(&mut pty, showing("❯ /help x")));
         pty.type_keys(b"\x1b[200~\t\x1b[201~\t\r");
-        pty.type_keys(b"@j\t");
-        assert!(model.until(&mut pty, showing("❯ @ji")), "no shared part");
-        pty.type_keys(b"m\t\t");
-        assert!(model.until(&mut pty, showing("❯ @jimin ")), "no name");
+        pty.type_keys(b"/s\t");
+        assert!(model.until(&mut pty, showing("❯ /st")), "no shared part");
+        pty.type_keys(b"a\t\t");
+        assert!(model.until(&mut pty, showing("❯ /status ")), "no command");
         assert_eq!(seen.lock().unwrap().submitted, ["/help x\t"]);
         pty.type_keys(b"y\r\x04");
         assert_eq!(ended(&done), Ok(Exit::Bye));
-        assert_eq!(seen.lock().unwrap().submitted, ["/help x\t", "@jimin y"]);
+        assert_eq!(seen.lock().unwrap().submitted, ["/help x\t", "/status y"]);
     }
 
     #[test]

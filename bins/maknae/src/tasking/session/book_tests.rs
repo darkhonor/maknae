@@ -1,7 +1,7 @@
-use super::session::Session;
-use super::testing::{outcome_unknown_line, untrusted};
-use super::text;
+use super::Session;
 use crate::screen::rows::{shown, Page};
+use crate::tasking::testing::{outcome_unknown_line, untrusted};
+use crate::tasking::text;
 use maknae_client::{
     Answer, Body, Conversation, Entered, Failure, Flow, Op, Sent, Standing, Unbound,
     COLLECT_IDLE_MS, COLLECT_OPEN_MS, POLL_EVERY_MS, SWEEP_PAGES, UNSAID_CAP,
@@ -11,6 +11,32 @@ use maknae_proto::{
     TaskReportView, TaskState, TaskView,
 };
 use zeroize::Zeroizing;
+
+impl Session {
+    fn tasks(&self) -> Vec<maknae_client::TaskLine> {
+        self.book.tasks()
+    }
+
+    fn leave(&mut self, conv: &mut Conversation) -> Entered {
+        self.book.leave(conv)
+    }
+
+    fn animating(&self) -> bool {
+        self.book.animating()
+    }
+
+    fn in_flight(&self) -> bool {
+        self.book.in_flight()
+    }
+
+    fn unanswered(&self) -> usize {
+        self.book.unanswered()
+    }
+
+    fn queued(&self) -> usize {
+        self.book.queued()
+    }
+}
 
 fn task(n: u8) -> TaskRef {
     TaskRef::from_id(&TaskId([n; 16]))
@@ -69,13 +95,13 @@ fn header(book: &Session) -> String {
 
 /// The reports and whether a notice wait beyond the screen.
 fn waiting(book: &Session) -> (usize, bool) {
-    let book = book.book();
+    let book = &book.book;
     (book.reports_waiting(), book.notices_waiting() > 0)
 }
 
 /// Each shown task's indicator and words, as a task row draws them.
 fn status(book: &Session) -> Vec<String> {
-    let at = book.now();
+    let at = book.now;
     book.tasks()
         .iter()
         .map(|task| {

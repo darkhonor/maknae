@@ -196,7 +196,6 @@ impl Desk {
             stopped: false,
             lost: 0,
             #[cfg(test)]
-            #[cfg(test)]
             answers: Vec::new(),
         };
         desk.update(entries, undecided);

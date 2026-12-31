@@ -5,6 +5,9 @@ use zeroize::Zeroizing;
 
 pub(crate) const SPIN_MS: u64 = 100;
 
+#[cfg(test)]
+mod book_tests;
+
 /// The only way the terminal reaches the task book, and the words the
 /// terminal shows for what the book holds.
 pub(crate) struct Session {
@@ -36,23 +39,6 @@ impl Session {
         &self.words
     }
 
-    /// The tasks shown, newest last.
-    #[cfg(test)]
-    pub(crate) fn tasks(&self) -> Vec<maknae_client::TaskLine> {
-        self.book.tasks()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn book(&self) -> &Book {
-        &self.book
-    }
-
-    /// The clock reading of the last call.
-    #[cfg(test)]
-    pub(crate) fn now(&self) -> u64 {
-        self.now
-    }
-
     /// The connection as the header names it.
     pub(crate) fn link(&self) -> &'static str {
         match self.book.link() {
@@ -73,11 +59,6 @@ impl Session {
         let entered = self.book.enter(line, now, conv);
         self.now = now;
         entered
-    }
-
-    #[cfg(test)]
-    pub(crate) fn leave(&mut self, conv: &mut Conversation) -> Entered {
-        self.book.leave(conv)
     }
 
     pub(crate) fn next_op(&mut self, now: u64, conv: &Conversation) -> Option<Op> {
@@ -108,28 +89,8 @@ impl Session {
         self.book.signed_out(conv);
     }
 
-    #[cfg(test)]
-    pub(crate) fn animating(&self) -> bool {
-        self.book.animating()
-    }
-
     pub(crate) fn stopped(&self) -> bool {
         self.book.stopped()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn in_flight(&self) -> bool {
-        self.book.in_flight()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn unanswered(&self) -> usize {
-        self.book.unanswered()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn queued(&self) -> usize {
-        self.book.queued()
     }
 
     pub(crate) fn busy(&self) -> bool {
