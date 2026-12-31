@@ -26,16 +26,35 @@ const HELD_PAST_END: u64 = crate::desired::REVOKED_KEPT_SECS;
 pub(crate) const LEAVES_PER_NAME: usize = 256;
 
 /// Why a leaf was not issued: its component stopped waiting before its turn to be signed, its
-/// name holds its bound of unexpired leaves, it could not be signed, the outside CA did not sign it or signed one its check refuses, the graph did not
-/// store it, or its record was not appended.
+/// name holds its bound of unexpired leaves, it could not be signed, the outside CA did not sign
+/// it or signed one its check refuses, its component was no longer the one asking once it was
+/// signed, the graph did not store it, or its record was not appended.
 #[derive(Debug)]
 pub(crate) enum Withheld {
     Stale,
     LeafLimit,
     Signing(CaError),
     Outside(String),
+    Unkept,
     Unsaved(String),
     Record(VaultError),
+}
+
+/// Why `issue_unless` returned no leaf.
+#[derive(Debug)]
+pub(crate) enum Unreturned {
+    /// None was signed, or Maknae's own CA signed one, which is gone with it.
+    Withheld(Withheld),
+    /// The outside CA signed a leaf that passed its check, and it was not returned; it stays
+    /// valid until it is revoked or ends.
+    Dropped(Withheld, Dropped),
+}
+
+/// An outside CA's leaf that was signed and not returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Dropped {
+    pub serial: Vec<u8>,
+    pub not_after: u64,
 }
 
 /// A CA outside Maknae that signs a component's request.
@@ -272,6 +291,14 @@ impl KernelIssuer {
         }
     }
 
+    /// Whether a CA outside Maknae signs, so a leaf it signed lives on outside the kernel.
+    fn signs_outside(&self) -> bool {
+        match &self.signer {
+            Signer::Here(_) => false,
+            Signer::Outside { .. } => true,
+        }
+    }
+
     /// The next `calls` issues wait for each other just before they sign.
     #[cfg(test)]
     pub(crate) fn hold_signings(&self, calls: usize) {
@@ -418,8 +445,15 @@ impl KernelIssuer {
                 .saturating_add(VAULT_CLOCK_ALLOWANCE.as_secs()),
         };
         let returned =
-            maknae_vault::check_returned(trust, &asked, &der, Duration::from_secs(after))
-                .map_err(|e| refused(&e))?;
+            maknae_vault::check_returned(trust, &asked, &der, Duration::from_secs(after)).map_err(
+                |e| match maknae_vault::leaf_serial(&der) {
+                    Ok(serial) => refused(&format!(
+                        "{e}; the leaf it sent has serial {}",
+                        crate::run::lower_hex(&serial)
+                    )),
+                    Err(_) => refused(&e),
+                },
+            )?;
         Ok(IssuedLeaf {
             certificate_der: der,
             serial: returned.serial,
@@ -628,27 +662,34 @@ impl<E: AuditEmit + Send + Sync> IssueTrail<E> {
         uid: u32,
         now: u64,
         keep: impl AsyncFnOnce() -> Result<bool, Withheld>,
-    ) -> Result<Option<Vec<u8>>, Withheld> {
+    ) -> Result<Vec<u8>, Unreturned> {
         #[cfg(test)]
         if let Some(barrier) = issuer.held_signing() {
             barrier.wait().await;
         }
-        let issued = issuer.sign_for(subject, identity, request, now).await?;
+        let issued = issuer
+            .sign_for(subject, identity, request, now)
+            .await
+            .map_err(Unreturned::Withheld)?;
         let name = subject.identity_name();
         let unsent = Unsent {
             issuer,
             name: &name,
-            serial: &issued.serial,
+            leaf: &issued,
             sent: false,
         };
-        if !keep().await? {
-            return Ok(None);
+        match keep().await {
+            Ok(true) => {}
+            Ok(false) => return Err(unsent.withdrawn(Withheld::Unkept)),
+            Err(why) => return Err(unsent.withdrawn(why)),
         }
         let uri = subject.san(&issuer.deployment_id);
         let record = self.issued(uid, subject, &uri, &issued, &issuer.signed_by());
-        self.record(&record).await.map_err(Withheld::Record)?;
+        if let Err(e) = self.record(&record).await {
+            return Err(unsent.withdrawn(Withheld::Record(e)));
+        }
         unsent.sent();
-        Ok(Some(issued.certificate_der))
+        Ok(issued.certificate_der)
     }
 }
 
@@ -656,7 +697,7 @@ impl<E: AuditEmit + Send + Sync> IssueTrail<E> {
 struct Unsent<'a> {
     issuer: &'a KernelIssuer,
     name: &'a str,
-    serial: &'a [u8],
+    leaf: &'a IssuedLeaf,
     sent: bool,
 }
 
@@ -664,12 +705,39 @@ impl Unsent<'_> {
     fn sent(mut self) {
         self.sent = true;
     }
+
+    /// Holds the leaf no longer, and why it was not returned, with the leaf when an outside CA
+    /// signed it.
+    fn withdrawn(mut self, why: Withheld) -> Unreturned {
+        self.sent = true;
+        self.issuer.discard(self.name, &self.leaf.serial);
+        match self.issuer.signs_outside() {
+            true => Unreturned::Dropped(
+                why,
+                Dropped {
+                    serial: self.leaf.serial.clone(),
+                    not_after: self.leaf.not_after,
+                },
+            ),
+            false => Unreturned::Withheld(why),
+        }
+    }
 }
 
 impl Drop for Unsent<'_> {
     fn drop(&mut self) {
-        if !self.sent {
-            self.issuer.discard(self.name, self.serial);
+        if self.sent {
+            return;
+        }
+        self.issuer.discard(self.name, &self.leaf.serial);
+        if self.issuer.signs_outside() {
+            crate::run::journal(format!(
+                "maknaed: the leaf {} signed for {}, serial {}, was not issued and stays valid until {}",
+                self.issuer.signed_by(),
+                self.name,
+                crate::run::lower_hex(&self.leaf.serial),
+                self.leaf.not_after
+            ));
         }
     }
 }
@@ -708,24 +776,25 @@ impl<E: AuditEmit + Send + Sync + 'static> LeafSource for KernelLeaves<E> {
                 )
                 .await;
             let why = match issued {
-                Ok(Some(leaf)) => return Ok(leaf),
-                Ok(None) => {
+                Ok(leaf) => return Ok(leaf),
+                Err(Unreturned::Withheld(why) | Unreturned::Dropped(why, _)) => why,
+            };
+            let why = match why {
+                Withheld::Unkept => {
                     return Err(VaultError::Issue(
                         "the kernel's own leaf was withdrawn".into(),
                     ))
                 }
-                Err(Withheld::Record(e)) => {
+                Withheld::Record(e) => {
                     crate::run::journal(format!(
                         "maknaed: the kernel's own leaf was not issued: {e}"
                     ));
                     return Err(e);
                 }
-                Err(Withheld::Stale) => "its request was no longer waited for".to_string(),
-                Err(Withheld::LeafLimit) => {
-                    "the kernel's own leaves are at their bound".to_string()
-                }
-                Err(Withheld::Signing(e)) => e.to_string(),
-                Err(Withheld::Outside(why) | Withheld::Unsaved(why)) => why,
+                Withheld::Stale => "its request was no longer waited for".to_string(),
+                Withheld::LeafLimit => "the kernel's own leaves are at their bound".to_string(),
+                Withheld::Signing(e) => e.to_string(),
+                Withheld::Outside(why) | Withheld::Unsaved(why) => why,
             };
             crate::run::journal(format!(
                 "maknaed: the kernel's own leaf could not be signed: {why}"
@@ -1284,7 +1353,10 @@ mod tests {
                 },
             )
             .await;
-        assert!(matches!(issued, Ok(None)));
+        assert!(matches!(
+            issued,
+            Err(Unreturned::Withheld(Withheld::Unkept))
+        ));
         assert!(checked.load(std::sync::atomic::Ordering::SeqCst));
         assert!(issuer.names().is_empty());
         assert!(recorder.records().is_empty(), "the refusal is the caller's");
@@ -1483,8 +1555,15 @@ mod tests {
                 now,
                 async || Ok(true),
             )
-            .await?;
-        Ok(issued.expect("kept"))
+            .await;
+        issued.map_err(withheld)
+    }
+
+    fn withheld(unreturned: Unreturned) -> Withheld {
+        match unreturned {
+            Unreturned::Withheld(why) => why,
+            Unreturned::Dropped(why, leaf) => panic!("{why:?} dropped {leaf:?}"),
+        }
     }
 
     async fn issued(
@@ -1593,15 +1672,29 @@ mod tests {
         let trail = trail(&recorder);
         let asked = outside_ca::request();
         let refused = format!("{}: Vault PKI sign response refused: ", outside_ca::NAME);
+        let sent = |n: u64| {
+            let serial = [&[0x3c; 12][..], &n.to_be_bytes()].concat();
+            format!(
+                "; the leaf it sent has serial {}",
+                crate::run::lower_hex(&serial)
+            )
+        };
         for (answer, says) in [
-            (Answer::OtherKey, "not for the key asked for".to_string()),
+            (
+                Answer::OtherKey,
+                format!("not for the key asked for{}", sent(0)),
+            ),
             (
                 Answer::OtherName,
-                format!("does not name {} alone", hobi().san(TD)),
+                format!("does not name {} alone{}", hobi().san(TD), sent(1)),
             ),
             (
                 Answer::EndsLate(61),
-                format!("ends at {}, after {}", AT + 3_661, AT + 3_660),
+                format!("ends at {}, after {}{}", AT + 3_661, AT + 3_660, sent(2)),
+            ),
+            (
+                Answer::Serial(vec![0]),
+                "the certificate's serial number is zero or over 20 bytes".to_string(),
             ),
         ] {
             ca.then(answer);
@@ -1792,8 +1885,8 @@ mod tests {
                 AT,
                 async || Ok(true),
             )
-            .await?;
-        Ok(issued.expect("kept"))
+            .await;
+        issued.map_err(withheld)
     }
 
     #[tokio::test(start_paused = true)]
@@ -1826,6 +1919,150 @@ mod tests {
         assert_eq!(ca.asked.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert_eq!(issuer.held("maknae-agent-hobi", AT).len(), 3);
         assert_eq!(recorder.records().len(), 3);
+    }
+
+    /// Why `issuer` returned no leaf for hobi when its keep answers `kept`, and what it held
+    /// while it asked.
+    async fn unreturned(
+        on: &IssueTrail<Recorder>,
+        issuer: &KernelIssuer,
+        kept: Result<bool, Withheld>,
+        now: u64,
+    ) -> (Unreturned, Vec<Held>) {
+        let (csr, key) = outside_ca::request();
+        let request = Request {
+            csr_der: &csr,
+            public_key: &key,
+            answer_by: None,
+        };
+        let held = std::sync::Mutex::new(Vec::new());
+        let subject = hobi();
+        let unreturned = on
+            .issue_unless(
+                issuer,
+                &subject,
+                (Some([7; 48]), &request),
+                2001,
+                now,
+                async || {
+                    *held.lock().unwrap() = issuer.picked("maknae-agent-hobi", |_| true);
+                    kept
+                },
+            )
+            .await
+            .unwrap_err();
+        (unreturned, held.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn an_outside_leaf_not_returned_is_handed_back_with_its_serial_and_end() {
+        let ca = TestCa::at(AT);
+        let issuer = ca.issuer(TD);
+        let recorder = Arc::new(Recorder::default());
+        let failing = Arc::new(Recorder(Default::default(), true));
+        for (on, kept) in [
+            (&recorder, Ok(false)),
+            (&recorder, Err(Withheld::Unsaved("the disk is full".into()))),
+            (&failing, Ok(true)),
+        ] {
+            let (unreturned, held) = unreturned(&trail(on), &issuer, kept, AT).await;
+            let [held] = &held[..] else {
+                panic!("{held:?}")
+            };
+            let Unreturned::Dropped(why, leaf) = unreturned else {
+                panic!("{unreturned:?}")
+            };
+            assert!(
+                matches!(
+                    why,
+                    Withheld::Unkept | Withheld::Unsaved(_) | Withheld::Record(_)
+                ),
+                "{why:?}"
+            );
+            assert_eq!(
+                leaf,
+                Dropped {
+                    serial: held.serial.clone(),
+                    not_after: held.not_after,
+                }
+            );
+            assert!(issuer.names().is_empty());
+        }
+        assert!(recorder.records().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_leaf_maknaes_own_ca_signed_and_did_not_return_carries_nothing() {
+        maknae_crypto::init().unwrap();
+        let issuer = issuer();
+        let now = crate::run::unix_now();
+        let recorder = Arc::new(Recorder::default());
+        let failing = Arc::new(Recorder(Default::default(), true));
+        let (unkept, _) = unreturned(&trail(&recorder), &issuer, Ok(false), now).await;
+        assert!(
+            matches!(unkept, Unreturned::Withheld(Withheld::Unkept)),
+            "{unkept:?}"
+        );
+        let (unrecorded, _) = unreturned(&trail(&failing), &issuer, Ok(true), now).await;
+        assert!(
+            matches!(unrecorded, Unreturned::Withheld(Withheld::Record(_))),
+            "{unrecorded:?}"
+        );
+        assert!(issuer.names().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_outside_leaf_dropped_before_it_is_returned_is_journaled_with_its_serial_and_end() {
+        maknae_crypto::init().unwrap();
+        let ca = TestCa::at(AT);
+        for (issuer, now) in [(ca.issuer(TD), AT), (issuer(), crate::run::unix_now())] {
+            let recorder = Arc::new(Recorder::default());
+            let trail = trail(&recorder);
+            let (csr, key) = outside_ca::request();
+            let request = Request {
+                csr_der: &csr,
+                public_key: &key,
+                answer_by: None,
+            };
+            let reached = tokio::sync::Notify::new();
+            let subject = hobi();
+            let mut issuing = Box::pin(trail.issue_unless(
+                &issuer,
+                &subject,
+                (Some([7; 48]), &request),
+                2001,
+                now,
+                async || {
+                    reached.notify_one();
+                    std::future::pending::<Result<bool, Withheld>>().await
+                },
+            ));
+            tokio::select! {
+                _ = &mut issuing => unreachable!("its enrollment is never confirmed"),
+                () = reached.notified() => {}
+            }
+            let [held] = &issuer.picked("maknae-agent-hobi", |_| true)[..] else {
+                panic!("one leaf is held")
+            };
+            let held = held.clone();
+            let from = crate::run::journal_capture::since(0, "").1;
+            drop(issuing);
+            assert!(issuer.names().is_empty());
+            let lines = crate::run::journal_capture::on_this_thread(from, "was not issued and");
+            if issuer.signed_by() == outside_ca::NAME {
+                assert_eq!(
+                    lines,
+                    [format!(
+                        "maknaed: the leaf {} signed for maknae-agent-hobi, serial {}, was not issued and stays valid until {}",
+                        outside_ca::NAME,
+                        crate::run::lower_hex(&held.serial),
+                        held.not_after
+                    )]
+                );
+            } else {
+                assert_eq!(lines, Vec::<String>::new());
+            }
+        }
     }
 
     #[tokio::test]

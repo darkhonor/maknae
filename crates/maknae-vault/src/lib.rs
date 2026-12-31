@@ -181,7 +181,7 @@ pub use user_login::{
     MAX_USERNAME_BYTES,
 };
 pub use vault_api::{VaultApi, VAULT_API_TIMEOUT};
-pub use verify::{leaf_not_after, verify_uri_san, VerifyError};
+pub use verify::{leaf_not_after, leaf_serial, verify_uri_san, VerifyError};
 pub use wrap::{
     aad_parts, forge_token_subpath, kv_data_path, kv_metadata_path, kv_secret, AadParts,
     ForgeTokenSubpath, KvDataPath, KvMetadataPath, WrapExpectation, WrapLookup, WrappedSecret,

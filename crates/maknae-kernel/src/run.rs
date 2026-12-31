@@ -10056,6 +10056,22 @@ impl Revocation {
         any
     }
 
+    /// Revokes an outside CA's leaf for `name` that was signed and not issued, until its end,
+    /// and publishes the list.
+    pub(crate) fn revoke_unissued(&self, name: &str, leaf: &crate::issuer::Dropped, why: &str) {
+        let reason = format!(
+            "revoked: serial {}, until {}; {why}",
+            lower_hex(&leaf.serial),
+            leaf.not_after,
+        );
+        self.desired.revoke(
+            leaf.serial.clone(),
+            leaf.not_after,
+            crate::desired::Initiator::Kernel,
+        );
+        self.list_withdrawn(vec![(name.to_string(), reason)]);
+    }
+
     fn withdraw_replaced(&self, name: &str) -> Vec<(String, String)> {
         use crate::issue_socket::Registered;
         match self.registry.registered(name) {

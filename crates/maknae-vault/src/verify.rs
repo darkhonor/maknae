@@ -87,7 +87,7 @@ pub(crate) fn whole_certificate(der: &[u8]) -> Option<X509Certificate<'_>> {
 }
 
 /// The leaf's serial in [`maknae_proto::cert_serial`]'s form, the one form a revocation lists.
-pub(crate) fn leaf_serial(der: &[u8]) -> Result<Vec<u8>, VerifyError> {
+pub fn leaf_serial(der: &[u8]) -> Result<Vec<u8>, VerifyError> {
     let cert = whole_certificate(der).ok_or(VerifyError::ParseError)?;
     maknae_proto::cert_serial(cert.tbs_certificate.raw_serial())
         .map(<[u8]>::to_vec)
