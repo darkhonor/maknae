@@ -25,6 +25,34 @@ pub fn read_egress_seal_key(
 
 /// `maknaed`'s Vault SecretID from the source [`crate::resolve_daemon_secret_source`] chose.
 pub fn read_daemon_secret_id(source: &DaemonSecretSource) -> Result<MaknaeSecret, VaultError> {
+    read_daemon_secret_id_with(source, |pointer| {
+        read_plane_secret(pointer, KeychainPlane::Daemon)
+    })
+}
+
+/// A pointer or a keychain item that is not there: no login was placed on this host.
+fn no_daemon_login(pointer: &Path, e: VaultError) -> VaultError {
+    let missing = match e {
+        VaultError::Config(maknae_config::ConfigError::NotFound { .. }) => {
+            format!("{} does not exist", pointer.display())
+        }
+        VaultError::Keychain {
+            status: crate::keychain_policy::ITEM_NOT_FOUND,
+        } => format!(
+            "the keychain item {} names does not exist",
+            pointer.display()
+        ),
+        e => return e,
+    };
+    VaultError::CredentialSource(format!(
+        "{missing}: maknaed has no Vault login; run sudo maknae enroll"
+    ))
+}
+
+fn read_daemon_secret_id_with(
+    source: &DaemonSecretSource,
+    keychain: impl FnOnce(&Path) -> Result<zeroize::Zeroizing<String>, VaultError>,
+) -> Result<MaknaeSecret, VaultError> {
     const WHAT: &str = "maknaed's SecretID";
     let text = match source {
         DaemonSecretSource::CredentialsDirectory(path) => {
@@ -47,7 +75,7 @@ pub fn read_daemon_secret_id(source: &DaemonSecretSource) -> Result<MaknaeSecret
             crate::secret_source::exact_text(text.trim())
         }
         DaemonSecretSource::Keychain(pointer) => {
-            let item = read_plane_secret(pointer, KeychainPlane::Daemon)?;
+            let item = keychain(pointer).map_err(|e| no_daemon_login(pointer, e))?;
             crate::secret_source::exact_text(item.trim())
         }
     };
@@ -228,6 +256,50 @@ mod tests {
                 Err(VaultError::CredentialSource(m)) if m.contains("sudo maknae enroll") && m.contains("maknaed-secret-id")
             ));
         }
+    }
+
+    #[test]
+    fn a_missing_daemon_pointer_or_keychain_item_names_enroll() {
+        let private = tempfile::tempdir().unwrap();
+        let pointer = private
+            .path()
+            .join(crate::KeychainPlane::Daemon.pointer_file());
+        let source = crate::DaemonSecretSource::Keychain(pointer.clone());
+        let no_pointer = |at: &Path| {
+            maknae_config::load_root_file(at)
+                .map(|_| zeroize::Zeroizing::new(String::new()))
+                .map_err(VaultError::from)
+        };
+        let no_item = |_: &Path| {
+            Err(VaultError::Keychain {
+                status: crate::keychain_policy::ITEM_NOT_FOUND,
+            })
+        };
+        for (read, said) in [
+            (
+                read_daemon_secret_id_with(&source, no_pointer),
+                format!("{} does not exist", pointer.display()),
+            ),
+            (
+                read_daemon_secret_id_with(&source, no_item),
+                format!(
+                    "the keychain item {} names does not exist",
+                    pointer.display()
+                ),
+            ),
+        ] {
+            assert!(
+                matches!(&read, Err(VaultError::CredentialSource(m))
+                    if *m == format!("{said}: maknaed has no Vault login; run sudo maknae enroll")),
+                "{read:?}"
+            );
+        }
+        let denied =
+            read_daemon_secret_id_with(&source, |_| Err(VaultError::Keychain { status: -25293 }));
+        assert!(
+            matches!(denied, Err(VaultError::Keychain { status: -25293 })),
+            "{denied:?}"
+        );
     }
 
     #[cfg(target_os = "macos")]
