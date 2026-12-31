@@ -3743,7 +3743,7 @@ mod tests {
                         (Some("openai"), Some(128_000))
                     );
                     assert!(!a.refresh_access);
-                    assert_eq!(a.approle_mount, "maknae-agent-approle");
+                    assert_eq!(a.approle_mount, None);
                     assert!(!a.rotate);
                     assert_eq!(a.token_file, None);
                 }
