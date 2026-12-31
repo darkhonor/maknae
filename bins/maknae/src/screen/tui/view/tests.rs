@@ -265,9 +265,8 @@ fn each_region_sits_on_its_rows_at_the_agreed_sizes() {
         let bottom = h - 1 - b;
         assert!(row(&buf, bottom).starts_with(" TASK "), "{at}");
         let (top, x) = input_top(&buf);
-        let col = if w > 130 { 114 } else { w };
-        assert_eq!(x, (w - col) / 2, "{at}");
-        assert_eq!(box_cols(&buf, x, top), col, "{at}");
+        assert_eq!(x, 0, "{at}");
+        assert_eq!(box_cols(&buf, x, top), w.min(130), "{at}");
         assert_eq!(top + 2, bottom - 1, "{at}");
         assert!(row(&buf, top + 1).contains("hello"), "{at}");
         assert_eq!(
@@ -283,15 +282,12 @@ fn each_region_sits_on_its_rows_at_the_agreed_sizes() {
     }
     let mut f = Fixture::said(TRUE);
     let (buf, _) = f.draw(200, 46);
-    let (top, x) = input_top(&buf);
-    assert_eq!(
-        (x, buf[(43, top)].symbol(), buf[(42, top)].symbol()),
-        (43, "╭", " ")
-    );
-    for (w, x, col) in [(130, 0, 130), (131, 8, 114)] {
+    let note = has_row(&buf, "a note").unwrap();
+    assert_eq!(cells(&buf, 0, note, 20), " · a note");
+    for (w, col) in [(129, 129), (130, 130), (131, 130), (1024, 130)] {
         let (buf, _) = f.draw(w, 24);
         let (top, at) = input_top(&buf);
-        assert_eq!((at, box_cols(&buf, at, top)), (x, col), "{w}");
+        assert_eq!((at, box_cols(&buf, at, top)), (0, col), "{w}");
     }
 }
 
@@ -1560,16 +1556,14 @@ fn the_first_screen_is_centred_in_the_space_between_the_rule_and_the_input() {
         let (buf, _) = f.draw(w, h);
         let region = rule(&buf) + 1;
         let (top, _) = input_top(&buf);
-        let col = if w >= 130 { 114 } else { w };
-        let cx = (w - col) / 2;
         let height = top - region;
         heights.push(height);
         let agent = TRUE.style(Role::Agent).fg.unwrap();
         let accent = TRUE.style(Role::Accent).fg.unwrap();
         let pill = TRUE.style(Role::AgentPill);
         assert_ne!(pill, TRUE.style(Role::Agent));
-        if col < 100 || height < 20 {
-            let x = cx + (col - 62.min(col)) / 2;
+        if w < 100 || height < 20 {
+            let x = (w - 62.min(w)) / 2;
             let y = region + height.saturating_sub(6) / 2;
             assert_eq!(cells(&buf, x, y + 3, 11), STICK[3].trim_end(), "{w}x{h}");
             assert_eq!(buf[(x + 3, y + 3)].fg, agent, "{w}x{h}");
@@ -1586,13 +1580,9 @@ fn the_first_screen_is_centred_in_the_space_between_the_rule_and_the_input() {
             );
             assert_eq!(cells(&buf, x + 14, y + 3, 7), "type", "{w}x{h}");
             assert_eq!(row(&buf, y + 3).chars().last(), Some('…'), "{w}x{h}");
-            assert_eq!(
-                row(&buf, y + 3).chars().count(),
-                usize::from(cx + col),
-                "{w}x{h}"
-            );
+            assert_eq!(row(&buf, y + 3).chars().count(), usize::from(w), "{w}x{h}");
         } else {
-            let x = cx + (col - 65) / 2;
+            let x = (w - 65) / 2;
             let y = region + (height - 12) / 2;
             let first = format!("{} {}", STICK[0], LARGE_LOGO[0]);
             assert_eq!(cells(&buf, x, y, 65), first.trim_end(), "{w}x{h}");
@@ -1604,15 +1594,11 @@ fn the_first_screen_is_centred_in_the_space_between_the_rule_and_the_input() {
                 "{w}x{h}"
             );
             assert_eq!(buf[(x + 5, y + 4)].fg, accent, "{w}x{h}");
-            let text_x = cx + (col - 48) / 2;
+            let text_x = (w - 48) / 2;
             assert_eq!(cells(&buf, text_x, y + 7, 48), TAGLINE, "{w}x{h}");
             assert_eq!(cells(&buf, text_x, y + 9, 7), "type", "{w}x{h}");
             assert_eq!(row(&buf, y + 9).chars().last(), Some('…'), "{w}x{h}");
-            assert_eq!(
-                row(&buf, y + 9).chars().count(),
-                usize::from(cx + col),
-                "{w}x{h}"
-            );
+            assert_eq!(row(&buf, y + 9).chars().count(), usize::from(w), "{w}x{h}");
             assert_eq!(cells(&buf, text_x, y + 11, 7), "/bye", "{w}x{h}");
         }
     }

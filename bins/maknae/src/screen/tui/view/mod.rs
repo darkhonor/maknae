@@ -28,9 +28,8 @@ const GUTTER: u16 = 2;
 const INPUT_ROWS_MAX: usize = 3;
 const MENU_ROWS_MAX: usize = 9;
 const MENU_COLS: u16 = 62;
-/// Above this width the conversation and the input are centred in [`CENTRED_COLS`].
-const WIDE_COLS: u16 = 130;
-const CENTRED_COLS: u16 = 114;
+/// The widest the conversation and the input are drawn, from the window's left edge.
+const BLOCK_COLS_MAX: u16 = 130;
 /// From this width the header, the bottom row and the first screen show in full.
 const FULL_COLS: u16 = 100;
 const FULL_FIRST_ROWS: u16 = 20;
@@ -155,8 +154,7 @@ impl View {
             paint.too_small(scene.banner);
             return None;
         }
-        let col = if w > WIDE_COLS { CENTRED_COLS } else { w };
-        let cx = (w - col) / 2;
+        let col = w.min(BLOCK_COLS_MAX);
         let text_cols = col - 6;
         let revision = (scene.editor.revision(), text_cols);
         if self.input_of != Some(revision) {
@@ -267,20 +265,20 @@ impl View {
             }
         }
         if task_row {
-            paint.task_line(cx + 1, menu_top - 1, col - 2, summary);
+            paint.task_line(1, menu_top - 1, col - 2, summary);
         }
         if items > 0 {
             let more = scene.menu.len() - items;
-            paint.menu(cx, menu_top, MENU_COLS.min(col), &scene.menu[..items], more);
+            paint.menu(0, menu_top, MENU_COLS.min(col), &scene.menu[..items], more);
         }
-        let area = Rect::new(cx, region, col, region_end - region);
+        let area = Rect::new(0, region, col, region_end - region);
         if let Some(top) = viewport.top(page) {
             self.width = text_cols;
             let ended =
                 paint.conversation(page, top, area, text_cols, &mut self.rows, &mut self.runs);
             let new = new_below(page, viewport, Some(top), text_cols, area.height);
             if tag_row && new > 0 {
-                paint.new_below(cx, region_end, col, new);
+                paint.new_below(0, region_end, col, new);
             }
             let start = page.first_item().map(|item| Pos { item, row: 0 });
             let more = start.is_some_and(|first| page.next_item(first.item).is_some());
@@ -288,9 +286,10 @@ impl View {
                 paint.scroll_column(page, viewport.following(), top, area);
             }
         } else if page.first_item().is_none() && scene.menu.is_empty() {
+            let area = Rect { width: w, ..area };
             paint.first_screen(area, &scene.facts.agent);
         }
-        let cursor = paint.input(cx, input_top, col, scene.editor, &self.input, shown);
+        let cursor = paint.input(0, input_top, col, scene.editor, &self.input, shown);
         let waiting = !(one_row || news_row) && header.waiting();
         paint.bottom_row(
             bottom,
