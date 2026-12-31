@@ -415,6 +415,7 @@ impl FakeKernel {
             Arc::new(|_: &str| {}),
             Arc::new(stops),
             maknae_vault::Crl::none(),
+            crate::report::served_by(maknae_io::effective_uid()),
         );
         let link = tokio::spawn(async move {
             let (mut link, _) = tokio::time::timeout(WAIT, listener.accept())

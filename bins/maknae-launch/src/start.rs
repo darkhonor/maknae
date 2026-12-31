@@ -190,6 +190,18 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
     };
     let idle = dirs.idle;
     let stops = stops.ok_or("a person's helper opened no feed for the kernel's stop state")?;
+    let kernel_uid = match maknae_io::user_by_name(KERNEL_ACCOUNT) {
+        Ok(Some(user)) => user.uid.as_raw(),
+        Ok(None) => {
+            return Err(format!(
+                "the account {KERNEL_ACCOUNT} does not exist; the kernel's stop state comes from it"
+            )
+            .into())
+        }
+        Err(e) => {
+            return Err(format!("the account {KERNEL_ACCOUNT} could not be looked up: {e}").into())
+        }
+    };
     let served = runtime.block_on(async move {
         use crate::serve;
 
@@ -201,6 +213,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
             Arc::new(|line: &str| eprintln!("maknae-launch: {line}")),
             Arc::new(stops),
             crl,
+            maknae_launch_gate::report::served_by(kernel_uid),
         );
         crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
             .map_err(|e| format!("systemd cannot be told the helper is ready: {e}"))?;
@@ -210,6 +223,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
 }
 
 const OWN_CONTEXT: &str = "/proc/self/attr/current";
+const KERNEL_ACCOUNT: &str = "_maknae";
 
 /// The trust anchored on `ca` under `internal`, and the revocation list it checks against.
 fn control_trust(
