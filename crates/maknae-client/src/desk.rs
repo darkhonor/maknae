@@ -2719,9 +2719,18 @@ mod tests {
         world.model.report(&mine);
         world.run(5_000, 50, false);
         assert_eq!(world.reports().len(), 1, "read and placed");
-        while !matches!(world.calls.last(), Some((at, Sig::Poll(..))) if *at == world.now) {
+        let polled = |world: &World| matches!(world.calls.last(), Some((at, Sig::Poll(..))) if *at == world.now);
+        for _ in 0..100 {
+            if polled(&world) {
+                break;
+            }
             world.wait(50);
         }
+        assert!(
+            polled(&world),
+            "{:?}",
+            &world.calls[world.calls.len() - 6..]
+        );
         world.draw();
         let from = world.calls.len();
         world.pump();
@@ -3511,6 +3520,137 @@ mod tests {
             ]
         );
         assert!(!world.desk.counts().notices);
+    }
+
+    #[test]
+    fn the_notices_count_is_set_by_the_desks_notices_or_any_agents_alone() {
+        for (line, desk, book) in [("@jin", 1, 0), ("@jin tidy", 0, 1)] {
+            let mut model = Model::new(&["hobi", "jin"]);
+            model.agents[1].1 = AgentStanding::Contained;
+            model.pad = 740;
+            model.give(0, TaskState::Reported);
+            let mut world = World::open(model, Some("hobi"), Conversation::new(3 * 256, 256));
+            world.pump();
+            world.enter("/inbox");
+            world.pump();
+            world.enter(line);
+            let books: usize = world
+                .desk
+                .rows
+                .iter()
+                .map(|row| row.book.notices_waiting())
+                .sum();
+            assert_eq!((world.desk.unsaid.waiting(), books), (desk, book), "{line}");
+            assert!(world.desk.counts().notices, "{line}");
+            world.draw();
+            world.tick();
+            assert!(!world.desk.counts().notices, "{line}");
+        }
+    }
+
+    #[test]
+    fn leaving_counts_the_stop_of_all_work_in_flight() {
+        let mut world = World::of(&["hobi"]);
+        world.enter("/stop all");
+        let call = world.desk.next_op(world.now, &world.conv);
+        assert!(matches!(call, Some(Call::StopAll)), "{call:?}");
+        assert_eq!(world.enter("/bye"), Went::Stay);
+        assert_eq!(world.notices().last(), Some(&(None, Notice::Unanswered(1))));
+    }
+
+    #[test]
+    fn signing_out_counts_each_stop_of_all_work_queued_or_in_flight_as_unsent() {
+        let mut world = World::of(&["hobi"]);
+        world.pump();
+        world.enter("/stop all");
+        let call = world.desk.next_op(world.now, &world.conv);
+        assert!(matches!(call, Some(Call::StopAll)), "{call:?}");
+        world.enter("/stop all");
+        assert!(!world.desk.stopped());
+        world.desk.signed_out(&mut world.conv);
+        assert!(world.desk.stopped());
+        assert_eq!(
+            world.desk.unsent(),
+            2,
+            "the one in flight and the one queued"
+        );
+    }
+
+    #[test]
+    fn after_a_poll_the_ring_and_the_polls_go_on_from_the_next_agent() {
+        let mut world = world_of(&names(3), true);
+        world.desk.addressed = Some(Who(0));
+        world.pump();
+        let mine = world.given("tidy");
+        let jins = world.given("@a1 tidy");
+        for task in [&mine, &jins] {
+            world.model.work(task);
+            world.model.report(task);
+        }
+        world.run(5_000, 50, false);
+        assert_eq!(world.reports().len(), 2, "both read and placed");
+        let polled = |world: &World| matches!(world.calls.last(), Some((at, Sig::Poll(0, _))) if *at == world.now);
+        for _ in 0..100 {
+            if polled(&world) {
+                break;
+            }
+            world.wait(50);
+        }
+        assert!(
+            polled(&world),
+            "{:?}",
+            &world.calls[world.calls.len() - 6..]
+        );
+        world.draw();
+        let from = world.calls.len();
+        world.pump();
+        let acks: Vec<u16> = world.calls[from..]
+            .iter()
+            .filter_map(|(_, sig)| match sig {
+                Sig::Collect(who, Some(_), _) => Some(*who),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(acks, [1, 0], "a1 first, after a0's poll");
+
+        let mut model = Model::new(&["a0", "a1", "a2"]);
+        model.page = 1;
+        for agent in [0, 0, 0, 1, 2] {
+            model.give(agent, TaskState::Working);
+        }
+        let mut world = World::open(model, None, Conversation::new(1 << 20, 4096));
+        world.run(2_000, 50, true);
+        let polls: Vec<u16> = world
+            .calls
+            .iter()
+            .filter_map(|(_, sig)| match sig {
+                Sig::Poll(who, _) => Some(*who),
+                _ => None,
+            })
+            .take(5)
+            .collect();
+        assert_eq!(polls, [0, 1, 2, 0, 0], "a0's next pages wait their turn");
+    }
+
+    #[test]
+    fn a_new_name_past_the_row_cap_gets_no_row_and_leaves_the_list_incomplete() {
+        let names = names(AGENTS_MAX);
+        let mut world = world_of(&names, false);
+        world.pump();
+        assert_eq!(world.desk.counts().agents, Some(count(AGENTS_MAX)));
+        world.model.agents[0].2 = false;
+        world
+            .model
+            .agents
+            .push(("newcomer".into(), AgentStanding::Enrolled, true));
+        world.run(ROSTER_EVERY_MS, 100, false);
+        assert_eq!(world.desk.names().len(), AGENTS_MAX);
+        assert_eq!(world.desk.counts().agents, None);
+        assert!(
+            world.desk.agents()[0].listed,
+            "an incomplete list unlists nobody"
+        );
+        assert_eq!(world.desk.aim("@newcomer tidy"), Aim::Unknown);
     }
 
     struct Rng(u64);
