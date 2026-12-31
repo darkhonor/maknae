@@ -116,7 +116,7 @@ fn main() {
         Err(e) => fail(format!("egress seal key: {e}")),
     };
     let key = match maknae_vault::read_egress_seal_key(credentials_dir.as_deref(), &egress_dir) {
-        Ok(der) => match maknae_seal::SealPrivateKey::from_pkcs8_der(der.expose()) {
+        Ok(bytes) => match maknae_seal::SealPrivateKey::from_bytes(bytes.expose()) {
             Ok(k) => Arc::new(k),
             Err(e) => fail(format!("egress seal key: {e}")),
         },
@@ -361,8 +361,8 @@ mod tests {
             "(credentials_dir.as_deref(), &egress_dir)"
         ));
         let parse = at(concat!(
-            "maknae_seal::SealPrivateKey::from_pkcs8_der",
-            "(der.expose())"
+            "maknae_seal::SealPrivateKey::from_bytes",
+            "(bytes.expose())"
         ));
         let client = at(concat!("maknae_vault::VaultApi::new", "("));
         let mint_state = at(concat!("minting::minting_state", "("));

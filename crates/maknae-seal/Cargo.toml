@@ -1,7 +1,7 @@
 [package]
 name = "maknae-seal"
 publish.workspace = true
-description = "Seals a per-turn Vault wrapping token to the Egress Daemon: P-384 ECDH, HKDF-SHA-384, AES-256-GCM"
+description = "Seals a per-turn Vault wrapping token to the Egress Daemon: ML-KEM-1024, HKDF-SHA-384, AES-256-GCM"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

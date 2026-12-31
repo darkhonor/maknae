@@ -119,7 +119,7 @@ pub use plane::{agent_uri_san, helper_uri_san, Audience, Plane, PlaneSubject, HE
 pub use refusal::crypto_refusal_message;
 pub use seal_key_io::{read_egress_seal_key, read_egress_secret_id};
 #[cfg(unix)]
-pub use seal_pub_io::{read_public_issuer, read_seal_pub_pem};
+pub use seal_pub_io::{read_public_issuer, read_seal_pub};
 #[cfg(unix)]
 pub use seal_pub_store::{
     linux_home_from_os_release, public_home_dir, seal_pub_path, SealPubHome,
@@ -134,8 +134,8 @@ pub use secret_source::{
     SecretSourceError, AGENT_IDENTITY_KEY_CRED_NAME, CLIENT_ISSUER_KEY_CRED_NAME,
     EGRESS_IDENTITY_KEY_CRED_NAME, EGRESS_SEAL_KEY_CRED_NAME, EGRESS_SECRET_ID_CRED_NAME,
     GRAPH_KEY_BYTES, GRAPH_KEY_CRED_NAME, HELPER_IDENTITY_KEY_CRED_NAME, ISSUER_KEY_CRED_NAME,
-    MAX_AGENT_SECRET_BYTES, MAX_ISSUER_KEY_BYTES, MAX_SEAL_KEY_BYTES, PROXY_IDENTITY_KEY_CRED_NAME,
-    ROOT_CA_KEY_CRED_NAME,
+    MAX_AGENT_SECRET_BYTES, MAX_ISSUER_KEY_BYTES, PROXY_IDENTITY_KEY_CRED_NAME,
+    ROOT_CA_KEY_CRED_NAME, SEAL_KEY_BYTES,
 };
 pub use secrets_login::{
     AgentLogin, RevokeFailure, SecretsLogin, PLANE_HTTP_TIMEOUT, PLANE_SHUTDOWN_BOUND,

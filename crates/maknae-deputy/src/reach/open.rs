@@ -290,7 +290,13 @@ mod tests {
     #[test]
     fn a_forge_open_request_debug_omits_the_nonce_and_path() {
         let b = bounds();
-        let f = frame("github.com", "alice", ALICE, "token", vec![7; 200]);
+        let f = frame(
+            "github.com",
+            "alice",
+            ALICE,
+            "token",
+            vec![7; maknae_proto::SEALED_KEY_MIN_BYTES],
+        );
         assert_eq!(
             format!("{:?}", tasker_open_request(&f, &b).unwrap()),
             r#"ForgeOpenRequest { server: "github.com", kv_mount: "maknae-kv", nonce: "<omitted>", expected_path: "<omitted>" }"#

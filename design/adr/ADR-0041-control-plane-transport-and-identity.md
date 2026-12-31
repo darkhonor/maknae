@@ -76,7 +76,7 @@ The maintainer's design rule, 2026-12-20: every cryptographic operation and ever
    - `vault.plane_key` accepts only `ml-dsa-87`, and absent means `ml-dsa-87`. So do `maknae enroll --plane-key` and `deploy/vault-pki`'s `plane_key_algorithm`.
    - *Failure it prevents:* with two algorithms admitted, the control plane (which refuses ECDSA by decision 1) and the data plane (which would accept it) would hold two identity regimes for one leaf. Maknae is pre-release, so nothing has to be kept compatible.
    - *What remains of EC:*
-     - `maknae-seal`'s P-384 sealed box. It is data plane, under `preferred` *(corrected 2026-12-31: less the 256-bit curves, which P-384 is not)*; its replacement is an ML-KEM-1024 sealed box, crypto-profile/crypto-profile#123.
+     - `maknae-seal`'s P-384 sealed box. It is data plane, under `preferred` *(corrected 2026-12-31: less the 256-bit curves, which P-384 is not)*; its replacement is an ML-KEM-1024 sealed box, crypto-profile/crypto-profile#123. *(Amended 2026-12-31, #565: replaced. `maknae-seal` seals with crypto-profile's ML-KEM-1024 sealed box, and no P-384 envelope is left; [ADR-0028](ADR-0028-per-user-model-providers-and-kernel-blind-credentials.md), amendment 2026-12-31.)*
      - Verifying peers Maknae does not control: Vault's listener and the providers.
      - The test fixture for the data plane's P-384 root topology.
    - *Asserted by:* `plane_key_refuses_an_unknown_or_non_string_value` in `crates/maknae-vault/src/config.rs`, and the `ecdsa_is_refused` run in `deploy/vault-pki/tests/plane_key.tftest.hcl`.

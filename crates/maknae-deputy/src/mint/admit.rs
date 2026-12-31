@@ -196,7 +196,8 @@ mod tests {
             kind: KIND.into(),
             app: "deploy".into(),
             set: 0,
-            for_revocation: SealedCredentialBytes::new(vec![7; 200]).expect("sealed"),
+            for_revocation: SealedCredentialBytes::new(vec![7; maknae_proto::SEALED_KEY_MIN_BYTES])
+                .expect("sealed"),
         }
     }
 

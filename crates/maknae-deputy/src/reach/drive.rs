@@ -770,7 +770,10 @@ mod tests {
         assert_eq!(seen.bearer(0), TASKER_TOKEN);
         assert_eq!(
             *rig.opener.opened.lock().unwrap(),
-            ["github.com|maknae/users/alice/forges/github.com|token|200"]
+            [format!(
+                "github.com|maknae/users/alice/forges/github.com|token|{}",
+                maknae_proto::SEALED_KEY_MIN_BYTES
+            )]
         );
     }
 
@@ -1457,7 +1460,7 @@ mod tests {
                 .count(),
             frames
         );
-        let sealed = format!("{:?}", vec![7u8; 200]);
+        let sealed = format!("{:?}", vec![7u8; maknae_proto::SEALED_KEY_MIN_BYTES]);
         for line in &lines {
             for secret in [
                 TASKER_TOKEN,

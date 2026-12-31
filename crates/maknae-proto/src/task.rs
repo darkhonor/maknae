@@ -503,7 +503,7 @@ pub fn prompt_request_cap(prompt_max_bytes: usize) -> usize {
 }
 
 /// The most a TaskSubmit or TaskAdd `forge_tokens` field may add to a request, its key included.
-pub const FORGE_TOKENS_MAX_BYTES: usize = 11_734;
+pub const FORGE_TOKENS_MAX_BYTES: usize = 23_502;
 
 /// The request frame cap for TaskSubmit and TaskAdd: a prompt request and the most tokens.
 pub fn task_request_cap(prompt_max_bytes: usize) -> usize {
@@ -2392,9 +2392,9 @@ mod tests {
 
     #[test]
     fn the_prompt_caps_add_the_envelope_the_tokens_and_then_the_signature() {
-        assert_eq!(FORGE_TOKENS_MAX_BYTES, 11_734);
+        assert_eq!(FORGE_TOKENS_MAX_BYTES, 23_502);
         assert_eq!(prompt_request_cap(65_536), 65_536 + 4096);
-        assert_eq!(task_request_cap(65_536), 65_536 + 4096 + 11_734);
+        assert_eq!(task_request_cap(65_536), 65_536 + 4096 + 23_502);
         assert_eq!(prompt_response_cap(65_536), 65_536 + 4096 + 32 * 1024);
         assert_eq!(prompt_request_cap(usize::MAX), usize::MAX);
         assert_eq!(task_request_cap(usize::MAX - 4096), usize::MAX);

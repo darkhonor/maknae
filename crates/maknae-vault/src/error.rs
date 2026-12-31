@@ -551,7 +551,7 @@ mod tests {
                 path: PathBuf::from("/etc/maknae/tls/maknae-int-ca.crt"),
                 detail: "mode 664".into(),
             },
-            VaultError::SealKey("empty or over 512 bytes"),
+            VaultError::SealKey("not exactly 3168 bytes"),
             VaultError::GraphKey("not exactly 32 bytes"),
             VaultError::GraphKeyAbsent("no credential".into()),
             VaultError::Random,
@@ -679,12 +679,12 @@ mod tests {
         assert_eq!(
             VaultError::SealPubMalformed {
                 path: PathBuf::from("/etc/ssl/maknae/seal.pub"),
-                detail: "not UTF-8".into(),
+                detail: "permission denied".into(),
             }
             .to_string(),
-            "the Egress Daemon public key at /etc/ssl/maknae/seal.pub could not be used (not UTF-8): ask your administrator"
+            "the Egress Daemon public key at /etc/ssl/maknae/seal.pub could not be used (permission denied): ask your administrator"
         );
-        assert!(VaultError::SealKey("empty or over 512 bytes")
+        assert!(VaultError::SealKey("not exactly 3168 bytes")
             .to_string()
             .ends_with("run `sudo maknae enroll --rotate-seal-key`"));
     }

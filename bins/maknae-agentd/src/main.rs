@@ -103,8 +103,8 @@ async fn run(id: maknae_config::AgentId) -> Result<(), String> {
         maknae_vault::PlaneClient::with_source(subject, &cfg.trust_domain, Arc::new(issuer))
             .map_err(|e| format!("the plane client: {e}"))?,
     );
-    let seal_key = maknae_seal::SealPublicKey::from_pem(
-        &maknae_vault::read_seal_pub_pem().map_err(|e| e.to_string())?,
+    let seal_key = maknae_seal::SealPublicKey::from_bytes(
+        &maknae_vault::read_seal_pub().map_err(|e| e.to_string())?,
     )
     .map_err(|e| format!("the Egress Daemon public key on this host is not usable: {e}"))?;
     let assembly = plane_impl::Assembly {

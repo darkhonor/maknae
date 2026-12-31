@@ -3131,7 +3131,7 @@ mod tests {
             format!("{:?}", choice()),
             "ProviderChoice { provider: <6 bytes>, model: <12 bytes>, \
              key_subpath: \"<omitted>\", key_field: \"<omitted>\", \
-             sealed_key: SealedKey(<127 bytes>) }"
+             sealed_key: SealedKey(<1598 bytes>) }"
         );
         let verb = Verb::SessionPrompt {
             conversation: "c".into(),

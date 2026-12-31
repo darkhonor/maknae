@@ -1311,7 +1311,7 @@ async fn an_addendum_is_sealed_signed_and_handed_to_the_agent_that_verifies_it()
     let token = maknae_proto::ForgeTokens::new(vec![maknae_proto::SealedForgeToken::new(
         LAB.into(),
         "0f1e2d3c4b5a69788796a5b4c3d2e1f0".into(),
-        maknae_proto::SealedKey::new(vec![7; 200]).unwrap(),
+        maknae_proto::SealedKey::new(vec![7; maknae_proto::SEALED_KEY_MIN_BYTES]).unwrap(),
     )
     .unwrap()])
     .unwrap();

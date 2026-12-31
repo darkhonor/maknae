@@ -1528,8 +1528,7 @@ pub(crate) fn seal_pub_present(path: &Path, owner: u32) -> Result<bool, EnrollEr
             })
         }
     };
-    Ok(std::str::from_utf8(&out.value)
-        .is_ok_and(|pem| maknae_seal::SealPublicKey::from_pem(pem).is_ok()))
+    Ok(maknae_seal::SealPublicKey::from_bytes(&out.value).is_ok())
 }
 
 pub(crate) const MAX_SEALED_CRED_BYTES: u64 = 64 * 1024;
@@ -1620,7 +1619,7 @@ pub(crate) async fn place_seal_key(
 ) -> Result<(), EnrollError> {
     let pub_path = layout.at(Path::new(maknae_vault::seal_pub_path(layout.home)));
     let key = maknae_seal::SealPrivateKey::generate()?;
-    let der = key.to_pkcs8_der()?;
+    let private = key.to_bytes()?;
     let steps: &[GenerateStep] = match write {
         crate::first_start::KeyWrite::Add => &ADD_STEPS,
         crate::first_start::KeyWrite::Replace => &GENERATE_STEPS,
@@ -1630,10 +1629,14 @@ pub(crate) async fn place_seal_key(
             GenerateStep::RetractPub => retract_seal_pub(&pub_path, layout.owner)?,
             GenerateStep::StoreCustody => {
                 store
-                    .store(artifact_table::SealedKey::EgressSeal, der.expose(), write)
+                    .store(
+                        artifact_table::SealedKey::EgressSeal,
+                        private.expose(),
+                        write,
+                    )
                     .await?
             }
-            GenerateStep::PublishPub => publish_seal_pub(layout, &key.public_key().to_pem())?,
+            GenerateStep::PublishPub => publish_seal_pub(layout, key.public_key().as_bytes())?,
         }
     }
     println!("{}", seal_key_generated_line(locale, layout.home));
@@ -1643,7 +1646,7 @@ pub(crate) async fn place_seal_key(
 /// Writes the sealing key's public half, and the directories it lives in.
 pub(crate) fn publish_seal_pub(
     layout: &crate::first_start::Layout<'_>,
-    pem: &str,
+    key: &[u8],
 ) -> Result<(), EnrollError> {
     let rows: Vec<_> = artifact_table::seal_pub_rows(layout.home)
         .iter()
@@ -1652,7 +1655,7 @@ pub(crate) fn publish_seal_pub(
     let mut contents = BTreeMap::new();
     contents.insert(
         layout.at(Path::new(maknae_vault::seal_pub_path(layout.home))),
-        pem.as_bytes().to_vec(),
+        key.to_vec(),
     );
     artifact_write::write_artifacts(&rows, &contents, layout.resolver)
 }
@@ -4536,11 +4539,8 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
         let mode =
             |m: u32| std::fs::set_permissions(&p, std::fs::Permissions::from_mode(m)).unwrap();
         let absent = seal_pub_present(&p, owner);
-        let pem = maknae_seal::SealPrivateKey::generate()
-            .unwrap()
-            .public_key()
-            .to_pem();
-        std::fs::write(&p, &pem).unwrap();
+        let key = maknae_seal::SealPrivateKey::generate().unwrap();
+        std::fs::write(&p, key.public_key().as_bytes()).unwrap();
         mode(0o644);
         let good = seal_pub_present(&p, owner);
         let foreign = seal_pub_present(&p, owner.wrapping_add(1));
@@ -4561,7 +4561,7 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
         );
         assert!(
             matches!(garbage, Ok(false)),
-            "not a P-384 SPKI PEM: {garbage:?}"
+            "not an ML-KEM-1024 encapsulation key: {garbage:?}"
         );
         for (why, got) in [
             ("another owner", foreign),

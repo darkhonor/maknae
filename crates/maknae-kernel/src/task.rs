@@ -11526,7 +11526,7 @@ mod tests {
         const PREFIX: &str = "maknae/users";
         const NONCE: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
         fn sealed_token() -> Vec<u8> {
-            b"sentinel-168c-sealed-forge-token-".repeat(5)
+            b"sentinel-168c-sealed-forge-token-".repeat(49)
         }
         const APP: &str = "maknae-github-read";
         const GRANT: &str = "Tool(github-read gh:pr.view)";

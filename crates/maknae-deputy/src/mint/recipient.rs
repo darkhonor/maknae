@@ -4,7 +4,7 @@
 use maknae_config::AgentId;
 use maknae_io::{AnchorRequired, DescendantRequired, StrategyPref, TargetRequired};
 use maknae_proto::MintRefusal;
-use maknae_seal::{SealPublicKey, SEAL_PUB_PEM_LEN};
+use maknae_seal::{SealPublicKey, SEAL_PUB_LEN};
 use std::path::{Path, PathBuf};
 
 pub const AGENTS_DIR: &str = "agents";
@@ -32,8 +32,7 @@ pub(crate) fn recipient_key_owned_by(
             key_required(owner),
         )
         .map_err(|_| MintRefusal::Recipient)?;
-    let text = std::str::from_utf8(&read.value).map_err(|_| MintRefusal::Recipient)?;
-    SealPublicKey::from_pem(text).map_err(|_| MintRefusal::Recipient)
+    SealPublicKey::from_bytes(&read.value).map_err(|_| MintRefusal::Recipient)
 }
 
 fn key_path(agent: &AgentId) -> PathBuf {
@@ -60,7 +59,7 @@ fn key_required(owner: u32) -> TargetRequired {
         mode_mask: Some(NO_GROUP_WRITE_NO_OTHER),
         nlink_exactly_one: true,
         regular_file: true,
-        max_bytes: Some(SEAL_PUB_PEM_LEN as u64),
+        max_bytes: Some(SEAL_PUB_LEN as u64),
     }
 }
 
@@ -146,17 +145,17 @@ mod tests {
         std::fs::create_dir(a_directory.key_file("coder")).unwrap();
         let oversized = EgressDir::new();
         let k = SealPrivateKey::generate().unwrap();
-        oversized.publish(
+        oversized.publish("coder", &[k.public_key().as_bytes(), b"\n"].concat(), 0o640);
+        let short = EgressDir::new();
+        short.publish(
             "coder",
-            format!("{}\n", k.public_key().to_pem()).as_bytes(),
+            &k.public_key().as_bytes()[..SEAL_PUB_LEN - 1],
             0o640,
         );
         let not_a_key = EgressDir::new();
-        not_a_key.publish("coder", &[b'x'; SEAL_PUB_PEM_LEN], 0o640);
-        let not_utf8 = EgressDir::new();
-        not_utf8.publish("coder", &[0xff; SEAL_PUB_PEM_LEN], 0o640);
+        not_a_key.publish("coder", &[0xff; SEAL_PUB_LEN], 0o640);
         let private = EgressDir::new();
-        private.publish("coder", &k.to_pkcs8_der().unwrap().expose()[..64], 0o640);
+        private.publish("coder", k.to_bytes().unwrap().expose(), 0o640);
         for (label, d, owner) in [
             ("absent", &absent, euid()),
             ("not owned by the required owner", &foreign, euid() + 1),
@@ -165,9 +164,9 @@ mod tests {
             ("group-writable agents dir", &open_agents, euid()),
             ("group-writable egress dir", &open_egress, euid()),
             ("a directory", &a_directory, euid()),
-            ("over the PEM length", &oversized, euid()),
+            ("over the key length", &oversized, euid()),
+            ("under the key length", &short, euid()),
             ("not a public key", &not_a_key, euid()),
-            ("not UTF-8", &not_utf8, euid()),
             ("private key bytes", &private, euid()),
         ] {
             assert_eq!(read(d, owner), Err(MintRefusal::Recipient), "{label}");
@@ -197,7 +196,7 @@ mod tests {
                 mode_mask: Some(0o027),
                 nlink_exactly_one: true,
                 regular_file: true,
-                max_bytes: Some(215),
+                max_bytes: Some(1568),
             }
         );
     }

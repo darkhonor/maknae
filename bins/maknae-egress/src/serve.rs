@@ -2422,7 +2422,7 @@ mod tests {
                 }
                 let agent_key = SealPrivateKey::generate().unwrap();
                 let file = agents.join("coder.seal.pub");
-                std::fs::write(&file, agent_key.public_key().to_pem()).unwrap();
+                std::fs::write(&file, agent_key.public_key().as_bytes()).unwrap();
                 std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
                 let app = GithubAppConfig {
                     app_id: 5834363,

@@ -791,11 +791,11 @@ mod tests {
 
     #[test]
     fn each_plane_item_has_its_own_content_shape() {
-        let der = maknae_seal::SealPrivateKey::generate()
+        let key = maknae_seal::SealPrivateKey::generate()
             .unwrap()
-            .to_pkcs8_der()
+            .to_bytes()
             .unwrap();
-        let hex = maknae_vault::seal_key_to_hex(der.expose()).unwrap();
+        let hex = maknae_vault::seal_key_to_hex(key.expose()).unwrap();
         assert!(validate_item_content(KeychainPlane::Egress, hex.expose()).is_ok());
         for bad in [UUID, "AB", "abc", ""] {
             assert!(
@@ -1023,7 +1023,7 @@ mod tests {
         }
         assert!(matches!(
             validate_item_content(KeychainPlane::Egress, &hex),
-            Ok(())
+            Err(EnrollError::SealKeyShape)
         ));
     }
 

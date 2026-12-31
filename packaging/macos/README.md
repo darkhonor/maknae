@@ -33,7 +33,7 @@ requirement of the one binary that reads it: the root and client issuer keys
 root), the internal issuer key (`io.maknae.maknaed.issuer`, read by `maknaed`), the Egress
 Daemon's and the proxy's identity keys (`io.maknae.maknae-egress.identity-key`,
 `io.maknae.maknae-proxy.identity-key`), and the Egress Daemon's seal key
-(`io.maknae.maknae-egress`), which holds the lower-case hex of its seal key's PKCS#8 DER
+(`io.maknae.maknae-egress`), which holds the lower-case hex of its 3168-byte ML-KEM-1024 seal key
 ([ADR-0028](../../design/adr/ADR-0028-per-user-model-providers-and-kernel-blind-credentials.md)
 decision 6). Root-owned pointer files under `/etc/maknae`, `private/maknaed-issuer-key.keychain`
 and `egress/maknae-egress-secret-id.keychain`, name the issuer's and the seal key's items.

@@ -2,8 +2,8 @@ use crate::ProtoCodecError;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
-pub const SEALED_KEY_MIN_BYTES: usize = 127;
-pub const SEALED_KEY_MAX_BYTES: usize = 1150;
+pub const SEALED_KEY_MIN_BYTES: usize = 1598;
+pub const SEALED_KEY_MAX_BYTES: usize = 2621;
 
 fn bounded(what: &str, bytes: Vec<u8>) -> Result<Vec<u8>, ProtoCodecError> {
     if !(SEALED_KEY_MIN_BYTES..=SEALED_KEY_MAX_BYTES).contains(&bytes.len()) {
@@ -249,8 +249,8 @@ mod tests {
     }
 
     #[test]
-    fn the_bounds_are_the_v1_sealed_blob_bounds() {
-        assert_eq!((SEALED_KEY_MIN_BYTES, SEALED_KEY_MAX_BYTES), (127, 1150));
+    fn the_bounds_are_the_v2_sealed_blob_bounds() {
+        assert_eq!((SEALED_KEY_MIN_BYTES, SEALED_KEY_MAX_BYTES), (1598, 2621));
     }
 
     #[test]
@@ -261,7 +261,10 @@ mod tests {
         for n in [0, SEALED_KEY_MIN_BYTES - 1, SEALED_KEY_MAX_BYTES + 1] {
             match SealedKey::new(vec![1; n]) {
                 Err(ProtoCodecError::Encode(m)) => {
-                    assert_eq!(m, format!("sealed key is {n} bytes; it must be 127..=1150"))
+                    assert_eq!(
+                        m,
+                        format!("sealed key is {n} bytes; it must be 1598..=2621")
+                    )
                 }
                 other => panic!("{n} bytes: {other:?}"),
             }
@@ -270,10 +273,10 @@ mod tests {
 
     #[test]
     fn a_sealed_key_encodes_as_a_cbor_byte_string_and_round_trips() {
-        let k = SealedKey::new((0..127u8).collect()).unwrap();
+        let k = SealedKey::new((0..SEALED_KEY_MIN_BYTES).map(|i| i as u8).collect()).unwrap();
         let buf = enc(&k);
-        assert_eq!(buf[..2], [0x58, 127]);
-        assert_eq!(&buf[2..], k.as_bytes());
+        assert_eq!(buf[..3], [0x59, 0x06, 0x3e]);
+        assert_eq!(&buf[3..], k.as_bytes());
         let back: SealedKey = ciborium::from_reader(buf.as_slice()).unwrap();
         assert_eq!(back, k);
     }
@@ -285,7 +288,7 @@ mod tests {
             let msg = got.expect_err("out of bounds").to_string();
             assert!(
                 msg.contains(&format!("invalid length {n}"))
-                    && msg.contains("a sealed key of 127..=1150 bytes"),
+                    && msg.contains("a sealed key of 1598..=2621 bytes"),
                 "{msg}"
             );
         }
@@ -302,7 +305,7 @@ mod tests {
         let msg = ciborium::from_reader::<SealedKey, _>(arr.as_slice())
             .expect_err("array form")
             .to_string();
-        assert!(msg.contains("a sealed key of 127..=1150 bytes"), "{msg}");
+        assert!(msg.contains("a sealed key of 1598..=2621 bytes"), "{msg}");
         let mut txt = Vec::new();
         ciborium::into_writer(&"x".repeat(SEALED_KEY_MIN_BYTES), &mut txt).unwrap();
         assert!(ciborium::from_reader::<SealedKey, _>(txt.as_slice()).is_err());
@@ -311,7 +314,7 @@ mod tests {
     #[test]
     fn debug_prints_only_the_length() {
         let k = SealedKey::new(vec![0x53; SEALED_KEY_MIN_BYTES]).unwrap();
-        assert_eq!(format!("{k:?}"), "SealedKey(<127 bytes>)");
+        assert_eq!(format!("{k:?}"), "SealedKey(<1598 bytes>)");
     }
 
     #[derive(Serialize, Clone)]
@@ -422,12 +425,12 @@ mod tests {
             assert!(!s.contains(&nonce), "{s}");
             assert!(!s.contains("83, 83"), "{s}");
             assert!(s.contains(tokens.as_slice()[1].server()), "{s}");
-            assert!(s.contains("<1150 bytes>"), "{s}");
+            assert!(s.contains("<2621 bytes>"), "{s}");
         }
         assert_eq!(
             format!("{:?}", tokens.as_slice()[0]),
             format!(
-                "SealedForgeToken {{ server: {:?}, sealed: SealedKey(<1150 bytes>) }}",
+                "SealedForgeToken {{ server: {:?}, sealed: SealedKey(<2621 bytes>) }}",
                 tokens.as_slice()[0].server()
             )
         );

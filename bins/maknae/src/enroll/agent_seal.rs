@@ -109,11 +109,10 @@ impl SealPair<'_> {
                 mode_mask,
                 nlink_exactly_one: true,
                 regular_file: true,
-                max_bytes: Some(maknae_seal::SEAL_PUB_PEM_LEN as u64),
+                max_bytes: Some(maknae_seal::SEAL_PUB_LEN as u64),
             };
             match anchor.read(&self.rel_pub(agent), Some(self.descendant()), target) {
-                Ok(out) => Ok(String::from_utf8(out.value.to_vec())
-                    .is_ok_and(|pem| maknae_seal::SealPublicKey::from_pem(&pem).is_ok())),
+                Ok(out) => Ok(maknae_seal::SealPublicKey::from_bytes(&out.value).is_ok()),
                 Err(maknae_io::IoError::TargetTooLarge { .. }) => Ok(false),
                 Err(e) => Err(e),
             }
@@ -151,7 +150,7 @@ impl SealPair<'_> {
         })
     }
 
-    fn publish_pub(&self, agent: &AgentId, pem: &str) -> Result<(), EnrollError> {
+    fn publish_pub(&self, agent: &AgentId, key: &[u8]) -> Result<(), EnrollError> {
         let anchor = self.egress_present()?;
         let dir = row(agent, ContentKind::Dir);
         artifact_write::ensure_dir(
@@ -166,7 +165,7 @@ impl SealPair<'_> {
             .publish_owned(
                 &self.rel_pub(agent),
                 Some(self.descendant()),
-                pem.as_bytes(),
+                key,
                 Mode(file.mode),
                 self.publisher,
             )
@@ -291,7 +290,7 @@ pub(crate) async fn place(
         return Ok(action);
     }
     let key = maknae_seal::SealPrivateKey::generate()?;
-    let der = key.to_pkcs8_der()?;
+    let private = key.to_bytes()?;
     for step in GENERATE_STEPS {
         match step {
             GenerateStep::RetractPub => pair.retract_pub(agent)?,
@@ -301,13 +300,13 @@ pub(crate) async fn place(
                 }
                 custody
                     .store(
-                        der.expose(),
+                        private.expose(),
                         &pair.custody_path(agent),
                         &super::agent_unit::seal_key_cred_name(agent),
                     )
                     .await?
             }
-            GenerateStep::PublishPub => pair.publish_pub(agent, &key.public_key().to_pem())?,
+            GenerateStep::PublishPub => pair.publish_pub(agent, key.public_key().as_bytes())?,
         }
     }
     Ok(action)
@@ -364,8 +363,8 @@ mod tests {
     }
 
     impl Custody for FileCustody {
-        async fn store(&self, der: &[u8], path: &Path, name: &str) -> Result<(), EnrollError> {
-            std::fs::write(path, der).unwrap();
+        async fn store(&self, private: &[u8], path: &Path, name: &str) -> Result<(), EnrollError> {
+            std::fs::write(path, private).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
             self.stored
                 .borrow_mut()
@@ -411,10 +410,10 @@ mod tests {
         AgentId::parse("hobi").unwrap()
     }
 
-    fn halves(p: &SealPair<'_>) -> (Vec<u8>, String) {
+    fn halves(p: &SealPair<'_>) -> (Vec<u8>, Vec<u8>) {
         (
             std::fs::read(p.custody_path(&hobi())).unwrap(),
-            std::fs::read_to_string(p.pub_path(&hobi())).unwrap(),
+            std::fs::read(p.pub_path(&hobi())).unwrap(),
         )
     }
 
@@ -441,12 +440,12 @@ mod tests {
         out
     }
 
-    fn matched(der: &[u8], pem: &str) -> bool {
-        maknae_seal::SealPrivateKey::from_pkcs8_der(der)
+    fn matched(private: &[u8], public: &[u8]) -> bool {
+        maknae_seal::SealPrivateKey::from_bytes(private)
             .unwrap()
             .public_key()
-            .to_pem()
-            == pem
+            .as_bytes()
+            == public
     }
 
     #[tokio::test]
@@ -458,8 +457,8 @@ mod tests {
             place(&p, &custody, &hobi(), false).await.unwrap(),
             SealKeyAction::Generate
         );
-        let (der, pem) = halves(&p);
-        assert!(matched(&der, &pem));
+        let (private, public) = halves(&p);
+        assert!(matched(&private, &public));
         assert_eq!(
             *custody.stored.borrow(),
             [(p.custody_path(&hobi()), "agent-hobi-seal-key".to_string())]
@@ -473,7 +472,7 @@ mod tests {
             place(&p, &custody, &hobi(), false).await.unwrap(),
             SealKeyAction::Keep
         );
-        assert_eq!(halves(&p), (der.clone(), pem.clone()));
+        assert_eq!(halves(&p), (private.clone(), public.clone()));
         assert_eq!(custody.stored.borrow().len(), 1);
 
         for lost in [p.pub_path(&hobi()), p.custody_path(&hobi())] {
@@ -486,7 +485,7 @@ mod tests {
             );
             let (d, k) = halves(&p);
             assert!(matched(&d, &k));
-            assert_ne!(k, pem);
+            assert_ne!(k, public);
         }
     }
 
@@ -530,9 +529,9 @@ mod tests {
                 old.metadata().unwrap().ino(),
                 "{why}: written into the old file"
             );
-            let (der, pem) = halves(&p);
-            assert!(matched(&der, &pem), "{why}");
-            assert_ne!((der, pem), before, "{why}");
+            let (private, public) = halves(&p);
+            assert!(matched(&private, &public), "{why}");
+            assert_ne!((private, public), before, "{why}");
             assert_eq!(custody.stored.borrow().len(), 2, "{why}");
             assert_eq!(
                 place(&p, &custody, &hobi(), false).await.unwrap(),
@@ -608,16 +607,16 @@ mod tests {
         let p = pair(&h);
         let custody = FileCustody::default();
         place(&p, &custody, &hobi(), false).await.unwrap();
-        let (_, pem) = halves(&p);
-        std::fs::write(p.pub_path(&hobi()), format!("{pem}\n")).unwrap();
+        let (_, public) = halves(&p);
+        std::fs::write(p.pub_path(&hobi()), [&public[..], b"\n"].concat()).unwrap();
         assert_eq!(check(&p, &hobi(), false).unwrap(), SealKeyAction::Generate);
         assert_eq!(
             place(&p, &custody, &hobi(), false).await.unwrap(),
             SealKeyAction::Generate
         );
-        let (der, pem2) = halves(&p);
-        assert!(matched(&der, &pem2));
-        assert_eq!(pem2.len(), maknae_seal::SEAL_PUB_PEM_LEN);
+        let (private, public2) = halves(&p);
+        assert!(matched(&private, &public2));
+        assert_eq!(public2.len(), maknae_seal::SEAL_PUB_LEN);
     }
 
     #[tokio::test]
@@ -626,15 +625,15 @@ mod tests {
         let p = pair(&h);
         let custody = FileCustody::default();
         place(&p, &custody, &hobi(), false).await.unwrap();
-        let (der, pem) = halves(&p);
+        let (private, public) = halves(&p);
         assert_eq!(
             place(&p, &custody, &hobi(), true).await.unwrap(),
             SealKeyAction::Generate
         );
-        let (der2, pem2) = halves(&p);
-        assert_ne!(der2, der);
-        assert_ne!(pem2, pem);
-        assert!(matched(&der2, &pem2));
+        let (private2, public2) = halves(&p);
+        assert_ne!(private2, private);
+        assert_ne!(public2, public);
+        assert!(matched(&private2, &public2));
     }
 
     #[tokio::test]
@@ -685,7 +684,7 @@ mod tests {
             p.pub_path(&hobi()),
             h.egress.join("agents").join("hobi.seal.pub")
         );
-        assert_eq!(file.len(), maknae_seal::SEAL_PUB_PEM_LEN as u64);
+        assert_eq!(file.len(), maknae_seal::SEAL_PUB_LEN as u64);
     }
 
     #[tokio::test]

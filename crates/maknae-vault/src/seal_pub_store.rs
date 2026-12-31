@@ -2,7 +2,7 @@ use crate::VaultError;
 use maknae_io::{AnchorRequired, IoError, IoKind, TargetRequired};
 use std::path::Path;
 
-pub const MAX_SEAL_PUB_BYTES: usize = 215;
+pub const MAX_SEAL_PUB_BYTES: usize = 1568;
 pub const MAX_PUBLIC_ISSUER_BYTES: usize = 16_384;
 const NO_GROUP_OTHER_WRITE: u32 = 0o022;
 
@@ -226,8 +226,8 @@ mod tests {
     }
 
     #[test]
-    fn the_seal_pub_bound_is_the_canonical_pem_length() {
-        assert_eq!(MAX_SEAL_PUB_BYTES, maknae_seal::SEAL_PUB_PEM_LEN);
+    fn the_seal_pub_bound_is_the_encapsulation_key_length() {
+        assert_eq!(MAX_SEAL_PUB_BYTES, maknae_seal::SEAL_PUB_LEN);
     }
 
     #[test]
@@ -323,7 +323,7 @@ mod tests {
                 mode_mask: Some(0o022),
                 nlink_exactly_one: true,
                 regular_file: true,
-                max_bytes: Some(215)
+                max_bytes: Some(1568)
             }
         );
         assert_eq!(seal_pub_dir_required(501).owner, Some(501));
@@ -388,8 +388,8 @@ mod tests {
             },
             IoError::TargetTooLarge {
                 path: path.into(),
-                limit: 215,
-                actual: 216,
+                limit: 1568,
+                actual: 1569,
             },
         ] {
             assert!(

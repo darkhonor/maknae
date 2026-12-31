@@ -18,7 +18,7 @@ pub const EGRESS_IDENTITY_KEY_CRED_NAME: &str = "maknae-egress-identity-key";
 pub const PROXY_IDENTITY_KEY_CRED_NAME: &str = "maknae-proxy-identity-key";
 pub const AGENT_IDENTITY_KEY_CRED_NAME: &str = "maknae-agent-identity-key";
 pub const HELPER_IDENTITY_KEY_CRED_NAME: &str = "maknae-helper-identity-key";
-pub const MAX_SEAL_KEY_BYTES: usize = 512;
+pub const SEAL_KEY_BYTES: usize = 3168;
 pub const GRAPH_KEY_CRED_NAME: &str = "maknaed-graph-key";
 pub const ISSUER_KEY_CRED_NAME: &str = "maknae-internal-issuer-key";
 pub const MAX_ISSUER_KEY_BYTES: usize = 512;
@@ -28,7 +28,7 @@ pub const GRAPH_KEY_BYTES: usize = 32;
 
 pub(crate) const GRAPH_KEY_LENGTH: &str = "not exactly 32 bytes";
 const GRAPH_KEY_NOT_HEX: &str = "not 64 lower-case hexadecimal characters";
-const SEAL_KEY_LENGTH: &str = "empty or over 512 bytes";
+const SEAL_KEY_LENGTH: &str = "not exactly 3168 bytes";
 const SEAL_KEY_NOT_HEX: &str = "not lower-case hexadecimal of even length";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,7 +212,7 @@ pub fn graph_key_from_hex(text: &str) -> Result<MaknaeSecret<[u8; GRAPH_KEY_BYTE
 }
 
 pub(crate) fn check_seal_key_len(n: usize) -> Result<(), VaultError> {
-    if !(1..=MAX_SEAL_KEY_BYTES).contains(&n) {
+    if n != SEAL_KEY_BYTES {
         return Err(VaultError::SealKey(SEAL_KEY_LENGTH));
     }
     Ok(())
@@ -242,13 +242,13 @@ pub(crate) fn exact_text(text: &str) -> Zeroizing<String> {
     owned
 }
 
-pub fn seal_key_to_hex(der: &[u8]) -> Result<MaknaeSecret, VaultError> {
-    MaknaeSecret::new(encode_hex(der)).map_err(|e| secret_error("seal key", e))
+pub fn seal_key_to_hex(key: &[u8]) -> Result<MaknaeSecret, VaultError> {
+    MaknaeSecret::new(encode_hex(key)).map_err(|e| secret_error("seal key", e))
 }
 
-pub(crate) fn seal_key_der(der: Zeroizing<Vec<u8>>) -> Result<MaknaeSecretBytes, VaultError> {
-    check_seal_key_len(der.len())?;
-    MaknaeSecretBytes::new(der).map_err(|e| secret_error("seal key", e))
+pub(crate) fn seal_key_bytes(key: Zeroizing<Vec<u8>>) -> Result<MaknaeSecretBytes, VaultError> {
+    check_seal_key_len(key.len())?;
+    MaknaeSecretBytes::new(key).map_err(|e| secret_error("seal key", e))
 }
 
 pub fn seal_key_from_hex(text: &str) -> Result<MaknaeSecretBytes, VaultError> {
@@ -257,7 +257,7 @@ pub fn seal_key_from_hex(text: &str) -> Result<MaknaeSecretBytes, VaultError> {
         return Err(VaultError::SealKey(SEAL_KEY_NOT_HEX));
     }
     check_seal_key_len(hex.len() / 2)?;
-    seal_key_der(decode_hex(hex)?)
+    seal_key_bytes(decode_hex(hex)?)
 }
 
 fn nibble(c: u8) -> Result<u8, VaultError> {
@@ -467,70 +467,79 @@ mod tests {
     }
 
     #[test]
-    fn a_seal_key_is_one_to_512_bytes() {
-        assert_eq!(MAX_SEAL_KEY_BYTES, 512);
-        assert!(check_seal_key_len(1).is_ok() && check_seal_key_len(MAX_SEAL_KEY_BYTES).is_ok());
-        for n in [0, MAX_SEAL_KEY_BYTES + 1] {
-            assert!(
-                matches!(check_seal_key_len(n), Err(VaultError::SealKey(_))),
-                "{n}"
-            );
+    fn a_seal_key_is_exactly_3168_bytes() {
+        assert_eq!(SEAL_KEY_BYTES, maknae_seal::SEAL_KEY_LEN);
+        assert!(seal_key_bytes(Zeroizing::new(vec![7; SEAL_KEY_BYTES])).is_ok());
+        assert!(seal_key_from_hex(&"07".repeat(SEAL_KEY_BYTES)).is_ok());
+        for n in [0, 512, SEAL_KEY_BYTES - 1, SEAL_KEY_BYTES + 1] {
+            for (from, got) in [
+                (
+                    "credential",
+                    seal_key_bytes(Zeroizing::new(vec![7; n])).err(),
+                ),
+                ("hex", seal_key_from_hex(&"07".repeat(n)).err()),
+            ] {
+                assert!(
+                    matches!(got, Some(VaultError::SealKey("not exactly 3168 bytes"))),
+                    "{n} bytes from {from}: {got:?}"
+                );
+            }
         }
     }
 
     #[test]
     fn the_hex_the_enroller_writes_is_the_hex_the_reader_accepts() {
         let key = maknae_seal::SealPrivateKey::generate().unwrap();
-        let der = key.to_pkcs8_der().unwrap();
-        let der = der.expose();
-        assert!(der.len() <= MAX_SEAL_KEY_BYTES);
-        let hex = seal_key_to_hex(der).unwrap();
-        assert_eq!(hex.expose().len(), 2 * der.len());
+        let bytes = key.to_bytes().unwrap();
+        let bytes = bytes.expose();
+        assert_eq!(bytes.len(), SEAL_KEY_BYTES);
+        let hex = seal_key_to_hex(bytes).unwrap();
+        assert_eq!(hex.expose().len(), 2 * SEAL_KEY_BYTES);
         let back = seal_key_from_hex(hex.expose()).unwrap();
-        assert!(back.expose() == der);
-        let (small, small_der) = (encode_hex(&[1, 2, 3]), decode_hex(b"010203").unwrap());
-        assert_eq!((small.capacity(), small_der.capacity()), (6, 3));
-        let encoded = encode_hex(der);
+        assert!(back.expose() == bytes);
+        let (small, small_bytes) = (encode_hex(&[1, 2, 3]), decode_hex(b"010203").unwrap());
+        assert_eq!((small.capacity(), small_bytes.capacity()), (6, 3));
+        let encoded = encode_hex(bytes);
         assert_eq!(encoded.capacity(), encoded.len());
-        assert_eq!(encoded.len(), 2 * der.len());
+        assert_eq!(encoded.len(), 2 * bytes.len());
         let decoded = decode_hex(encoded.as_bytes()).unwrap();
         assert_eq!(decoded.capacity(), decoded.len());
-        assert_eq!(decoded.as_slice(), der);
+        assert_eq!(decoded.as_slice(), bytes);
         assert_eq!(
             seal_key_to_hex(&[0x00, 0x0f, 0xa5, 0xff]).unwrap().expose(),
             "000fa5ff"
         );
         assert_eq!(
-            seal_key_from_hex("000fa5ff").unwrap().expose(),
+            decode_hex(b"000fa5ff").unwrap().as_slice(),
             [0x00, 0x0f, 0xa5, 0xff]
         );
-        assert_eq!(seal_key_from_hex("09af").unwrap().expose(), [0x09, 0xaf]);
-        assert_eq!(
-            seal_key_from_hex(&"ab".repeat(MAX_SEAL_KEY_BYTES))
-                .unwrap()
-                .expose()
-                .len(),
-            512
-        );
+        assert_eq!(decode_hex(b"09af").unwrap().as_slice(), [0x09, 0xaf]);
+        let mut mixed = "09af".repeat(SEAL_KEY_BYTES / 2);
+        mixed.replace_range(..4, "000f");
+        let got = seal_key_from_hex(&mixed).unwrap();
+        assert_eq!(got.expose().len(), SEAL_KEY_BYTES);
+        assert_eq!(got.expose()[..4], [0x00, 0x0f, 0x09, 0xaf]);
     }
 
     #[test]
     fn malformed_seal_key_hex_is_refused() {
-        let oversize = "00".repeat(MAX_SEAL_KEY_BYTES + 1);
-        for bad in [
-            "",
-            "0",
-            "abc",
-            "0g",
-            "AB",
-            "0A",
-            "0 00",
-            "zz",
-            oversize.as_str(),
+        let full = |lead: &str| format!("{lead}{}", "0".repeat(2 * SEAL_KEY_BYTES - lead.len()));
+        let oversize = "00".repeat(SEAL_KEY_BYTES + 1);
+        let odd = "0".repeat(2 * SEAL_KEY_BYTES - 1);
+        for (bad, why) in [
+            (String::new(), "not exactly 3168 bytes"),
+            (odd, "not lower-case hexadecimal of even length"),
+            (full("0g"), "not lower-case hexadecimal of even length"),
+            (full("AB"), "not lower-case hexadecimal of even length"),
+            (full("0A"), "not lower-case hexadecimal of even length"),
+            (full("0 "), "not lower-case hexadecimal of even length"),
+            (full("zz"), "not lower-case hexadecimal of even length"),
+            (oversize, "not exactly 3168 bytes"),
         ] {
             assert!(
-                matches!(seal_key_from_hex(bad), Err(VaultError::SealKey(_))),
-                "{bad:?}"
+                matches!(seal_key_from_hex(&bad), Err(VaultError::SealKey(w)) if w == why),
+                "{:?}",
+                &bad[..bad.len().min(8)]
             );
         }
     }
