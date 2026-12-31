@@ -118,7 +118,8 @@ change that would replace one of them, and `terraform destroy`. It does not guar
    certificate. `maknae enroll` writes that file from `--vault-ca` on every run, so install your
    Vault's CA there now and give enroll the same file. If the Vault that signs is **not** the one
    you pass to enroll as `--vault-url`, install its CA under another name in `/etc/maknae/tls/`
-   and change `ca_file`, or enroll overwrites it.
+   and change `ca_file`, or enroll overwrites it. Install it as step 2 does: root's and writable
+   by no one else, or `maknaed` and enroll both refuse it.
 4. Merge the output of `terraform output -raw tls` into `/etc/maknae/maknae.yaml`. It sets `ca:
    vault` on both sides and leaves each side's profile at its default. To keep Maknae's own CA for
    clients, leave out `external`. On Vault Enterprise, apply with `VAULT_NAMESPACE` set and add

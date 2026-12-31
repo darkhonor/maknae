@@ -42,14 +42,22 @@ struct Held {
 }
 
 impl VaultCa {
+    /// The client of the Vault `config` names, trusting `ca_pem`, the bytes read from its
+    /// `ca_file`.
     pub fn new(
         config: &VaultCaConfig,
+        ca_pem: &[u8],
         secret_id: MaknaeSecret,
         now: Clock,
     ) -> Result<Self, VaultError> {
         let VaultCaAuth::AppRole { mount, role_id } = &config.auth;
         Ok(Self {
-            api: VaultApi::in_namespace(&config.url, &config.ca_file, config.namespace.as_deref())?,
+            api: VaultApi::trusting(
+                &config.url,
+                &config.ca_file,
+                ca_pem,
+                config.namespace.as_deref(),
+            )?,
             url: config.url.clone(),
             auth_mount: mount.clone(),
             role_id: role_id.clone(),
@@ -791,6 +799,7 @@ mod tests {
                 MaknaeSecret::new(Zeroizing::new("0f1e2d3c-SECRETID".to_string())).unwrap();
             VaultCa::new(
                 &self.config,
+                self.stub.ca_pem.as_bytes(),
                 secret_id,
                 Box::new(move || *hands.lock().unwrap()),
             )
@@ -824,6 +833,34 @@ mod tests {
     }
 
     const DAY3: Duration = Duration::from_secs(259_200);
+
+    #[tokio::test]
+    async fn the_client_trusts_the_bytes_it_is_given_and_does_not_read_the_file_again() {
+        let rig = Rig::new(&[200], &[200], None);
+        let secret = || MaknaeSecret::new(Zeroizing::new("s".to_string())).unwrap();
+        let e = VaultCa::new(
+            &rig.config,
+            b"SENTINEL not a certificate",
+            secret(),
+            Box::new(Instant::now),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(&e, VaultError::Io { path, .. } if *path == rig.config.ca_file),
+            "{e:?}"
+        );
+        std::fs::write(&rig.config.ca_file, "SENTINEL not a certificate").unwrap();
+        let ca = VaultCa::new(
+            &rig.config,
+            rig.stub.ca_pem.as_bytes(),
+            secret(),
+            Box::new(Instant::now),
+        )
+        .unwrap();
+        ca.log_in().await.unwrap();
+        assert_eq!(rig.logins(), 1);
+    }
 
     #[tokio::test]
     async fn the_request_carries_the_name_and_lifetime_asked_and_the_namespace_when_set() {
@@ -888,6 +925,7 @@ mod tests {
         slashed.url.push('/');
         let ca = VaultCa::new(
             &slashed,
+            bare.stub.ca_pem.as_bytes(),
             MaknaeSecret::new(Zeroizing::new("s".to_string())).unwrap(),
             Box::new(Instant::now),
         )
@@ -1014,6 +1052,7 @@ mod tests {
         gone.url = "https://127.0.0.1:1".into();
         let ca = VaultCa::new(
             &gone,
+            rig.stub.ca_pem.as_bytes(),
             MaknaeSecret::new(Zeroizing::new("s".to_string())).unwrap(),
             Box::new(Instant::now),
         )

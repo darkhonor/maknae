@@ -1229,6 +1229,7 @@ mod tests {
             url: VAULT_AT.into(),
             namespace: None,
             ca: PathBuf::from("/etc/maknae/tls/vault-ca.crt"),
+            pem: Vec::new(),
         };
         let i = daemon_login::Intake {
             minting,

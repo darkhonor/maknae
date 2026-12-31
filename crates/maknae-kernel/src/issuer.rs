@@ -2187,9 +2187,13 @@ mod tests {
         let secret_id =
             maknae_io::MaknaeSecret::new(maknae_io::Zeroizing::new("SENTINEL-SECRETID".into()))
                 .unwrap();
-        let vault =
-            maknae_vault::VaultCa::new(&config, secret_id, Box::new(std::time::Instant::now))
-                .unwrap();
+        let vault = maknae_vault::VaultCa::new(
+            &config,
+            stub.ca_pem.as_bytes(),
+            secret_id,
+            Box::new(std::time::Instant::now),
+        )
+        .unwrap();
         let issuer = KernelIssuer::outside(Arc::new(vault), ca.trust(), TD, Arc::default());
         let recorder = Arc::new(Recorder::default());
         let trail = trail(&recorder);

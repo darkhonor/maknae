@@ -12848,6 +12848,7 @@ struct ExternalSeam {
 
 type OutsideOpener = fn(
     maknae_vault::VaultCaConfig,
+    Vec<u8>,
     maknae_io::MaknaeSecret,
 ) -> maknae_vault::standing::BoxFuture<
     'static,
@@ -12871,17 +12872,23 @@ fn production_secret_id(
 
 fn production_vault(
     config: maknae_vault::VaultCaConfig,
+    ca_pem: Vec<u8>,
     secret_id: maknae_io::MaknaeSecret,
 ) -> maknae_vault::standing::BoxFuture<'static, Result<Arc<dyn crate::issuer::OutsideCa>, String>> {
     Box::pin(async move {
-        let ca = maknae_vault::VaultCa::new(&config, secret_id, Box::new(std::time::Instant::now))
-            .map_err(|e| {
-                format!(
-                    "maknaed cannot reach the internal side's CA, Vault at {}, from its settings: \
+        let ca = maknae_vault::VaultCa::new(
+            &config,
+            &ca_pem,
+            secret_id,
+            Box::new(std::time::Instant::now),
+        )
+        .map_err(|e| {
+            format!(
+                "maknaed cannot reach the internal side's CA, Vault at {}, from its settings: \
                      {e}; correct tls.internal.vault, then start maknaed",
-                    config.url
-                )
-            })?;
+                config.url
+            )
+        })?;
         ca.log_in()
             .await
             .map_err(|e| vault_unreached(&config, &e))?;
@@ -14148,6 +14155,7 @@ enum Custody<'a> {
     VaultSecretId(
         maknae_vault::DaemonSecretSource,
         &'a maknae_vault::VaultCaConfig,
+        Vec<u8>,
     ),
 }
 
@@ -14772,10 +14780,23 @@ async fn boot_after_sink(
         (maknae_vault::CaChoice::Maknae, _) => Custody::IssuerKey(
             (seams.issuer_source)(config_dir).map_err(|e| RunError::Other(e.to_string()))?,
         ),
-        (maknae_vault::CaChoice::Vault, Some(vault)) => Custody::VaultSecretId(
-            (seams.vault.secret_id)(config_dir).map_err(|e| RunError::Other(e.to_string()))?,
-            vault,
-        ),
+        (maknae_vault::CaChoice::Vault, Some(vault)) => {
+            let ca_pem =
+                maknae_vault::load_owned_bundle(&vault.ca_file, owner, &from).map_err(|e| {
+                    refused(
+                        format!(
+                            "tls.internal.vault.ca_file {}: {e}",
+                            vault.ca_file.display()
+                        )
+                        .into(),
+                    )
+                })?;
+            Custody::VaultSecretId(
+                (seams.vault.secret_id)(config_dir).map_err(|e| RunError::Other(e.to_string()))?,
+                vault,
+                ca_pem,
+            )
+        }
         (maknae_vault::CaChoice::Vault, None) | (maknae_vault::CaChoice::CertManager, _) => {
             return Err(RunError::Other(format!(
                 "tls.internal.ca: {} cannot sign maknaed's leaves",
@@ -14797,7 +14818,7 @@ async fn boot_after_sink(
                 crate::posture::boot_reason(plane_key, source),
             )
         }
-        Custody::VaultSecretId(secret_id, _) => {
+        Custody::VaultSecretId(secret_id, _, _) => {
             let source = crate::posture::CredentialSource::from(secret_id);
             let target = crate::posture::expected_secret_id_target(secret_id, config_dir);
             (
@@ -14855,10 +14876,10 @@ async fn boot_after_sink(
             desired.leaves(),
         )
         .map_err(RunError::Other)?,
-        Custody::VaultSecretId(secret_id, vault) => {
+        Custody::VaultSecretId(secret_id, vault, ca_pem) => {
             let secret_id = maknae_vault::read_daemon_secret_id(&secret_id)
                 .map_err(|e| RunError::Other(e.to_string()))?;
-            let outside = (seams.vault.open)(vault.clone(), secret_id)
+            let outside = (seams.vault.open)(vault.clone(), ca_pem, secret_id)
                 .await
                 .map_err(RunError::Other)?;
             crate::issuer::KernelIssuer::outside(
@@ -21990,6 +22011,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
 
     pub(super) fn no_vault(
         _: maknae_vault::VaultCaConfig,
+        _: Vec<u8>,
         _: maknae_io::MaknaeSecret,
     ) -> maknae_vault::standing::BoxFuture<'static, Result<Arc<dyn crate::issuer::OutsideCa>, String>>
     {
@@ -22400,6 +22422,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
 
     fn site_vault(
         _: maknae_vault::VaultCaConfig,
+        _: Vec<u8>,
         _: maknae_io::MaknaeSecret,
     ) -> maknae_vault::standing::BoxFuture<'static, Result<Arc<dyn crate::issuer::OutsideCa>, String>>
     {
@@ -22408,6 +22431,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
 
     fn misnaming_vault(
         _: maknae_vault::VaultCaConfig,
+        _: Vec<u8>,
         _: maknae_io::MaknaeSecret,
     ) -> maknae_vault::standing::BoxFuture<'static, Result<Arc<dyn crate::issuer::OutsideCa>, String>>
     {
@@ -22634,6 +22658,74 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             assert!(stub.seen().is_empty(), "{tag}: {:?}", stub.seen());
             assert_eq!(denied_start(&d), said, "{tag}");
         }
+    }
+
+    fn unread_secret_id(
+        _: &Path,
+    ) -> Result<maknae_vault::DaemonSecretSource, maknae_vault::VaultError> {
+        panic!("the SecretID is not reached")
+    }
+
+    #[test]
+    fn a_vault_ca_file_writable_by_others_stops_maknaed_before_its_secret_id() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = env_lock();
+        let d = vault_fixture(
+            "vault-ca-owner",
+            "https://vault.site.test:8200",
+            site_ca().pem(),
+        );
+        let file = d.0.join("tls").join("vault-ca.crt");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let seams = BootSeams {
+            vault: VaultSeam {
+                secret_id: unread_secret_id,
+                open: no_vault,
+            },
+            ..vault_seams(no_vault)
+        };
+        let r = block_on_run_inner_with(&d.0, seams);
+        let said = format!(
+            "tls.internal.vault.ca_file {}: the CA pin {} cannot be trusted",
+            file.display(),
+            file.display()
+        );
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with(&said)),
+            "{r:?}"
+        );
+        assert!(denied_start(&d).starts_with(&said));
+        assert!(trail_of(&d, "audit.jsonl")
+            .iter()
+            .all(|r| r.action != "posture"));
+    }
+
+    fn vault_given_the_file(
+        config: maknae_vault::VaultCaConfig,
+        ca_pem: Vec<u8>,
+        _: maknae_io::MaknaeSecret,
+    ) -> maknae_vault::standing::BoxFuture<'static, Result<Arc<dyn crate::issuer::OutsideCa>, String>>
+    {
+        assert_eq!(ca_pem, site_ca().pem().as_bytes());
+        assert_eq!(std::fs::read(&config.ca_file).unwrap(), ca_pem);
+        site_vault(
+            config,
+            ca_pem,
+            maknae_io::MaknaeSecret::new(maknae_io::Zeroizing::new("x".into())).unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_vault_client_is_given_the_bytes_of_the_file_that_was_checked() {
+        let _g = env_lock();
+        let d = vault_fixture(
+            "vault-ca-bytes",
+            "https://vault.site.test:8200",
+            site_ca().pem(),
+        );
+        let r = block_on_run_inner_with(&d.0, vault_seams(vault_given_the_file));
+        assert!(unbound_start(&r), "{r:?}");
+        assert_eq!(issued_in(&d), 1);
     }
 
     #[test]

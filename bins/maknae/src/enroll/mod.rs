@@ -2998,7 +2998,7 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
                 token_file: args.token_file.as_deref(),
                 selinux,
             },
-            maknae_io::presence,
+            daemon_login::read_ca,
         )
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?,
         None => daemon_login::Target::Nothing,
@@ -3072,15 +3072,17 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
                 url: vault_url.to_string(),
                 namespace: None,
                 ca: vault_ca_path.to_path_buf(),
+                pem: maknae_vault::read_vault_ca(vault_ca_path)?,
             },
             daemon: daemon_vault,
         },
         |first| intake_token(args, locale, first),
         |at| prompt_token(&daemon_login::prompt(locale, at)),
         |at, t| {
-            Ok(maknae_vault::OperatorClient::in_namespace(
+            Ok(maknae_vault::OperatorClient::trusting(
                 &at.url,
                 &at.ca,
+                &at.pem,
                 t,
                 at.namespace.as_deref(),
             )?)
@@ -4866,6 +4868,7 @@ mod tests {
             url: "https://enroll.example:8200".into(),
             namespace: None,
             ca: PathBuf::from("/root/vault-ca.pem"),
+            pem: Vec::new(),
         };
         assert_eq!(
             first_prompt(Locale::EnUs, Some(&at)),

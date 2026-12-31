@@ -52,9 +52,20 @@ impl VaultApi {
         namespace: Option<&str>,
     ) -> Result<Self, VaultError> {
         assert_fips_provider()?;
+        Self::trusting(url, vault_ca, &crate::read_storage(vault_ca)?, namespace)
+    }
+
+    /// As [`Self::in_namespace`], trusting `pem`, the bytes read from `vault_ca`.
+    pub fn trusting(
+        url: &str,
+        vault_ca: &Path,
+        pem: &[u8],
+        namespace: Option<&str>,
+    ) -> Result<Self, VaultError> {
+        assert_fips_provider()?;
         let base = ApiBase::new(url)?;
         let namespace = namespace.map(namespace_header).transpose()?;
-        let http = crate::http::hardened_http_client(vault_ca, VAULT_API_TIMEOUT)?;
+        let http = crate::http::hardened_http_client_from(vault_ca, pem, VAULT_API_TIMEOUT)?;
         Ok(Self {
             base,
             http,

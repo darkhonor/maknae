@@ -74,6 +74,23 @@ pub fn load_owned_certificate(path: &Path, owner: u32, from: &Path) -> Result<Ve
     cert_der_from_pem(&bytes)
 }
 
+/// The bytes of the file at `path`, once it and every directory and link from `from` down to it
+/// belong to `owner` and none of them is writable by group or others.
+pub fn load_owned_bundle(path: &Path, owner: u32, from: &Path) -> Result<Vec<u8>, VaultError> {
+    maknae_io::root_owned_target_from(from, path, owner, maknae_io::Kind::File).map_err(|e| {
+        VaultError::UntrustedCaPin {
+            detail: e.to_string(),
+            path: path.to_path_buf(),
+        }
+    })?;
+    Ok(crate::read_storage(path)?.to_vec())
+}
+
+/// The bytes of the Vault CA file at `path`, read as the Vault clients read it.
+pub fn read_vault_ca(path: &Path) -> Result<Vec<u8>, VaultError> {
+    Ok(crate::read_storage(path)?.to_vec())
+}
+
 /// The raw subject public key a DER certificate holds.
 pub fn certificate_public_key(der: &[u8]) -> Result<Vec<u8>, VaultError> {
     crate::verify::whole_certificate(der)
@@ -219,6 +236,31 @@ mod tests {
         );
         d.write("issuing-ca.crt", format!("{padded}\n"));
         assert!(load_owned_certificate(&path, me, &d.0).is_err());
+    }
+
+    #[test]
+    fn an_owned_bundle_is_its_bytes_under_the_pins_owner_rule() {
+        let d = TempDir::new("owned-bundle");
+        let bundle = format!("{}{}", self_signed_pem(), self_signed_pem());
+        let path = d.0.join("tls").join("vault-ca.crt");
+        let me = maknae_io::effective_uid();
+        d.write("vault-ca.crt", &bundle);
+        assert_eq!(
+            load_owned_bundle(&path, me, &d.0).unwrap(),
+            bundle.as_bytes()
+        );
+        let untrusted = |owner: u32| match load_owned_bundle(&path, owner, &d.0) {
+            Err(e @ VaultError::UntrustedCaPin { .. }) => e.to_string(),
+            other => panic!("{other:?}"),
+        };
+        assert!(untrusted(me + 1).contains(&path.display().to_string()));
+        std::fs::set_permissions(d.0.join("tls"), std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(untrusted(me).contains(&path.display().to_string()));
+        std::fs::set_permissions(d.0.join("tls"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(untrusted(me).contains(&path.display().to_string()));
+        std::fs::remove_file(&path).unwrap();
+        assert!(untrusted(me).contains(&path.display().to_string()));
     }
 
     #[test]

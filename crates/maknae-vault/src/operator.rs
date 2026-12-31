@@ -97,6 +97,12 @@ impl OperatorClient {
         token: &MaknaeSecret,
         namespace: Option<&str>,
     ) -> Result<Self, VaultError> {
+        Self::preflight(url, namespace)?;
+        let pem = crate::read_storage(ca_path)?;
+        Self::trusting(url, ca_path, &pem, token, namespace)
+    }
+
+    fn preflight(url: &str, namespace: Option<&str>) -> Result<(), VaultError> {
         if let Some(namespace) = namespace {
             crate::transit::service_mount("Vault namespace", namespace)?;
         }
@@ -105,7 +111,18 @@ impl OperatorClient {
         // found this the one constructor without it): a plaintext address is
         // refused by NAME here, before the operator token and three SecretIDs
         // would ride it. vaultrs's `address()` setter unwraps a URL parse.
-        crate::config::validate_vault_url(url)?;
+        crate::config::validate_vault_url(url)
+    }
+
+    /// As [`Self::in_namespace`], trusting `pem`, the bytes read from `ca_path`.
+    pub fn trusting(
+        url: &str,
+        ca_path: &std::path::Path,
+        pem: &[u8],
+        token: &MaknaeSecret,
+        namespace: Option<&str>,
+    ) -> Result<Self, VaultError> {
+        Self::preflight(url, namespace)?;
         // A HARD per-request HTTP timeout on every Vault operation this client makes
         // during `maknae enroll` (role-id read, secret-id mint/destroy, CA-chain
         // fetch) — matches `secrets_login.rs`'s `login_settings` exactly (same
@@ -115,7 +132,7 @@ impl OperatorClient {
         // surfacing as an ordinary retryable/abortable error.
         let settings = VaultClientSettingsBuilder::default()
             .address(url)
-            .ca_certs(vec![ca_path.to_string_lossy().to_string()])
+            .ca_certs(Vec::new())
             .token(token.expose())
             // Stated, not defaulted (#240b self-review): vaultrs fills an unset
             // `verify` from VAULT_SKIP_VERIFY and turns verification OFF for
@@ -140,7 +157,13 @@ impl OperatorClient {
         })?;
         // #240b (codex review): same downgrade protection as the two planes'
         // clients — no redirects, HTTPS only, no proxy (`http.rs`).
-        crate::http::harden(&mut inner, url, ca_path, std::time::Duration::from_secs(30))?;
+        crate::http::harden_from(
+            &mut inner,
+            url,
+            ca_path,
+            pem,
+            std::time::Duration::from_secs(30),
+        )?;
         Ok(Self { inner })
     }
 
@@ -536,6 +559,35 @@ mod tests {
         assert_eq!(
             stub.tokens_seen().last().map(|(_, t)| t.as_str()),
             Some("hvs.OP")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_trusting_bytes_does_not_read_its_file_again() {
+        let stub = crate::stub_vault::StubVault::start(|_, path| {
+            match path {
+            "/v1/auth/maknae-approle/role/maknaed/role-id" => (200, r#"{"request_id":"q","lease_id":"","renewable":false,"lease_duration":0,"data":{"role_id":"role-1"},"wrap_info":null,"warnings":null,"auth":null}"#.to_string()),
+            _ => (404, "{}".to_string()),
+        }
+        });
+        let ca = ca_file(&stub);
+        let token = operator_token(Zeroizing::new("hvs.OP".into())).unwrap();
+        let junk = OperatorClient::trusting(&stub.url, ca.path(), b"SENTINEL", &token, None);
+        assert!(
+            matches!(&junk, Err(VaultError::Io { path, .. }) if path == ca.path()),
+            "{:?}",
+            junk.err()
+        );
+        std::fs::write(ca.path(), "SENTINEL").unwrap();
+        let client =
+            OperatorClient::trusting(&stub.url, ca.path(), stub.ca_pem.as_bytes(), &token, None)
+                .unwrap();
+        assert_eq!(
+            client
+                .read_role_id("maknae-approle", "maknaed")
+                .await
+                .unwrap(),
+            "role-1"
         );
     }
 

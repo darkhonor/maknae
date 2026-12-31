@@ -83,15 +83,34 @@ impl LoginVault {
         same_url(&self.url, &other.url) && self.namespace == other.namespace
     }
 
-    /// The CA file enroll trusts this Vault with: `--vault-ca` when the file is the copy this
-    /// enroll writes from it, otherwise the file itself.
-    pub(crate) fn trusted_with(&self, vault_ca_flag: &Path) -> PathBuf {
+    /// The CA file enroll trusts this Vault with, and the rule it is read under: `--vault-ca`
+    /// when the file is the copy this enroll writes from it, otherwise the file itself.
+    pub(crate) fn trusted_with(&self, vault_ca_flag: &Path) -> (PathBuf, CaRule) {
         if self.ca_file == Path::new(VAULT_CA_COPY) {
-            vault_ca_flag.to_path_buf()
+            (vault_ca_flag.to_path_buf(), CaRule::Flag)
         } else {
-            self.ca_file.clone()
+            (self.ca_file.clone(), CaRule::Owned)
         }
     }
+}
+
+/// How enroll reads the CA file it trusts a Vault with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaRule {
+    /// The file `maknaed` reads, under the owner rule `maknaed` holds it to.
+    Owned,
+    /// `--vault-ca`, which this enroll copies to the file `maknaed` reads.
+    Flag,
+}
+
+/// The bytes of the CA file at `path`: under [`CaRule::Owned`], once it and every directory
+/// above it are root's and writable by no one else, as `maknaed` checks it.
+pub(crate) fn read_ca(path: &Path, rule: CaRule) -> Result<Vec<u8>, String> {
+    match rule {
+        CaRule::Owned => maknae_vault::load_owned_bundle(path, 0, Path::new("/")),
+        CaRule::Flag => maknae_vault::read_vault_ca(path),
+    }
+    .map_err(|e| e.to_string())
 }
 
 fn named(url: &str, namespace: Option<&str>) -> String {
@@ -516,31 +535,30 @@ fn check_recorded(
     Ok(())
 }
 
-/// Where enroll reaches a Vault, and with which CA file.
+/// Where enroll reaches a Vault, and the CA file it trusts it with, as read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VaultAt {
     pub url: String,
     pub namespace: Option<String>,
     pub ca: PathBuf,
+    pub pem: Vec<u8>,
 }
 
-/// The Vault `vault` names and the CA file enroll trusts it with; the error says why that file
-/// cannot be used.
+/// The Vault `vault` names and the CA file enroll trusts it with, read through `read`; the error
+/// says why that file cannot be used.
 pub(crate) fn vault_at(
     vault: LoginVault,
     vault_ca_flag: &Path,
-    present: impl Fn(&Path) -> std::io::Result<bool>,
+    read: impl Fn(&Path, CaRule) -> Result<Vec<u8>, String>,
 ) -> Result<VaultAt, String> {
-    let ca = vault.trusted_with(vault_ca_flag);
-    match present(&ca) {
-        Ok(true) => Ok(VaultAt {
-            url: vault.url,
-            namespace: vault.namespace,
-            ca,
-        }),
-        Ok(false) => Err(format!("{} does not exist", ca.display())),
-        Err(e) => Err(format!("{}: {e}", ca.display())),
-    }
+    let (ca, rule) = vault.trusted_with(vault_ca_flag);
+    let pem = read(&ca, rule).map_err(|e| format!("{}: {e}", ca.display()))?;
+    Ok(VaultAt {
+        url: vault.url,
+        namespace: vault.namespace,
+        ca,
+        pem,
+    })
 }
 
 /// What [`prepare`] decides from.
@@ -568,7 +586,7 @@ pub(crate) enum Target {
 pub(crate) fn prepare(
     step: &DaemonStep,
     r: &Reach<'_>,
-    present: impl Fn(&Path) -> std::io::Result<bool>,
+    read: impl Fn(&Path, CaRule) -> Result<Vec<u8>, String>,
 ) -> Result<Target, EnrollError> {
     match step {
         DaemonStep::Clean(_) => Ok(Target::Nothing),
@@ -579,7 +597,7 @@ pub(crate) fn prepare(
                     config.url
                 )));
             }
-            let at = vault_at(LoginVault::of(config), r.vault_ca_flag, present).map_err(|why| {
+            let at = vault_at(LoginVault::of(config), r.vault_ca_flag, &read).map_err(|why| {
                 EnrollError::State(format!(
                     "tls.internal.vault.ca_file {why}; nothing was changed"
                 ))
@@ -603,7 +621,7 @@ pub(crate) fn prepare(
                 state.display(),
                 record.vault.named()
             );
-            let at = match vault_at(record.vault.clone(), r.vault_ca_flag, present) {
+            let at = match vault_at(record.vault.clone(), r.vault_ca_flag, &read) {
                 Ok(at) => at,
                 Err(why) => return Ok(Target::HostOnly(format!("{names}, whose CA file {why}"))),
             };
@@ -1879,7 +1897,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(matches!(step, DaemonStep::Withdraw(..)));
-        let target = prepare(&step, &reach(true, None), |_| Ok(true)).unwrap();
+        let target = prepare(&step, &reach(true, None), read_pem).unwrap();
         assert_eq!(
             target,
             Target::Vault(at(
@@ -1903,11 +1921,9 @@ mod tests {
         h.write_record(&["acc-new"], recorded);
         let step = plan(&TlsConfig::default(), h.again()).unwrap().unwrap();
         let state = h.files.state_path().display().to_string();
-        let no_ca = prepare(&step, &reach(true, None), |_| Ok(false)).unwrap();
-        let no_terminal = prepare(&step, &reach(false, Some(Path::new("/root/t"))), |_| {
-            Ok(true)
-        })
-        .unwrap();
+        let no_ca = prepare(&step, &reach(true, None), absent).unwrap();
+        let no_terminal =
+            prepare(&step, &reach(false, Some(Path::new("/root/t"))), read_pem).unwrap();
         for target in [&no_ca, &no_terminal] {
             assert!(
                 matches!(target, Target::HostOnly(why) if why.contains(&state) && why.contains("https://old-ca.example:8200")),
@@ -1948,7 +1964,7 @@ mod tests {
         let h = host("withdraw-token");
         h.write_record(&["acc-old"], LoginVault::of(&config(URL, None)));
         let step = plan(&TlsConfig::default(), h.again()).unwrap().unwrap();
-        let shared = |terminal, file| prepare(&step, &reach_at(URL, terminal, file), |_| Ok(true));
+        let shared = |terminal, file| prepare(&step, &reach_at(URL, terminal, file), read_pem);
         assert!(matches!(shared(true, None).unwrap(), Target::Vault(_)));
         assert!(matches!(
             shared(false, Some(Path::new("/root/t"))).unwrap(),
@@ -1972,7 +1988,7 @@ mod tests {
             let step = plan(&TlsConfig::default(), h.again()).unwrap().unwrap();
             assert!(matches!(step, DaemonStep::Clean(_)), "{which}");
             assert_eq!(
-                prepare(&step, &reach(false, None), |_| Ok(true)).unwrap(),
+                prepare(&step, &reach(false, None), read_pem).unwrap(),
                 Target::Nothing
             );
             let fake = Fake::default();
@@ -2140,24 +2156,27 @@ mod tests {
         let mut copy = config(URL, Some("team-a"));
         copy.ca_file = PathBuf::from("/etc/maknae/tls/vault-ca.crt");
         let checked = RefCell::new(Vec::new());
-        let present = |p: &Path| {
-            checked.borrow_mut().push(p.to_path_buf());
-            Ok(true)
+        let read = |p: &Path, rule: CaRule| {
+            checked.borrow_mut().push((p.to_path_buf(), rule));
+            read_pem(p, rule)
         };
         assert_eq!(
-            vault_at(LoginVault::of(&copy), flag, present).unwrap(),
+            vault_at(LoginVault::of(&copy), flag, read).unwrap(),
             at(URL, Some("team-a"), FLAG_CA)
         );
         assert_eq!(
-            vault_at(LoginVault::of(&config(URL, None)), flag, present).unwrap(),
+            vault_at(LoginVault::of(&config(URL, None)), flag, read).unwrap(),
             at(URL, None, CA_CA)
         );
         assert_eq!(
             *checked.borrow(),
-            [PathBuf::from(FLAG_CA), PathBuf::from(CA_CA)]
+            [
+                (PathBuf::from(FLAG_CA), CaRule::Flag),
+                (PathBuf::from(CA_CA), CaRule::Owned)
+            ]
         );
         let step = DaemonStep::Place(h.again(), config(URL, None));
-        let e = prepare(&step, &reach(true, None), |_| Ok(false))
+        let e = prepare(&step, &reach(true, None), absent)
             .unwrap_err()
             .to_string();
         assert!(
@@ -2166,11 +2185,9 @@ mod tests {
                 && e.contains("nothing was changed"),
             "{e}"
         );
-        let e = prepare(&step, &reach(true, None), |_| {
-            Err(std::io::Error::other("denied"))
-        })
-        .unwrap_err()
-        .to_string();
+        let e = prepare(&step, &reach(true, None), |_, _| Err("denied".to_string()))
+            .unwrap_err()
+            .to_string();
         assert!(e.contains(CA_CA) && e.contains("denied"), "{e}");
     }
 
@@ -2178,9 +2195,34 @@ mod tests {
     fn a_ca_file_that_is_the_vault_ca_copy_is_trusted_through_the_flag() {
         let flag = Path::new(FLAG_CA);
         let mut v = LoginVault::of(&config(URL, None));
-        assert_eq!(v.trusted_with(flag), PathBuf::from(CA_CA));
+        assert_eq!(v.trusted_with(flag), (PathBuf::from(CA_CA), CaRule::Owned));
         v.ca_file = PathBuf::from("/etc/maknae/tls/vault-ca.crt");
-        assert_eq!(v.trusted_with(flag), flag);
+        assert_eq!(v.trusted_with(flag), (flag.to_path_buf(), CaRule::Flag));
+    }
+
+    #[test]
+    fn the_file_maknaed_reads_is_refused_unless_root_owns_it_from_the_root_down() {
+        let (dir, _) = scratch_anchor("daemon-login-read-ca");
+        let file = dir.join("vault-ca.crt");
+        std::fs::write(&file, "SENTINEL-BUNDLE").unwrap();
+        let refused = read_ca(&file, CaRule::Owned).unwrap_err();
+        assert!(
+            refused.contains(&format!("the CA pin {} cannot be trusted", file.display())),
+            "{refused}"
+        );
+        assert_eq!(read_ca(&file, CaRule::Flag).unwrap(), b"SENTINEL-BUNDLE");
+    }
+
+    fn pem_of(p: &Path) -> Vec<u8> {
+        format!("pem of {}", p.display()).into_bytes()
+    }
+
+    fn read_pem(p: &Path, _: CaRule) -> Result<Vec<u8>, String> {
+        Ok(pem_of(p))
+    }
+
+    fn absent(p: &Path, _: CaRule) -> Result<Vec<u8>, String> {
+        Err(format!("{} does not exist", p.display()))
     }
 
     fn token(t: &str) -> MaknaeSecret {
@@ -2192,6 +2234,7 @@ mod tests {
             url: url.into(),
             namespace: namespace.map(str::to_string),
             ca: PathBuf::from(ca),
+            pem: pem_of(Path::new(ca)),
         }
     }
 
@@ -2386,7 +2429,7 @@ mod tests {
                 selinux: true,
                 ..reach_at(url, true, None)
             };
-            let e = prepare(&step, &selinux, |_| panic!("refused first"))
+            let e = prepare(&step, &selinux, |_, _| panic!("refused first"))
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -2396,7 +2439,7 @@ mod tests {
                 "{e}"
             );
             assert!(matches!(
-                prepare(&step, &reach_at(url, true, None), |_| Ok(true)).unwrap(),
+                prepare(&step, &reach_at(url, true, None), read_pem).unwrap(),
                 Target::Vault(_)
             ));
         }
@@ -2406,7 +2449,7 @@ mod tests {
             ..reach_at(URL, true, None)
         };
         assert!(matches!(
-            prepare(&step, &selinux, |_| Ok(true)).unwrap(),
+            prepare(&step, &selinux, read_pem).unwrap(),
             Target::Vault(_)
         ));
     }
@@ -2801,7 +2844,7 @@ mod tests {
             config("https://vault-ca.example:8300", Some("team-a")),
         );
         for file in [Some(Path::new("/root/token")), None] {
-            let e = prepare(&step, &reach_at(URL, false, file), |_| Ok(true))
+            let e = prepare(&step, &reach_at(URL, false, file), read_pem)
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -2812,12 +2855,12 @@ mod tests {
             assert_eq!(e.contains("--token-file"), file.is_some(), "{e}");
         }
         assert!(matches!(
-            prepare(&step, &reach_at(URL, true, None), |_| Ok(true)).unwrap(),
+            prepare(&step, &reach_at(URL, true, None), read_pem).unwrap(),
             Target::Vault(_)
         ));
         let shared = DaemonStep::Place(h.again(), config(URL, None));
         assert!(matches!(
-            prepare(&shared, &reach_at(URL, false, None), |_| Ok(true)).unwrap(),
+            prepare(&shared, &reach_at(URL, false, None), read_pem).unwrap(),
             Target::Vault(_)
         ));
     }
