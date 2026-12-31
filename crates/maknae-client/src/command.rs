@@ -95,14 +95,10 @@ pub fn parse_desk(line: &str) -> Typed {
 /// Splits what follows a line's one-byte prefix: the first word, the rest
 /// without the white space around it, and the byte of the line the rest starts at.
 fn word_and_args(rest: &str) -> (&str, &str, usize) {
-    match rest.find(char::is_whitespace) {
-        Some(at) => {
-            let after = &rest[at..];
-            let from = 1 + at + after.len() - after.trim_start().len();
-            (&rest[..at], after.trim(), from)
-        }
-        None => (rest, "", 1 + rest.len()),
-    }
+    let at = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let (word, after) = rest.split_at(at);
+    let from = 1 + at + after.len() - after.trim_start().len();
+    (word, after.trim(), from)
 }
 
 /// `args` starts at byte `from` of the line.
