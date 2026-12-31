@@ -3,7 +3,7 @@ use crate::control::ControlLayer;
 use crate::graph::{Graph, GraphBuilder, GraphError};
 use crate::kernel::{
     agent_key, ADMIN, ADVERSARY, AGENT, ATTR_ALIASES, ATTR_BASE, ATTR_CONFLICTS, ATTR_LIVE,
-    ATTR_NAME, ATTR_SHA256, ATTR_UID, ATTR_VALUE, BINDS, CLASSIFICATION_SYSTEM, CONFIG_SOURCE,
+    ATTR_NAME, ATTR_SHA384, ATTR_UID, ATTR_VALUE, BINDS, CLASSIFICATION_SYSTEM, CONFIG_SOURCE,
     CONTAINED, CONTAINMENT, DECLARED_BY, DECLARES, ENROLLS, INSTANCE, LEVEL, LEVEL_OF, PART_OF,
     ROLE, SCHEMA, SECTION, SUBJECT, SYNC_BASE, VOCABULARY_SOURCE_KEY,
 };
@@ -27,7 +27,7 @@ pub struct SubjectEntry {
 pub struct IdentityLayer {
     pub source: String,
     pub label: String,
-    pub bindings_sha256: Option<[u8; 32]>,
+    pub bindings_sha384: Option<[u8; 48]>,
     pub subjects: Vec<SubjectEntry>,
     /// Adversary names, with the contained uid each last resolved to, other than the
     /// name a contained subject carries itself.
@@ -79,7 +79,7 @@ pub fn claim_names(n: &NodeRecord) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Extracted {
     pub layer: IdentityLayer,
-    pub vocabulary_sha256: Option<[u8; 32]>,
+    pub vocabulary_sha384: Option<[u8; 48]>,
     pub unbound: Vec<u32>,
     pub baseline: Option<BaselineLayer>,
     pub sync: Option<SyncBase>,
@@ -160,7 +160,7 @@ pub fn hex(d: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub fn unhex(s: &str) -> Option<[u8; 32]> {
+pub fn unhex(s: &str) -> Option<[u8; 48]> {
     unhex_n(s)
 }
 
@@ -250,7 +250,7 @@ pub fn build(
     sync: Option<&SyncBase>,
     control: &ControlLayer,
     compiled: &CompiledSet,
-    vocabulary_sha256: [u8; 32],
+    vocabulary_sha384: [u8; 48],
     revision: u64,
     initiator: ProvenanceKind,
 ) -> Result<Graph, IdentityError> {
@@ -271,7 +271,7 @@ pub fn build(
     b = b.node(source);
 
     let mut vocab_attrs = Attrs::new();
-    vocab_attrs.insert(ATTR_SHA256.into(), AttrValue::Str(hex(&vocabulary_sha256)));
+    vocab_attrs.insert(ATTR_SHA384.into(), AttrValue::Str(hex(&vocabulary_sha384)));
     b = b.node(a.node(CONFIG_SOURCE, VOCABULARY_SOURCE_KEY.into(), vocab_attrs));
 
     let mut role_ids: BTreeMap<&str, NodeId> = BTreeMap::new();
@@ -292,9 +292,9 @@ pub fn build(
     }
 
     let mut section_id = None;
-    if let Some(d) = layer.bindings_sha256 {
+    if let Some(d) = layer.bindings_sha384 {
         let mut attrs = Attrs::new();
-        attrs.insert(ATTR_SHA256.into(), AttrValue::Str(hex(&d)));
+        attrs.insert(ATTR_SHA384.into(), AttrValue::Str(hex(&d)));
         let s = a.node(SECTION, bindings_section_key(&layer.source), attrs);
         let id = s.id;
         b = b.node(s).edge(a.edge(id, PART_OF, source_id));
@@ -405,7 +405,7 @@ fn build_baseline(
     bl: &BaselineLayer,
 ) -> Result<GraphBuilder, IdentityError> {
     let mut attrs = Attrs::new();
-    attrs.insert(ATTR_SHA256.into(), AttrValue::Str(hex(&bl.sha256)));
+    attrs.insert(ATTR_SHA384.into(), AttrValue::Str(hex(&bl.sha384)));
     if let Some(from) = &bl.moved_from {
         attrs.insert(ATTR_MOVED_FROM.into(), AttrValue::Str(from.clone()));
     }
@@ -464,21 +464,21 @@ fn str_attr<'a>(n: &'a NodeRecord, attr: &'static str) -> Result<&'a str, Identi
     }
 }
 
-fn digest_attr(n: &NodeRecord) -> Result<[u8; 32], IdentityError> {
-    unhex(str_attr(n, ATTR_SHA256)?).ok_or(IdentityError::BadAttr {
+fn digest_attr(n: &NodeRecord) -> Result<[u8; 48], IdentityError> {
+    unhex(str_attr(n, ATTR_SHA384)?).ok_or(IdentityError::BadAttr {
         node: n.id.0,
-        attr: ATTR_SHA256,
+        attr: ATTR_SHA384,
     })
 }
 
 pub fn extract(g: &Graph) -> Result<Extracted, IdentityError> {
     let mut layer = IdentityLayer::default();
-    let mut vocabulary_sha256 = None;
+    let mut vocabulary_sha384 = None;
     let mut unbound = Vec::new();
     let mut source = None;
     for n in g.nodes().iter().filter(|n| n.kind == CONFIG_SOURCE) {
         if n.key == VOCABULARY_SOURCE_KEY {
-            vocabulary_sha256 = Some(digest_attr(n)?);
+            vocabulary_sha384 = Some(digest_attr(n)?);
         } else if n.key == BASELINE_SOURCE_KEY {
             continue;
         } else if source.is_some() {
@@ -493,7 +493,7 @@ pub fn extract(g: &Graph) -> Result<Extracted, IdentityError> {
         }
     }
     if let Some(sec) = g.lookup(SECTION, &bindings_section_key(&layer.source)) {
-        layer.bindings_sha256 = Some(digest_attr(sec)?);
+        layer.bindings_sha384 = Some(digest_attr(sec)?);
     }
     for n in g.nodes().iter().filter(|n| n.kind == SUBJECT) {
         let uid = match n.attrs.get(ATTR_UID) {
@@ -559,7 +559,7 @@ pub fn extract(g: &Graph) -> Result<Extracted, IdentityError> {
     unbound.sort_unstable();
     Ok(Extracted {
         layer,
-        vocabulary_sha256,
+        vocabulary_sha384,
         unbound,
         baseline: crate::baseline::extract(g)?,
         sync: crate::sync::extract(g, source)?,
@@ -780,16 +780,16 @@ pub fn drops_explicit_bindings(
     file: &IdentityLayer,
     file_missing: bool,
 ) -> Option<&'static str> {
-    persisted.bindings_sha256?;
+    persisted.bindings_sha384?;
     let from_bindings_yaml = std::path::Path::new(&persisted.source).file_name()
         == Some(std::ffi::OsStr::new(BINDINGS_YAML));
-    if !from_bindings_yaml && file.bindings_sha256.is_none() {
+    if !from_bindings_yaml && file.bindings_sha384.is_none() {
         return Some(BINDINGS_NOT_MOVED);
     }
     if file_missing {
         return Some(BINDINGS_MISSING);
     }
-    if file.bindings_sha256.is_none() {
+    if file.bindings_sha384.is_none() {
         return Some(BINDINGS_KEY_DROPPED);
     }
     None
@@ -809,8 +809,8 @@ mod tests {
             agents: Default::default(),
             source: "/etc/maknae/authz.yaml".into(),
             label: "UNCLASSIFIED".into(),
-            bindings_sha256: bindings.map(|s| {
-                let mut d = [0u8; 32];
+            bindings_sha384: bindings.map(|s| {
+                let mut d = [0u8; 48];
                 d[..s.len()].copy_from_slice(s.as_bytes());
                 d
             }),
@@ -829,7 +829,7 @@ mod tests {
         crate::kernel::persisted_compiled_set("UNCLASSIFIED")
     }
 
-    const VOCAB: [u8; 32] = [9; 32];
+    const VOCAB: [u8; 48] = [9; 48];
 
     fn rebuild(
         g: &Graph,
@@ -884,7 +884,7 @@ mod tests {
             let mut want = l.clone();
             want.subjects.sort_by_key(|s| s.uid);
             assert_eq!(e.layer, want);
-            assert_eq!(e.vocabulary_sha256, Some(VOCAB));
+            assert_eq!(e.vocabulary_sha384, Some(VOCAB));
             assert!(e.unbound.is_empty());
             assert_eq!(g.revision(), 7);
             assert!(g.nodes().iter().all(|n| n.label == l.label));
@@ -927,7 +927,7 @@ mod tests {
         let v = g
             .lookup(crate::kernel::CONFIG_SOURCE, VOCABULARY_SOURCE_KEY)
             .unwrap();
-        assert_eq!(v.attrs.get(ATTR_SHA256), Some(&AttrValue::Str(hex(&VOCAB))));
+        assert_eq!(v.attrs.get(ATTR_SHA384), Some(&AttrValue::Str(hex(&VOCAB))));
         let sec = g
             .lookup(SECTION, &bindings_section_key("/etc/maknae/authz.yaml"))
             .unwrap();
@@ -1040,8 +1040,8 @@ mod tests {
         assert!(empty
             .lookup(SECTION, "/etc/maknae/authz.yaml#bindings")
             .is_some());
-        assert_eq!(extract(&none).unwrap().layer.bindings_sha256, None);
-        assert!(extract(&empty).unwrap().layer.bindings_sha256.is_some());
+        assert_eq!(extract(&none).unwrap().layer.bindings_sha384, None);
+        assert!(extract(&empty).unwrap().layer.bindings_sha384.is_some());
     }
 
     #[test]
@@ -1147,7 +1147,7 @@ mod tests {
             e,
             Extracted {
                 layer: IdentityLayer::default(),
-                vocabulary_sha256: None,
+                vocabulary_sha384: None,
                 unbound: vec![],
                 baseline: None,
                 sync: None,
@@ -1201,11 +1201,11 @@ mod tests {
             .unwrap()
             .id;
         let cases = [
-            (vocab, ATTR_SHA256, None),
-            (vocab, ATTR_SHA256, Some(AttrValue::Str("AB".repeat(32)))),
-            (vocab, ATTR_SHA256, Some(AttrValue::U64(1))),
-            (section, ATTR_SHA256, None),
-            (section, ATTR_SHA256, Some(AttrValue::Str("zz".into()))),
+            (vocab, ATTR_SHA384, None),
+            (vocab, ATTR_SHA384, Some(AttrValue::Str("AB".repeat(48)))),
+            (vocab, ATTR_SHA384, Some(AttrValue::U64(1))),
+            (section, ATTR_SHA384, None),
+            (section, ATTR_SHA384, Some(AttrValue::Str("zz".into()))),
             (subject, ATTR_UID, None),
             (subject, ATTR_UID, Some(AttrValue::Str("1000".into()))),
             (
@@ -1237,6 +1237,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(extract(&max).unwrap().layer.subjects[0].uid, u32::MAX);
+    }
+
+    #[test]
+    fn an_extracted_digest_of_another_width_is_refused() {
+        let g = build(
+            &layer(Some("x"), &[(1000, "alex", "admin")]),
+            None,
+            None,
+            &ControlLayer::default(),
+            &roles(),
+            VOCAB,
+            1,
+            ProvenanceKind::Seed,
+        )
+        .unwrap();
+        let vocab = g
+            .lookup(crate::kernel::CONFIG_SOURCE, VOCABULARY_SOURCE_KEY)
+            .unwrap()
+            .id;
+        let section = g
+            .lookup(SECTION, "/etc/maknae/authz.yaml#bindings")
+            .unwrap()
+            .id;
+        for id in [vocab, section] {
+            for width in [32, 47, 49, 64] {
+                let v = Some(AttrValue::Str("ab".repeat(width)));
+                assert_eq!(
+                    extract(&with_attr(&g, id, ATTR_SHA384, v)),
+                    Err(IdentityError::BadAttr {
+                        node: id.0,
+                        attr: ATTR_SHA384
+                    }),
+                    "{width} bytes"
+                );
+            }
+        }
     }
 
     fn regraph(
@@ -1361,27 +1397,27 @@ mod tests {
 
     #[test]
     fn hex_round_trips_and_refuses_uppercase_and_short() {
-        let d = [0xab; 32];
-        assert_eq!(hex(&d), "ab".repeat(32));
+        let d = [0xab; 48];
+        assert_eq!(hex(&d), "ab".repeat(48));
         assert_eq!(unhex(&hex(&d)), Some(d));
-        assert_eq!(unhex(&"AB".repeat(32)), None);
+        assert_eq!(unhex(&"AB".repeat(48)), None);
         assert_eq!(unhex("ab"), None);
-        let mut all = [0u8; 32];
+        let mut all = [0u8; 48];
         for (i, b) in all.iter_mut().enumerate() {
             *b = (i as u8).wrapping_mul(37);
         }
         assert_eq!(unhex(&hex(&all)), Some(all));
-        assert_eq!(hex(&[0x0f; 32]), "0f".repeat(32));
+        assert_eq!(hex(&[0x0f; 48]), "0f".repeat(48));
         assert_eq!(
-            unhex(&"0123456789abcdef".repeat(4)).unwrap()[..8],
+            unhex(&"0123456789abcdef".repeat(6)).unwrap()[..8],
             [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]
         );
-        assert_eq!(unhex(&format!("{}g", "a".repeat(63))), None);
-        assert_eq!(unhex(&format!("{}/", "a".repeat(63))), None);
-        assert_eq!(unhex(&format!("{}:", "a".repeat(63))), None);
-        assert_eq!(unhex(&format!("{}`", "a".repeat(63))), None);
+        assert_eq!(unhex(&format!("{}g", "a".repeat(95))), None);
+        assert_eq!(unhex(&format!("{}/", "a".repeat(95))), None);
+        assert_eq!(unhex(&format!("{}:", "a".repeat(95))), None);
+        assert_eq!(unhex(&format!("{}`", "a".repeat(95))), None);
         assert_eq!(unhex(&"a".repeat(65)), None);
-        assert_eq!(unhex(&"a".repeat(63)), None);
+        assert_eq!(unhex(&"a".repeat(95)), None);
     }
 
     #[test]
@@ -1427,7 +1463,7 @@ mod tests {
                 None,
                 &ControlLayer::default(),
                 &roles(),
-                [1; 32],
+                [1; 48],
                 1,
                 ProvenanceKind::Seed
             ),
@@ -1438,7 +1474,7 @@ mod tests {
             agents: Default::default(),
             source: "p".into(),
             label: String::new(),
-            bindings_sha256: None,
+            bindings_sha384: None,
             subjects: vec![],
         };
         assert!(matches!(
@@ -1448,7 +1484,7 @@ mod tests {
                 None,
                 &ControlLayer::default(),
                 &roles(),
-                [1; 32],
+                [1; 48],
                 1,
                 ProvenanceKind::Seed
             ),
@@ -1495,7 +1531,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            carried.bindings_sha256, file.bindings_sha256,
+            carried.bindings_sha384, file.bindings_sha384,
             "only subjects are carried"
         );
         assert_eq!(

@@ -879,7 +879,7 @@ Everything in `maknae.yaml` and `config.d/` is the **baseline**: every section, 
 
 ```bash
 maknae baseline-show                 # the changed settings, how they apply, and the set's hash
-maknae baseline-accept <hash>        # the 64-character hash baseline-show printed
+maknae baseline-accept <hash>        # the 96-character hash baseline-show printed
 ```
 
 `admin.baseline.show` renders each changed setting as `<section>.<path>: <old> -> <new>`, through the same rules as `maknae config-show`: a masked value renders `<value set>`, a missing side `<absent>`, and every change under a withheld setting (`core.handling`, `audit.au3_1`, `lake`) collapses into one line, `a suppressed setting changed (not disclosed)`. The hash binds the accepted baseline and the proposed one, so an accept names exactly the set that was shown: after any edit, or any other accept, the old hash is refused (`baseline accept refused: stale; run maknae baseline-show`) and nothing changes. The full hash appears only in `maknae baseline-show`'s reply; the audit trail carries its first 12 hex digits, and `maknae status` prints only `baseline: 1 pending (live)`, `(restart)` or `(invalid)`, as of the last start, applied reload or accept. `maknae baseline-show` always reads the files afresh.

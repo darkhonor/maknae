@@ -161,8 +161,8 @@ fn conflict_entry(text: &str) -> Result<BindingEntry, MirrorError> {
 }
 
 fn base_is_token(b: &str) -> bool {
-    match b.strip_prefix("sha256:") {
-        Some(hex) => hex.len() == 64 && hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')),
+    match b.strip_prefix("sha384:") {
+        Some(hex) => hex.len() == 96 && hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')),
         None => b == "absent" || b == "missing",
     }
 }
@@ -187,7 +187,7 @@ pub fn parse_mirror(text: &str) -> Result<Mirror, MirrorError> {
     let base = field(&mut lines, "# base: ", "no base line")?;
     if !base_is_token(base) {
         return Err(MirrorError::Header(
-            "the base is not absent, missing or sha256:<64 hex>",
+            "the base is not absent, missing or sha384:<96 hex>",
         ));
     }
     let count = field(&mut lines, "# conflicts: ", "no conflicts line")?
@@ -219,7 +219,7 @@ pub fn parse_mirror(text: &str) -> Result<Mirror, MirrorError> {
     Ok(mirror)
 }
 
-pub fn base_token(s: &Section, digest: fn(&[u8]) -> [u8; 32]) -> String {
+pub fn base_token(s: &Section, digest: fn(&[u8]) -> [u8; 48]) -> String {
     match s {
         Section::Missing => "missing".into(),
         Section::Absent => "absent".into(),
@@ -228,7 +228,7 @@ pub fn base_token(s: &Section, digest: fn(&[u8]) -> [u8; 32]) -> String {
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
-            format!("sha256:{hex}")
+            format!("sha384:{hex}")
         }
     }
 }
@@ -279,7 +279,7 @@ pub fn diff_lines(file: &Section, mirror: &Section) -> Vec<String> {
 pub fn plan_sync(
     m: &Mirror,
     file: &Section,
-    digest: fn(&[u8]) -> [u8; 32],
+    digest: fn(&[u8]) -> [u8; 48],
     config_dir: &str,
 ) -> SyncPlan {
     if m.header.config_dir != config_dir {
@@ -323,10 +323,10 @@ mod tests {
     use crate::parse_bindings;
     use std::collections::BTreeMap;
 
-    fn fake_digest(b: &[u8]) -> [u8; 32] {
-        let mut d = [0u8; 32];
+    fn fake_digest(b: &[u8]) -> [u8; 48] {
+        let mut d = [0u8; 48];
         for (i, x) in b.iter().enumerate() {
-            d[i % 32] ^= *x;
+            d[i % 48] ^= *x;
         }
         d
     }
@@ -373,7 +373,7 @@ mod tests {
         out
     }
 
-    fn plan_sync_etc(m: &Mirror, file: &Section, d: fn(&[u8]) -> [u8; 32]) -> SyncPlan {
+    fn plan_sync_etc(m: &Mirror, file: &Section, d: fn(&[u8]) -> [u8; 48]) -> SyncPlan {
         plan_sync(m, file, d, "/etc/maknae")
     }
 
@@ -446,8 +446,8 @@ mod tests {
         let s = Section::of(&parse_bindings(
             "schema_version: 1\nbindings:\n  adversary: [\"m\", {uid: 7}]\n  guest: []\n  user: [\"z\", \"a\"]\n  admin: [\"r\"]\n",
         ).unwrap());
-        assert_eq!(render_mirror(&MirrorHeader { revision: 3, config_dir: "/etc/maknae".into(), base: format!("sha256:{}", "0".repeat(64)), conflicts: [BindingEntry::Uid(7)].into() }, &s),
-            format!("{MIRROR_BANNER}# revision: 3\n# config: \"/etc/maknae\"\n# base: sha256:{}\n# conflicts: 1\n# conflict: uid: 7\nschema_version: 1\nbindings:\n  admin:\n    - \"r\"\n  user:\n    - \"z\"\n    - \"a\"\n  guest: []\n  adversary:\n    - \"m\"\n    - uid: 7\n", "0".repeat(64)));
+        assert_eq!(render_mirror(&MirrorHeader { revision: 3, config_dir: "/etc/maknae".into(), base: format!("sha384:{}", "0".repeat(96)), conflicts: [BindingEntry::Uid(7)].into() }, &s),
+            format!("{MIRROR_BANNER}# revision: 3\n# config: \"/etc/maknae\"\n# base: sha384:{}\n# conflicts: 1\n# conflict: uid: 7\nschema_version: 1\nbindings:\n  admin:\n    - \"r\"\n  user:\n    - \"z\"\n    - \"a\"\n  guest: []\n  adversary:\n    - \"m\"\n    - uid: 7\n", "0".repeat(96)));
         assert_eq!(render_mirror(&header(&[]), &Section::Absent), format!("{MIRROR_BANNER}# revision: 42\n# config: \"/etc/maknae\"\n# base: absent\n# conflicts: 0\nschema_version: 1\n"));
         assert!(
             render_mirror(&header(&[]), &Section::Present(Default::default()))
@@ -500,7 +500,7 @@ mod tests {
         let bad = [
             good.replacen("# maknae", "#maknae", 1),
             good.replacen("# revision: 42", "# revision: 042", 1),
-            good.replacen("# base: absent", "# base: sha256:AB", 1),
+            good.replacen("# base: absent", "# base: sha384:AB", 1),
             good.replacen("# conflicts: 0", "# conflicts: 1", 1),
             good.replacen("    - \"a\"", "    - a", 1),
             good.replacen("  admin:", "  root:", 1),
@@ -515,28 +515,45 @@ mod tests {
         }
     }
 
+    fn header_base(base: String) -> Result<String, MirrorError> {
+        let mut h = header(&[]);
+        h.base = base;
+        parse_mirror(&render_mirror(&h, &Section::Absent)).map(|m| m.header.base)
+    }
+
     #[test]
-    fn the_header_base_is_absent_missing_or_a_lowercase_sha256() {
-        let with = |base: String| {
-            let mut h = header(&[]);
-            h.base = base;
-            parse_mirror(&render_mirror(&h, &Section::Absent)).map(|m| m.header.base)
-        };
+    fn the_header_base_is_absent_missing_or_a_lowercase_sha384() {
         for ok in [
             "absent".into(),
             "missing".into(),
-            format!("sha256:{}", "0123456789abcdef".repeat(4)),
+            format!("sha384:{}", "0123456789abcdef".repeat(6)),
         ] {
-            assert_eq!(with(ok.clone()), Ok(ok));
+            assert_eq!(header_base(ok.clone()), Ok(ok));
         }
         for bad in [
             "present".into(),
-            format!("sha256:{}", "A".repeat(64)),
-            format!("sha256:{}", "a".repeat(63)),
-            format!("sha256:{}", "a".repeat(65)),
+            format!("sha384:{}", "A".repeat(96)),
+            format!("sha384:{}", "a".repeat(95)),
+            format!("sha384:{}", "a".repeat(97)),
         ] {
             assert!(
-                matches!(with(bad.clone()), Err(MirrorError::Header(_))),
+                matches!(header_base(bad.clone()), Err(MirrorError::Header(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_64_hex_base_is_refused() {
+        for bad in [
+            format!("sha384:{}", "a".repeat(64)),
+            format!("sha256:{}", "a".repeat(64)),
+        ] {
+            assert_eq!(
+                header_base(bad.clone()),
+                Err(MirrorError::Header(
+                    "the base is not absent, missing or sha384:<96 hex>"
+                )),
                 "{bad}"
             );
         }
@@ -615,7 +632,7 @@ mod tests {
         let s = Section::of(&parse_bindings("schema_version: 1\nbindings: {}\n").unwrap());
         let d = fake_digest(b"{}");
         let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(base_token(&s, fake_digest), format!("sha256:{hex}"));
+        assert_eq!(base_token(&s, fake_digest), format!("sha384:{hex}"));
     }
 
     #[test]

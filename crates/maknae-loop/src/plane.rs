@@ -2333,7 +2333,7 @@ mod tests {
             })
             .unwrap();
             ToolCatalogReply {
-                digest: maknae_proto::CatalogDigest(maknae_crypto::sha256(&bytes)),
+                digest: maknae_proto::CatalogDigest(maknae_crypto::sha384(&bytes)),
                 graph: Bytes::new(Zeroizing::new(bytes)),
             }
         }

@@ -1,7 +1,7 @@
 use crate::graph::{Graph, GraphBuilder};
-use crate::identity::{hex, unhex, unhex_bytes, unhex_n, Alloc, IdentityError};
+use crate::identity::{hex, unhex_bytes, unhex_n, Alloc, IdentityError};
 use crate::kernel::{
-    ACKED, ATTR_NAME, ATTR_SHA256, BACKLOG, COMPONENT, CONTROL, CUT, INCIDENT, ISSUED, NOTICE,
+    ACKED, ATTR_NAME, ATTR_SHA384, BACKLOG, COMPONENT, CONTROL, CUT, INCIDENT, ISSUED, NOTICE,
     OWES, PERSON_STOP, PUBLISHES, REVOKED, STOP,
 };
 use crate::record::{AttrValue, Attrs, EdgeKind, NodeId, NodeRecord};
@@ -393,7 +393,7 @@ pub(crate) fn build(
         let fields = attrs([
             (ATTR_NAME, AttrValue::Str(issued.name.clone())),
             (ATTR_UNTIL, AttrValue::U64(issued.until)),
-            (ATTR_SHA256, AttrValue::Str(hex(&issued.identity))),
+            (ATTR_SHA384, AttrValue::Str(hex(&issued.identity))),
         ]);
         b = b.node(a.node(ISSUED, hex(serial), fields));
     }
@@ -657,7 +657,7 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
         let issued = Issued {
             name: str_attr(n, ATTR_NAME)?.to_string(),
             until: u64_attr(n, ATTR_UNTIL)?,
-            identity: unhex(str_attr(n, ATTR_SHA256)?)
+            identity: unhex_n::<32>(str_attr(n, ATTR_SHA384)?)
                 .ok_or(ambiguous(n, "an issued serial naming no identity key"))?,
         };
         layer.issued.insert(serial, issued);
@@ -894,7 +894,7 @@ mod tests {
             None,
             c,
             &persisted_compiled_set("UNCLASSIFIED"),
-            [9; 32],
+            [9; 48],
             5,
             ProvenanceKind::Kernel,
         )
@@ -1099,7 +1099,7 @@ mod tests {
             })
         );
         let id = node(&g, ISSUED, "abcd").id.0;
-        for attr in ["name", "until", "sha256"] {
+        for attr in ["name", "until", "sha384"] {
             assert_eq!(
                 extract_graph(&with_attr(&g, ISSUED, "abcd", attr, None)),
                 Err(IdentityError::ControlAttr { node: id, attr }),
@@ -1108,7 +1108,7 @@ mod tests {
         }
         let short = Some(AttrValue::Str("5c".into()));
         assert_eq!(
-            extract_graph(&with_attr(&g, ISSUED, "abcd", "sha256", short)),
+            extract_graph(&with_attr(&g, ISSUED, "abcd", "sha384", short)),
             Err(IdentityError::ControlAmbiguous {
                 node: id,
                 what: "an issued serial naming no identity key"
@@ -1139,7 +1139,7 @@ mod tests {
             None,
             &ControlLayer::default(),
             &persisted_compiled_set("UNCLASSIFIED"),
-            [9; 32],
+            [9; 48],
             5,
             ProvenanceKind::Kernel,
         )

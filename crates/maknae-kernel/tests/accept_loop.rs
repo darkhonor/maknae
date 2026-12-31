@@ -2108,7 +2108,7 @@ fn agent_pdp_over(
             regular_file: true,
             max_bytes: None,
         },
-        maknae_crypto::sha256,
+        maknae_crypto::sha384,
     )
     .unwrap();
     basic.set_hosts(maknae_authz_basic::HostLookups {

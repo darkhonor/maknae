@@ -12675,7 +12675,7 @@ mod tests {
                             )),
                         },
                     )),
-                    Some(maknae_proto::CatalogDigest([0xff; 32])),
+                    Some(maknae_proto::CatalogDigest([0xff; 48])),
                 );
                 let len = maknae_proto::encode_response(&response).unwrap().len();
                 assert!(len <= maknae_proto::prompt_response_cap(text_max), "{len}");

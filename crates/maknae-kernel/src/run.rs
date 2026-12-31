@@ -899,7 +899,7 @@ pub(crate) fn make_record(
         mount_rule: None,
         entry: None,
         program: None,
-        policy_sha256: None,
+        policy_sha384: None,
         outcome: Outcome {
             result: result.to_string(),
             reason: reason.to_string(),
@@ -8996,7 +8996,7 @@ fn accept_journal(
     emitted: &Result<(), String>,
 ) -> String {
     match emitted {
-        Ok(()) => format!("maknaed: baseline: {}", reason.replace(&format!("sha256:{short} "), "")),
+        Ok(()) => format!("maknaed: baseline: {}", reason.replace(&format!("sha384:{short} "), "")),
         Err(e) => format!(
             "maknaed: AUDIT WRITE FAILED on the baseline accept outcome: {e}; accepted at revision {revision}; restarting to apply"
         ),
@@ -9190,7 +9190,7 @@ impl<E: AuditEmit + Send + Sync> BootAudit for GraphBootAudit<'_, E> {
             "authorized",
             Some(GraphAudit {
                 revision,
-                ciphertext_sha256: String::new(),
+                ciphertext_sha384: String::new(),
                 anchor: ANCHOR_SEEDING.to_string(),
                 scanned_bytes: self.scanned_bytes,
             }),
@@ -9201,7 +9201,7 @@ impl<E: AuditEmit + Send + Sync> BootAudit for GraphBootAudit<'_, E> {
     fn checkpoint(
         &mut self,
         revision: u64,
-        digest: [u8; 32],
+        digest: [u8; 48],
         anchor: &str,
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
         let rec = self.ctx.record(
@@ -9211,7 +9211,7 @@ impl<E: AuditEmit + Send + Sync> BootAudit for GraphBootAudit<'_, E> {
             "authorized",
             Some(GraphAudit {
                 revision,
-                ciphertext_sha256: lower_hex(&digest),
+                ciphertext_sha384: lower_hex(&digest),
                 anchor: anchor.to_string(),
                 scanned_bytes: self.scanned_bytes,
             }),
@@ -9225,8 +9225,8 @@ impl<E: AuditEmit + Send + Sync> BootAudit for GraphBootAudit<'_, E> {
     fn intent_migrate(
         &mut self,
         revision: u64,
-        from: Option<[u8; 32]>,
-        to: [u8; 32],
+        from: Option<[u8; 48]>,
+        to: [u8; 48],
         unbound: &[u32],
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
         let from = from.map_or_else(|| "none".to_string(), |d| lower_hex(&d));
@@ -9330,7 +9330,7 @@ impl<E> GraphBootAudit<'_, E> {
             "authorized",
             Some(GraphAudit {
                 revision,
-                ciphertext_sha256: String::new(),
+                ciphertext_sha384: String::new(),
                 anchor: anchor.to_string(),
                 scanned_bytes: self.scanned_bytes,
             }),
@@ -9340,7 +9340,7 @@ impl<E> GraphBootAudit<'_, E> {
 
 /// The graph boot's inputs as this binary has them: the vocabulary labelled with the
 /// system's lowest level, and the identity layer the policy declares (its bindings
-/// digest is SHA-256).
+/// digest is SHA-384).
 struct GraphInputs {
     vocabulary: crate::vocabulary::Vocabulary,
     identity: maknae_graph::identity::IdentityLayer,
@@ -9348,7 +9348,7 @@ struct GraphInputs {
     bindings_missing: bool,
     bindings_lists_nobody: bool,
     baseline: BaselineLayer,
-    accepted_seen: Option<[u8; 32]>,
+    accepted_seen: Option<[u8; 48]>,
     baseline_events: Vec<String>,
     sync: maknae_graph::sync::SyncBase,
     sync_seen: Option<maknae_graph::sync::SyncBase>,
@@ -9362,7 +9362,7 @@ fn run_baseline(
     (system, ceiling): (String, String),
 ) -> BaselineLayer {
     BaselineLayer {
-        sha256: crate::baseline::accepted_digest(run),
+        sha384: crate::baseline::accepted_digest(run),
         sections: run.clone().into_inner(),
         system,
         ceiling,
@@ -9378,7 +9378,7 @@ impl GraphInputs {
     ) -> Result<Self, StoreError> {
         let vocabulary = crate::vocabulary::kernel_vocabulary(label)
             .map_err(|e| StoreError::Identity(e.to_string()))?;
-        let sections = source.section_digests(maknae_crypto::sha256);
+        let sections = source.section_digests(maknae_crypto::sha384);
         let identity = source.identity_layer(label, sections.get("bindings").copied());
         let section = maknae_config::Section::of(source.bindings()).canonical();
         Ok(GraphInputs {
@@ -9420,7 +9420,7 @@ impl GraphInputs {
     fn boot(&self) -> BootInputs<'_> {
         BootInputs {
             compiled: &self.vocabulary.persisted,
-            vocabulary_sha256: self.vocabulary.digest,
+            vocabulary_sha384: self.vocabulary.digest,
             identity: &self.identity,
             unresolved_adversaries: &self.unresolved,
             bindings_missing: self.bindings_missing,
@@ -10781,12 +10781,12 @@ where
             "authorized",
             Some(GraphAudit {
                 revision: committed.revision,
-                ciphertext_sha256: lower_hex(&committed.digest),
+                ciphertext_sha384: lower_hex(&committed.digest),
                 anchor: "live-applied".to_string(),
                 scanned_bytes: 0,
             }),
         );
-        rec.policy_sha256 = Some(self.authorizer.baseline().policy_sha256());
+        rec.policy_sha384 = Some(self.authorizer.baseline().policy_sha384());
         if let Err(e) = self.sink.emit_within(&rec, self.append_bound).await {
             eprintln!("maknaed: AUDIT WRITE FAILED on the live edit outcome ({reason}): {e}");
         }
@@ -11093,7 +11093,7 @@ where
             .filter(|running| *running != v.audit.jsonl_path)
             .map(|running| running.display().to_string());
         let next_baseline = BaselineLayer {
-            sha256: crate::baseline::accepted_digest(&plan.proposed),
+            sha384: crate::baseline::accepted_digest(&plan.proposed),
             sections: plan.proposed.clone().into_inner(),
             system,
             ceiling,
@@ -11125,7 +11125,7 @@ where
         let class = if restart { "restart" } else { "live" };
         let short = crate::baseline::short(&set.hash);
         let intent = format!(
-            "accept intent recorded (operator): sha256:{short}; apply: {class}; sections: {}",
+            "accept intent recorded (operator): sha384:{short}; apply: {class}; sections: {}",
             plan.sections.join(",")
         );
         let seq = Seq::new();
@@ -11263,13 +11263,13 @@ where
         let (result, reason, posture) = match &applied {
             Ok(how) => (
                 "permit",
-                format!("accepted sha256:{short} at revision {revision}; {how}"),
+                format!("accepted sha384:{short} at revision {revision}; {how}"),
                 "authorized",
             ),
             Err(e) => (
                 "deny",
                 format!(
-                    "accepted sha256:{short} at revision {revision}; not installed live: {e}; restarting to apply"
+                    "accepted sha384:{short} at revision {revision}; not installed live: {e}; restarting to apply"
                 ),
                 "unavailable",
             ),
@@ -12128,7 +12128,7 @@ where
 struct ReloadIo<'a, B: maknae_authz_basic::Baseline, E> {
     reloader: &'a Arc<Reloader<B, E>>,
     ctx: &'a BootCtx<'a>,
-    committed: std::sync::Mutex<Option<[u8; 32]>>,
+    committed: std::sync::Mutex<Option<[u8; 48]>>,
     replaced: std::sync::Mutex<Arc<[maknae_authz_basic::IdentityProblem]>>,
     /// The pending set an install published with a new hash, to be recorded.
     newly_pending: std::sync::Mutex<Option<crate::baseline::PendingSet>>,
@@ -12482,7 +12482,7 @@ where
             "authorized",
             Some(GraphAudit {
                 revision: store_revision,
-                ciphertext_sha256: String::new(),
+                ciphertext_sha384: String::new(),
                 anchor: "reloading".to_string(),
                 scanned_bytes: 0,
             }),
@@ -12517,12 +12517,12 @@ where
             posture,
             Some(GraphAudit {
                 revision,
-                ciphertext_sha256: digest.map_or_else(String::new, |d| lower_hex(&d)),
+                ciphertext_sha384: digest.map_or_else(String::new, |d| lower_hex(&d)),
                 anchor: anchor.to_string(),
                 scanned_bytes: 0,
             }),
         );
-        rec.policy_sha256 = Some(self.reloader.authorizer.baseline().policy_sha256());
+        rec.policy_sha384 = Some(self.reloader.authorizer.baseline().policy_sha384());
         let replaced = Arc::clone(
             &self
                 .replaced
@@ -13871,7 +13871,7 @@ async fn run_inner(
     .await?;
     let sink = trail.sink;
     let mut events = match (reseeding, peeked_layer) {
-        (true, Some(replaced)) => vec![crate::baseline::reseeded_event(&replaced.sha256)],
+        (true, Some(replaced)) => vec![crate::baseline::reseeded_event(&replaced.sha384)],
         _ => start.events,
     };
     if let Some(m) = &trail.moved {
@@ -13881,7 +13881,7 @@ async fn run_inner(
         validated,
         run: start.run,
         pending: start.pending,
-        accepted_seen: accepted.map(|b| b.sha256),
+        accepted_seen: accepted.map(|b| b.sha384),
         events,
         inconsistent: inconsistent.filter(|_| !reseeding),
         dir,
@@ -13921,7 +13921,7 @@ struct Started {
     validated: crate::baseline_check::Validated,
     run: maknae_config::BaselineSections,
     pending: Option<crate::baseline::PendingSet>,
-    accepted_seen: Option<[u8; 32]>,
+    accepted_seen: Option<[u8; 48]>,
     events: Vec<String>,
     inconsistent: Option<String>,
     dir: Result<StateDir, StoreError>,
@@ -13940,7 +13940,7 @@ struct BootIds<'a> {
 /// the system and ceiling its sections declare.
 fn inconsistency(b: &BaselineLayer) -> Option<String> {
     let sections = sections_of(b);
-    if b.sha256 != crate::baseline::accepted_digest(&sections) {
+    if b.sha384 != crate::baseline::accepted_digest(&sections) {
         return Some(
             "the accepted baseline's recorded digest does not match its sections".to_string(),
         );
@@ -14411,7 +14411,7 @@ async fn boot_after_sink(
         "authorized",
         &audit_cfg.au3_1,
     );
-    composition_rec.policy_sha256 = Some(maknae_authz_basic::Baseline::policy_sha256(
+    composition_rec.policy_sha384 = Some(maknae_authz_basic::Baseline::policy_sha384(
         authorizer.baseline(),
     ));
     sink.emit_within(&composition_rec, AUDIT_APPEND_TIMEOUT)
@@ -17201,6 +17201,102 @@ mod record_widths {
     const WIDEST_RELEASE: &str =
         "written: task release outcome unknown: the task store did not answer in time";
 
+    fn graph_records() -> Vec<(&'static str, AuditRecord)> {
+        let digest = lower_hex(&[0xff; 48]);
+        let (h, au3_1, seq) = (host(), serde_json::Value::Null, Seq::new());
+        let ctx = BootCtx {
+            event: "boot",
+            host: &h,
+            socket: MACOS_AGENT_SOCKET_PATH,
+            euid: 0,
+            session_id: boot_session_id(&SessionIds::with_nonce(0x1234_5678)),
+            seq: &seq,
+            au3_1: &au3_1,
+        };
+        let graph = |revision, anchor: &str| GraphAudit {
+            revision,
+            ciphertext_sha384: digest.clone(),
+            anchor: anchor.into(),
+            scanned_bytes: 0,
+        };
+        let applied = crate::reload::Applied {
+            revision: 2,
+            persisted: true,
+            durability_error: None,
+            checkpoint_error: None,
+        };
+        let (result, reason, posture) = crate::reload::outcome(&Ok(applied));
+        let mut reload = ctx.record(
+            GRAPH_RELOAD_ACTION,
+            result,
+            &reason,
+            posture,
+            Some(graph(2, "reloaded")),
+        );
+        let mut sync = ctx.record(
+            GRAPH_SYNC_ACTION,
+            "permit",
+            &crate::sync::live_outcome(2, None, None),
+            "authorized",
+            Some(graph(2, "live-applied")),
+        );
+        let mut authz = ctx.record(
+            "authz",
+            "permit",
+            "authorization composition: maknae-authz-basic+maknae-ceiling+maknae-sensitive+maknae-partition; system: US; ceiling: UNCLASSIFIED; sensitive: 0 host entries",
+            "authorized",
+            None,
+        );
+        let unavailable = maknae_state::anchor::AnchorState::Unavailable.as_str();
+        let checkpoint = ctx.record(
+            CHECKPOINT_ACTION,
+            "permit",
+            unavailable,
+            "authorized",
+            Some(graph(1, unavailable)),
+        );
+        for rec in [&mut reload, &mut sync, &mut authz] {
+            rec.policy_sha384 = Some(digest.clone());
+        }
+        vec![
+            ("reload applied", reload),
+            ("live applied", sync),
+            ("boot composition", authz),
+            ("checkpoint", checkpoint),
+        ]
+    }
+
+    #[test]
+    fn the_reload_and_live_sync_outcome_records_mirror_as_measured() {
+        let mirrored: Vec<_> = graph_records()
+            .into_iter()
+            .map(|(label, rec)| (label, macos_mirror(&rec)))
+            .collect();
+        let shape: Vec<(&str, usize, bool)> = mirrored
+            .iter()
+            .map(|(label, m)| (*label, m.full_len, m.mirrored_in_full))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("reload applied", 1071, false),
+                ("live applied", 1047, false),
+                ("boot composition", 980, true),
+                ("checkpoint", 968, true),
+            ]
+        );
+        for (label, m) in &mirrored {
+            match &m.degraded_line {
+                Some(line) => {
+                    assert!(m.full_len > MACOS_SYSLOG_MAX, "{label}");
+                    assert!(line.len() <= MACOS_SYSLOG_MAX, "{line}");
+                    assert!(line.contains("MAKNAE_PRIMARY=ok"), "{line}");
+                }
+                None => assert!(m.full_len <= MACOS_SYSLOG_MAX, "{label}"),
+            }
+        }
+    }
+
     #[test]
     fn a_persons_release_records_mirror_as_measured() {
         let cases = Who::new(true).release_cases();
@@ -18118,7 +18214,7 @@ mod tests {
 
     #[test]
     fn the_accept_journal_says_applied_only_once_its_outcome_is_recorded() {
-        let reason = "accepted sha256:0123456789ab at revision 7; applied live";
+        let reason = "accepted sha384:0123456789ab at revision 7; applied live";
         assert_eq!(
             accept_journal("0123456789ab", 7, reason, &Ok(())),
             "maknaed: baseline: accepted at revision 7; applied live"
@@ -18593,7 +18689,7 @@ mod boot_gate_tests {
         .into_iter()
         .collect();
         BaselineLayer {
-            sha256: crate::baseline::accepted_digest(&sections),
+            sha384: crate::baseline::accepted_digest(&sections),
             sections: sections.into_inner(),
             system: "US".into(),
             ceiling: "UNCLASSIFIED".into(),
@@ -18717,7 +18813,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let inputs = match &stored {
             Some(accepted) => BootInputs {
                 baseline: accepted,
-                accepted_seen: Some(accepted.sha256),
+                accepted_seen: Some(accepted.sha384),
                 baseline_events: &[],
                 sync_seen: sync_seen.as_ref(),
                 ..*inputs
@@ -19089,7 +19185,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 "authorization composition: maknae-authz-basic+maknae-ceiling+maknae-sensitive+maknae-partition; system: US; ceiling: UNCLASSIFIED; sensitive: 0 host entries"
             );
             assert_eq!(comp_rec.outcome.posture, "authorized");
-            assert_eq!(comp_rec.policy_sha256.as_ref().map(String::len), Some(64));
+            assert_eq!(comp_rec.policy_sha384.as_ref().map(String::len), Some(96));
             // #488/#489: the first boot seeds the graph store before the PDP is
             // built from it, so before the composition record; intent before
             // checkpoint.
@@ -19123,7 +19219,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             assert_eq!(recs[seed].graph.as_ref().unwrap().revision, 1);
             let g = recs[ckpt].graph.as_ref().unwrap();
             assert_eq!((g.revision, g.anchor.as_str()), (1, "seeded"));
-            assert_eq!(g.ciphertext_sha256.len(), 64);
+            assert_eq!(g.ciphertext_sha384.len(), 96);
             // Both boot records share the boot session; they must NOT share a
             // sequence number (the collision the review found).
             assert_eq!(comp_rec.session_id, posture_rec.session_id);
@@ -19217,7 +19313,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 agents: Default::default(),
                 source: d.0.join("authz.yaml").to_str().unwrap().to_string(),
                 label: "UNCLASSIFIED".into(),
-                bindings_sha256: Some([1; 32]),
+                bindings_sha384: Some([1; 48]),
                 subjects: vec![maknae_graph::identity::SubjectEntry {
                     uid: 4242,
                     name: "mallory".into(),
@@ -19407,7 +19503,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         )
         .unwrap();
         let inputs = GraphInputs::new(&source, "UNCLASSIFIED", test_baseline()).unwrap();
-        assert!(inputs.identity.bindings_sha256.is_some());
+        assert!(inputs.identity.bindings_sha384.is_some());
         let seq = Seq::new();
         let au3_1 = serde_json::Value::Null;
         let ctx = BootCtx {
@@ -19675,7 +19771,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         );
         let g = m.graph.as_ref().unwrap();
         assert_eq!(
-            (g.revision, g.anchor.as_str(), g.ciphertext_sha256.as_str()),
+            (g.revision, g.anchor.as_str(), g.ciphertext_sha384.as_str()),
             (5, "migrating", "")
         );
         assert_eq!(recs[2].0.graph.as_ref().unwrap().anchor, "migrated");
@@ -19735,14 +19831,14 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             agents: Default::default(),
             source: paths.authz.to_str().unwrap().to_string(),
             label: "UNCLASSIFIED".into(),
-            bindings_sha256: inputs.identity.bindings_sha256,
+            bindings_sha384: inputs.identity.bindings_sha384,
             subjects: vec![maknae_graph::identity::SubjectEntry {
                 uid: 0,
                 name: "root".into(),
                 role: "adversary".into(),
             }],
         };
-        assert!(old.bindings_sha256.is_some());
+        assert!(old.bindings_sha384.is_some());
         assert_ne!(old.source, inputs.identity.source);
         let seq = Seq::new();
         let au3_1 = serde_json::Value::Null;
@@ -19806,7 +19902,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     }
 
     fn sync_for(layer: &maknae_graph::identity::IdentityLayer) -> maknae_graph::sync::SyncBase {
-        let token = if layer.bindings_sha256.is_some() {
+        let token = if layer.bindings_sha384.is_some() {
             "{}"
         } else {
             "null"
@@ -19915,7 +20011,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     ) -> maknae_graph::identity::IdentityLayer {
         maknae_graph::identity::IdentityLayer {
             source: source.to_str().unwrap().to_string(),
-            bindings_sha256: Some([1; 32]),
+            bindings_sha384: Some([1; 48]),
             subjects: subjects
                 .iter()
                 .map(|(uid, name)| maknae_graph::identity::SubjectEntry {
@@ -20114,7 +20210,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 let inputs = GraphInputs::merged(merged, seen, "UNCLASSIFIED", baseline).unwrap();
                 Ok(match &stored {
                     Some(b) => GraphInputs {
-                        accepted_seen: Some(b.sha256),
+                        accepted_seen: Some(b.sha384),
                         ..inputs
                     },
                     None => GraphInputs {
@@ -20201,7 +20297,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             .source
             .with_bindings(maknae_config::Bindings::from_section(&live))
             .unwrap();
-        let digests = edited.section_digests(maknae_crypto::sha256);
+        let digests = edited.section_digests(maknae_crypto::sha384);
         let layer = edited.identity_layer("UNCLASSIFIED", digests.get("bindings").copied());
         let stored = maknae_graph::identity::extract(&m.booted.graph).unwrap();
         let sync = maknae_graph::sync::SyncBase {
@@ -20278,8 +20374,8 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         assert_eq!(
             mirror.header.base,
             format!(
-                "sha256:{}",
-                lower_hex(&maknae_crypto::sha256(ROOT_SECTION.as_bytes()))
+                "sha384:{}",
+                lower_hex(&maknae_crypto::sha384(ROOT_SECTION.as_bytes()))
             )
         );
         assert_eq!(mirror.section.canonical(), ROOT_SECTION);
@@ -20291,7 +20387,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         );
         assert_eq!(m.booted.status.sync.lines(), ["unsynced=0", "conflict=0"]);
         let (published, _) =
-            journal_capture::since(from, "maknaed: sync: mirror revision 1 published (sha256:");
+            journal_capture::since(from, "maknaed: sync: mirror revision 1 published (sha384:");
         assert!(!published.is_empty());
     }
 
@@ -20788,7 +20884,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             seed.graph,
             Some(GraphAudit {
                 revision: 1,
-                ciphertext_sha256: String::new(),
+                ciphertext_sha384: String::new(),
                 anchor: "seeding".into(),
                 scanned_bytes: 0,
             })
@@ -20806,7 +20902,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             baseline.graph,
             Some(GraphAudit {
                 revision: 1,
-                ciphertext_sha256: String::new(),
+                ciphertext_sha384: String::new(),
                 anchor: "baselining".into(),
                 scanned_bytes: 0,
             })
@@ -20819,7 +20915,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let g = ckpt.graph.as_ref().unwrap();
         assert_eq!((g.revision, g.anchor.as_str()), (1, "seeded"));
         let parsed = parse_checkpoint(line.as_bytes()).expect("the checkpoint parses");
-        assert_eq!(lower_hex(&parsed.digest), g.ciphertext_sha256);
+        assert_eq!(lower_hex(&parsed.digest), g.ciphertext_sha384);
         assert_ne!(seed.seq, ckpt.seq);
 
         let status = boot_graph(&fx, key()).unwrap();
@@ -20829,8 +20925,8 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let g = recs[3].0.graph.as_ref().unwrap();
         assert_eq!((g.revision, g.anchor.as_str()), (1, "verified"));
         assert_eq!(
-            g.ciphertext_sha256,
-            recs[2].0.graph.as_ref().unwrap().ciphertext_sha256
+            g.ciphertext_sha384,
+            recs[2].0.graph.as_ref().unwrap().ciphertext_sha384
         );
         assert!(g.scanned_bytes > 0, "the restart scanned the trail");
     }
@@ -20954,7 +21050,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         .into_iter()
         .collect();
         BaselineLayer {
-            sha256: crate::baseline::accepted_digest(&sections),
+            sha384: crate::baseline::accepted_digest(&sections),
             sections: sections.into_inner(),
             ..test_baseline()
         }
@@ -22766,7 +22862,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         );
         rec.graph = Some(GraphAudit {
             revision,
-            ciphertext_sha256: lower_hex(&maknae_state::envelope::ciphertext_digest(sealed)),
+            ciphertext_sha384: lower_hex(&maknae_state::envelope::ciphertext_digest(sealed)),
             anchor: "transitioned".into(),
             scanned_bytes: 0,
         });
@@ -22923,7 +23019,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let mut acc = accepted(&d);
         acc.sections
             .insert("core".into(), accepted(&high).sections["core"].clone());
-        acc.sha256 = crate::baseline::accepted_digest(&acc.sections.clone().into());
+        acc.sha384 = crate::baseline::accepted_digest(&acc.sections.clone().into());
         acc.ceiling = "SECRET".into();
         rewrite_baseline(&d, Some(&acc));
         for (file, pending) in [(UNCLASSIFIED_CEILING, 1), (SECRET_CEILING, 0)] {
@@ -22995,7 +23091,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn without_deployment(d: &Dir) {
         let mut b = accepted(d);
         assert!(b.sections.remove("deployment").is_some());
-        b.sha256 = crate::baseline::accepted_digest(&b.sections.clone().into());
+        b.sha384 = crate::baseline::accepted_digest(&b.sections.clone().into());
         rewrite_baseline(d, Some(&b));
     }
 
@@ -23381,7 +23477,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
 
     fn forge_digest(d: &Dir) -> BaselineLayer {
         let mut forged = accepted(d);
-        forged.sha256 = [7; 32];
+        forged.sha384 = [7; 48];
         rewrite_baseline(d, Some(&forged));
         forged
     }
@@ -23424,7 +23520,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             baseline_records(&recs),
             vec![(
                 "permit".to_string(),
-                crate::baseline::reseeded_event(&forged.sha256)
+                crate::baseline::reseeded_event(&forged.sha384)
             )]
         );
     }
@@ -23439,7 +23535,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             "core".into(),
             r#"{"deployment_id":"dev-01","handling":{"policy":"nope"}}"#.into(),
         );
-        forged.sha256 = crate::baseline::accepted_digest(&forged.sections.clone().into());
+        forged.sha384 = crate::baseline::accepted_digest(&forged.sections.clone().into());
         rewrite_baseline(&d, Some(&forged));
         let before = trail_of(&d, "audit.jsonl").len();
         let r = boot(&d);
@@ -23631,7 +23727,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             baseline_records(&recs),
             vec![(
                 "permit".to_string(),
-                crate::baseline::reseeded_event(&accepted_before.sha256)
+                crate::baseline::reseeded_event(&accepted_before.sha384)
             )]
         );
         assert_eq!(
@@ -23729,7 +23825,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         for (tag, forge) in [
             (
                 "forged-digest",
-                (|b: &mut BaselineLayer| b.sha256 = [7; 32]) as fn(&mut BaselineLayer),
+                (|b: &mut BaselineLayer| b.sha384 = [7; 48]) as fn(&mut BaselineLayer),
             ),
             ("forged-system", |b: &mut BaselineLayer| {
                 b.system = "AUS".into()
@@ -23981,7 +24077,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 sections: sections.clone().into_inner(),
                 system: "US".into(),
                 ceiling: "UNCLASSIFIED".into(),
-                sha256: maknae_crypto::sha256(br#"{"core":"{}"}"#),
+                sha384: maknae_crypto::sha384(br#"{"core":"{}"}"#),
                 moved_from: None,
             }
         );
@@ -24110,7 +24206,7 @@ mod home_resolution_tests {
                     regular_file: true,
                     max_bytes: None,
                 },
-                maknae_crypto::sha256,
+                maknae_crypto::sha384,
             )
             .unwrap(),
             crate::CeilingAuthorizer::new(maknae_config::Ceiling::baseline_for(us), us),
@@ -24436,7 +24532,7 @@ mod home_resolution_tests {
                     regular_file: true,
                     max_bytes: None,
                 },
-                maknae_crypto::sha256,
+                maknae_crypto::sha384,
             )
             .unwrap(),
             crate::CeilingAuthorizer::new(maknae_config::Ceiling::baseline_for(us), us),
@@ -24579,7 +24675,7 @@ mod admission_bound_tests {
                     regular_file: true,
                     max_bytes: None,
                 },
-                maknae_crypto::sha256,
+                maknae_crypto::sha384,
             )
             .unwrap(),
             crate::CeilingAuthorizer::new(maknae_config::Ceiling::baseline_for(us), us),
@@ -24982,7 +25078,7 @@ mod graph_audit_bound_tests {
         }];
         let events = ["baseline seeded".to_string()];
         let mut a = audit(&ctx);
-        let got = tokio::time::timeout(OUTER, a.checkpoint(1, [0; 32], "seeded")).await;
+        let got = tokio::time::timeout(OUTER, a.checkpoint(1, [0; 48], "seeded")).await;
         assert!(matches!(got, Ok(Err(StoreError::Audit(_)))), "{got:?}");
         let got = tokio::time::timeout(OUTER, a.released(1, &released)).await;
         assert!(matches!(got, Ok(Err(StoreError::Audit(_)))), "{got:?}");
@@ -25090,7 +25186,7 @@ mod graph_audit_bound_tests {
     fn report(marker_ignored: Option<String>, rejected: Option<String>) -> BootReport {
         BootReport {
             revision: 1,
-            digest: [0; 32],
+            digest: [0; 48],
             outcome: BootOutcome::Seeded {
                 authorized: false,
                 rejected,
@@ -25215,7 +25311,7 @@ mod reload_fixture {
         sessions: std::sync::atomic::AtomicU64,
     }
 
-    /// A record the reload forwarded, with the store file's sha256 at that moment.
+    /// A record the reload forwarded, with the store file's sha384 at that moment.
     #[derive(Debug, Clone)]
     pub(super) struct Seen {
         pub(super) action: String,
@@ -25285,7 +25381,7 @@ mod reload_fixture {
 
     fn file_sha(path: &Path) -> String {
         std::fs::read(path)
-            .map(|b| lower_hex(&maknae_crypto::sha256(&b)))
+            .map(|b| lower_hex(&maknae_crypto::sha384(&b)))
             .unwrap_or_default()
     }
 
@@ -26284,7 +26380,7 @@ mod reload_fixture {
                 Ok(match &stored {
                     Some(b) => GraphInputs {
                         baseline: b.clone(),
-                        accepted_seen: Some(b.sha256),
+                        accepted_seen: Some(b.sha384),
                         ..merged_inputs
                     },
                     None => GraphInputs {
@@ -26300,7 +26396,7 @@ mod reload_fixture {
         let booted_released = booted.released.len();
         let graph = Arc::new(booted.graph);
         let mut baseline =
-            HermeticAuthorizer::new(paths, principal, requirement(), maknae_crypto::sha256)
+            HermeticAuthorizer::new(paths, principal, requirement(), maknae_crypto::sha384)
                 .unwrap();
         if let Some(gate) = &opts.gate {
             baseline.park_evaluations(Arc::clone(gate));
@@ -26313,7 +26409,7 @@ mod reload_fixture {
                 Arc::clone(&graph),
                 &source,
                 &inputs.vocabulary.full,
-                &source.section_digests(maknae_crypto::sha256),
+                &source.section_digests(maknae_crypto::sha384),
             )
             .unwrap(),
         ));
@@ -26743,7 +26839,7 @@ mod graph_writer_tests {
         let one = "providers:\n  - name: openai\n    endpoint: https://api.example.test/v1\n    models: [m]\n";
         let two = "providers:\n  - name: openai\n    endpoint: https://api.example.test/v1\n    models: [m]\n  - name: other\n    endpoint: https://other.example.test/v1\n    models: [n]\n";
         let fx = Fx::with_baseline_yaml("writer-accept", one).await;
-        let accepted_before = fx.stored().unwrap().sha256;
+        let accepted_before = fx.stored().unwrap().sha384;
         fx.write_yaml_principal(4242, two);
         let shown = fx.show().await;
         assert_eq!(shown.apply, "live");
@@ -26766,7 +26862,7 @@ mod graph_writer_tests {
         ));
         assert!(holds(&fx, 1));
         assert_ne!(
-            fx.stored().unwrap().sha256,
+            fx.stored().unwrap().sha384,
             accepted_before,
             "the accept is stored"
         );
@@ -26974,7 +27070,7 @@ mod graph_writer_tests {
         let one = "providers:\n  - name: openai\n    endpoint: https://api.example.test/v1\n    models: [m]\n";
         let two = "providers:\n  - name: openai\n    endpoint: https://api.example.test/v1\n    models: [m]\n  - name: other\n    endpoint: https://other.example.test/v1\n    models: [n]\n";
         let fx = Fx::with_baseline_yaml("writer-accept-dropped", one).await;
-        let accepted_before = fx.stored().unwrap().sha256;
+        let accepted_before = fx.stored().unwrap().sha384;
         fx.write_yaml_principal(4242, two);
         let shown = fx.show().await;
         assert_eq!(shown.apply, "live");
@@ -26984,7 +27080,7 @@ mod graph_writer_tests {
             async move { BaselineOps::accept(reloader.as_ref(), &hash).await }
         });
         dropped_at(&fx, accept, checkpoint).await;
-        assert_ne!(fx.stored().unwrap().sha256, accepted_before);
+        assert_ne!(fx.stored().unwrap().sha384, accepted_before);
         agreed(&fx, 4343).await;
         store(&fx, 1).await.unwrap();
         assert!(holds(&fx, 1));
@@ -27663,14 +27759,14 @@ mod baseline_accept_tests {
         let intent = at(
             GRAPH_BASELINE_ACTION,
             &format!(
-                "accept intent recorded (operator): sha256:{short}; apply: live; sections: principal"
+                "accept intent recorded (operator): sha384:{short}; apply: live; sections: principal"
             ),
         );
         let transition = at(GRAPH_TRANSITION_ACTION, "intent recorded (operator)");
         let checkpoint = at(CHECKPOINT_ACTION, "transitioned");
         let outcome = at(
             GRAPH_BASELINE_ACTION,
-            &format!("accepted sha256:{short} at revision "),
+            &format!("accepted sha384:{short} at revision "),
         );
         assert!(
             !seen.iter().any(|s| s.reason.contains(&shown.hash)),
@@ -27858,7 +27954,7 @@ mod baseline_accept_tests {
             at(&|s| s.action == GRAPH_TRANSITION_ACTION && s.reason.contains("operator"));
         let stop = at(&|s| s.action == "serve");
         let outcome =
-            at(&|s| s.action == GRAPH_BASELINE_ACTION && s.reason.starts_with("accepted sha256:"));
+            at(&|s| s.action == GRAPH_BASELINE_ACTION && s.reason.starts_with("accepted sha384:"));
         assert!(
             transition < stop && stop < outcome,
             "transition, then the stop, then the outcome: {seen:?}"
@@ -27895,14 +27991,14 @@ mod baseline_accept_tests {
         let shown = fx.show().await;
         accepted(fx.accept(&shown.hash).await);
         fx.write_bindings(ROOT_ADMIN_OTHER);
-        let before = fx.stored().unwrap().sha256;
+        let before = fx.stored().unwrap().sha384;
         tokio::time::timeout(Duration::from_secs(30), fx.reloader.run())
             .await
             .expect("the reload finishes")
             .unwrap();
         assert_ne!(fx.store_sha(), "", "the reload persisted");
         let stored = fx.stored().unwrap();
-        assert_eq!(stored.sha256, before);
+        assert_eq!(stored.sha384, before);
         assert!(stored.sections["principal"].contains(&other_uid().to_string()));
         assert!(fx.status_lines().is_empty());
     }
@@ -28005,7 +28101,7 @@ mod baseline_accept_tests {
             ),
         );
         let shown = fx.show().await;
-        for named in ["0".repeat(64), "garbage".to_string()] {
+        for named in ["0".repeat(96), "garbage".to_string()] {
             assert!(matches!(
                 fx.accept(&named).await,
                 AcceptAnswer::View {
@@ -28360,7 +28456,7 @@ mod baseline_accept_tests {
     }
 
     fn is_accept_outcome(r: &AuditRecord) -> bool {
-        r.action == GRAPH_BASELINE_ACTION && r.outcome.reason.starts_with("accepted sha256:")
+        r.action == GRAPH_BASELINE_ACTION && r.outcome.reason.starts_with("accepted sha384:")
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -28929,8 +29025,8 @@ mod reload_tests {
         let graph = last.graph.as_ref().unwrap();
         assert_eq!((graph.revision, graph.anchor.as_str()), (2, "reloaded"));
         assert_eq!(
-            graph.ciphertext_sha256,
-            recs[2].graph.as_ref().unwrap().ciphertext_sha256
+            graph.ciphertext_sha384,
+            recs[2].graph.as_ref().unwrap().ciphertext_sha384
         );
         assert!(recs.iter().all(|r| r.session_id == recs[0].session_id));
         let seqs: Vec<u64> = recs.iter().map(|r| r.seq).collect();
@@ -29692,7 +29788,7 @@ mod reload_tests {
         let policy = fx
             .baseline()
             .snapshot()
-            .policy_sha256(maknae_crypto::sha256);
+            .policy_sha384(maknae_crypto::sha384);
         fx.reloader
             .sink
             .fail_identity
@@ -29708,7 +29804,7 @@ mod reload_tests {
         assert_eq!(
             fx.baseline()
                 .snapshot()
-                .policy_sha256(maknae_crypto::sha256),
+                .policy_sha384(maknae_crypto::sha384),
             policy
         );
         assert_eq!(
@@ -29846,7 +29942,7 @@ mod reload_tests {
         let digest = fx
             .baseline()
             .snapshot()
-            .policy_sha256(maknae_crypto::sha256);
+            .policy_sha384(maknae_crypto::sha384);
         fx.write_policy("schema_version: 1\nroles:\n  admin:\n    allow: [admin.status]\n");
         fx.write_bindings("schema_version: 1\nbindings: [\n");
         let got = bounded(fx.reloader.run()).await;
@@ -29858,7 +29954,7 @@ mod reload_tests {
         assert_eq!(
             fx.baseline()
                 .snapshot()
-                .policy_sha256(maknae_crypto::sha256),
+                .policy_sha384(maknae_crypto::sha384),
             digest,
             "the authz.yaml edit made with it is not applied either"
         );
@@ -30079,17 +30175,17 @@ mod reload_tests {
         fx.write_sensitive("schema_version: 1\nsensitive: [\"~/.ssh/**\", \"/etc/shadow\"]\n");
         bounded(fx.reloader.run()).await.unwrap();
         assert_eq!(host_list(&fx), ["~/.ssh/**", "/etc/shadow"]);
-        let listed = fx.baseline().policy_sha256();
+        let listed = fx.baseline().policy_sha384();
         fx.write_sensitive("schema_version: 1\nsensitive: [\"/etc/shadow\"]\n");
         bounded(fx.reloader.run()).await.unwrap();
         assert_eq!(host_list(&fx), ["/etc/shadow"]);
         let last = fx.reload_records().pop().unwrap();
         assert_eq!(last.outcome.result, "permit");
         assert_eq!(
-            last.policy_sha256.as_deref(),
-            Some(fx.baseline().policy_sha256().as_str())
+            last.policy_sha384.as_deref(),
+            Some(fx.baseline().policy_sha384().as_str())
         );
-        assert_ne!(fx.baseline().policy_sha256(), listed);
+        assert_ne!(fx.baseline().policy_sha384(), listed);
     }
 
     #[tokio::test]
@@ -30123,13 +30219,13 @@ mod reload_tests {
             (
                 graph.revision,
                 graph.anchor.as_str(),
-                graph.ciphertext_sha256.as_str()
+                graph.ciphertext_sha384.as_str()
             ),
             (1, "reload-refused", "")
         );
         assert_eq!(
-            recs[1].policy_sha256,
-            Some(before.policy_sha256(maknae_crypto::sha256))
+            recs[1].policy_sha384,
+            Some(before.policy_sha384(maknae_crypto::sha384))
         );
         assert!(matches!(
             fx.root_whoami(),
@@ -30236,13 +30332,13 @@ mod reload_tests {
             ["graph.reload", "graph.reload"]
         );
         assert_eq!(o[1].2, "reload applied: revision 1; identity unchanged");
-        let digest = maknae_crypto::sha256;
-        assert_eq!(recs[0].policy_sha256, None);
+        let digest = maknae_crypto::sha384;
+        assert_eq!(recs[0].policy_sha384, None);
         assert_eq!(
-            recs[1].policy_sha256.as_deref(),
-            Some(after.policy_sha256(digest).as_str())
+            recs[1].policy_sha384.as_deref(),
+            Some(after.policy_sha384(digest).as_str())
         );
-        assert_ne!(after.policy_sha256(digest), before.policy_sha256(digest));
+        assert_ne!(after.policy_sha384(digest), before.policy_sha384(digest));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -31264,10 +31360,10 @@ mod reload_tests {
             (graph.revision, graph.anchor.as_str()),
             (revision, "live-applied")
         );
-        assert_eq!(graph.ciphertext_sha256, fx.store_sha());
+        assert_eq!(graph.ciphertext_sha384, fx.store_sha());
         assert_eq!(
-            last.policy_sha256.as_deref(),
-            Some(fx.baseline().policy_sha256().as_str())
+            last.policy_sha384.as_deref(),
+            Some(fx.baseline().policy_sha384().as_str())
         );
     }
 
@@ -35827,7 +35923,7 @@ mod agent_listener_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reload_that_enrolls_an_agent_without_a_policy_compiles_its_tasks_right() {
         let fx = enrolling("agent-right").await;
-        let before = fx.baseline().policy_sha256();
+        let before = fx.baseline().policy_sha384();
         fx.write_agent("hobi", "hobi-svc", HOBI_UID, "user");
         reload(&fx).await;
         let snapshot = fx.baseline().snapshot();
@@ -35842,10 +35938,10 @@ mod agent_listener_tests {
         let last = fx.reload_records().pop().unwrap();
         assert_eq!(last.outcome.result, "permit");
         assert_eq!(
-            last.policy_sha256.as_deref(),
-            Some(fx.baseline().policy_sha256().as_str())
+            last.policy_sha384.as_deref(),
+            Some(fx.baseline().policy_sha384().as_str())
         );
-        assert_ne!(fx.baseline().policy_sha256(), before);
+        assert_ne!(fx.baseline().policy_sha384(), before);
     }
 
     fn hobi_svc_is_2001(name: &str) -> Result<Option<u32>, i32> {

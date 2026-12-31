@@ -249,7 +249,7 @@ fn world_under(
             regular_file: true,
             max_bytes: None,
         },
-        maknae_crypto::sha256,
+        maknae_crypto::sha384,
     )
     .unwrap();
     basic.set_hosts(maknae_authz_basic::HostLookups {
@@ -1796,7 +1796,7 @@ async fn an_agent_fetches_the_catalog_its_claim_stamped() {
     };
     assert_eq!(view.digest, stamp);
     assert_eq!(
-        maknae_proto::CatalogDigest(maknae_crypto::sha256(&view.graph.0)),
+        maknae_proto::CatalogDigest(maknae_crypto::sha384(&view.graph.0)),
         view.digest
     );
 }

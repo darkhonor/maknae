@@ -513,7 +513,7 @@ mod tests {
             mount_rule: None,
             entry: None,
             program: None,
-            policy_sha256: None,
+            policy_sha384: None,
             outcome: Outcome {
                 result: "permit".into(),
                 reason: "group membership: maknae-ops".into(),
@@ -1917,7 +1917,7 @@ mod tests {
         let mut rec = sample_record();
         let block = crate::record::GraphAudit {
             revision: 7,
-            ciphertext_sha256: "ab".repeat(32),
+            ciphertext_sha384: "ab".repeat(48),
             anchor: "verified".into(),
             scanned_bytes: 4096,
         };

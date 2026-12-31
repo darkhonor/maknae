@@ -38,6 +38,8 @@ Each source section is a node that stores `sha256` of the section's canonical fo
 
 *Amended 2026-10-07 (#489): the canonical form is the parsed YAML value serialized as JSON with bytewise-sorted keys and no insignificant whitespace, not deterministic CBOR; `canonical_json` in `maknae-config` is the encoder.*
 
+*Amended 2026-12-31 (#565): the section hash is SHA-384, stored as 96 lowercase hex under the attribute `sha384`; the vocabulary and baseline digests are SHA-384 under the same attribute. A stored digest of any other width does not extract, and the store is refused. There is no reader for the earlier SHA-256 form (pre-release).*
+
 *(Noted 2026-10-09, #490: the baseline stores each section's canonical JSON as its value, not a per-section hash, because running the accepted baseline needs the values; one digest over all sections is held on the baseline's source node. Every node kind, edge and attribute it uses already existed, so the schema version is unchanged.)*
 
 *(Noted 2026-10-10, #491: this decision says the daemon's own synced write is kept from reading back as a root edit, and decision 5 says that is done by recording the mirror's hash. As built, the synced write is recognised per entry instead: at a load, an entry whose value in `bindings.yaml` equals its live value is taken as it is, with no root edit, and a file whose whole section equals the live section is an adoption (decision 4's note). The mirror's hash is written to the journal when the mirror is published and is not persisted anywhere.)*
@@ -108,6 +110,8 @@ The format-v1 payload is encrypted with **AES-256-GCM** under a random 256-bit d
 *Amended 2026-10-07 (#488): `admin.status` reports `rollback-anchor-unavailable` until the next restart, not until the next checkpoint. The start that records it also writes a checkpoint, but the status is fixed for the life of the process; the next start finds that checkpoint and reports `verified`.*
 
 Every committed transition and every start emits a `graph.checkpoint` audit record carrying the store revision and the `sha256` of the ciphertext. At start, a store whose revision is older than the latest checkpoint's, or whose ciphertext hash differs at the same revision, is refused. When no checkpoint is found (for example after a manual rotation or restore of the audit file) the daemon starts, records `rollback-anchor-unavailable`, and `admin.status` reports it until the next checkpoint: visible, not closed, because refusing would turn every manual rotation into an outage. *Failure it prevents:* a store left in plaintext gives a stolen disk, backup or snapshot the whole enforcement state; and an older store restored from a backup taken before a subject was contained decrypts cleanly and passes every other check.
+
+*Amended 2026-12-31 (#565): the checkpoint carries the SHA-384 of the ciphertext, in the field `graph.ciphertext_sha384` (96 lowercase hex). A checkpoint whose digest has another width is not a checkpoint.*
 
 ### 9. A corrupt, rolled-back or missing store refuses to start; `maknaed --reseed` is the explicit recovery
 

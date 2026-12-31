@@ -1,24 +1,24 @@
-use maknae_crypto::sha256;
+use maknae_crypto::sha384;
 use maknae_graph::graph::GraphError;
 use maknae_graph::schema::CompiledSet;
 
-pub fn digest(set: &CompiledSet) -> Result<[u8; 32], GraphError> {
-    Ok(sha256(&set.canonical_bytes()?))
+pub fn digest(set: &CompiledSet) -> Result<[u8; 48], GraphError> {
+    Ok(sha384(&set.canonical_bytes()?))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Assessment {
     Current,
-    Upgrade { from: Option<[u8; 32]> },
+    Upgrade { from: Option<[u8; 48]> },
     Forged(&'static str),
 }
 
 /// Judges a store's compiled set: its own nodes must hash to the digest it records, and
 /// that digest either is the binary's (`Current`) or names an older vocabulary (`Upgrade`).
 pub fn assess(
-    stored_digest: Option<[u8; 32]>,
+    stored_digest: Option<[u8; 48]>,
     stored: &CompiledSet,
-    binary_digest: [u8; 32],
+    binary_digest: [u8; 48],
 ) -> Assessment {
     let Ok(nodes) = digest(stored) else {
         return Assessment::Forged("the stored compiled nodes are not canonical");
@@ -61,18 +61,18 @@ mod tests {
         CompiledSet::new(v)
     }
 
-    fn d(set: &CompiledSet) -> [u8; 32] {
+    fn d(set: &CompiledSet) -> [u8; 48] {
         digest(set).unwrap()
     }
 
     #[test]
-    fn digest_is_sha256_of_canonical_bytes_and_differs_across_labels() {
+    fn digest_is_sha384_of_canonical_bytes_and_differs_across_labels() {
         let r = roles();
-        assert_eq!(d(&r), maknae_crypto::sha256(&r.canonical_bytes().unwrap()));
+        assert_eq!(d(&r), maknae_crypto::sha384(&r.canonical_bytes().unwrap()));
         assert_ne!(d(&r), d(&persisted_compiled_set("UNOFFICIAL")));
         assert_eq!(
             d(&CompiledSet::default()),
-            maknae_crypto::sha256(&0u32.to_le_bytes())
+            maknae_crypto::sha384(&0u32.to_le_bytes())
         );
     }
 
@@ -115,7 +115,7 @@ mod tests {
     #[test]
     fn a_digest_that_does_not_cover_the_stored_nodes_is_forgery() {
         assert_eq!(
-            assess(Some([7; 32]), &roles(), d(&roles())),
+            assess(Some([7; 48]), &roles(), d(&roles())),
             Assessment::Forged("the stored digest does not cover the stored compiled nodes")
         );
         assert_eq!(
@@ -137,7 +137,7 @@ mod tests {
         let mut v: Vec<CompiledNode> = roles().iter().cloned().collect();
         v.push(v[0].clone());
         let dup = CompiledSet::new(v);
-        for claimed in [None, Some(d(&roles())), Some([7; 32])] {
+        for claimed in [None, Some(d(&roles())), Some([7; 48])] {
             assert_eq!(
                 assess(claimed, &dup, d(&roles())),
                 Assessment::Forged("the stored compiled nodes are not canonical")

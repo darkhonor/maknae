@@ -50,7 +50,7 @@ pub const ADVERSARY: &str = "adversary";
 
 pub const ROLES: [&str; 4] = [ADMIN, "user", "guest", ADVERSARY];
 pub const VOCABULARY_SOURCE_KEY: &str = "binary:vocabulary";
-pub const ATTR_SHA256: &str = "sha256";
+pub const ATTR_SHA384: &str = "sha384";
 pub const ATTR_NAME: &str = "name";
 pub const ATTR_UID: &str = "uid";
 pub const ATTR_ALIASES: &str = "aliases";

@@ -86,7 +86,7 @@ pub fn authz_boot_gate(
     graph: Arc<Graph>,
     vocabulary: &CompiledSet,
 ) -> Result<BasicAuthorizer, AuthzBootRefusal> {
-    let digest: fn(&[u8]) -> [u8; 32] = maknae_crypto::sha256;
+    let digest: fn(&[u8]) -> [u8; 48] = maknae_crypto::sha384;
     let snapshot = compile(graph, &source, vocabulary, &source.section_digests(digest))
         .map_err(AuthzBootRefusal::Compile)?;
     Ok(BasicAuthorizer::from_snapshot(
@@ -645,8 +645,8 @@ mod tests {
 
     const LABEL: &str = "UNCLASSIFIED";
 
-    fn sha_digests(source: &PolicySource) -> std::collections::BTreeMap<String, [u8; 32]> {
-        source.section_digests(maknae_crypto::sha256)
+    fn sha_digests(source: &PolicySource) -> std::collections::BTreeMap<String, [u8; 48]> {
+        source.section_digests(maknae_crypto::sha384)
     }
 
     /// The identity graph the store would hold for `layer`, built in memory.
@@ -690,7 +690,7 @@ mod tests {
         .expect("gate success arm");
         assert!(Arc::ptr_eq(auth.snapshot().persisted(), &graph));
         assert_eq!(Baseline::principal(&auth), principal());
-        assert_eq!(Baseline::digest(&auth)(b"x"), maknae_crypto::sha256(b"x"));
+        assert_eq!(Baseline::digest(&auth)(b"x"), maknae_crypto::sha384(b"x"));
         assert_eq!(
             auth.subjects().unwrap()[0].members,
             vec!["uid:0".to_string()]

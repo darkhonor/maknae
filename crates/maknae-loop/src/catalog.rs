@@ -76,7 +76,7 @@ pub fn forges(g: &Graph) -> Vec<Forge> {
 
 /// The reply's graph, once its bytes match their digest and decode.
 pub fn verify(reply: &ToolCatalogReply) -> Result<Graph, CatalogRejected> {
-    if CatalogDigest(maknae_crypto::sha256(&reply.graph.0)) != reply.digest {
+    if CatalogDigest(maknae_crypto::sha384(&reply.graph.0)) != reply.digest {
         return Err(CatalogRejected::DigestMismatch);
     }
     catalog::decode(&reply.graph.0).map_err(|_| CatalogRejected::Undecodable)
@@ -103,7 +103,7 @@ mod tests {
         })
         .unwrap();
         ToolCatalogReply {
-            digest: CatalogDigest(maknae_crypto::sha256(&bytes)),
+            digest: CatalogDigest(maknae_crypto::sha384(&bytes)),
             graph: maknae_proto::Bytes::new(zeroize::Zeroizing::new(bytes)),
         }
     }
@@ -182,13 +182,13 @@ mod tests {
         let good = view("git");
         h.accept(good).unwrap();
         let mut wrong = view("cargo");
-        wrong.digest = CatalogDigest([0; 32]);
+        wrong.digest = CatalogDigest([0; 48]);
         assert_eq!(h.accept(wrong), Err(CatalogRejected::DigestMismatch));
         assert!(h.current().is_none());
 
         let junk = vec![1u8, 2, 3];
         let bad = ToolCatalogReply {
-            digest: CatalogDigest(maknae_crypto::sha256(&junk)),
+            digest: CatalogDigest(maknae_crypto::sha384(&junk)),
             graph: maknae_proto::Bytes::new(zeroize::Zeroizing::new(junk)),
         };
         let d = bad.digest;
@@ -196,6 +196,15 @@ mod tests {
         assert_eq!(h.accept(bad), Err(CatalogRejected::Undecodable));
         assert!(h.current().is_none());
         assert!(!h.should_fetch(Some(d)));
+    }
+
+    #[test]
+    fn a_catalog_whose_digest_is_sha256_of_its_bytes_is_refused() {
+        let mut reply = view("git");
+        let mut padded = [0; 48];
+        padded[..32].copy_from_slice(&maknae_crypto::sha256(&reply.graph.0));
+        reply.digest = CatalogDigest(padded);
+        assert_eq!(verify(&reply), Err(CatalogRejected::DigestMismatch));
     }
 
     #[test]

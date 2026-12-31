@@ -542,7 +542,7 @@ pub struct MutationAudit {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphAudit {
     pub revision: u64,
-    pub ciphertext_sha256: String,
+    pub ciphertext_sha384: String,
     pub anchor: String,
     pub scanned_bytes: u64,
 }
@@ -629,7 +629,7 @@ pub struct AuditRecord {
     /// The digest of the policy in force: on the boot `authz` record and each
     /// `graph.reload` outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_sha256: Option<String>,
+    pub policy_sha384: Option<String>,
     pub outcome: Outcome,
     pub session_id: u64,
     pub seq: u64,
@@ -758,7 +758,7 @@ mod tests {
             mount_rule: None,
             entry: None,
             program: None,
-            policy_sha256: None,
+            policy_sha384: None,
             outcome: Outcome {
                 result: "permit".into(),
                 reason: "group membership: maknae-ops".into(),
@@ -1520,7 +1520,7 @@ mod tests {
                 mount_rule: None,
                 entry: None,
                 program: None,
-                policy_sha256: None,
+                policy_sha384: None,
                 outcome: Outcome {
                     result: "deny".into(),
                     reason: "r".into(),

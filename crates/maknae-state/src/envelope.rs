@@ -154,8 +154,8 @@ pub fn open(file: &[u8], kek: &WrappingKey) -> Result<Zeroizing<Vec<u8>>, Envelo
     Ok(body)
 }
 
-pub fn ciphertext_digest(file: &[u8]) -> [u8; 32] {
-    maknae_crypto::sha256(file)
+pub fn ciphertext_digest(file: &[u8]) -> [u8; 48] {
+    maknae_crypto::sha384(file)
 }
 
 #[cfg(test)]
@@ -264,8 +264,8 @@ mod tests {
     }
 
     #[test]
-    fn digest_is_sha256_of_the_file() {
-        assert_eq!(ciphertext_digest(b"abc")[..4], [0xba, 0x78, 0x16, 0xbf]);
+    fn digest_is_sha384_of_the_file() {
+        assert_eq!(ciphertext_digest(b"abc"), maknae_crypto::sha384(b"abc"));
     }
 
     #[test]

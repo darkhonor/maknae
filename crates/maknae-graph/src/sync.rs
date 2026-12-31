@@ -89,7 +89,7 @@ mod tests {
         IdentityLayer {
             source: SOURCE.into(),
             label: "UNCLASSIFIED".into(),
-            bindings_sha256: Some([1; 32]),
+            bindings_sha384: Some([1; 48]),
             subjects: vec![SubjectEntry {
                 uid: 0,
                 name: "root".into(),
@@ -102,7 +102,7 @@ mod tests {
 
     fn keyless() -> IdentityLayer {
         IdentityLayer {
-            bindings_sha256: None,
+            bindings_sha384: None,
             ..layer()
         }
     }
@@ -130,7 +130,7 @@ mod tests {
             s,
             &crate::control::ControlLayer::default(),
             &persisted_compiled_set("UNCLASSIFIED"),
-            [9; 32],
+            [9; 48],
             3,
             ProvenanceKind::RootFile,
         )
@@ -181,7 +181,7 @@ mod tests {
                 e.sync.as_ref(),
                 &crate::control::ControlLayer::default(),
                 &persisted_compiled_set("UNCLASSIFIED"),
-                [9; 32],
+                [9; 48],
                 3,
                 ProvenanceKind::RootFile
             )
@@ -200,7 +200,7 @@ mod tests {
                 .collect(),
             system: "US".into(),
             ceiling: "UNCLASSIFIED".into(),
-            sha256: [7; 32],
+            sha384: [7; 48],
             moved_from: None,
         };
         let g = build(
@@ -209,7 +209,7 @@ mod tests {
             Some(&sync()),
             &crate::control::ControlLayer::default(),
             &persisted_compiled_set("UNCLASSIFIED"),
-            [9; 32],
+            [9; 48],
             3,
             ProvenanceKind::RootFile,
         )
