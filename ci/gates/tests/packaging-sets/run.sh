@@ -223,7 +223,8 @@ requirements "$scratch/requirements.md" >/dev/null && bad "a requirements page w
 [ -e "$lt/deb/maknae-tool-run-crun.conf" ] && bad "deb/maknae-tool-run-crun.conf still exists" || ok "no Debian runner drop-in"
 px="$repo/packaging/deb/apparmor/usr.bin.maknae-proxy"
 for line in '@{PROC}/@{pid}/net/' '@{PROC}/@{pid}/net/tcp' '@{PROC}/@{pid}/net/tcp6' \
-    '/etc/maknae/proxy/' '/etc/maknae/proxy/**' '@{run}/credentials/maknae-proxy.service/' '@{run}/credentials/maknae-proxy.service/**'; do
+    '/etc/maknae/proxy/' '/etc/maknae/proxy/**' '/etc/maknae-external/' '/etc/maknae-external/external.yaml' \
+    '@{run}/credentials/maknae-proxy.service/' '@{run}/credentials/maknae-proxy.service/**'; do
   awk '{$1=$1};1' "$px" | grep -qxF "$line r," \
     && ok "the proxy's profile reads $line" || bad "$px does not grant '$line r'"
 done

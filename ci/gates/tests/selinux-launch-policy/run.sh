@@ -110,7 +110,7 @@ for H in maknae_launch_t maknae_launch_user_t $runners; do
 done
 for p in open read search getattr; do has maknaed_t maknae_launch_etc_t dir "$p"; done
 for p in read open getattr; do has maknaed_t maknae_launch_etc_t file "$p"; done
-for d in maknaed_t maknae_egress_t maknae_agentd_t staff_t user_t; do
+for d in maknaed_t maknae_egress_t maknae_agentd_t maknae_proxy_t maknae_launch_t maknae_launch_user_t $runners staff_t user_t; do
   for p in open read search getattr; do has "$d" maknae_external_t dir "$p"; done
   for p in read open getattr; do has "$d" maknae_external_t file "$p"; done
 done
