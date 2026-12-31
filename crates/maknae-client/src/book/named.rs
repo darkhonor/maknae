@@ -35,6 +35,8 @@ struct Adopting {
 pub(crate) struct Named {
     placed: VecDeque<Placed>,
     not_before: u64,
+    /// No acknowledgement goes out before this, after one was refused.
+    acks_after: u64,
     relist: bool,
     listed_upto: Option<u64>,
     inbox: bool,
@@ -112,6 +114,7 @@ impl Book {
         book.plan = Plan::Named(Named {
             placed: VecDeque::new(),
             not_before: 0,
+            acks_after: 0,
             relist: false,
             listed_upto: None,
             inbox: false,
@@ -163,6 +166,7 @@ impl Book {
         if let Some(p) = named
             .placed
             .iter()
+            .filter(|_| now >= named.acks_after)
             .find(|p| now >= p.retry_at && conv.was_seen(p.id))
         {
             let (task, cursor) = (p.task.clone(), p.cursor);
@@ -280,6 +284,9 @@ impl Book {
             }
             (Asked::Ack { task, cursor }, Err(e)) => {
                 let refused = matches!(e, Failure::Refused { .. });
+                if refused {
+                    named.acks_after = now + COLLECT_IDLE_MS;
+                }
                 if let Some(p) = named
                     .placed
                     .iter_mut()
@@ -1549,6 +1556,12 @@ mod tests {
         run.answer(Err(REFUSED));
         assert_eq!(run.next(), None, "the refused one waits");
         run.draw_all();
+        assert_eq!(
+            run.next(),
+            None,
+            "a refusal holds back every acknowledgement"
+        );
+        run.wait(COLLECT_IDLE_MS);
         assert_eq!(run.next(), Some(ack(11, 1)));
     }
 

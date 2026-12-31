@@ -3260,31 +3260,46 @@ mod tests {
     }
 
     #[test]
-    fn one_agent_refusing_every_verb_starves_no_other_and_costs_at_most_13_verbs_a_minute() {
+    fn one_agent_refusing_every_verb_starves_no_other_and_costs_at_most_13_lists_and_13_acknowledgements_a_minute(
+    ) {
         let mut model = Model::new(&["hobi", "jin"]);
         model.give(0, TaskState::Working);
         model.give(1, TaskState::Working);
         let mut world = World::open(model, Some("hobi"), Conversation::new(1 << 20, 4096));
+        world.pump();
+        let of_jin: Vec<TaskRef> = (0..32).map(|_| world.given("@jin tidy")).collect();
+        for task in &of_jin {
+            world.model.work(task);
+            world.model.report(task);
+        }
+        world.run(world.now + 20_000, 100, false);
+        assert_eq!(world.desk.rows[1].book.owed(), 32, "jin's reports placed");
         world.fault = Box::new(|sig| match sig {
             Sig::List(1) | Sig::Poll(1, _) | Sig::Collect(1, ..) => Fault::Refuse,
             _ => Fault::None,
         });
-        world.pump();
+        let from = world.now;
         let mine = world.given("tidy");
         world.model.work(&mine);
         world.model.report(&mine);
-        world.run(MINUTE, 100, true);
-        let of_jin = world
-            .calls
-            .iter()
-            .filter(|(_, s)| matches!(s, Sig::List(1) | Sig::Poll(1, _) | Sig::Collect(1, ..)))
-            .count();
-        assert!(of_jin <= 13, "{of_jin}");
+        world.run(from + MINUTE, 100, true);
+        let of_jin = |pick: fn(&Sig) -> bool| {
+            world
+                .calls
+                .iter()
+                .filter(|(at, s)| *at >= from && pick(s))
+                .count()
+        };
+        let lists =
+            of_jin(|s| matches!(s, Sig::List(1) | Sig::Poll(1, _) | Sig::Collect(1, None, _)));
+        let acks = of_jin(|s| matches!(s, Sig::Collect(1, Some(_), _)));
         assert!(
-            polls_of(&world, Who(0)).len() >= 55,
-            "{:?}",
-            polls_of(&world, Who(0))
+            lists <= 13 && acks <= 13,
+            "{lists} lists, {acks} acknowledgements"
         );
+        let polls = polls_of(&world, Who(0));
+        let polls: Vec<u64> = polls.into_iter().filter(|at| *at >= from).collect();
+        assert!(polls.len() >= 55, "{polls:?}");
         assert_eq!(
             world.removed.len(),
             1,
