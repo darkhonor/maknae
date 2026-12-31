@@ -369,7 +369,7 @@ mod tests {
     fn cfg() -> AgentClientConfig {
         AgentClientConfig {
             agent: AgentId::parse("hobi").unwrap(),
-            vault_addr: "https://vault.example:8200".into(),
+            vault_url: "https://vault.example:8200".into(),
             approle_mount: "maknae-agent-approle".into(),
             role_id: "role-uuid-1".into(),
             kv_mount: "maknae-kv".into(),
@@ -787,7 +787,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("tls")).unwrap();
         std::fs::write(dir.path().join("tls/vault-ca.crt"), &vault.ca_pem).unwrap();
         let mut cfg = cfg();
-        cfg.vault_addr = vault.addr.clone();
+        cfg.vault_url = vault.url.clone();
         let secret =
             maknae_io::MaknaeSecret::new(maknae_io::Zeroizing::new("sentinel-629-sid".into()))
                 .unwrap();

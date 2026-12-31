@@ -61,12 +61,12 @@ impl VaultOp {
     }
 }
 
-pub(crate) fn addr_refusal(parsed: &url::Url, addr: &str) -> Option<&'static str> {
-    let raw_tail = addr
+pub(crate) fn url_refusal(parsed: &url::Url, url: &str) -> Option<&'static str> {
+    let raw_tail = url
         .split_once("://")
         .and_then(|(_, rest)| rest.find(['/', '?', '#']).map(|i| &rest[i..]))
         .unwrap_or("");
-    if addr.contains('@') {
+    if url.contains('@') {
         Some("userinfo")
     } else if parsed.scheme() != "https" {
         Some("a scheme other than https")
@@ -392,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn a_vault_address_is_refused_by_the_part_it_must_not_carry() {
+    fn a_vault_url_is_refused_by_the_part_it_must_not_carry() {
         let rows: [(&str, Option<&str>); 23] = [
             ("https://vault.example:8200", None),
             ("https://vault.example:8200/", None),
@@ -418,9 +418,9 @@ mod tests {
             ("https://vault.example/x/..", Some("path")),
             ("https://vault.example\\prefix", Some("path")),
         ];
-        for (addr, want) in rows {
-            let parsed = url::Url::parse(addr).unwrap();
-            assert_eq!(addr_refusal(&parsed, addr), want, "{addr}");
+        for (url, want) in rows {
+            let parsed = url::Url::parse(url).unwrap();
+            assert_eq!(url_refusal(&parsed, url), want, "{url}");
         }
     }
 

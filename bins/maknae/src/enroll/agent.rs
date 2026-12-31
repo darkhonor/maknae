@@ -130,7 +130,7 @@ pub(crate) fn record_path(agent: &AgentId) -> PathBuf {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HostEnrollment {
-    pub vault_addr: String,
+    pub vault_url: String,
     pub principal_uid: u32,
     pub trust_domain: String,
     pub agent_socket_path: PathBuf,
@@ -141,7 +141,7 @@ pub(crate) struct HostEnrollment {
 /// `egress-bounds.yaml`.
 pub(crate) fn parse_host_enrollment(
     text: &str,
-    vault_addr: String,
+    vault_url: String,
 ) -> Result<HostEnrollment, EnrollError> {
     let doc = maknae_config::load_str(text)
         .map_err(|e| EnrollError::State(format!("maknae.yaml: {e:?}")))?;
@@ -159,7 +159,7 @@ pub(crate) fn parse_host_enrollment(
     let transport = maknae_config::transport_from_section(field(&doc, "transport"))
         .map_err(|e| EnrollError::State(format!("maknae.yaml: {e}")))?;
     Ok(HostEnrollment {
-        vault_addr,
+        vault_url,
         principal_uid,
         trust_domain,
         agent_socket_path: transport.agent_socket_path,
@@ -229,7 +229,7 @@ pub(crate) fn agent_client_yaml(c: &AgentClientConfig) -> String {
         (
             "vault",
             yaml_map(vec![
-                ("addr", s(&c.vault_addr)),
+                ("url", s(&c.vault_url)),
                 ("approle_mount", s(&c.approle_mount)),
                 ("role_id", s(&c.role_id)),
                 ("kv_mount", s(&c.kv_mount)),
@@ -501,7 +501,7 @@ pub(crate) trait AgentOps: AgentVaultOps {
         agent: &AgentId,
         account: &str,
         uid: u32,
-        vault_addr: &str,
+        vault_url: &str,
     ) -> Result<agent_fence::Fence, EnrollError>;
     fn start_agent(
         &self,
@@ -579,7 +579,7 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
     let role_id = ops.read_role_id(mount, &role).await?;
     let client = checked_client(AgentClientConfig {
         agent: plan.agent.clone(),
-        vault_addr: host.vault_addr.clone(),
+        vault_url: host.vault_url.clone(),
         approle_mount: plan.mount.clone(),
         role_id: role_id.clone(),
         kv_mount: plan.client.kv_mount.clone(),
@@ -619,7 +619,7 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
         retired_uids,
         ..prior_state
     };
-    let fence = ops.gather_fence(&plan.agent, &plan.account, plan.uid, &host.vault_addr)?;
+    let fence = ops.gather_fence(&plan.agent, &plan.account, plan.uid, &host.vault_url)?;
     ops.check_host(&plan.agent, plan.rotate_seal_key).await?;
     let slot = AgentSlot {
         ops,
@@ -1163,9 +1163,9 @@ impl AgentOps for RealAgentOps {
         agent: &AgentId,
         account: &str,
         uid: u32,
-        vault_addr: &str,
+        vault_url: &str,
     ) -> Result<agent_fence::Fence, EnrollError> {
-        agent_fence::gather(&*self.facts, agent, account, uid, vault_addr)
+        agent_fence::gather(&*self.facts, agent, account, uid, vault_url)
     }
 
     #[cfg(target_os = "macos")]
@@ -1174,7 +1174,7 @@ impl AgentOps for RealAgentOps {
         _agent: &AgentId,
         _account: &str,
         _uid: u32,
-        _vault_addr: &str,
+        _vault_url: &str,
     ) -> Result<agent_fence::Fence, EnrollError> {
         Ok(agent_fence::Fence)
     }
@@ -1647,7 +1647,7 @@ pub(crate) fn refresh_fence(
     account: &agent_access::Account,
     host: &HostEnrollment,
 ) -> Result<agent_fence::Fence, EnrollError> {
-    agent_fence::gather(facts, agent, &account.name, account.uid, &host.vault_addr)
+    agent_fence::gather(facts, agent, &account.name, account.uid, &host.vault_url)
 }
 
 #[cfg(target_os = "macos")]
@@ -2075,7 +2075,7 @@ pub(crate) fn read_host() -> Result<HostEnrollment, EnrollError> {
     })?;
     let bounds = maknae_config::load_egress_bounds(Path::new(EGRESS_BOUNDS))
         .map_err(|e| EnrollError::State(format!("{EGRESS_BOUNDS}: {e}")))?;
-    parse_host_enrollment(&utf8(path, &out.value)?, bounds.vault_addr)
+    parse_host_enrollment(&utf8(path, &out.value)?, bounds.vault_url)
 }
 
 pub(crate) fn check_mount(what: &str, mount: &str) -> Result<(), EnrollError> {
@@ -2353,7 +2353,7 @@ pub(crate) async fn run_enroll_agent(
 
             let token = super::intake_token_from(args.token_file.as_deref(), locale)?;
             let client =
-                maknae_vault::OperatorClient::new(&host.vault_addr, Path::new(VAULT_CA), token)?;
+                maknae_vault::OperatorClient::new(&host.vault_url, Path::new(VAULT_CA), token)?;
             println!(
                 "{}",
                 msg(locale, MsgId::EnrollAgentStarted).replace("{agent}", agent.as_str())
@@ -2667,10 +2667,10 @@ pub(crate) mod tests {
             agent: &AgentId,
             account: &str,
             uid: u32,
-            vault_addr: &str,
+            vault_url: &str,
         ) -> Result<agent_fence::Fence, EnrollError> {
             self.log.borrow_mut().push("fence".into());
-            let f = agent_fence::gather(&self.facts, agent, account, uid, vault_addr)?;
+            let f = agent_fence::gather(&self.facts, agent, account, uid, vault_url)?;
             self.fences.borrow_mut().push(f.clone());
             #[cfg(not(target_os = "macos"))]
             return Ok(f);
@@ -2772,7 +2772,7 @@ pub(crate) mod tests {
 
     fn host() -> HostEnrollment {
         HostEnrollment {
-            vault_addr: "https://vault.example:8200".into(),
+            vault_url: "https://vault.example:8200".into(),
             principal_uid: 1000,
             trust_domain: "dev-01".into(),
             agent_socket_path: PathBuf::from("/run/maknae-agent/maknaed.sock"),
@@ -2783,7 +2783,7 @@ pub(crate) mod tests {
     fn client_config() -> maknae_config::AgentClientConfig {
         maknae_config::AgentClientConfig {
             agent: AgentId::parse("hobi").unwrap(),
-            vault_addr: "https://vault.example:8200".into(),
+            vault_url: "https://vault.example:8200".into(),
             approle_mount: MOUNT.into(),
             role_id: ROLE_ID.into(),
             kv_mount: "maknae-kv".into(),
@@ -3621,7 +3621,7 @@ pub(crate) mod tests {
             kv_mount: "corp-kv".into(),
             user_prefix: "corp/users".into(),
             agent_prefix: Some("corp/agents".into()),
-            vault_addr: "https://v.example:8200".into(),
+            vault_url: "https://v.example:8200".into(),
         };
         let args = parse_args(&["--persona", "self", "--output-tokens", "16000"]).unwrap();
         assert_eq!(
@@ -3946,7 +3946,7 @@ pub(crate) mod tests {
         assert_eq!(
             parse_host_enrollment(&text, vault()).unwrap(),
             HostEnrollment {
-                vault_addr: "https://v.example:8200".into(),
+                vault_url: "https://v.example:8200".into(),
                 principal_uid: 1000,
                 trust_domain: "dev-01".into(),
                 agent_socket_path: PathBuf::from(if cfg!(target_os = "macos") {

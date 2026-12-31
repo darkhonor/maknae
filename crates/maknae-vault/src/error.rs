@@ -21,11 +21,11 @@ pub enum VaultError {
     InvalidKeyVaultPath(String),
     /// `deployment_id` failed the charset guard (empty / glob / slash / space).
     InvalidDeploymentId(String),
-    /// `vault.addr` is not a valid `https://` URL (a non-TLS addr would disclose
+    /// `vault.url` is not a valid `https://` URL (a non-TLS url would disclose
     /// credentials; the CA cert cannot protect a plaintext connection).
-    InvalidAddr(String),
+    InvalidUrl(String),
     /// A Vault mount name failed the shape check (#240b). Its own variant: the
-    /// message names the key, never `vault.addr`.
+    /// message names the key, never `vault.url`.
     InvalidMount(String),
     /// A file could not be read.
     Io {
@@ -211,7 +211,7 @@ impl std::fmt::Display for VaultError {
                 "deployment_id {id:?} is invalid: it is the SPIFFE trust domain, at most 255 bytes \
                  of [a-z0-9._-] with at least one [a-z0-9]"
             ),
-            VaultError::InvalidAddr(msg) => write!(f, "invalid vault.addr: {msg}"),
+            VaultError::InvalidUrl(msg) => write!(f, "invalid vault.url: {msg}"),
             VaultError::InvalidMount(msg) => write!(f, "invalid Vault mount: {msg}"),
             VaultError::Io { path, source } => write!(f, "reading {}: {source}", path.display()),
             VaultError::InsecureCredential { path, detail } => {
@@ -303,9 +303,9 @@ impl std::fmt::Display for VaultError {
                 f,
                 "the stored Vault token could not be read ({m}): run `maknae login`"
             ),
-            VaultError::TokenOtherVault(addr) => write!(
+            VaultError::TokenOtherVault(url) => write!(
                 f,
-                "the stored Vault token was issued by a different Vault ({addr}): run `maknae login`"
+                "the stored Vault token was issued by a different Vault ({url}): run `maknae login`"
             ),
             VaultError::TokenStore(m) => write!(f, "Vault token storage failed: {m}"),
             VaultError::SealPubAbsent => write!(

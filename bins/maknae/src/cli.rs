@@ -2893,7 +2893,7 @@ mod tests {
             std::fs::write(
                 &yaml,
                 format!(
-                    "core:\n  deployment_id: d\nvault:\n  addr: https://127.0.0.1:1\ntransport:\n  socket_path: {}\n",
+                    "core:\n  deployment_id: d\nvault:\n  url: https://127.0.0.1:1\ntransport:\n  socket_path: {}\n",
                     socket.display()
                 ),
             )
@@ -3598,7 +3598,7 @@ mod tests {
         "enroll",
         "--vault-ca",
         "/tmp/ca.crt",
-        "--vault-addr",
+        "--vault-url",
         "https://v.example:8200",
         "--deployment-id",
         "dev-01",
@@ -3610,7 +3610,7 @@ mod tests {
         match cli.command.unwrap() {
             Command::Enroll(args) => {
                 assert_eq!(args.vault_ca, Some(std::path::PathBuf::from("/tmp/ca.crt")));
-                assert_eq!(args.vault_addr.as_deref(), Some("https://v.example:8200"));
+                assert_eq!(args.vault_url.as_deref(), Some("https://v.example:8200"));
                 assert_eq!(args.deployment_id.as_deref(), Some("dev-01"));
                 assert_eq!(args.userpass_mount, "maknae-userpass");
                 assert_eq!(args.kv_mount, "maknae-kv");
@@ -3809,7 +3809,7 @@ mod tests {
             "enroll",
             "--vault-ca",
             "/x",
-            "--vault-addr",
+            "--vault-url",
             "https://v:8200",
             "--deployment-id",
             "d",
@@ -3818,7 +3818,7 @@ mod tests {
         match h.command.unwrap() {
             Command::Enroll(args) => {
                 assert!(args.sub.is_none());
-                assert_eq!(args.vault_addr.as_deref(), Some("https://v:8200"));
+                assert_eq!(args.vault_url.as_deref(), Some("https://v:8200"));
                 assert_eq!(args.deployment_id.as_deref(), Some("d"));
             }
             other => panic!("expected Command::Enroll, got {other:?}"),
@@ -3826,7 +3826,7 @@ mod tests {
         assert!(parse(&[
             "maknae",
             "enroll",
-            "--vault-addr",
+            "--vault-url",
             "https://v:8200",
             "--deployment-id",
             "d"
@@ -3846,7 +3846,7 @@ mod tests {
             "enroll",
             "--vault-ca",
             "/x",
-            "--vault-addr",
+            "--vault-url",
             "https://v:8200"
         ])
         .is_err());
@@ -3879,7 +3879,7 @@ mod tests {
         assert!(Cli::try_parse_from([
             "maknae",
             "enroll",
-            "--vault-addr",
+            "--vault-url",
             "https://v.example:8200",
             "--deployment-id",
             "dev-01",
@@ -3888,7 +3888,7 @@ mod tests {
     }
 
     #[test]
-    fn enroll_missing_vault_addr_is_refused() {
+    fn enroll_missing_vault_url_is_refused() {
         assert!(Cli::try_parse_from([
             "maknae",
             "enroll",
@@ -3907,7 +3907,7 @@ mod tests {
             "enroll",
             "--vault-ca",
             "/tmp/ca.crt",
-            "--vault-addr",
+            "--vault-url",
             "https://v.example:8200",
         ])
         .is_err());
@@ -4464,7 +4464,7 @@ mod tests {
         let d = cfg_dir(
             "combined",
             "core:\n  deployment_id: dev-01\n\
-             vault:\n  addr: https://v.example:8200\n\
+             vault:\n  url: https://v.example:8200\n\
              transport:\n  socket_path: /run/maknae/maknaed.sock\n",
         );
         let doc = load_config(&d.0, &cli_config_specs()).expect("combined CLI config loads");
@@ -4477,7 +4477,7 @@ mod tests {
         );
         let vc = maknae_vault::vault_config_from_document(&doc)
             .expect("vault parses from the shared document");
-        assert_eq!(vc.addr, "https://v.example:8200");
+        assert_eq!(vc.url, "https://v.example:8200");
     }
 
     #[cfg(unix)]
@@ -4486,7 +4486,7 @@ mod tests {
         let d = cfg_dir(
             "vault-user-auth",
             "core:\n  deployment_id: dev-01\n\
-             vault:\n  addr: https://v.example:8200\n  user_auth:\n    type: userpass\n    mount: corp-userpass\n",
+             vault:\n  url: https://v.example:8200\n  user_auth:\n    type: userpass\n    mount: corp-userpass\n",
         );
         let doc = load_config(&d.0, &cli_config_specs()).expect("loads");
         let vc = maknae_vault::vault_config_from_document(&doc).expect("parses");
@@ -4501,7 +4501,7 @@ mod tests {
         let d = cfg_dir(
             "bogus",
             "core:\n  deployment_id: dev-01\n\
-             vault:\n  addr: https://v.example:8200\n\
+             vault:\n  url: https://v.example:8200\n\
              transport:\n  socket_path: /run/maknae/maknaed.sock\n\
              mystery:\n  a: 1\n",
         );
@@ -4517,7 +4517,7 @@ mod tests {
         let d = cfg_dir(
             "user-provider",
             "core:\n  deployment_id: dev-01\n\
-             vault:\n  addr: https://v.example:8200\n\
+             vault:\n  url: https://v.example:8200\n\
              provider:\n  context_tokens: 128000\n",
         );
         match load_config(&d.0, &cli_config_specs()) {
@@ -4589,7 +4589,7 @@ mod tests {
             "pending",
             "restart",
             &h,
-            &["vault.addr: <value changed>", "principal.uid: 1000 -> 1001"],
+            &["vault.url: <value changed>", "principal.uid: 1000 -> 1001"],
         );
         assert_eq!(
             baseline_lines(&v),
@@ -4598,7 +4598,7 @@ mod tests {
                 "source     root-file".into(),
                 "apply      restart".into(),
                 format!("hash       {h}"),
-                "  vault.addr: <value changed>".into(),
+                "  vault.url: <value changed>".into(),
                 "  principal.uid: 1000 -> 1001".into(),
                 format!("accept with: maknae baseline-accept {h}"),
             ]
@@ -4673,7 +4673,7 @@ mod tests {
                     "accepted",
                     "restart",
                     "",
-                    &["vault.addr: https://v:8200 -> https://w:8200"]
+                    &["vault.url: https://v:8200 -> https://w:8200"]
                 )
             ),
             Ok(format!(

@@ -121,7 +121,7 @@ impl std::fmt::Display for SiemOffloadUnsupported {
 pub enum EgressBoundsRefusal {
     /// Providers are authorized but `egress-bounds.yaml` is absent or could not be read.
     Undeclared(String),
-    /// The bounds file's parser refused it, or this gate's own `user_prefix`/`vault.addr` check did.
+    /// The bounds file's parser refused it, or this gate's own `user_prefix`/`vault.url` check did.
     Refused(String),
 }
 
@@ -198,8 +198,8 @@ pub fn egress_bounds_boot_gate(
         )));
     };
     key_prefixes_boot_gate(b)?;
-    if let Err(e) = maknae_vault::validate_vault_addr(&b.vault_addr) {
-        return Err(EgressBoundsRefusal::Refused(format!("vault.addr: {e}")));
+    if let Err(e) = maknae_vault::validate_vault_url(&b.vault_url) {
+        return Err(EgressBoundsRefusal::Refused(format!("vault.url: {e}")));
     }
     let vault_ms = maknae_vault::VAULT_API_TIMEOUT.as_millis() as u64;
     let needed = 2 * vault_ms + b.call_timeout_ms + maknae_config::DEADLINE_MARGIN_MS;
@@ -408,7 +408,7 @@ mod tests {
             kv_mount: "maknae-kv".into(),
             user_prefix: user_prefix.into(),
             agent_prefix: None,
-            vault_addr: "https://vault.example:8200".into(),
+            vault_url: "https://vault.example:8200".into(),
         }
     }
 
@@ -967,12 +967,12 @@ mod tests {
     /// #240b: a plaintext Vault address in the bounds file is a BOOT refusal,
     /// not a first-request failure in the deputy.
     #[test]
-    fn a_plaintext_vault_addr_in_the_bounds_is_refused_at_boot() {
+    fn a_plaintext_vault_url_in_the_bounds_is_refused_at_boot() {
         let mut b = bounds("maknae/users");
-        b.vault_addr = "http://vault.example:8200".into();
+        b.vault_url = "http://vault.example:8200".into();
         match super::egress_bounds_boot_gate(&set(), Some(&b), 280_000) {
-            Err(super::EgressBoundsRefusal::Refused(m)) => assert!(m.contains("vault.addr"), "{m}"),
-            other => panic!("expected a Refused naming vault.addr, got {other:?}"),
+            Err(super::EgressBoundsRefusal::Refused(m)) => assert!(m.contains("vault.url"), "{m}"),
+            other => panic!("expected a Refused naming vault.url, got {other:?}"),
         }
     }
 

@@ -118,14 +118,14 @@ async fn scenario(
 #[ignore = "needs a live Vault, an operator token and a userpass mount (operator-gated)"]
 async fn userpass_login_wrapped_read_lookup_and_checked_unwrap_against_live_vault() {
     maknae_crypto::init().unwrap();
-    let addr = env("MAKNAE_VAULT_ADDR");
+    let url = env("MAKNAE_VAULT_ADDR");
     let ca = env("MAKNAE_VAULT_CA");
     let operator = Zeroizing::new(env("MAKNAE_VAULT_TOKEN"));
     let kv_mount = env_or("MAKNAE_KV_MOUNT", "maknae-kv");
     let userpass_mount = env_or("MAKNAE_USERPASS_MOUNT", "maknae-userpass");
     let admin = VaultClient::new(
         VaultClientSettingsBuilder::default()
-            .address(&addr)
+            .address(&url)
             .ca_certs(vec![ca.clone()])
             .token(operator.as_str())
             .build()
@@ -164,7 +164,7 @@ async fn userpass_login_wrapped_read_lookup_and_checked_unwrap_against_live_vaul
     .await
     .unwrap();
 
-    let api = VaultApi::new(&addr, Path::new(&ca)).unwrap();
+    let api = VaultApi::new(&url, Path::new(&ca)).unwrap();
     let auth = UserAuth::new(UserAuthMethod::Userpass, &userpass_mount).unwrap();
     let outcome = scenario(&api, &auth, &kv_mount, &user, &password, &own, &other).await;
 

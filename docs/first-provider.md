@@ -57,7 +57,7 @@ To check the password without replacing your administrator token: `vault login -
 ```bash
 sudo maknae enroll \
   --deployment-id <id> \
-  --vault-addr https://<vault-host>:8200 \
+  --vault-url https://<vault-host>:8200 \
   --vault-ca /path/to/vault-ca.pem
 ```
 
@@ -360,7 +360,7 @@ The token lasts as long as the userpass user's `token_ttl` (8 hours, with a 24-h
 You store two secrets here: your provider's API key and, if you will task an agent on a GitHub forge, your forge token. You store your own key, with your own Vault login. In the shell you will use, point the `vault` CLI at the same Vault and CA your Maknae configuration uses; without these it talks to `https://127.0.0.1:8200` and trusts the system store:
 
 ```bash
-export VAULT_ADDR=https://<vault-host>:8200        # vault.addr from ~/.maknae/maknae.yaml
+export VAULT_ADDR=https://<vault-host>:8200        # vault.url from ~/.maknae/maknae.yaml
 export VAULT_CACERT=~/.maknae/tls/vault-ca.crt
 ```
 
@@ -613,7 +613,7 @@ A connection that fails without any answer from the provider is not in this tabl
 ```bash
 sudo maknae enroll \
   --deployment-id <id> \
-  --vault-addr https://<vault-host>:8200 \
+  --vault-url https://<vault-host>:8200 \
   --vault-ca /path/to/vault-ca.pem \
   --rotate-seal-key
 ```

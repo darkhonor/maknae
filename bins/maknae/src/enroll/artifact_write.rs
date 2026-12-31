@@ -335,7 +335,7 @@ mod tests {
             ),
             (
                 "vault",
-                yaml_map(vec![("addr", Yaml::String("https://v:8200".into()))]),
+                yaml_map(vec![("url", Yaml::String("https://v:8200".into()))]),
             ),
         ]);
         let text = emit_yaml(doc);

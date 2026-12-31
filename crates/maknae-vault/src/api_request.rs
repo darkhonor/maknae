@@ -1,4 +1,4 @@
-use crate::api_shape::{addr_refusal, VaultOp};
+use crate::api_shape::{url_refusal, VaultOp};
 use crate::transit::{
     approle_credential, approle_login_path, transit_sign_path, TRANSIT_SIGN_INPUT_MAX_BYTES,
 };
@@ -29,11 +29,11 @@ const SIGN_BODY_OVERHEAD: usize = r#"{"input":"","signature_algorithm":"pkcs1v15
 const KV_WRITE_BODY_OVERHEAD: usize = r#"{"data":{"":""}}"#.len();
 const PKCS1V15: &str = "pkcs1v15";
 
-fn checked_addr(addr: &str) -> Result<url::Url, VaultError> {
-    let parsed = url::Url::parse(addr)
-        .map_err(|_| VaultError::InvalidAddr("the Vault address is not a URL".into()))?;
-    if let Some(part) = addr_refusal(&parsed, addr) {
-        return Err(VaultError::InvalidAddr(format!(
+fn checked_url(url: &str) -> Result<url::Url, VaultError> {
+    let parsed = url::Url::parse(url)
+        .map_err(|_| VaultError::InvalidUrl("the Vault address is not a URL".into()))?;
+    if let Some(part) = url_refusal(&parsed, url) {
+        return Err(VaultError::InvalidUrl(format!(
             "the Vault address must not carry {part}"
         )));
     }
@@ -46,14 +46,14 @@ pub enum VaultHost {
     Name(String),
 }
 
-pub fn vault_host_port(addr: &str) -> Result<(VaultHost, u16), VaultError> {
-    let parsed = checked_addr(addr)?;
+pub fn vault_host_port(url: &str) -> Result<(VaultHost, u16), VaultError> {
+    let parsed = checked_url(url)?;
     let host = match parsed.host() {
         Some(url::Host::Ipv4(a)) => VaultHost::Ip(IpAddr::V4(a)),
         Some(url::Host::Ipv6(a)) => VaultHost::Ip(IpAddr::V6(a)),
         Some(url::Host::Domain(d)) => VaultHost::Name(d.to_string()),
         None => {
-            return Err(VaultError::InvalidAddr(
+            return Err(VaultError::InvalidUrl(
                 "the Vault address has no host".into(),
             ))
         }
@@ -64,11 +64,11 @@ pub fn vault_host_port(addr: &str) -> Result<(VaultHost, u16), VaultError> {
 pub(crate) struct ApiBase(String);
 
 impl ApiBase {
-    pub(crate) fn new(addr: &str) -> Result<Self, VaultError> {
-        let parsed = checked_addr(addr)?;
+    pub(crate) fn new(url: &str) -> Result<Self, VaultError> {
+        let parsed = checked_url(url)?;
         let host = parsed
             .host_str()
-            .ok_or_else(|| VaultError::InvalidAddr("the Vault address has no host".into()))?;
+            .ok_or_else(|| VaultError::InvalidUrl("the Vault address has no host".into()))?;
         let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
         Ok(Self(format!("https://{host}{port}/v1/")))
     }
@@ -431,7 +431,7 @@ mod tests {
             "https://vault.example/prefix",
         ] {
             assert!(
-                matches!(ApiBase::new(bad), Err(VaultError::InvalidAddr(_))),
+                matches!(ApiBase::new(bad), Err(VaultError::InvalidUrl(_))),
                 "{bad}"
             );
         }
@@ -442,7 +442,7 @@ mod tests {
             };
             assert!(!msg.contains("p@") && !msg.contains("u:p"), "{msg}");
         }
-        for (addr, base) in [
+        for (url, base) in [
             (
                 "https://vault.example:8200/",
                 "https://vault.example:8200/v1/",
@@ -455,13 +455,13 @@ mod tests {
                 "https://xn--bcher-kva.example/v1/",
             ),
         ] {
-            assert_eq!(ApiBase::new(addr).unwrap().as_str(), base, "{addr}");
+            assert_eq!(ApiBase::new(url).unwrap().as_str(), base, "{url}");
         }
     }
 
     #[test]
     fn the_vault_host_and_port_come_from_the_address() {
-        for (addr, host, port) in [
+        for (url, host, port) in [
             (
                 "https://vault.example:8200/",
                 VaultHost::Name("vault.example".into()),
@@ -498,7 +498,7 @@ mod tests {
                 1,
             ),
         ] {
-            assert_eq!(vault_host_port(addr).unwrap(), (host, port), "{addr}");
+            assert_eq!(vault_host_port(url).unwrap(), (host, port), "{url}");
         }
     }
 
@@ -513,7 +513,7 @@ mod tests {
             "https://vault.example/#f",
         ] {
             assert!(
-                matches!(vault_host_port(bad), Err(VaultError::InvalidAddr(_))),
+                matches!(vault_host_port(bad), Err(VaultError::InvalidUrl(_))),
                 "{bad}"
             );
         }
@@ -524,10 +524,10 @@ mod tests {
     }
 
     #[test]
-    fn a_plaintext_vault_address_is_refused() {
+    fn a_plaintext_vault_url_is_refused() {
         assert!(matches!(
             ApiBase::new("http://vault.example:8200"),
-            Err(VaultError::InvalidAddr(_))
+            Err(VaultError::InvalidUrl(_))
         ));
     }
 

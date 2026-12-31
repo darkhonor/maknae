@@ -542,7 +542,7 @@ mod tests {
             kv_mount: "maknae-kv".into(),
             user_prefix: PREFIX.into(),
             agent_prefix: Some(AGENTS.into()),
-            vault_addr: "https://vault.example:8200".into(),
+            vault_url: "https://vault.example:8200".into(),
         };
         assert!(provider_authority(&ProviderSet::empty(), Some(&b)).is_none());
         assert!(provider_authority(&set(), None).is_none());

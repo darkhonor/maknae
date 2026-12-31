@@ -82,10 +82,10 @@ pub(crate) fn gather(
     agent: &AgentId,
     account: &str,
     uid: u32,
-    vault_addr: &str,
+    vault_url: &str,
 ) -> Result<FenceInputs, EnrollError> {
     let proxy = facts.proxy_listen()?;
-    let (host, port) = vault_host_port(vault_addr).map_err(|e| refused("vault", e))?;
+    let (host, port) = vault_host_port(vault_url).map_err(|e| refused("vault", e))?;
     let vault = match &host {
         VaultHost::Ip(ip) => vec![SocketAddr::new(*ip, port)],
         VaultHost::Name(_) => facts.resolve(&host, port)?,
@@ -93,7 +93,7 @@ pub(crate) fn gather(
     if vault.is_empty() {
         return Err(refused(
             "vault",
-            format!("{vault_addr} resolves to no address"),
+            format!("{vault_url} resolves to no address"),
         ));
     }
     Ok(FenceInputs {
@@ -487,7 +487,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_name_with_no_address_or_a_bad_vault_address_refuses() {
+    fn a_name_with_no_address_or_a_bad_vault_url_refuses() {
         let facts = FakeFacts::default();
         let e = gather(&facts, &hobi(), "hobi-svc", 990, "https://nowhere.example").unwrap_err();
         assert!(

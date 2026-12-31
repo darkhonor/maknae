@@ -788,7 +788,7 @@ mod tests {
             (
                 "vault",
                 map(vec![
-                    ("addr", Value::Str("https://v:8200".into())),
+                    ("url", Value::Str("https://v:8200".into())),
                     ("nested", map(vec![("deep", Value::Int(1))])),
                 ]),
             ),
@@ -797,7 +797,7 @@ mod tests {
         assert!(v.contains_key("core"), "{v:?}");
         assert!(v.contains_key("vault"), "{v:?}");
         let vault = v.get("vault").expect("vault section");
-        assert!(vault.contains_key("addr"), "{vault:?}");
+        assert!(vault.contains_key("url"), "{vault:?}");
         assert!(
             vault.contains_key("nested.deep"),
             "nesting must be walked: {vault:?}"
@@ -868,9 +868,9 @@ mod tests {
     /// for the case it exists to serve.
     #[test]
     fn absent_is_distinguishable_from_masked() {
-        let d = doc(vec![("vault", map(vec![("addr", Value::Null)]))]);
+        let d = doc(vec![("vault", map(vec![("url", Value::Null)]))]);
         let v = d.disclosable_view();
-        assert_eq!(v["vault"]["addr"], NOT_SET);
+        assert_eq!(v["vault"]["url"], NOT_SET);
     }
     /// Every `Value` shape, against a test allowlist. The real [`DISCLOSABLE`]
     /// holds one string field, so these arms are otherwise unreachable -- and

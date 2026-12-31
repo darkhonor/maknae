@@ -51,7 +51,7 @@ pub struct EgressBounds {
     /// Relative to `kv_mount`, without `data/`; each agent's keys live under `<agent_prefix>/<id>/`.
     /// `None` gives agents no model access.
     pub agent_prefix: Option<String>,
-    /// `vault.addr` — where the Egress Daemon unwraps wrapping tokens. Declared in THIS file
+    /// `vault.url` — where the Egress Daemon unwraps wrapping tokens. Declared in THIS file
     /// because the deputy reads its own bounds and nothing else: the AppArmor
     /// profile and the SELinux type carve-out grant it exactly this document,
     /// and `maknae.yaml` is denied to it by design. The same address appears in
@@ -59,7 +59,7 @@ pub struct EgressBounds {
     /// independently and never compared, so this is not #308's
     /// two-coordinate-systems-required-to-match shape. The scheme is validated
     /// where the client is built (`maknae-vault`), not here — one validator.
-    pub vault_addr: String,
+    pub vault_url: String,
     /// How long the deputy waits for one provider answer.
     pub call_timeout_ms: u64,
 }
@@ -212,7 +212,7 @@ pub fn prefixes_overlap(a: &str, b: &str) -> bool {
     a == b || path_is_within_prefix(a, b) || path_is_within_prefix(b, a)
 }
 
-const VAULT_KEYS: [&str; 2] = ["addr", "trust_domain"];
+const VAULT_KEYS: [&str; 2] = ["url", "trust_domain"];
 
 /// The Egress Daemon's plane facts (#874): the trust domain its leaf names, as `maknae enroll`
 /// writes it.
@@ -255,27 +255,27 @@ pub(crate) fn trust_domain_in(
     Ok(v.clone())
 }
 
-/// `vault.addr` of the `vault` mapping `vm`, each refusal raised through `refuse`.
-pub(crate) fn vault_addr_in(
+/// `vault.url` of the `vault` mapping `vm`, each refusal raised through `refuse`.
+pub(crate) fn vault_url_in(
     vm: &[(String, Value)],
     refuse: fn(String) -> ConfigError,
 ) -> Result<String, ConfigError> {
-    let Some((_, Value::Str(addr))) = vm.iter().find(|(k, _)| k == "addr") else {
+    let Some((_, Value::Str(url))) = vm.iter().find(|(k, _)| k == "url") else {
         return Err(refuse(
-            "'vault.addr' is required and must be a string".into(),
+            "'vault.url' is required and must be a string".into(),
         ));
     };
-    if addr.is_empty() || addr.chars().any(char::is_whitespace) {
+    if url.is_empty() || url.chars().any(char::is_whitespace) {
         return Err(refuse(
-            "'vault.addr' must be a non-empty URL without whitespace".into(),
+            "'vault.url' must be a non-empty URL without whitespace".into(),
         ));
     }
-    if addr.len() > MAX_KEY_PREFIX_BYTES {
+    if url.len() > MAX_KEY_PREFIX_BYTES {
         return Err(refuse(format!(
-            "'vault.addr' exceeds {MAX_KEY_PREFIX_BYTES} bytes"
+            "'vault.url' exceeds {MAX_KEY_PREFIX_BYTES} bytes"
         )));
     }
-    Ok(addr.clone())
+    Ok(url.clone())
 }
 
 /// Parse the bounds document. Shape-only and fail-closed: an absent or empty
@@ -331,13 +331,13 @@ pub fn bounds_from_document(v: &Value) -> Result<EgressBounds, ConfigError> {
     // is enumerated: a `token` or a `secret_id` written here would be a
     // credential in configuration, and nothing may accept one silently.
     let Some((_, vault)) = m.iter().find(|(k, _)| k == "vault") else {
-        return Err(err("'vault' is required (addr)"));
+        return Err(err("'vault' is required (url)"));
     };
     let Value::Map(vm) = vault else {
         return Err(err("'vault' must be a mapping"));
     };
     crate::reject_unknown_keys(&format!("{EGRESS_BOUNDS_FILE}/vault"), vm, &VAULT_KEYS)?;
-    let vault_addr = vault_addr_in(vm, ConfigError::InvalidEgressBounds)?;
+    let vault_url = vault_url_in(vm, ConfigError::InvalidEgressBounds)?;
     let call_timeout_ms = match m.iter().find(|(k, _)| k == "call_timeout_ms") {
         None => DEFAULT_CALL_TIMEOUT_MS,
         Some((_, Value::Int(n))) if CALL_TIMEOUT_MS_RANGE.contains(n) => *n as u64,
@@ -354,7 +354,7 @@ pub fn bounds_from_document(v: &Value) -> Result<EgressBounds, ConfigError> {
         kv_mount,
         user_prefix,
         agent_prefix,
-        vault_addr,
+        vault_url,
         call_timeout_ms,
     })
 }
@@ -372,15 +372,15 @@ mod tests {
         doc2_vault(mount, prefix, Some("https://vault.example:8200"))
     }
 
-    fn doc2_vault(mount: &str, prefix: &str, addr: Option<&str>) -> Value {
+    fn doc2_vault(mount: &str, prefix: &str, url: Option<&str>) -> Value {
         let mut m = vec![
             ("kv_mount".into(), Value::Str(mount.into())),
             ("user_prefix".into(), Value::Str(prefix.into())),
         ];
-        if let Some(a) = addr {
+        if let Some(a) = url {
             m.push((
                 "vault".into(),
-                Value::Map(vec![("addr".to_string(), Value::Str(a.into()))]),
+                Value::Map(vec![("url".to_string(), Value::Str(a.into()))]),
             ));
         }
         Value::Map(m)
@@ -395,30 +395,29 @@ mod tests {
     }
 
     #[test]
-    fn the_vault_block_is_required_and_carries_only_addr() {
+    fn the_vault_block_is_required_and_carries_only_url() {
         let b = bounds_from_document(&doc2_vault(
             "maknae-kv",
             "maknae/users",
             Some("https://v:8200"),
         ))
         .unwrap();
-        assert_eq!(b.vault_addr, "https://v:8200");
+        assert_eq!(b.vault_url, "https://v:8200");
         let e = bounds_from_document(&doc2_vault("maknae-kv", "maknae/users", None)).unwrap_err();
         assert!(e.to_string().contains("'vault'"), "{e}");
         for bad in ["", " ", "https://v :8200"] {
             let e = bounds_from_document(&doc2_vault("maknae-kv", "maknae/users", Some(bad)))
                 .unwrap_err();
-            assert!(e.to_string().contains("'vault.addr'"), "{bad:?}: {e}");
+            assert!(e.to_string().contains("'vault.url'"), "{bad:?}: {e}");
         }
-        let long_addr = format!("https://{}", "h".repeat(MAX_KEY_PREFIX_BYTES - 8));
+        let long_url = format!("https://{}", "h".repeat(MAX_KEY_PREFIX_BYTES - 8));
         assert!(
-            bounds_from_document(&doc2_vault("maknae-kv", "maknae/users", Some(&long_addr)))
-                .is_ok()
+            bounds_from_document(&doc2_vault("maknae-kv", "maknae/users", Some(&long_url))).is_ok()
         );
         assert!(bounds_from_document(&doc2_vault(
             "maknae-kv",
             "maknae/users",
-            Some(&format!("{long_addr}h"))
+            Some(&format!("{long_url}h"))
         ))
         .is_err());
         assert!(bounds_from_document(&Value::Map(vec![
@@ -428,16 +427,28 @@ mod tests {
         ]))
         .is_err());
         let e = bounds_from_document(&with_vault(vec![
-            ("addr".into(), Value::Str("https://v:8200".into())),
+            ("url".into(), Value::Str("https://v:8200".into())),
             ("token".into(), Value::Str("x".into())),
         ]))
         .unwrap_err();
         assert!(e.to_string().contains("'token'"), "{e}");
-        assert!(bounds_from_document(&with_vault(vec![("addr".into(), Value::Int(1))])).is_err());
+        assert!(bounds_from_document(&with_vault(vec![("url".into(), Value::Int(1))])).is_err());
+    }
+
+    #[test]
+    fn the_old_address_key_is_refused_as_unknown() {
+        let v = with_vault(vec![("addr".into(), Value::Str("https://v:8200".into()))]);
+        assert_eq!(
+            bounds_from_document(&v),
+            Err(ConfigError::UnknownKey {
+                section: "egress-bounds.yaml/vault".into(),
+                key: "addr".into(),
+            })
+        );
     }
 
     fn plane_vault(trust_domain: Option<Value>) -> Value {
-        let mut vault = vec![("addr".to_string(), Value::Str("https://v:8200".into()))];
+        let mut vault = vec![("url".to_string(), Value::Str("https://v:8200".into()))];
         if let Some(v) = trust_domain {
             vault.push(("trust_domain".to_string(), v));
         }
@@ -487,7 +498,7 @@ mod tests {
     fn the_bounds_file_refuses_a_pki_mount_or_plane_key() {
         for key in ["pki_int_mount", "plane_key", "approle_mount"] {
             let v = with_vault(vec![
-                ("addr".into(), Value::Str("https://v:8200".into())),
+                ("url".into(), Value::Str("https://v:8200".into())),
                 ("trust_domain".into(), Value::Str("dev-01".into())),
                 (key.into(), Value::Str("maknae-pki-int".into())),
             ]);
@@ -511,7 +522,7 @@ mod tests {
             ),
             (
                 "vault".into(),
-                Value::Map(vec![("addr".into(), Value::Str("https://v:8200".into()))]),
+                Value::Map(vec![("url".into(), Value::Str("https://v:8200".into()))]),
             ),
         ])) {
             Err(ConfigError::UnknownKey { section, key }) => {
@@ -525,7 +536,7 @@ mod tests {
             ("approle_mount".into(), Value::Str("maknae-approle".into())),
             (
                 "vault".into(),
-                Value::Map(vec![("addr".into(), Value::Str("https://v:8200".into()))]),
+                Value::Map(vec![("url".into(), Value::Str("https://v:8200".into()))]),
             ),
         ])) {
             Err(ConfigError::UnknownKey { section, key }) => {
@@ -658,7 +669,7 @@ mod tests {
                 kv_mount: "maknae-kv".into(),
                 user_prefix: "maknae/providers".into(),
                 agent_prefix: None,
-                vault_addr: "https://vault.example:8200".into(),
+                vault_url: "https://vault.example:8200".into(),
             }
         );
     }

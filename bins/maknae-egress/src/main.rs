@@ -123,7 +123,7 @@ fn main() {
         Err(e) => fail(format!("egress seal key: {e}")),
     };
     let api = match maknae_vault::VaultApi::new(
-        &bounds.vault_addr,
+        &bounds.vault_url,
         &egress_dir.join(maknae_vault::EGRESS_VAULT_CA_FILE),
     ) {
         Ok(a) => Arc::new(a),

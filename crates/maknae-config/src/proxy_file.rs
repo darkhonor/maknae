@@ -716,7 +716,7 @@ mod tests {
         );
         for (text, key) in [
             (
-                format!("{PLANE}vault:\n  addr: https://vault.example:8200\n"),
+                format!("{PLANE}vault:\n  url: https://vault.example:8200\n"),
                 "vault",
             ),
             ("vault:\n  trust_domain: dev-01\n".to_string(), "vault"),

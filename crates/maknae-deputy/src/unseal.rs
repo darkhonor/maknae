@@ -185,7 +185,7 @@ mod tests {
             kv_mount: "maknae-kv".into(),
             user_prefix: "maknae/users".into(),
             agent_prefix: None,
-            vault_addr: "https://vault.example:8200".into(),
+            vault_url: "https://vault.example:8200".into(),
         }
     }
 

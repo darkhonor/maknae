@@ -584,7 +584,7 @@ pub(crate) async fn run_remove_agent(
     let record_uid = record.as_ref().map(|r| r.uid);
 
     let token = super::intake_token_from(args.token_file.as_deref(), locale)?;
-    let client = maknae_vault::OperatorClient::new(&host.vault_addr, Path::new(VAULT_CA), token)?;
+    let client = maknae_vault::OperatorClient::new(&host.vault_url, Path::new(VAULT_CA), token)?;
     println!(
         "{}",
         msg(locale, MsgId::EnrollAgentRemoveStarted).replace("{agent}", agent.as_str())

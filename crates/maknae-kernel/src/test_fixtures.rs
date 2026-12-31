@@ -57,7 +57,7 @@ impl FakeEnv {
                 kv_mount: "kv".into(),
                 user_prefix: "users".into(),
                 agent_prefix: None,
-                vault_addr: "https://v:8200".into(),
+                vault_url: "https://v:8200".into(),
             }),
             ..FakeEnv::default()
         }

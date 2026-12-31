@@ -32,14 +32,14 @@ fn transport(op: VaultOp, e: reqwest::Error) -> VaultError {
 }
 
 impl VaultApi {
-    pub fn new(addr: &str, vault_ca: &Path) -> Result<Self, VaultError> {
+    pub fn new(url: &str, vault_ca: &Path) -> Result<Self, VaultError> {
         assert_fips_provider()?;
-        let base = ApiBase::new(addr)?;
+        let base = ApiBase::new(url)?;
         let http = crate::http::hardened_http_client(vault_ca, VAULT_API_TIMEOUT)?;
         Ok(Self { base, http })
     }
 
-    pub fn vault_addr(&self) -> &str {
+    pub fn vault_url(&self) -> &str {
         self.base.as_str()
     }
 
@@ -205,7 +205,7 @@ mod tests {
         maknae_crypto::init().unwrap();
         assert!(matches!(
             VaultApi::new("http://127.0.0.1:1", &ca().1),
-            Err(VaultError::InvalidAddr(_))
+            Err(VaultError::InvalidUrl(_))
         ));
         let absent = std::env::temp_dir().join("mv-vault-api-absent/vault-ca.crt");
         assert!(matches!(
@@ -219,11 +219,11 @@ mod tests {
         maknae_crypto::init().unwrap();
         let (_dir, ca) = ca();
         let api = VaultApi::new("https://127.0.0.1:1", &ca).unwrap();
-        assert_eq!(api.vault_addr(), "https://127.0.0.1:1/v1/");
+        assert_eq!(api.vault_url(), "https://127.0.0.1:1/v1/");
         assert_eq!(
             VaultApi::new("HTTPS://Vault.Example:443/", &ca)
                 .unwrap()
-                .vault_addr(),
+                .vault_url(),
             "https://vault.example/v1/"
         );
         let rt = tokio::runtime::Builder::new_current_thread()

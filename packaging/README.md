@@ -102,7 +102,7 @@ sudo systemctl start maknae-first-start
 #    does. maknaed cannot start before this: its graph key is not there yet,
 #    and systemd fails it with "Failed to set up credentials: Protocol error"
 #    (status 243).
-sudo maknae enroll --deployment-id <id> --vault-addr https://<vault-host>:8200 \
+sudo maknae enroll --deployment-id <id> --vault-url https://<vault-host>:8200 \
   --vault-ca /path/to/vault-ca.pem
 
 # 5. Re-login so your shell picks up the new `maknae` group membership.
@@ -127,7 +127,7 @@ port labeled `maknae_vault_port_t`**, so Vault egress is restricted to the one p
 declares. `maknaed`, the tool runners and the launch helper reach no Vault port. The proxy
 holds no Vault login, and SELinux does not bound its outbound ports: `maknae_proxy_t` may
 connect to every port, because a permitted site, a subject's own Vault among them, may be on any.
-`maknae enroll` labels the port of `--vault-addr` before any Vault call, and refuses, with
+`maknae enroll` labels the port of `--vault-url` before any Vault call, and refuses, with
 nothing minted, when it cannot. A Vault on `443` cannot be used: `443` is `http_port_t`.
 The package labels no Vault port.
 

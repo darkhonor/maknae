@@ -71,7 +71,7 @@ pub(crate) enum MintingStep {
 pub(crate) struct PlanInputs<'a> {
     pub macos: bool,
     pub login: bool,
-    pub vault_addr: &'a str,
+    pub vault_url: &'a str,
     pub recorded_vault: &'a dyn Fn() -> Result<String, String>,
     pub agent_mounts: &'a dyn Fn() -> Result<Vec<String>, EnrollError>,
     pub files: &'a dyn Fn() -> Result<MintingFiles, EnrollError>,
@@ -93,7 +93,7 @@ pub(crate) fn plan(
         check_login_vault(
             Path::new(super::agent::EGRESS_BOUNDS),
             (host.recorded_vault)(),
-            host.vault_addr,
+            host.vault_url,
         )?;
     }
     let Some(config) = config else {
@@ -335,14 +335,14 @@ fn state_present(private: &Path, owner: u32) -> Result<bool, EnrollError> {
 pub(crate) fn check_login_vault(
     bounds: &Path,
     recorded: Result<String, String>,
-    addr: &str,
+    url: &str,
 ) -> Result<(), EnrollError> {
     let state = row(ContentKind::EnrollState).path;
-    let same = |a: &str| a.trim_end_matches('/') == addr.trim_end_matches('/');
+    let same = |a: &str| a.trim_end_matches('/') == url.trim_end_matches('/');
     match recorded {
         Ok(old) if same(&old) => Ok(()),
         Ok(old) => Err(EnrollError::State(format!(
-            "{} records the Egress Daemon's minting login in the Vault at {old}, which {} names, but --vault-addr is {addr}; nothing was changed. Take the login back from {old} first: remove the GitHub Apps from minting.yaml and run maknae enroll with --vault-addr {old}, then enroll with {addr}",
+            "{} records the Egress Daemon's minting login in the Vault at {old}, which {} names, but --vault-url is {url}; nothing was changed. Take the login back from {old} first: remove the GitHub Apps from minting.yaml and run maknae enroll with --vault-url {old}, then enroll with {url}",
             state.display(),
             bounds.display()
         ))),
@@ -1203,7 +1203,7 @@ mod tests {
             &PlanInputs {
                 macos,
                 login,
-                vault_addr: VAULT_AT,
+                vault_url: VAULT_AT,
                 recorded_vault: &|| {
                     asked.recorded_vault.set(asked.recorded_vault.get() + 1);
                     Ok(recorded.clone())
@@ -1469,7 +1469,7 @@ mod tests {
 
     fn operator(s: &Stub) -> maknae_vault::OperatorClient {
         maknae_vault::OperatorClient::new(
-            &s.vault.addr,
+            &s.vault.url,
             &s.ca,
             MaknaeSecret::new(Zeroizing::new("t".to_string())).unwrap(),
         )
@@ -1806,9 +1806,9 @@ mod tests {
             "/etc/maknae/private/maknae-egress-enroll-state.yaml",
             "the Vault at https://vault.old:8200",
             "/etc/maknae/egress-bounds.yaml",
-            "--vault-addr is https://vault.new:8200",
+            "--vault-url is https://vault.new:8200",
             "nothing was changed",
-            "--vault-addr https://vault.old:8200",
+            "--vault-url https://vault.old:8200",
         ] {
             assert!(e.contains(want), "{want}: {e}");
         }

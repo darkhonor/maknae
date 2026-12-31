@@ -814,7 +814,7 @@ mod tests {
             &d.0,
             "maknae.yaml",
             &format!(
-                "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n{}",
+                "core:\n  deployment_id: dev-01\nvault:\n  url: https://v.example:8200\n{}",
                 crate::test_fixtures::DEPLOYMENT_YAML
             ),
             0o640,

@@ -117,10 +117,10 @@ pub enum EnrollError {
     /// No Vault token was supplied (`--token-file` absent/empty and the
     /// interactive prompt returned empty).
     MissingToken,
-    /// `--vault-addr` could not be parsed into a host:port to reachability-probe.
-    InvalidVaultAddr,
+    /// `--vault-url` could not be parsed into a host:port to reachability-probe.
+    InvalidVaultUrl,
     /// A Vault mount failed the mount shape check (#240b). Its own variant: the message names
-    /// its source, never `--vault-addr`.
+    /// its source, never `--vault-url`.
     InvalidVaultMount(String),
     /// `--userpass-mount`, `--kv-mount` or `--user-prefix` failed its shape check.
     InvalidVaultLayout(String),
@@ -137,7 +137,7 @@ pub enum EnrollError {
     },
     /// The reachability probe (spec §4.1 step 1) could not reach Vault.
     VaultUnreachable {
-        addr: String,
+        url: String,
         detail: String,
     },
     /// State (enroll-state.yaml / the helper's job payload) failed to parse.
@@ -315,9 +315,9 @@ impl std::fmt::Display for EnrollError {
                 write!(f, "no hardware root of trust available: {detail}")
             }
             EnrollError::MissingToken => write!(f, "no Vault token supplied"),
-            EnrollError::InvalidVaultAddr => write!(
+            EnrollError::InvalidVaultUrl => write!(
                 f,
-                "--vault-addr must be https://<host>:<port>, with no user name or password"
+                "--vault-url must be https://<host>:<port>, with no user name or password"
             ),
             EnrollError::InvalidVaultMount(msg) => write!(f, "invalid Vault mount: {msg}"),
             EnrollError::InvalidVaultLayout(msg) => write!(f, "invalid Vault setting: {msg}"),
@@ -327,8 +327,8 @@ impl std::fmt::Display for EnrollError {
             ),
             EnrollError::OsRelease(msg) => write!(f, "cannot read os-release: {msg}"),
             EnrollError::Seal(e) => write!(f, "the Egress Daemon's sealing key: {e}"),
-            EnrollError::VaultUnreachable { addr, detail } => {
-                write!(f, "cannot reach Vault at {addr}: {detail}")
+            EnrollError::VaultUnreachable { url, detail } => {
+                write!(f, "cannot reach Vault at {url}: {detail}")
             }
             EnrollError::VaultPortLabel { port, detail } => write!(
                 f,
@@ -733,7 +733,7 @@ pub struct EnrollArgs {
     pub vault_ca: Option<PathBuf>,
     /// The Vault server address, e.g. `https://vault.example:8200`.
     #[arg(long, required = true)]
-    pub vault_addr: Option<String>,
+    pub vault_url: Option<String>,
     /// This deployment's identifier, the trust domain of every leaf (charset-guarded by
     /// `maknae-vault`).
     #[arg(long, required = true)]
@@ -771,14 +771,14 @@ pub struct EnrollArgs {
 
 impl EnrollArgs {
     fn host_required(&self) -> Result<(&str, &str, &Path), EnrollError> {
-        match (&self.vault_addr, &self.deployment_id, &self.vault_ca) {
-            (Some(addr), Some(id), Some(ca)) => {
+        match (&self.vault_url, &self.deployment_id, &self.vault_ca) {
+            (Some(url), Some(id), Some(ca)) => {
                 maknae_vault::validate_deployment_id(id).map_err(EnrollError::Vault)?;
-                maknae_vault::validate_vault_addr(addr).map_err(EnrollError::Vault)?;
-                Ok((addr, id, ca))
+                maknae_vault::validate_vault_url(url).map_err(EnrollError::Vault)?;
+                Ok((url, id, ca))
             }
             _ => Err(EnrollError::State(
-                "host enrollment needs --vault-ca, --vault-addr and --deployment-id".to_string(),
+                "host enrollment needs --vault-ca, --vault-url and --deployment-id".to_string(),
             )),
         }
     }
@@ -830,7 +830,7 @@ pub(crate) struct ProvisionJob {
     pub cli_dir: PathBuf,
     pub macos: bool,
     pub deployment_id: String,
-    pub vault_addr: String,
+    pub vault_url: String,
     pub userpass_mount: String,
     pub kv_mount: String,
     pub user_prefix: String,
@@ -846,7 +846,7 @@ impl ProvisionJob {
             ),
             ("macos", Yaml::Boolean(self.macos)),
             ("deployment_id", Yaml::String(self.deployment_id.clone())),
-            ("vault_addr", Yaml::String(self.vault_addr.clone())),
+            ("vault_url", Yaml::String(self.vault_url.clone())),
             ("userpass_mount", Yaml::String(self.userpass_mount.clone())),
             ("kv_mount", Yaml::String(self.kv_mount.clone())),
             ("user_prefix", Yaml::String(self.user_prefix.clone())),
@@ -883,7 +883,7 @@ impl ProvisionJob {
             cli_dir: PathBuf::from(get_str("cli_dir")?),
             macos: get_bool("macos")?,
             deployment_id: get_str("deployment_id")?,
-            vault_addr: get_str("vault_addr")?,
+            vault_url: get_str("vault_url")?,
             userpass_mount: get_str("userpass_mount")?,
             kv_mount: get_str("kv_mount")?,
             user_prefix: get_str("user_prefix")?,
@@ -995,7 +995,7 @@ fn build_daemon_yaml(
 
 fn build_cli_yaml(
     deployment_id: &str,
-    vault_addr: &str,
+    vault_url: &str,
     userpass_mount: &str,
     kv_mount: &str,
     user_prefix: &str,
@@ -1012,7 +1012,7 @@ fn build_cli_yaml(
         (
             "vault",
             artifact_write::yaml_map(vec![
-                ("addr", Yaml::String(vault_addr.to_string())),
+                ("url", Yaml::String(vault_url.to_string())),
                 ("user_auth", user_auth_yaml(userpass_mount)),
                 ("kv_mount", Yaml::String(kv_mount.to_string())),
                 ("user_prefix", Yaml::String(user_prefix.to_string())),
@@ -1042,21 +1042,21 @@ fn user_auth_yaml(mount: &str) -> Yaml {
 }
 
 fn build_egress_bounds_yaml(
-    vault_addr: &str,
+    vault_url: &str,
     trust_domain: &str,
     kv_mount: &str,
     user_prefix: &str,
 ) -> String {
     artifact_write::emit_yaml(artifact_write::yaml_map(vec![
-        ("vault", plane_vault_section(vault_addr, trust_domain)),
+        ("vault", plane_vault_section(vault_url, trust_domain)),
         ("kv_mount", Yaml::String(kv_mount.to_string())),
         ("user_prefix", Yaml::String(user_prefix.to_string())),
     ]))
 }
 
-fn plane_vault_section(vault_addr: &str, trust_domain: &str) -> Yaml {
+fn plane_vault_section(vault_url: &str, trust_domain: &str) -> Yaml {
     artifact_write::yaml_map(vec![
-        ("addr", Yaml::String(vault_addr.to_string())),
+        ("url", Yaml::String(vault_url.to_string())),
         ("trust_domain", Yaml::String(trust_domain.to_string())),
     ])
 }
@@ -1095,8 +1095,8 @@ fn proxy_files(trust_domain: &str) -> (Vec<artifact_table::Artifact>, BTreeMap<P
 /// before the reachability probe, rather than carrying the operator token and
 /// the daemon SecretID over plaintext (self-review round 7; the daemon and deputy
 /// clients already refused it, and `OperatorClient` now does too).
-fn parse_host_port(addr: &str) -> Option<(String, u16)> {
-    let rest = addr.strip_prefix("https://")?;
+fn parse_host_port(url: &str) -> Option<(String, u16)> {
+    let rest = url.strip_prefix("https://")?;
     let hostport = rest.split(['/', '?', '#']).next()?;
     if hostport.contains('@') {
         return None;
@@ -1125,11 +1125,11 @@ fn vault_port_label_command(port: u16) -> std::process::Command {
 /// Maknae's domains reach Vault only on `maknae_vault_port_t`, so the port is labeled before any
 /// Vault call.
 fn label_vault_port(
-    addr: &str,
+    url: &str,
     selinux: bool,
     label: impl FnOnce(u16) -> std::io::Result<std::process::Output>,
 ) -> Result<(), EnrollError> {
-    let (_, port) = parse_host_port(addr).ok_or(EnrollError::InvalidVaultAddr)?;
+    let (_, port) = parse_host_port(url).ok_or(EnrollError::InvalidVaultUrl)?;
     if !selinux {
         return Ok(());
     }
@@ -1149,36 +1149,36 @@ fn label_vault_port(
 
 /// Labels the port first, so the probe runs on the port every later Vault call uses.
 fn reach_vault(
-    addr: &str,
+    url: &str,
     selinux: bool,
     label: impl FnOnce(u16) -> std::io::Result<std::process::Output>,
     reach: impl FnOnce(&str) -> Result<(), EnrollError>,
 ) -> Result<(), EnrollError> {
-    label_vault_port(addr, selinux, label)?;
-    reach(addr)
+    label_vault_port(url, selinux, label)?;
+    reach(url)
 }
 
-fn check_vault_reachable(addr: &str) -> Result<(), EnrollError> {
+fn check_vault_reachable(url: &str) -> Result<(), EnrollError> {
     use std::net::ToSocketAddrs;
-    let (host, port) = parse_host_port(addr).ok_or(EnrollError::InvalidVaultAddr)?;
+    let (host, port) = parse_host_port(url).ok_or(EnrollError::InvalidVaultUrl)?;
     let at = format!("{host}:{port}");
     let resolved =
         (host.as_str(), port)
             .to_socket_addrs()
             .map_err(|e| EnrollError::VaultUnreachable {
-                addr: at.clone(),
+                url: at.clone(),
                 detail: e.to_string(),
             })?;
     let target = resolved
         .into_iter()
         .next()
         .ok_or_else(|| EnrollError::VaultUnreachable {
-            addr: at.clone(),
+            url: at.clone(),
             detail: "no addresses resolved".to_string(),
         })?;
     std::net::TcpStream::connect_timeout(&target, std::time::Duration::from_secs(5)).map_err(
         |e| EnrollError::VaultUnreachable {
-            addr: at.clone(),
+            url: at.clone(),
             detail: e.to_string(),
         },
     )?;
@@ -2531,7 +2531,7 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
     let sudo_user = std::env::var("SUDO_USER").ok();
     let operator = preflight_check(euid, sudo_uid, sudo_user.as_deref(), &RealPasswd)
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
-    let (vault_addr, _, vault_ca_path) = args.host_required()?;
+    let (vault_url, _, vault_ca_path) = args.host_required()?;
     #[expect(
         clippy::disallowed_methods,
         reason = "enrollment input reads keep their caller-selected symlink and permission semantics; maknae-io has no follow-final-symlink read contract"
@@ -2564,7 +2564,7 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
     let macos = cfg!(target_os = "macos");
 
     reach_vault(
-        vault_addr,
+        vault_url,
         maknae_policy_enforced(
             maknae_io::presence(Path::new(agent_unit::SELINUX_ENFORCE)),
             maknae_io::presence(Path::new(agent_unit::SELINUX_POLICY_PACKAGE)),
@@ -2572,7 +2572,7 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
         |port| vault_port_label_command(port).output(),
         check_vault_reachable,
     )?;
-    let minting = minting_plan(&operator, vault_addr)
+    let minting = minting_plan(&operator, vault_url)
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
 
     // Graph-key gate: macOS's release checks; Linux's TPM2 round-trip.
@@ -2622,7 +2622,7 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
     // ---- Step 2: token intake, only to place or take back a minting login ---
     let minting = token_for(minting, || intake_token(args, locale))?
         .map(|(plan, t)| {
-            maknae_vault::OperatorClient::new(vault_addr, vault_ca_path, t).map(|c| (plan, c))
+            maknae_vault::OperatorClient::new(vault_url, vault_ca_path, t).map(|c| (plan, c))
         })
         .transpose()?;
 
@@ -2707,7 +2707,7 @@ pub(crate) fn read_runtime_mode(path: &Path) -> Result<maknae_config::RuntimeMod
 
 fn minting_plan(
     operator: &Operator,
-    vault_addr: &str,
+    vault_url: &str,
 ) -> Result<Option<egress_minting::MintingStep>, EnrollError> {
     let config = egress_minting::load(&egress_minting::minting_path())?;
     let macos = cfg!(target_os = "macos");
@@ -2720,10 +2720,10 @@ fn minting_plan(
         &egress_minting::PlanInputs {
             macos,
             login: !macos && egress_minting::host_has_login()?,
-            vault_addr,
+            vault_url,
             recorded_vault: &|| {
                 maknae_config::load_egress_bounds(Path::new(agent::EGRESS_BOUNDS))
-                    .map(|b| b.vault_addr)
+                    .map(|b| b.vault_url)
                     .map_err(|e| e.to_string())
             },
             agent_mounts: &agent::recorded_agent_mounts,
@@ -2780,7 +2780,7 @@ async fn finish_enrollment(
     bindings_owners: &crate::policy_sync::Owners,
 ) -> Result<String, EnrollError> {
     // ---- Step 3: write the daemon's config artifacts -----------------------
-    let (vault_addr, deployment_id, _) = args.host_required()?;
+    let (vault_url, deployment_id, _) = args.host_required()?;
     println!("{}", msg(locale, MsgId::EnrollWritingDaemonConfig));
 
     let table = artifact_table::artifact_table(cli_dir, macos);
@@ -2815,7 +2815,7 @@ async fn finish_enrollment(
     );
     contents.insert(
         etc.join(maknae_config::EGRESS_BOUNDS_FILE),
-        build_egress_bounds_yaml(vault_addr, deployment_id, &args.kv_mount, &args.user_prefix)
+        build_egress_bounds_yaml(vault_url, deployment_id, &args.kv_mount, &args.user_prefix)
             .into_bytes(),
     );
     let (proxy_rows, proxy_contents) = proxy_files(deployment_id);
@@ -2872,7 +2872,7 @@ async fn finish_enrollment(
         cli_dir: cli_dir.to_path_buf(),
         macos,
         deployment_id: deployment_id.to_string(),
-        vault_addr: vault_addr.to_string(),
+        vault_url: vault_url.to_string(),
         userpass_mount: args.userpass_mount.clone(),
         kv_mount: args.kv_mount.clone(),
         user_prefix: args.user_prefix.clone(),
@@ -3286,7 +3286,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mount_refusal_names_its_source_and_never_vault_addr() {
+    fn a_mount_refusal_names_its_source_and_never_vault_url() {
         let e = egress_minting::check_mount("auth/maknae-egress-approle", &[]).unwrap_err();
         let m = e.to_string();
         assert!(
@@ -3295,7 +3295,7 @@ mod tests {
             ),
             "{m}"
         );
-        assert!(!m.contains("vault-addr") && !m.contains("host:port"), "{m}");
+        assert!(!m.contains("vault-url") && !m.contains("host:port"), "{m}");
     }
 
     // ---- canonical_home (#216) ---------------------------------------------
@@ -3562,13 +3562,13 @@ mod tests {
     // ---- parse_host_port (reachability probe, pure) ------------------------
 
     #[test]
-    fn a_vault_addr_with_a_password_is_refused_without_echoing_it() {
+    fn a_vault_url_with_a_password_is_refused_without_echoing_it() {
         assert_eq!(
             parse_host_port("https://u:SENTINEL839@vault.example:8200"),
             None
         );
         let err = check_vault_reachable("https://u:SENTINEL839@127.0.0.1:1").unwrap_err();
-        assert!(matches!(err, EnrollError::InvalidVaultAddr));
+        assert!(matches!(err, EnrollError::InvalidVaultUrl));
         assert!(!err.to_string().contains("SENTINEL839"), "{err}");
         let err = check_vault_reachable("https://127.0.0.1:1/SENTINEL839").unwrap_err();
         assert!(
@@ -3621,7 +3621,7 @@ mod tests {
     fn default_args() -> EnrollArgs {
         EnrollArgs {
             vault_ca: Some(PathBuf::from("/tmp/ca.crt")),
-            vault_addr: Some("https://v.example:8200".to_string()),
+            vault_url: Some("https://v.example:8200".to_string()),
             deployment_id: Some("dev-01".to_string()),
             userpass_mount: "maknae-userpass".to_string(),
             kv_mount: "maknae-kv".to_string(),
@@ -3636,14 +3636,14 @@ mod tests {
     }
 
     #[test]
-    fn host_required_returns_the_vault_address_and_deployment() {
+    fn host_required_returns_the_vault_url_and_deployment() {
         assert_eq!(
             default_args().host_required().unwrap(),
             ("https://v.example:8200", "dev-01", Path::new("/tmp/ca.crt"))
         );
         for edit in [
             |a: &mut EnrollArgs| a.deployment_id = None,
-            |a: &mut EnrollArgs| a.vault_addr = None,
+            |a: &mut EnrollArgs| a.vault_url = None,
             |a: &mut EnrollArgs| a.vault_ca = None,
         ] {
             let mut a = default_args();
@@ -3658,19 +3658,19 @@ mod tests {
                 maknae_vault::VaultError::InvalidDeploymentId(_)
             ))
         ));
-        for addr in [
+        for url in [
             "http://v.example:8200",
             "https://user:pw@v.example:8200",
             "v.example:8200",
         ] {
             let mut a = default_args();
-            a.vault_addr = Some(addr.to_string());
+            a.vault_url = Some(url.to_string());
             assert!(
                 matches!(
                     a.host_required(),
-                    Err(EnrollError::Vault(maknae_vault::VaultError::InvalidAddr(_)))
+                    Err(EnrollError::Vault(maknae_vault::VaultError::InvalidUrl(_)))
                 ),
-                "{addr}"
+                "{url}"
             );
         }
     }
@@ -3730,7 +3730,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         let vc = loaded.expect("the written CLI config loads");
         assert_eq!(vc.deployment_id, "dev-01");
-        assert_eq!(vc.addr, "https://v.example:8200");
+        assert_eq!(vc.url, "https://v.example:8200");
         assert_eq!(vc.user_auth.resolve().unwrap().mount(), "corp-userpass");
         assert_eq!(vc.kv_mount.as_deref(), Some("corp-kv"));
         assert_eq!(vc.user_prefix.as_deref(), Some("corp/users"));
@@ -3740,7 +3740,7 @@ mod tests {
         };
         assert_eq!(
             vault.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
-            ["addr", "user_auth", "kv_mount", "user_prefix"]
+            ["url", "user_auth", "kv_mount", "user_prefix"]
         );
     }
 
@@ -3767,7 +3767,7 @@ mod tests {
                 kv_mount: "corp-kv".to_string(),
                 user_prefix: "corp/users".to_string(),
                 agent_prefix: None,
-                vault_addr: "https://v.example:8200".to_string(),
+                vault_url: "https://v.example:8200".to_string(),
             }
         );
     }
@@ -4247,7 +4247,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             label_vault_port("https://vault.example", false, |_| panic!("invalid first")),
-            Err(EnrollError::InvalidVaultAddr)
+            Err(EnrollError::InvalidVaultUrl)
         ));
     }
 
@@ -4315,7 +4315,7 @@ mod tests {
         assert!(at("args.host_required()?") < check);
         let ca = at("check_vault_ca(vault_ca_path, &vault_ca_bytes)?;");
         assert!(ca < check);
-        assert!(at("minting_plan(&operator, vault_addr)") < at("token_for("));
+        assert!(at("minting_plan(&operator, vault_url)") < at("token_for("));
         assert!(at("token_for(") < at("finish_enrollment("));
         for later in [
             "plan_bindings(",
@@ -4331,10 +4331,10 @@ mod tests {
 
     #[test]
     fn the_vault_port_is_labeled_before_the_reach_probe() {
-        let addr = "https://vault.example:8201";
+        let url = "https://vault.example:8201";
         let log = std::cell::RefCell::new(Vec::new());
         reach_vault(
-            addr,
+            url,
             true,
             |p| {
                 log.borrow_mut().push(format!("label {p}"));
@@ -4348,12 +4348,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             *log.borrow(),
-            ["label 8201".to_string(), format!("reach {addr}")]
+            ["label 8201".to_string(), format!("reach {url}")]
         );
 
         let reached = std::cell::Cell::new(false);
         let e = reach_vault(
-            addr,
+            url,
             true,
             |_| exited(1, "refused"),
             |_| {
@@ -4382,7 +4382,7 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
 26pU6zb4+iAQy9t/45KRW6ugFuF0tfw=\n\
 -----END CERTIFICATE-----\n";
 
-    pub(super) fn operator_client_at(tag: &str, addr: &str) -> maknae_vault::OperatorClient {
+    pub(super) fn operator_client_at(tag: &str, url: &str) -> maknae_vault::OperatorClient {
         let ca_path = std::env::temp_dir().join(format!(
             "maknae-enroll-rotate-fixture-ca-{}-{tag}.pem",
             std::process::id()
@@ -4397,7 +4397,7 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
         // the typed guard in the PR that took this bump.
         maknae_crypto::init().unwrap();
         let client = maknae_vault::OperatorClient::new(
-            addr,
+            url,
             &ca_path,
             MaknaeSecret::new(Zeroizing::new("test-token".to_string())).unwrap(),
         )
@@ -4425,7 +4425,7 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
             cli_dir: PathBuf::from("/home/ops/.maknae"),
             macos: true,
             deployment_id: "dev-01".to_string(),
-            vault_addr: "https://v.example:8200".to_string(),
+            vault_url: "https://v.example:8200".to_string(),
             userpass_mount: "corp-userpass".to_string(),
             kv_mount: "corp-kv".to_string(),
             user_prefix: "corp/users".to_string(),

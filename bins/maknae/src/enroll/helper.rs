@@ -99,7 +99,7 @@ fn provision(job: ProvisionJob, verbose: bool) -> Result<(), EnrollError> {
     let table = artifact_table::artifact_table(&job.cli_dir, job.macos);
     let cli_yaml = super::build_cli_yaml(
         &job.deployment_id,
-        &job.vault_addr,
+        &job.vault_url,
         &job.userpass_mount,
         &job.kv_mount,
         &job.user_prefix,

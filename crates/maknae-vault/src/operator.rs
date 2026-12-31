@@ -76,13 +76,13 @@ pub struct OperatorClient {
 }
 
 impl OperatorClient {
-    /// Build a token-authed client against `addr`, trusting `ca_path` as the Vault
+    /// Build a token-authed client against `url`, trusting `ca_path` as the Vault
     /// server's TLS CA. Mirrors `SecretsLogin`'s builder use
     /// (`secrets_login.rs`'s `VaultClientSettingsBuilder` block) minus the AppRole
     /// login step — the caller already holds a valid token (e.g. from their own
     /// `vault login`) and hands it straight in.
     pub fn new(
-        addr: &str,
+        url: &str,
         ca_path: &std::path::Path,
         token: MaknaeSecret,
     ) -> Result<Self, VaultError> {
@@ -91,7 +91,7 @@ impl OperatorClient {
         // found this the one constructor without it): a plaintext address is
         // refused by NAME here, before the operator token and three SecretIDs
         // would ride it. vaultrs's `address()` setter unwraps a URL parse.
-        crate::config::validate_vault_addr(addr)?;
+        crate::config::validate_vault_url(url)?;
         // A HARD per-request HTTP timeout on every Vault operation this client makes
         // during `maknae enroll` (role-id read, secret-id mint/destroy, CA-chain
         // fetch) — matches `secrets_login.rs`'s `login_settings` exactly (same
@@ -100,7 +100,7 @@ impl OperatorClient {
         // stalled LB) would otherwise wedge enroll indefinitely rather than
         // surfacing as an ordinary retryable/abortable error.
         let settings = VaultClientSettingsBuilder::default()
-            .address(addr)
+            .address(url)
             .ca_certs(vec![ca_path.to_string_lossy().to_string()])
             .token(token.expose())
             // Stated, not defaulted (#240b self-review): vaultrs fills an unset
@@ -125,12 +125,7 @@ impl OperatorClient {
         })?;
         // #240b (codex review): same downgrade protection as the two planes'
         // clients — no redirects, HTTPS only, no proxy (`http.rs`).
-        crate::http::harden(
-            &mut inner,
-            addr,
-            ca_path,
-            std::time::Duration::from_secs(30),
-        )?;
+        crate::http::harden(&mut inner, url, ca_path, std::time::Duration::from_secs(30))?;
         Ok(Self { inner })
     }
 

@@ -631,7 +631,7 @@ A locally built package is unsigned. On a host that enforces GPG checks for loca
 
 ### 2. The Vault port (SELinux)
 
-Nothing to run. Under SELinux, the Egress Daemon and each Agent Daemon may connect to Vault only on a port labeled `maknae_vault_port_t`: the Egress Daemon to unwrap the user's key on each turn and for its minting login, each Agent Daemon for its own login. `maknaed`, the runners and the launch helpers do not connect to Vault. The proxy holds no Vault login, and its domain may connect to every port. `maknae enroll` labels the port of `--vault-addr` before it contacts Vault, and refuses, with nothing written, if it cannot. Vault cannot listen on `443` (`http_port_t`). A changed port leaves the old label; `sudo /usr/libexec/maknae/maknae-selinux-ports.sh remove <port>` removes it.
+Nothing to run. Under SELinux, the Egress Daemon and each Agent Daemon may connect to Vault only on a port labeled `maknae_vault_port_t`: the Egress Daemon to unwrap the user's key on each turn and for its minting login, each Agent Daemon for its own login. `maknaed`, the runners and the launch helpers do not connect to Vault. The proxy holds no Vault login, and its domain may connect to every port. `maknae enroll` labels the port of `--vault-url` before it contacts Vault, and refuses, with nothing written, if it cannot. Vault cannot listen on `443` (`http_port_t`). A changed port leaves the old label; `sudo /usr/libexec/maknae/maknae-selinux-ports.sh remove <port>` removes it.
 
 ### 3. Enroll
 
@@ -641,11 +641,11 @@ First start must have run (Chapter 1): enroll refuses a host without the public 
 sudo systemctl start maknae-first-start
 sudo maknae enroll \
   --deployment-id <id> \
-  --vault-addr https://<vault-host>:8200 \
+  --vault-url https://<vault-host>:8200 \
   --vault-ca /path/to/vault-ca.pem
 ```
 
-- **`--vault-addr`** must be `https://` and carry an explicit port.
+- **`--vault-url`** must be `https://` and carry an explicit port.
 - **`--vault-ca`** is the Vault server's TLS trust anchor, one PEM file. It must hold every certificate needed to anchor Vault's server certificate, and each certificate in it is a trust anchor: if Vault serves only its leaf, include the issuing intermediate as well as the root. A file with no certificate is refused before anything is written.
 - **`--deployment-id`** is the trust domain of every certificate on this host: 1 to 255 bytes of `[a-z0-9._-]`, at least one of them in `[a-z0-9]`.
 - **No Vault token, unless the Egress Daemon mints.** Enroll asks for an operator token only when `/etc/maknae/egress/minting.yaml` configures a GitHub App ([Mint GitHub App tokens](#mint-github-app-tokens)), or to take back the minting login an earlier enroll placed once it no longer does. Then you are prompted for it; `--token-file <path>` reads it from a file instead. `VAULT_TOKEN` is scrubbed from the environment and ignored.
@@ -655,10 +655,10 @@ sudo maknae enroll \
 - **What enroll does:**
   - Labels the Vault port (step 2) and checks that Vault answers on it.
   - Writes `/etc/maknae/maknae.yaml` with the sections `core`, `audit`, `principal`, `deployment` and `proxy` (on macOS also `transport` and `egress`). It has no `vault` section: `maknaed` does not use Vault.
-  - Writes `/etc/maknae/egress-bounds.yaml` from `--vault-addr`, `--deployment-id`, `--kv-mount` and `--user-prefix` (step 4), the proxy's `/etc/maknae/proxy/plane.yaml` (its trust domain), and the Vault CA as `/etc/maknae/tls/vault-ca.crt` and `/etc/maknae/egress/vault-ca.crt`.
+  - Writes `/etc/maknae/egress-bounds.yaml` from `--vault-url`, `--deployment-id`, `--kv-mount` and `--user-prefix` (step 4), the proxy's `/etc/maknae/proxy/plane.yaml` (its trust domain), and the Vault CA as `/etc/maknae/tls/vault-ca.crt` and `/etc/maknae/egress/vault-ca.crt`.
   - Creates the kernel graph key when none is in place, sealed to the TPM2 at `/etc/maknae/private/maknaed-graph-key.cred` (on macOS, the System-keychain item `io.maknae.maknaed.graph`). It never rotates an existing one, because a new key cannot read the existing store ([the kernel graph store refuses to start](#the-kernel-graph-store-refuses-to-start)).
   - Keeps the Egress Daemon's sealing key, which first start made. With `--rotate-seal-key` it replaces the pair and prints `` Generated the Egress Daemon's sealing key and published its public key at {path}. An Egress Daemon that is already running still holds the previous key: restart it with `sudo {restart}` ``, with `{restart}` = `systemctl try-restart maknae-egress.service`.
-  - Writes your CLI configuration, `~/.maknae/maknae.yaml` (with the `vault` block carrying `addr`, `user_auth`, `kv_mount` and `user_prefix`) and `~/.maknae/tls/vault-ca.crt`. It writes no token and no certificate: you log in yourself (step 9), and the CLI reads the host's public issuer.
+  - Writes your CLI configuration, `~/.maknae/maknae.yaml` (with the `vault` block carrying `url`, `user_auth`, `kv_mount` and `user_prefix`) and `~/.maknae/tls/vault-ca.crt`. It writes no token and no certificate: you log in yourself (step 9), and the CLI reads the host's public issuer.
   - Adds you to the `maknae` group.
   - Writes `/etc/maknae/bindings.yaml` with you under `admin` (`bindings: { admin: [<you>] }`), so the host has explicit bindings and `maknae contain` works. A re-enroll adds you to `admin` only if you are not already there and never removes an entry; when it changes the file it rewrites it in canonical form, which drops root's comments and puts one header line first, `# written by sudo maknae enroll: <you> holds admin` (an unchanged file is left alone). It prints `Wrote <you> to bindings.yaml as admin`, or `<you> already holds admin in bindings.yaml; bindings.yaml was not changed`, and the reload command to run if `maknaed` is running.
   - Where `minting.yaml` configures a GitHub App (Linux only), places the Egress Daemon's minting login. Where it no longer does, removes that login and destroys its SecretIDs in Vault. Neither happens on a host that never minted.
@@ -668,7 +668,7 @@ sudo maknae enroll \
     - your uid already holds another role in `bindings.yaml` (it names the role), or is contained, in the file or live and not yet synced. Enroll matches by uid, not by name, and never replaces a role or lifts a containment. Fix `bindings.yaml` as root and enroll again.
     - an account named in the bindings cannot be looked up (an error other than "no such user").
     - `maknaed` reads its configuration from a directory other than `/etc/maknae`.
-    - a minting login is recorded for another Vault than `--vault-addr` names, or on another AppRole mount than `minting.yaml` names ([Mint GitHub App tokens](#mint-github-app-tokens)).
+    - a minting login is recorded for another Vault than `--vault-url` names, or on another AppRole mount than `minting.yaml` names ([Mint GitHub App tokens](#mint-github-app-tokens)).
 - **Anything else you put in `maknae.yaml` is lost on the next enroll.** That is why the provider list goes in `config.d/` (step 5).
 - **A host enrolled before #365 should re-enroll** to remove the `_maknae` ACL entry from your home and enroll's AppArmor include. The daemon needs neither; enroll keeps an include file it did not write. Afterwards `ls -ld ~` may still show `+`: an empty `mask::---` entry remains and grants nothing. Enroll touches only the home it is enrolling; on a home enrolled earlier by another operator, run `sudo setfacl -x u:_maknae <that home>`.
 
@@ -699,7 +699,7 @@ sudo cat /etc/maknae/egress-bounds.yaml
 
 The file is `0644`, but `/etc/maknae` is `root:_maknae 0750`, enroll adds you to `maknae`, not `_maknae`, and the directory's ACL lets only `_maknae-egress` traverse it. So you read it with `sudo`.
 
-It holds `vault.addr`, `vault.trust_domain`, `kv_mount` and `user_prefix`, and optionally `call_timeout_ms` (`docs/configuration.md` §6.1.3). Do not edit the first four by hand: the next enroll rewrites the file, and drops `call_timeout_ms` (#525).
+It holds `vault.url`, `vault.trust_domain`, `kv_mount` and `user_prefix`, and optionally `call_timeout_ms` (`docs/configuration.md` §6.1.3). Do not edit the first four by hand: the next enroll rewrites the file, and drops `call_timeout_ms` (#525).
 
 **What must match.** Each Vault layout flag of step 3 must **equal** what your Vault holds: `--userpass-mount` the userpass mount, `--kv-mount` the KV v2 mount, `--user-prefix` the prefix of the users' key paths (with `deploy/vault-pki`: `userpass_mount`, `kv_mount_path`, `user_prefix`, `deploy/vault-pki/variables.tf`). Enroll checks the flags' grammar, not that they equal your Vault's layout. Enroll writes the same `kv_mount` and `user_prefix` into this file and into your `~/.maknae/maknae.yaml`, and a user whose copy differs from this file seals a key the Egress Daemon cannot open (`docs/configuration.md` §6.1.2).
 

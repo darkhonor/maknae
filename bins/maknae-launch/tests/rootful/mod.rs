@@ -437,10 +437,10 @@ fn person_login() -> PersonLogin {
     ];
     let doc = maknae_config::load_config(&dir, &specs).expect("the person's maknae.yaml loads");
     let vault = maknae_vault::vault_config_from_document(&doc).unwrap();
-    let api = VaultApi::new(&vault.addr, &dir.join("tls").join("vault-ca.crt")).unwrap();
+    let api = VaultApi::new(&vault.url, &dir.join("tls").join("vault-ca.crt")).unwrap();
     let now = maknae_io::now_unix().unwrap();
     let token = maknae_vault::read_user_token(&dir)
-        .and_then(|t| t.usable_at(api.vault_addr(), now))
+        .and_then(|t| t.usable_at(api.vault_url(), now))
         .expect("the person has run `maknae login`");
     let username = maknae_io::user_by_uid(maknae_io::effective_uid())
         .unwrap()
@@ -2147,7 +2147,7 @@ async fn intake_reach(port: u16, opened_to: &str) -> maknae_proto::ReachReply {
         kv_mount: kv.into(),
         user_prefix: prefix.into(),
         agent_prefix: None,
-        vault_addr: "https://vault.example:8200".into(),
+        vault_url: "https://vault.example:8200".into(),
     };
     let cfg = maknae_deputy::reach::admit::ReachConfig {
         file: Some(&minting),

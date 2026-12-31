@@ -8,7 +8,7 @@ type Logs = (Arc<Mutex<Vec<Seen>>>, Arc<Mutex<Vec<Seen>>>);
 type Route = dyn Fn(&str, &str) -> (u16, Vec<u8>) + Send + Sync;
 
 pub struct StubVault {
-    pub addr: String,
+    pub url: String,
     pub ca_pem: String,
     seen: Arc<Mutex<Vec<Seen>>>,
     tokens: Arc<Mutex<Vec<Seen>>>,
@@ -100,7 +100,7 @@ impl StubVault {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let addr = format!("https://{}", listener.local_addr().unwrap());
+        let url = format!("https://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let tokens = Arc::new(Mutex::new(Vec::new()));
         let log = (Arc::clone(&seen), Arc::clone(&tokens));
@@ -125,7 +125,7 @@ impl StubVault {
             });
         });
         Self {
-            addr,
+            url,
             ca_pem: ca.pem(),
             seen,
             tokens,

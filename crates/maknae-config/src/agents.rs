@@ -606,12 +606,12 @@ pub struct AgentProvider {
 }
 
 /// `agents/<id>/agent.yaml`: what `maknae-agentd` needs to log in and reach the kernel.
-/// `vault_addr` and `trust_domain` are shape-checked here and validated where they are
+/// `vault_url` and `trust_domain` are shape-checked here and validated where they are
 /// used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentClientConfig {
     pub agent: AgentId,
-    pub vault_addr: String,
+    pub vault_url: String,
     pub approle_mount: String,
     pub role_id: String,
     pub kv_mount: String,
@@ -634,7 +634,7 @@ const CLIENT_KEYS: [&str; 7] = [
     "persona",
 ];
 const CLIENT_VAULT_KEYS: [&str; 5] = [
-    "addr",
+    "url",
     "approle_mount",
     "role_id",
     "kv_mount",
@@ -792,7 +792,7 @@ pub fn parse_agent_client(dir: &AgentId, text: &str) -> Result<AgentClientConfig
     };
     Ok(AgentClientConfig {
         agent: dir.clone(),
-        vault_addr: text_in(vault, "vault.", "addr")?,
+        vault_url: text_in(vault, "vault.", "url")?,
         approle_mount: mount("approle_mount")?,
         role_id: text_in(vault, "vault.", "role_id")?,
         kv_mount: kv("kv_mount")?,
@@ -2025,12 +2025,12 @@ mod tests {
         );
     }
 
-    const CLIENT: &str = "agent_id: hobi\nvault:\n  addr: https://vault.example:8200\n  approle_mount: maknae-agent-approle\n  role_id: role-uuid-1\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ntrust_domain: maknae.example\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 262144\nprovider:\n  provider: openai\n  model: gpt-5.6\n  key:\n    subpath: openai/hobi\n    field: api_key\n  context_tokens: 128000\n  output_tokens: 16000\npersona: self\n";
+    const CLIENT: &str = "agent_id: hobi\nvault:\n  url: https://vault.example:8200\n  approle_mount: maknae-agent-approle\n  role_id: role-uuid-1\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ntrust_domain: maknae.example\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 262144\nprovider:\n  provider: openai\n  model: gpt-5.6\n  key:\n    subpath: openai/hobi\n    field: api_key\n  context_tokens: 128000\n  output_tokens: 16000\npersona: self\n";
 
     fn client() -> AgentClientConfig {
         AgentClientConfig {
             agent: hobi(),
-            vault_addr: "https://vault.example:8200".into(),
+            vault_url: "https://vault.example:8200".into(),
             approle_mount: "maknae-agent-approle".into(),
             role_id: "role-uuid-1".into(),
             kv_mount: "maknae-kv".into(),
@@ -2176,18 +2176,33 @@ mod tests {
     }
 
     #[test]
+    fn the_old_address_key_is_refused_as_unknown() {
+        let old = CLIENT.replace(
+            "  url: https://vault.example:8200\n",
+            "  addr: https://vault.example:8200\n",
+        );
+        assert_eq!(
+            parse_agent_client(&hobi(), &old),
+            Err(ConfigError::UnknownKey {
+                section: "agent.vault".into(),
+                key: "addr".into(),
+            })
+        );
+    }
+
+    #[test]
     fn agent_client_refuses_each_malformed_field() {
         let long = format!("agent_prefix: {}", "a".repeat(MAX_CLIENT_TEXT_BYTES + 1));
         let cases: Vec<(&str, String)> = vec![
             ("agent_id: hobi\n", "agent_id: suga\n".into()),
             ("agent_id: hobi\n", String::new()),
             ("agent_id: hobi\n", "agent_id: 7\n".into()),
-            ("addr: https://vault.example:8200", "addr: \"\"".into()),
+            ("url: https://vault.example:8200", "url: \"\"".into()),
             (
-                "addr: https://vault.example:8200",
-                "addr: \"https://v :8200\"".into(),
+                "url: https://vault.example:8200",
+                "url: \"https://v :8200\"".into(),
             ),
-            ("  addr: https://vault.example:8200\n", String::new()),
+            ("  url: https://vault.example:8200\n", String::new()),
             (
                 "approle_mount: maknae-agent-approle",
                 "approle_mount: auth/agents".into(),

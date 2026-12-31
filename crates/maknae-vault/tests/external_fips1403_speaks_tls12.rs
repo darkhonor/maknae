@@ -25,7 +25,7 @@ fn a_tls12_only_vault_is_reached_under_fips1403() {
     std::fs::write(dir.path().join("tls/vault-ca.crt"), &vault.ca_pem).unwrap();
     let login = AgentLogin {
         config_dir: dir.path().to_path_buf(),
-        addr: vault.addr.clone(),
+        url: vault.url.clone(),
         approle_mount: "agents-approle-sentinel".into(),
         role_id: "agent-role-id-sentinel".into(),
     };

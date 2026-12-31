@@ -117,7 +117,7 @@ Linux only. Each row says which mode needs it; "both" means rootless and rootful
 
 | Port | Protocol | Listener | Who connects | SELinux label (EL) | Notes |
 |---|---|---|---|---|---|
-| the Vault port in `--vault-addr` (for example 8200) | TCP | Vault | the Egress Daemon, each `maknae-agentd`, each user's `maknae` CLI | `maknae_vault_port_t` | `maknae enroll` labels it before it contacts Vault; the package labels none. **Vault cannot listen on 443**, which base policy labels `http_port_t` and the ports helper never relabels |
+| the Vault port in `--vault-url` (for example 8200) | TCP | Vault | the Egress Daemon, each `maknae-agentd`, each user's `maknae` CLI | `maknae_vault_port_t` | `maknae enroll` labels it before it contacts Vault; the package labels none. **Vault cannot listen on 443**, which base policy labels `http_port_t` and the ports helper never relabels |
 | 443 | TCP | the model provider | the Egress Daemon | `http_port_t` | outbound only; which endpoint is reached is decided by the kernel over root-owned configuration |
 | 9797 on `127.0.0.1` and `[::1]` (`proxy.yaml` `listen`) | TCP | `maknae-proxy` | tool pulls, proxied tools through their relay, the web tools, agents | `maknae_proxy_port_t` | loopback only; the RPM labels 9797; a changed `listen` needs its own label and, for each agent, `maknae enroll agent <id> --refresh-access` |
 | 9798 | TCP | a rootless launch's relay, on the launch's own Podman network gateway | the tool | `maknae_relay_port_t` | the RPM labels it. Rootful launches have `--network=none` and reach the proxy through a Unix socket instead |
