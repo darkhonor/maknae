@@ -51,9 +51,10 @@ impl Screen {
 
     /// Sends the desk's next call, if one is due; a call that cannot be sent is
     /// answered as a failure, so the desk never waits on it.
-    fn pump(&mut self, now: u64, conv: &mut Conversation) {
+    /// Sends the desk's next call; true when the desk answered it itself.
+    fn pump(&mut self, now: u64, conv: &mut Conversation) -> bool {
         let Some(call) = self.desk.next_op(now, conv) else {
-            return;
+            return false;
         };
         let ask = match call {
             Call::Agent(who, op) => match self.agent(who) {
@@ -61,16 +62,18 @@ impl Screen {
                 None => {
                     let why = Untrusted::new(Zeroizing::new(UNNAMED.into()));
                     self.desk.done(Err(Failure::NotSent(why)), now, conv);
-                    return;
+                    return true;
                 }
             },
             Call::StopAll => Ask::StopAll,
             Call::Agents => Ask::Agents,
         };
-        if self.asks.send(ask).is_err() {
-            let gone = Failure::Unreachable { maybe_sent: false };
-            self.desk.done(Err(gone), now, conv);
+        if self.asks.send(ask).is_ok() {
+            return false;
         }
+        let gone = Failure::Unreachable { maybe_sent: false };
+        self.desk.done(Err(gone), now, conv);
+        true
     }
 
     fn agent(&mut self, who: Who) -> Option<AgentId> {
@@ -138,8 +141,7 @@ impl Caller for Screen {
 
     fn tick(&mut self, conversation: &mut Conversation) -> Step {
         let now = ms(self.start);
-        let changed = self.desk.tick(now, conversation);
-        self.pump(now, conversation);
+        let changed = self.desk.tick(now, conversation) | self.pump(now, conversation);
         let spinning = self.list == Some(List::Tasks) && self.desk.animating();
         if changed || spinning {
             Step::Changed
@@ -319,7 +321,10 @@ mod tests {
     #[tokio::test]
     async fn a_call_whose_agent_cannot_be_named_or_sent_is_answered_and_the_desk_goes_on() {
         let (mut unnamed, mut asks, mut conv) = screen(&["Bad Name"]);
-        unnamed.pump(0, &mut conv);
+        assert!(
+            unnamed.pump(0, &mut conv),
+            "the unnamed call was not answered here"
+        );
         assert!(
             asks.try_recv().is_err(),
             "a call went out for a name the kernel refuses"
@@ -327,17 +332,35 @@ mod tests {
         assert!(!unnamed.desk.in_flight(), "the call was left unanswered");
         let (mut gone, asks, mut conv) = screen(&["hobi"]);
         drop(asks);
-        gone.pump(0, &mut conv);
+        assert!(
+            gone.pump(0, &mut conv),
+            "the unsent call was not answered here"
+        );
         assert!(
             !gone.desk.in_flight(),
             "a call that could not be sent was left unanswered"
         );
         let (mut sent, mut asks, mut conv) = screen(&["hobi"]);
-        sent.pump(0, &mut conv);
+        assert!(!sent.pump(0, &mut conv), "a sent call was answered here");
         assert!(
             matches!(asks.try_recv(), Ok(Ask::Agent(agent, Op::ListAll)) if agent.as_str() == "hobi")
         );
         assert!(sent.desk.in_flight());
+    }
+
+    #[tokio::test]
+    async fn a_tick_that_answers_its_own_call_redraws() {
+        let (mut gone, asks, mut conv) = screen(&["hobi"]);
+        drop(asks);
+        while gone.desk.tick(ms(gone.start), &mut conv) {}
+        assert_eq!(
+            gone.tick(&mut conv),
+            Step::Changed,
+            "the failure was not drawn"
+        );
+        let unreachable = crate::screen::HeaderState::Unreachable;
+        assert_eq!(desk::summary(&gone.desk).state, unreachable);
+        assert_eq!(gone.tick(&mut conv), Step::Unchanged);
     }
 
     /// Answers every call `screen` sends until none is due, its tasks read as `tasks`.
