@@ -5,8 +5,8 @@ a **userpass** auth mount for local users with one **templated user policy**, th
 mount holding each user's provider API keys, per Agent Daemon a read-only credential policy
 and an **AppRole** role on a separate agent mount, the administrator policy that writes agent
 credentials, the `maknae-egress` **AppRole** and GitHub App signing through **Transit**, and
-the `maknae-enroll` and `maknae-enroll-agent` policies. It creates no PKI objects: Maknae's
-certificates do not come from Vault.
+the `maknae-enroll` and `maknae-enroll-agent` policies. It creates no PKI objects: for a
+site that has Vault sign Maknae's certificates, see [`../vault-ca`](../vault-ca/README.md).
 
 This Terraform is one way to create the Vault objects Maknae uses, not a requirement: Maknae checks the mounts, roles, policies and entities it needs, not how they were made, and a deployment may manage Vault its own way. `docs/configuration.md` §6.4 and ADR-0033 decision 9 list what an Agent Daemon needs.
 
