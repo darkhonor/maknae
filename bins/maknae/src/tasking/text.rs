@@ -161,6 +161,10 @@ pub const STATUS_USAGE: &str = "usage: /status [n]";
 pub const LIST_USAGE: &str = "usage: /list";
 pub const BYE_USAGE: &str = "usage: /bye";
 pub const HELP_USAGE: &str = "usage: /help";
+pub const AT_USAGE: &str = "usage: @name [text]";
+pub const TASKS_USAGE: &str = "usage: /tasks";
+pub const INBOX_USAGE: &str = "usage: /inbox";
+pub const AGENTS_USAGE: &str = "usage: /agents";
 
 pub const STOP_ALL_UNKNOWN: &str =
     "stopping all of your work was refused or its outcome is unknown";
@@ -576,6 +580,10 @@ impl Words {
                 Command::List => LIST_USAGE,
                 Command::Bye => BYE_USAGE,
                 Command::Help => HELP_USAGE,
+                Command::At => AT_USAGE,
+                Command::Tasks => TASKS_USAGE,
+                Command::Inbox => INBOX_USAGE,
+                Command::Agents => AGENTS_USAGE,
             }),
         }
     }
@@ -1372,6 +1380,18 @@ mod tests {
             board_list_stopped_line(0),
             "stopped after 64 requests and 0 posts; older posts remain"
         );
+    }
+
+    #[test]
+    fn each_session_command_written_wrongly_has_its_usage_line() {
+        for (command, line) in [
+            (Command::At, "usage: @name [text]"),
+            (Command::Tasks, "usage: /tasks"),
+            (Command::Inbox, "usage: /inbox"),
+            (Command::Agents, "usage: /agents"),
+        ] {
+            assert_eq!(notice_line(&Notice::Usage(command)), line);
+        }
     }
 
     #[test]

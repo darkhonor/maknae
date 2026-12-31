@@ -31,6 +31,10 @@ pub enum Command {
     List,
     Bye,
     Help,
+    At,
+    Tasks,
+    Inbox,
+    Agents,
 }
 
 /// Why a request was not sent.

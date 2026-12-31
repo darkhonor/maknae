@@ -14,6 +14,7 @@ pub use book::{
     Action, Answer, Book, Entered, Failure, Link, Op, Standing, COLLECT_IDLE_MS, COLLECT_OPEN_MS,
     POLL_EVERY_MS, SWEEP_PAGES, UNSAID_CAP,
 };
+pub use command::{parse_desk, Parsed, Typed};
 pub use fixed::{alloc_of, joined, Alloc, FixedText, Full};
 pub use notice::{Cause, Command, Notice, Sent, Steer, TaskDetail, TaskLine};
 pub use store::{
