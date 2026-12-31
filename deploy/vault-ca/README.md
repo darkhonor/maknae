@@ -133,6 +133,25 @@ change that would replace one of them, and `terraform destroy`. It does not guar
 
 The RoleID is not secret; it is in the `tls` block and the `maknaed_role_id` output.
 
+## A second host
+
+`maknaed`'s login is for one host. Each `maknae enroll` destroys every SecretID of the role
+`maknaed` on the AppRole mount the host's `tls.internal.vault.auth.mount` names, so two hosts that
+share a mount destroy each other's login, and the other host's next login to Vault fails. This
+example makes one mount, `approle_path`, with one role bound to `maknaed_bind_cidrs`: the login of
+one host.
+
+A second host needs an AppRole mount of its own, and on it a role named `maknaed`, the name enroll
+uses, bound to that host's addresses and given the `maknaed` policy, and a policy like
+`maknae-enroll-ca` over that mount's `role/maknaed` paths for the operator who enrolls it. The
+example has no variable for this: add a `vault_auth_backend`, a `vault_approle_auth_backend_role`
+and a `vault_policy` beside `vault_auth_backend.approle`, `vault_approle_auth_backend_role.maknaed`
+and `vault_policy.maknaed_enroll`, with another mount path, the second host's CIDRs and another
+policy name. Then set the second host's `tls.internal.vault.auth.mount` to that mount and its
+`role_id` to that role's RoleID. Applying the example a second time does not do this: it would make
+a second root and issuing CAs, and its policies `maknaed` and `maknae-enroll-ca` would collide with
+the first's.
+
 ## Renew an issuing CA
 
 Vault refuses a certificate that would outlive its issuing CA, so renew well before the CA's last 72
