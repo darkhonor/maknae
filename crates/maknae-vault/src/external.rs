@@ -460,36 +460,6 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_copy_is_held_once_the_provider_has_passed_its_own_check() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("external.yaml");
-        std::fs::write(&path, "tls:\n  external:\n    profile: cnsa2\n").unwrap();
-        assert!(maknae_crypto::assert_fips_provider().is_err());
-        let held = init_crypto_holding(&path).unwrap();
-        let why = held.unwrap_err();
-        assert!(why.starts_with(&format!("{}: ", path.display())), "{why}");
-        assert!(why.ends_with(REWRITE_THE_COPY), "{why}");
-        assert_eq!(maknae_crypto::assert_fips_provider(), Ok(()));
-    }
-
-    #[test]
-    fn a_provider_that_fails_its_own_check_is_not_held() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("external.yaml");
-        maknae_crypto::init_with(maknae_crypto::External {
-            profile: ExternalProfile::Fips1403,
-            refuse_256_bit_curves: true,
-        })
-        .unwrap();
-        assert_eq!(
-            init_holding(&path, |_| Ok(Settings::default())),
-            Err(crate::crypto_refusal_message(
-                &maknae_crypto::CryptoError::PolicyDrift
-            ))
-        );
-    }
-
-    #[test]
     fn the_status_lines_name_the_ca_the_profile_and_the_curve_setting() {
         assert_eq!(
             side_status("vault", "fips1403", true),

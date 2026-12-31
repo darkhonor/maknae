@@ -22520,8 +22520,33 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         maknae_vault::init_holding(path, owned_external)
     }
 
+    const PROFILE_CHILD_ENV: &str = "MAKNAE_TEST_PROFILE_CHILD";
+
+    /// Runs the test `name` in a process of its own: the installed profile is the process's.
+    fn alone(name: &str) {
+        let name = name.split_once("::").map_or(name, |(_, rest)| rest);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .env(PROFILE_CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     #[test]
     fn a_start_whose_sides_differ_runs_on_the_copy_through_the_real_init() {
+        if std::env::var_os(PROFILE_CHILD_ENV).is_none() {
+            let name = concat!(
+                module_path!(),
+                "::a_start_whose_sides_differ_runs_on_the_copy_through_the_real_init"
+            );
+            return alone(name);
+        }
         let _g = env_lock();
         let d = vault_fixture_with(
             "real-init",

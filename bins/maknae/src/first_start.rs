@@ -3605,8 +3605,33 @@ pub(crate) mod tests {
         maknae_config::PostureMarker::from_value(&maknae_config::load_str(&text).unwrap()).unwrap()
     }
 
+    const PROFILE_CHILD_ENV: &str = "MAKNAE_TEST_PROFILE_CHILD";
+
+    /// Runs the test `name` in a process of its own: the installed profile is the process's.
+    fn alone(name: &str) {
+        let name = name.split_once("::").map_or(name, |(_, rest)| rest);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .env(PROFILE_CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     #[tokio::test]
     async fn first_start_writes_the_copy_from_the_tls_section() {
+        if std::env::var_os(PROFILE_CHILD_ENV).is_none() {
+            let name = concat!(
+                module_path!(),
+                "::first_start_writes_the_copy_from_the_tls_section"
+            );
+            return alone(name);
+        }
         let yaml = "tls:\n  internal:\n    profile: fips1403\n    refuse_256_bit_curves: false\n  external:\n    profile: fips1403\n    refuse_256_bit_curves: true\n";
         let p = Prefix::new("copy");
         let l = layout(&p, false);
