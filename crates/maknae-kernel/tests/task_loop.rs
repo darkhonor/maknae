@@ -322,6 +322,7 @@ fn world_under(
         crl: maknae_vault::Crl::none(),
         liveness: Default::default(),
         external: Default::default(),
+        internal: Default::default(),
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
     cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;
@@ -643,6 +644,7 @@ impl World {
                 crl: maknae_vault::Crl::none(),
                 liveness: Default::default(),
                 external: Default::default(),
+                internal: Default::default(),
             },
             clock: self.clock.clone(),
             blobs: self.blobs.clone(),

@@ -211,6 +211,8 @@ const ACCEPT_UNAVAILABLE: &str = "baseline accept unavailable";
 const ACCEPT_INVALID: &str = "baseline accept refused: invalid (cause in the journal)";
 const ACCEPTED_CANNOT_START_RECORDED: &str =
     "accepted baseline cannot start (cause in the journal)";
+const COPY_FELL_BACK_RECORDED: &str =
+    "the settings copy does not hold the accepted tls section maknaed runs (cause in the journal)";
 
 fn accept_unavailable(reply: &'static str, why: String) -> AcceptAnswer {
     eprintln!("maknaed: {why}");
@@ -2913,6 +2915,7 @@ async fn serve_connection<S, E, P>(
                     incidents: agents.desired.open_incidents(),
                     notices: agents.desired.open_notices(),
                     external: (*agents.external).clone(),
+                    internal: (*agents.internal).clone(),
                 }),
                 // The current snapshot, via the seam. `None` means the backend cannot
                 // enumerate, and that is reported as unavailable below --
@@ -7962,8 +7965,9 @@ pub struct AgentAdmission {
     /// The kernel's revocation list every leaf this listener admits is checked against.
     pub crl: Arc<maknae_vault::Crl>,
     pub liveness: Arc<crate::liveness::Liveness>,
-    /// `admin.status`'s outgoing-connection lines, as read at start.
+    /// `admin.status`'s lines for each side of `tls`, as the kernel started under it.
     pub external: Arc<Vec<String>>,
+    pub internal: Arc<Vec<String>>,
 }
 
 /// The operator's banner: loaded at start, replaced by each applied reload.
@@ -8043,6 +8047,7 @@ impl AgentAdmission {
             crl: maknae_vault::Crl::none(),
             liveness: Default::default(),
             external: Default::default(),
+            internal: Default::default(),
         }
     }
 }
@@ -8856,7 +8861,11 @@ pub fn run(config_dir: &Path) -> ExitCode {
         },
         external: ExternalSeam {
             path: |_| PathBuf::from(maknae_vault::HOST_EXTERNAL_PATH),
-            load: maknae_vault::load_settings,
+            init: maknae_vault::init_crypto,
+        },
+        vault: VaultSeam {
+            secret_id: production_secret_id,
+            open: production_vault,
         },
     };
     let code = runtime.block_on(async move {
@@ -9924,6 +9933,7 @@ struct Reloader<B: maknae_authz_basic::Baseline, E> {
     revocation: Arc<Revocation>,
     liveness: Arc<crate::liveness::Liveness>,
     external: Arc<Vec<String>>,
+    internal: Arc<Vec<String>>,
 }
 
 /// The kernel's revocation list, which every trust it builds checks leaves against: the serials
@@ -10553,6 +10563,7 @@ where
             crl: Arc::clone(&self.revocation.crl),
             liveness: Arc::clone(&self.liveness),
             external: Arc::clone(&self.external),
+            internal: Arc::clone(&self.internal),
         }
     }
 
@@ -12801,6 +12812,7 @@ struct BootSeams {
     banner_load: BannerLoader,
     launch: LaunchSeam,
     external: ExternalSeam,
+    vault: VaultSeam,
 }
 
 type BannerLoader =
@@ -12830,37 +12842,59 @@ impl LaunchSeam {
     }
 }
 
-/// `path` maps the config dir to the outgoing-connection settings file.
+/// `path` maps the config dir to the settings copy; `init` reads it and installs its external
+/// profile.
 #[derive(Clone, Copy)]
 struct ExternalSeam {
     path: fn(&Path) -> PathBuf,
-    load: fn(&Path) -> Result<maknae_vault::Settings, maknae_vault::ExternalError>,
+    init: fn(&Path) -> Result<maknae_vault::Settings, String>,
 }
 
-impl ExternalSeam {
-    /// The setting's `admin.status` lines, or the refusal that names the file.
-    fn read_at_start(&self, config_dir: &Path) -> Result<Vec<String>, String> {
-        let path = (self.path)(config_dir);
-        (self.load)(&path)
-            .map(|settings| external_status(settings.external))
-            .map_err(|e| {
-                format!(
-                    "the outgoing-connection settings file {} was refused: {e}; {}",
-                    path.display(),
-                    maknae_vault::REWRITE_THE_COPY
-                )
-            })
-    }
+type OutsideOpener = fn(
+    maknae_vault::VaultCaConfig,
+    maknae_io::MaknaeSecret,
+) -> maknae_vault::standing::BoxFuture<
+    'static,
+    Result<Arc<dyn crate::issuer::OutsideCa>, maknae_vault::VaultError>,
+>;
+
+/// Where `maknaed`'s Vault SecretID comes from, and the login that opens the internal side's
+/// Vault with it.
+#[derive(Clone, Copy)]
+struct VaultSeam {
+    secret_id: fn(&Path) -> Result<maknae_vault::DaemonSecretSource, maknae_vault::VaultError>,
+    open: OutsideOpener,
 }
 
-/// `side_status` without its `ca=` line, which the settings file does not carry for this side.
-fn external_status(external: maknae_crypto::External) -> Vec<String> {
-    maknae_vault::side_status(
-        maknae_vault::CaChoice::default().as_str(),
-        external.profile.as_str(),
-        external.refuse_256_bit_curves,
+fn production_secret_id(
+    config_dir: &Path,
+) -> Result<maknae_vault::DaemonSecretSource, maknae_vault::VaultError> {
+    let creds = maknae_vault::credentials_directory_env()?;
+    maknae_vault::resolve_daemon_secret_source(creds.as_deref().map(Path::new), config_dir)
+}
+
+fn production_vault(
+    config: maknae_vault::VaultCaConfig,
+    secret_id: maknae_io::MaknaeSecret,
+) -> maknae_vault::standing::BoxFuture<
+    'static,
+    Result<Arc<dyn crate::issuer::OutsideCa>, maknae_vault::VaultError>,
+> {
+    Box::pin(async move {
+        let ca = maknae_vault::VaultCa::new(&config, secret_id, Box::new(std::time::Instant::now))?;
+        ca.log_in().await?;
+        Ok(Arc::new(ca) as Arc<dyn crate::issuer::OutsideCa>)
+    })
+}
+
+/// The refusal of a start whose internal side's Vault did not log `maknaed` in.
+fn vault_unreached(vault: &maknae_vault::VaultCaConfig, e: &maknae_vault::VaultError) -> String {
+    format!(
+        "the internal side's CA, Vault at {}, did not log maknaed in: {e}; maknaed does not start \
+         without it: check that this Vault is reachable and unsealed and that `sudo maknae \
+         enroll` placed maknaed's login, then start maknaed",
+        vault.url
     )
-    .split_off(1)
 }
 
 type ConversationsOpener =
@@ -12940,14 +12974,14 @@ fn member_dials(
     members: &crate::desired::link::Members,
     launching: &crate::launch_order::Launching,
     client: &Arc<maknae_vault::PlaneClient>,
-    (ca, crl): (&maknae_vault::CaBundle, &Arc<maknae_vault::Crl>),
+    (ca, crl, internal): (
+        &maknae_vault::CaBundle,
+        &Arc<maknae_vault::Crl>,
+        maknae_crypto::Internal,
+    ),
 ) -> Result<crate::desired::link::Dials, String> {
-    let trust = maknae_vault::ControlTrust::from_pin(
-        ca,
-        Arc::clone(crl),
-        maknae_crypto::Internal::default(),
-    )
-    .map_err(|e| e.to_string())?;
+    let trust = maknae_vault::ControlTrust::from_pin(ca, Arc::clone(crl), internal)
+        .map_err(|e| e.to_string())?;
     Ok(crate::desired::link::Dials {
         launching: launching.clone(),
         egress: members.egress.map(|uid| {
@@ -13814,7 +13848,8 @@ async fn run_inner(
     // is buffered until the reload task drains it after mint.
     let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|e| RunError::Other(format!("cannot install SIGHUP handler: {e}")))?;
-    maknae_crypto::init().map_err(|e| RunError::Other(maknae_vault::crypto_refusal_message(&e)))?;
+    let copy_path = (seams.external.path)(config_dir);
+    let copy = (seams.external.init)(&copy_path).map_err(|why| format!("the settings copy {why}"));
 
     let env = &*seams.env;
     let euid = nix::unistd::geteuid().as_raw();
@@ -13874,6 +13909,23 @@ async fn run_inner(
         euid,
     };
 
+    if let Some(cause) = file_sections
+        .as_ref()
+        .and_then(|sections| refused_tls(sections, config_dir))
+    {
+        let (sections, trail) = (file_sections.as_ref(), prior_trail.as_deref());
+        return Err(refuse_start(
+            Invalid::Document(cause.clone()),
+            cause,
+            None,
+            sections,
+            trail,
+            create,
+            config_dir,
+            &ids,
+        )
+        .await);
+    }
     let first_refusal = candidate.as_ref().err().cloned();
     let file = candidate.map_err(|e| e.into_file(file_sections.clone()));
     let start = crate::baseline::at_boot(accepted_sections.as_ref(), file, |mix| {
@@ -13897,6 +13949,10 @@ async fn run_inner(
             )
             .await);
         }
+    };
+    let fell_back = match start.pending.as_ref().map(|p| &p.state) {
+        Some(crate::baseline::PendingState::Invalid { cause, .. }) => Some(cause.clone()),
+        Some(crate::baseline::PendingState::Valid { .. }) | None => None,
     };
     let run_doc = maknae_config::Document::from_baseline(&start.run)
         .map_err(|e| RunError::Other(e.to_string()))?;
@@ -13977,6 +14033,11 @@ async fn run_inner(
     }
     let started = Started {
         validated,
+        copy: SettingsCopy {
+            path: copy_path,
+            read: copy,
+            fell_back,
+        },
         run: start.run,
         pending: start.pending,
         accepted_seen: accepted.map(|b| b.sha384),
@@ -14014,9 +14075,33 @@ async fn run_inner(
     result
 }
 
+/// The settings copy as start read it, and the cause when the configuration was refused and the
+/// accepted sections run.
+struct SettingsCopy {
+    path: PathBuf,
+    read: Result<maknae_vault::Settings, String>,
+    fell_back: Option<String>,
+}
+
+/// What lets the kernel sign: the internal issuer's key, or its login to the internal side's Vault.
+enum Custody<'a> {
+    IssuerKey(maknae_vault::IssuerKeySource),
+    VaultSecretId(
+        maknae_vault::DaemonSecretSource,
+        &'a maknae_vault::VaultCaConfig,
+    ),
+}
+
+/// The file's `tls` section's refusal, when its sections parsed.
+fn refused_tls(sections: &maknae_config::BaselineSections, config_dir: &Path) -> Option<String> {
+    let doc = maknae_config::Document::from_baseline(sections).ok()?;
+    maknae_vault::tls_from_section(doc.section(maknae_config::TLS_SECTION), config_dir).err()
+}
+
 /// What the boot decided before the sink opened, for the steps after it.
 struct Started {
     validated: crate::baseline_check::Validated,
+    copy: SettingsCopy,
     run: maknae_config::BaselineSections,
     pending: Option<crate::baseline::PendingSet>,
     accepted_seen: Option<[u8; 48]>,
@@ -14298,6 +14383,7 @@ async fn boot_after_sink(
     let live = crate::live::LiveConfig::of(&started.validated);
     let Started {
         validated,
+        copy,
         run,
         pending,
         accepted_seen,
@@ -14316,8 +14402,24 @@ async fn boot_after_sink(
         principal,
         deployment,
         trust_domain,
+        tls,
         ..
     } = validated;
+    let held = copy.read.map_err(RunError::Other)?;
+    maknae_vault::unsupported_ca(&tls).map_err(RunError::Other)?;
+    crate::tls_start::copy_matches(&tls, &held, &copy.path, copy.fell_back.as_deref()).map_err(
+        |why| match copy.fell_back {
+            None => RunError::Other(why),
+            Some(_) => {
+                journal(format!("maknaed: {why}"));
+                RunError::Other(COPY_FELL_BACK_RECORDED.into())
+            }
+        },
+    )?;
+    if let Some(warning) = crate::tls_start::warning(&tls) {
+        journal(format!("maknaed: tls: {warning}"));
+    }
+    let tls_lines = Arc::new(crate::tls_start::lines(&tls));
     if let Some(line) = account_source_diag(&deployment, || {
         matches!(
             maknae_io::presence(Path::new(crate::session_facts::USERDB_MULTIPLEXER)),
@@ -14344,12 +14446,6 @@ async fn boot_after_sink(
         .launch
         .gate(config_dir)
         .map_err(|e| RunError::Other(e.to_string()))?;
-    let external = Arc::new(
-        seams
-            .external
-            .read_at_start(config_dir)
-            .map_err(RunError::Other)?,
-    );
 
     // --- AUTHZ GATE (#77, spec D1): the daemon constructs its PDP at boot or
     // refuses to start, after the validator passed the principal. Any PDP
@@ -14612,18 +14708,53 @@ async fn boot_after_sink(
     let containment_status = Arc::clone(&booted.status.containment);
     let kernel_graph = Arc::new(Some(booted.status));
 
-    let issuer_source =
-        (seams.issuer_source)(config_dir).map_err(|e| RunError::Other(e.to_string()))?;
+    let (owner, from) = (seams.issuer_owner)(config_dir);
+    let cas =
+        crate::tls_start::issuing_cas(&tls, config_dir, owner, &from).map_err(RunError::Other)?;
+    crate::tls_start::anchor_copy_matches(&cas, config_dir, owner, &from)
+        .map_err(RunError::Other)?;
+    crate::tls_start::distinct(&cas).map_err(RunError::Other)?;
+    let custody = match (tls.internal.ca, &tls.internal.vault) {
+        (maknae_vault::CaChoice::Maknae, _) => Custody::IssuerKey(
+            (seams.issuer_source)(config_dir).map_err(|e| RunError::Other(e.to_string()))?,
+        ),
+        (maknae_vault::CaChoice::Vault, Some(vault)) => Custody::VaultSecretId(
+            (seams.vault.secret_id)(config_dir).map_err(|e| RunError::Other(e.to_string()))?,
+            vault,
+        ),
+        (maknae_vault::CaChoice::Vault, None) | (maknae_vault::CaChoice::CertManager, _) => {
+            return Err(RunError::Other(format!(
+                "tls.internal.ca: {} cannot sign maknaed's leaves",
+                tls.internal.ca.as_str()
+            )))
+        }
+    };
 
-    // The boot posture record states the issuer key's custody before the key is read; an
-    // append failure refuses boot (#265 C2).
-    let custody = crate::posture::CredentialSource::from(&issuer_source);
+    // The boot posture record states the custody of what lets the kernel sign before it is read;
+    // an append failure refuses boot (#265 C2).
+    let plane_key = maknae_crypto::plane_key::PlaneKey::MlDsa87.as_str();
+    let (source, target, reason) = match &custody {
+        Custody::IssuerKey(key) => {
+            let source = crate::posture::CredentialSource::from(key);
+            let target = crate::posture::expected_target(key, config_dir);
+            (
+                source,
+                target,
+                crate::posture::boot_reason(plane_key, source),
+            )
+        }
+        Custody::VaultSecretId(secret_id, _) => {
+            let source = crate::posture::CredentialSource::from(secret_id);
+            let target = crate::posture::expected_secret_id_target(secret_id, config_dir);
+            (
+                source,
+                target,
+                crate::posture::secret_id_reason(plane_key, source),
+            )
+        }
+    };
     let marker = read_posture_marker(config_dir);
-    let posture = crate::posture::determine(
-        custody,
-        marker.as_ref(),
-        &crate::posture::expected_target(&issuer_source, config_dir).to_string_lossy(),
-    );
+    let posture = crate::posture::determine(source, marker.as_ref(), &target.to_string_lossy());
     let posture_rec = make_record(
         "boot",
         host,
@@ -14637,10 +14768,7 @@ async fn boot_after_sink(
         "posture",
         None,
         "permit",
-        &crate::posture::boot_reason(
-            maknae_crypto::plane_key::PlaneKey::MlDsa87.as_str(),
-            custody,
-        ),
+        &reason,
         posture.as_str(),
         &audit_cfg.au3_1,
     );
@@ -14657,28 +14785,36 @@ async fn boot_after_sink(
         );
     }
 
-    let (owner, from) = (seams.issuer_owner)(config_dir);
-    let issuer = crate::issuer::KernelIssuer::open(
-        &issuer_source,
-        config_dir,
-        owner,
-        &from,
-        &trust_domain,
-        desired.leaves(),
-    )
-    .map_err(RunError::Other)?;
+    let internal = maknae_vault::settings_of(&tls).internal;
     let ca = maknae_vault::CaBundle {
-        int_der: issuer
-            .certificate_der()
-            .ok_or_else(|| RunError::Other("the internal issuer has no certificate".into()))?
-            .to_vec(),
+        int_der: cas.internal,
     };
-    let trust = maknae_vault::ControlTrust::from_pin(
-        &ca,
-        Arc::clone(&crl),
-        maknae_crypto::Internal::default(),
-    )
-    .map_err(|e| RunError::Other(e.to_string()))?;
+    let trust = maknae_vault::ControlTrust::from_pin(&ca, Arc::clone(&crl), internal)
+        .map_err(|e| RunError::Other(e.to_string()))?;
+    let issuer = match custody {
+        Custody::IssuerKey(key) => crate::issuer::KernelIssuer::open(
+            &key,
+            config_dir,
+            owner,
+            &from,
+            &trust_domain,
+            desired.leaves(),
+        )
+        .map_err(RunError::Other)?,
+        Custody::VaultSecretId(secret_id, vault) => {
+            let secret_id = maknae_vault::read_daemon_secret_id(&secret_id)
+                .map_err(|e| RunError::Other(e.to_string()))?;
+            let outside = (seams.vault.open)(vault.clone(), secret_id)
+                .await
+                .map_err(|e| RunError::Other(vault_unreached(vault, &e)))?;
+            crate::issuer::KernelIssuer::outside(
+                outside,
+                Arc::clone(&trust),
+                &trust_domain,
+                desired.leaves(),
+            )
+        }
+    };
     let leaves = crate::issuer::KernelLeaves::new(
         Arc::clone(&issuer),
         crate::issuer::IssueTrail {
@@ -14702,7 +14838,7 @@ async fn boot_after_sink(
     client
         .mint()
         .await
-        .map_err(|e| RunError::Other(e.to_string()))?;
+        .map_err(|e| RunError::Other(format!("maknaed's own leaf: {e}")))?;
     let presenting = Arc::clone(&client);
     let registry: Arc<dyn crate::issue_socket::Registry> =
         Arc::new(crate::issue_socket::FileRegistry::host(config_dir));
@@ -14792,12 +14928,13 @@ async fn boot_after_sink(
         web: boot.web().cloned().map(Arc::new),
         revocation: Arc::clone(&revocation),
         liveness: Default::default(),
-        external,
+        external: Arc::new(tls_lines.external.clone()),
+        internal: Arc::new(tls_lines.internal.clone()),
     };
     let outcome = serve_after_mint(
         &client,
         &trust,
-        &ca,
+        (&ca, internal),
         sink,
         transport,
         audit_cfg,
@@ -14831,7 +14968,7 @@ async fn boot_after_sink(
 async fn serve_after_mint<B>(
     client: &Arc<maknae_vault::PlaneClient>,
     trust: &Arc<maknae_vault::ControlTrust>,
-    ca: &maknae_vault::CaBundle,
+    (ca, internal): (&maknae_vault::CaBundle, maknae_crypto::Internal),
     sink: &Arc<maknae_audit_append::AuditSink>,
     transport: maknae_config::TransportConfig,
     audit_cfg: &maknae_config::AuditConfig,
@@ -14975,8 +15112,8 @@ where
     );
     let crl = &reloader.revocation.crl;
     agents.launching = crate::launch_order::Launching::at_boot(
-        crate::launch_order::Launching::member_runner(client, ca, crl),
-        crate::launch_order::Launching::member_helper(client, ca, crl)?,
+        crate::launch_order::Launching::member_runner(client, ca, crl, internal),
+        crate::launch_order::Launching::member_helper(client, ca, crl, internal)?,
         trust,
         trust_domain,
         &transport,
@@ -14985,7 +15122,7 @@ where
         &members,
         &agents.launching,
         client,
-        (ca, crl),
+        (ca, crl, internal),
     )?));
     let launches = transport.relay_max_launches;
     let needed = agents.launching.locks.pinned_bound(launches);
@@ -21765,9 +21902,46 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             },
             external: ExternalSeam {
                 path: test_external_path,
-                load: owned_external,
+                init: owned_init,
+            },
+            vault: VaultSeam {
+                secret_id: secret_id_in_credentials,
+                open: no_vault,
             },
         }
+    }
+
+    /// [`maknae_vault::init_crypto`] over a copy the test owns, installing the default external
+    /// profile whatever the copy holds: the provider is process-wide and other tests share it.
+    pub(super) fn owned_init(path: &Path) -> Result<maknae_vault::Settings, String> {
+        let settings = owned_external(path).map_err(|e| {
+            format!(
+                "{}: {e}; {}",
+                path.display(),
+                maknae_vault::REWRITE_THE_COPY
+            )
+        })?;
+        maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
+        Ok(settings)
+    }
+
+    pub(super) fn secret_id_in_credentials(
+        config_dir: &Path,
+    ) -> Result<maknae_vault::DaemonSecretSource, maknae_vault::VaultError> {
+        maknae_vault::resolve_daemon_secret_source(
+            Some(&config_dir.join("credentials")),
+            config_dir,
+        )
+    }
+
+    pub(super) fn no_vault(
+        _: maknae_vault::VaultCaConfig,
+        _: maknae_io::MaknaeSecret,
+    ) -> maknae_vault::standing::BoxFuture<
+        'static,
+        Result<Arc<dyn crate::issuer::OutsideCa>, maknae_vault::VaultError>,
+    > {
+        panic!("this test reaches no Vault")
     }
 
     pub(super) fn test_external_path(config_dir: &Path) -> PathBuf {
@@ -22092,6 +22266,456 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         assert!(trail_of(&d, "audit.jsonl")
             .iter()
             .all(|r| r.action != crate::issuer::ISSUE_ACTION));
+    }
+
+    fn with_appended(d: &Dir, tail: &str) {
+        let yaml = std::fs::read_to_string(d.0.join("maknae.yaml")).unwrap();
+        put(&d.0, "maknae.yaml", &format!("{yaml}{tail}"), 0o640);
+    }
+
+    /// The tls section of `yaml`, as `tls_from_section` reads it under `d`.
+    fn tls_in(d: &Dir, yaml: &str) -> maknae_vault::TlsConfig {
+        let doc = maknae_config::load_str(yaml).unwrap();
+        let section = match &doc {
+            maknae_config::Value::Map(top) => top.iter().find(|(k, _)| k == "tls").map(|(_, v)| v),
+            _ => None,
+        };
+        maknae_vault::tls_from_section(section, &d.0).unwrap()
+    }
+
+    /// The settings copy first start writes from the tls section of `yaml`.
+    fn write_copy(d: &Dir, yaml: &str) {
+        let text = maknae_vault::render_settings(&tls_in(d, yaml));
+        put(&d.0, "external.yaml", &text, 0o644);
+    }
+
+    fn unbound_start(r: &Result<ServeOutcome, RunError>) -> bool {
+        matches!(r, Err(RunError::Other(m)) if m.contains("absent") || m.contains("group"))
+    }
+
+    fn issued_in(d: &Dir) -> usize {
+        trail_of(d, "audit.jsonl")
+            .iter()
+            .filter(|r| r.action == crate::issuer::ISSUE_ACTION)
+            .count()
+    }
+
+    const SECRET_ID: &str = "0f1e2d3c-SECRETID";
+    const SITE_VAULT: &str = "vault https://vault.site.test:8200/pki-int";
+
+    /// The site's internal issuing CA, which its Vault signs under.
+    fn site_ca() -> &'static maknae_vault::test_pki::TestCa {
+        static CA: std::sync::OnceLock<maknae_vault::test_pki::TestCa> = std::sync::OnceLock::new();
+        CA.get_or_init(|| {
+            maknae_vault::test_pki::TestCa::root_on(&maknae_crypto::rcgen::PKCS_ECDSA_P384_SHA384)
+        })
+    }
+
+    /// The site's Vault: signs each request under [`site_ca`], or for `misnamed` another name.
+    struct SiteVault {
+        misnamed: bool,
+    }
+
+    impl crate::issuer::OutsideCa for SiteVault {
+        fn sign<'a>(
+            &'a self,
+            csr_der: &'a [u8],
+            san: &'a str,
+            lifetime: Duration,
+        ) -> maknae_vault::standing::BoxFuture<'a, Result<Vec<u8>, maknae_vault::VaultError>>
+        {
+            Box::pin(async move {
+                let key = maknae_crypto::ca::csr_public_key(csr_der).unwrap();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                let name = if self.misnamed {
+                    format!("{san}-other")
+                } else {
+                    san.to_string()
+                };
+                let to = now + lifetime.as_secs();
+                Ok(site_ca().vault_leaf_for_key(&key, &name, (now - 60, to)))
+            })
+        }
+
+        fn name(&self) -> String {
+            SITE_VAULT.to_string()
+        }
+    }
+
+    fn site_vault(
+        _: maknae_vault::VaultCaConfig,
+        _: maknae_io::MaknaeSecret,
+    ) -> maknae_vault::standing::BoxFuture<
+        'static,
+        Result<Arc<dyn crate::issuer::OutsideCa>, maknae_vault::VaultError>,
+    > {
+        Box::pin(async { Ok(Arc::new(SiteVault { misnamed: false }) as Arc<_>) })
+    }
+
+    fn misnaming_vault(
+        _: maknae_vault::VaultCaConfig,
+        _: maknae_io::MaknaeSecret,
+    ) -> maknae_vault::standing::BoxFuture<
+        'static,
+        Result<Arc<dyn crate::issuer::OutsideCa>, maknae_vault::VaultError>,
+    > {
+        Box::pin(async { Ok(Arc::new(SiteVault { misnamed: true }) as Arc<_>) })
+    }
+
+    fn vault_seams(open: OutsideOpener) -> BootSeams {
+        BootSeams {
+            issuer_source: issuer_in_credentials,
+            vault: VaultSeam {
+                secret_id: secret_id_in_credentials,
+                open,
+            },
+            ..seams_with(TestEnv::default())
+        }
+    }
+
+    /// [`issuing_fixture`] with Vault at `url` as the internal CA under [`site_ca`], its copies
+    /// written as first start writes them, and `maknaed`'s SecretID placed.
+    fn vault_fixture(tag: &str, url: &str, vault_ca_pem: &str) -> Dir {
+        let d = issuing_fixture(tag);
+        let tls = d.0.join("tls");
+        put(&tls, "site-int.crt", site_ca().pem(), 0o644);
+        put(&tls, maknae_vault::INT_CA_FILE, site_ca().pem(), 0o644);
+        put(&tls, "vault-ca.crt", vault_ca_pem, 0o644);
+        let section = format!(
+            "tls:\n  internal:\n    ca: vault\n    issuing_ca_file: {}\n    vault:\n      url: {url}\n      ca_file: {}\n      auth:\n        type: approle\n        mount: approle\n        role_id: role-1\n      pki_mount: pki-int\n      pki_role: maknae\n",
+            tls.join("site-int.crt").display(),
+            tls.join("vault-ca.crt").display(),
+        );
+        with_appended(&d, &section);
+        write_copy(&d, &section);
+        put(
+            &d.0.join("credentials"),
+            maknae_vault::DAEMON_SECRET_ID_CRED_NAME,
+            SECRET_ID,
+            0o600,
+        );
+        d
+    }
+
+    fn denied_start(d: &Dir) -> String {
+        let last = trail_of(d, "audit.jsonl").pop().unwrap();
+        assert_eq!(
+            (last.action.as_str(), last.outcome.result.as_str()),
+            ("start", "deny")
+        );
+        last.outcome.reason
+    }
+
+    #[test]
+    fn with_vault_chosen_maknaed_serves_under_a_leaf_vault_signed() {
+        let _g = env_lock();
+        let d = vault_fixture("vault-serves", "https://vault.site.test:8200", "unused");
+        let r = block_on_run_inner_with(&d.0, vault_seams(site_vault));
+        assert!(unbound_start(&r), "{r:?}");
+        let recs = trail_of(&d, "audit.jsonl");
+        let issued: Vec<_> = recs
+            .iter()
+            .filter(|r| r.action == crate::issuer::ISSUE_ACTION)
+            .collect();
+        assert_eq!(issued.len(), 1, "{recs:?}");
+        assert_eq!(issued[0].outcome.result, "permit");
+        assert!(
+            issued[0]
+                .outcome
+                .reason
+                .ends_with(&format!(", by {SITE_VAULT}")),
+            "{:?}",
+            issued[0].outcome
+        );
+        assert_eq!(
+            posture_of(&recs).1,
+            "Vault SecretID custody recorded: systemd credential; plane key: ml-dsa-87"
+        );
+    }
+
+    #[test]
+    fn with_vault_chosen_maknaed_does_not_start_when_its_own_leaf_fails_the_check() {
+        let _g = env_lock();
+        let d = vault_fixture("vault-misnames", "https://vault.site.test:8200", "unused");
+        let r = block_on_run_inner_with(&d.0, vault_seams(misnaming_vault));
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with("maknaed's own leaf: ")),
+            "{r:?}"
+        );
+        assert!(trail_of(&d, "audit.jsonl")
+            .iter()
+            .all(|r| r.action != crate::issuer::ISSUE_ACTION || r.outcome.result != "permit"));
+        assert!(denied_start(&d).starts_with("maknaed's own leaf: "));
+    }
+
+    #[test]
+    fn with_vault_chosen_maknaed_does_not_start_without_vault() {
+        let _g = env_lock();
+        let stub = maknae_vault::stub_vault::StubVault::start(|_, _| {
+            (503, r#"{"errors":["sealed"]}"#.into())
+        });
+        let d = vault_fixture("vault-away", &stub.url, &stub.ca_pem);
+        let r = block_on_run_inner_with(&d.0, vault_seams(production_vault));
+        let said = format!(
+            "the internal side's CA, Vault at {}, did not log maknaed in: ",
+            stub.url
+        );
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with(&said)
+                && m.contains("maknaed does not start without it")),
+            "{r:?}"
+        );
+        assert!(stub
+            .seen()
+            .iter()
+            .any(|(_, path)| path == "/v1/auth/approle/login"));
+        assert!(denied_start(&d).starts_with(&said));
+        let recs = trail_of(&d, "audit.jsonl");
+        assert!(recs.iter().all(|r| r.action != crate::issuer::ISSUE_ACTION));
+        assert!(posture_of(&recs)
+            .1
+            .starts_with("Vault SecretID custody recorded: "));
+    }
+
+    #[test]
+    fn with_vault_chosen_maknaed_does_not_start_without_its_secret_id() {
+        let _g = env_lock();
+        let d = vault_fixture("vault-no-secret", "https://vault.site.test:8200", "unused");
+        std::fs::remove_file(
+            d.0.join("credentials")
+                .join(maknae_vault::DAEMON_SECRET_ID_CRED_NAME),
+        )
+        .unwrap();
+        let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        assert!(
+            matches!(&r, Err(RunError::Other(m))
+                if m.ends_with("maknaed has no Vault login; run sudo maknae enroll")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_copy_that_is_refused_stops_maknaed_before_vault_is_reached() {
+        let _g = env_lock();
+        let d = vault_fixture(
+            "vault-copy-differs",
+            "https://vault.site.test:8200",
+            "unused",
+        );
+        write_copy(&d, "");
+        let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        let copy = test_external_path(&d.0);
+        let said = format!(
+            "the settings copy {} does not hold the tls section maknaed runs: tls.internal.ca is \
+             maknae there; {}, then start maknaed",
+            copy.display(),
+            maknae_vault::REWRITE_THE_COPY
+        );
+        assert!(matches!(&r, Err(RunError::Other(m)) if *m == said), "{r:?}");
+        assert_eq!(denied_start(&d), said);
+        assert!(trail_of(&d, "audit.jsonl")
+            .iter()
+            .all(|r| r.action != "posture"));
+    }
+
+    #[test]
+    fn an_anchor_copy_that_is_not_vaults_issuing_ca_stops_maknaed_before_vault_is_reached() {
+        let _g = env_lock();
+        let d = vault_fixture(
+            "vault-anchor-differs",
+            "https://vault.site.test:8200",
+            "unused",
+        );
+        let (own, _) = crate::test_fixtures::issuer_material();
+        put(
+            &d.0.join("tls"),
+            maknae_vault::INT_CA_FILE,
+            &maknae_vault::test_pki::certificate_pem(own),
+            0o644,
+        );
+        let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        let anchor = d.0.join("tls").join(maknae_vault::INT_CA_FILE);
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with(&format!(
+                "the anchor copy {} is not the internal side's issuing CA",
+                anchor.display()
+            ))),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn one_issuing_ca_on_both_sides_stops_maknaed_before_vault_is_reached() {
+        let _g = env_lock();
+        let d = vault_fixture("vault-one-ca", "https://vault.site.test:8200", "unused");
+        put(
+            &d.0.join("tls"),
+            maknae_vault::CLIENT_CA_FILE,
+            site_ca().pem(),
+            0o644,
+        );
+        let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with("tls.internal and tls.external have one issuing CA")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn cert_manager_on_either_side_stops_the_start() {
+        let _g = env_lock();
+        for side in ["internal", "external"] {
+            let d = issuing_fixture(&format!("cert-manager-{side}"));
+            let section = format!(
+                "tls:\n  {side}:\n    ca: cert_manager\n    issuing_ca_file: {}\n    cert_manager:\n      url: https://kubernetes.default.svc\n      ca_file: {}\n      namespace: maknae\n      auth:\n        type: service_account\n        token_file: {}\n      issuer:\n        name: site-issuer\n        kind: ClusterIssuer\n        group: cert-manager.io\n",
+                d.0.join("tls/site-int.crt").display(),
+                d.0.join("tls/k8s-ca.crt").display(),
+                d.0.join("token").display(),
+            );
+            with_appended(&d, &section);
+            write_copy(&d, &section);
+            let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+            let said = format!("tls.{side}.ca: cert_manager is not supported yet");
+            assert!(matches!(&r, Err(RunError::Other(m)) if *m == said), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn the_default_start_is_unchanged_with_no_tls_section() {
+        let _g = env_lock();
+        let d = issuing_fixture("tls-absent");
+        assert!(!test_external_path(&d.0).exists());
+        let from = journal_capture::since(0, "").1;
+        let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        assert!(unbound_start(&r), "{r:?}");
+        assert!(journal_capture::on_this_thread(from, "maknaed: tls: ").is_empty());
+        let recs = trail_of(&d, "audit.jsonl");
+        assert_eq!(
+            posture_of(&recs).1,
+            "internal issuer key custody recorded: systemd credential; plane key: ml-dsa-87"
+        );
+        let issued = recs
+            .iter()
+            .find(|r| r.action == crate::issuer::ISSUE_ACTION)
+            .unwrap();
+        assert!(issued.outcome.reason.ends_with(", by maknae"), "{issued:?}");
+    }
+
+    #[test]
+    fn a_weaker_internal_profile_starts_and_says_so_in_the_journal() {
+        let _g = env_lock();
+        let d = issuing_fixture("weaker-internal");
+        let section = "tls:\n  internal:\n    profile: fips1403\n";
+        with_appended(&d, section);
+        write_copy(&d, section);
+        let from = journal_capture::since(0, "").1;
+        let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        assert!(unbound_start(&r), "{r:?}");
+        assert_eq!(
+            journal_capture::on_this_thread(from, "maknaed: tls: "),
+            ["maknaed: tls: the internal profile is fips1403, weaker than cnsa2"]
+        );
+    }
+
+    #[test]
+    fn a_value_of_a_refused_tls_is_shown_nowhere() {
+        let _g = env_lock();
+        let d = issuing_fixture("tls-sentinel");
+        let first = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        assert!(unbound_start(&first), "{first:?}");
+        with_appended(
+            &d,
+            "tls:\n  internal:\n    ca: vault\n    vault:\n      url: https://user:sentinel-t14@vault.site.test:8200\n",
+        );
+        let from = journal_capture::since(0, "").1;
+        let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with("tls.internal.vault.url")),
+            "{r:?}"
+        );
+        assert!(!format!("{r:?}").contains("sentinel-t14"));
+        assert!(denied_start(&d).starts_with("tls.internal.vault.url"));
+        let trail = std::fs::read_to_string(d.0.join("audit.jsonl")).unwrap();
+        assert!(!trail.contains("sentinel-t14"));
+        assert!(journal_capture::on_this_thread(from, "sentinel-t14").is_empty());
+    }
+
+    #[test]
+    fn a_refused_tls_stops_the_start_with_a_baseline_accepted() {
+        let _g = env_lock();
+        let d = issuing_fixture("tls-refused-accepted");
+        let seams = || BootSeams {
+            issuer_source: issuer_in_credentials,
+            ..seams_with(TestEnv::default())
+        };
+        let first = block_on_run_inner_with(&d.0, seams());
+        assert!(unbound_start(&first), "{first:?}");
+        assert_eq!(issued_in(&d), 1);
+        with_appended(&d, "tls:\n  internal:\n    sentinel_key: 1\n");
+        let r = block_on_run_inner_with(&d.0, seams());
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.contains("tls.internal.sentinel_key: unknown key")),
+            "{r:?}"
+        );
+        assert_eq!(
+            issued_in(&d),
+            1,
+            "it does not start on the accepted tls section"
+        );
+        let recs = trail_of(&d, "audit.jsonl");
+        let last = recs.last().unwrap();
+        assert_eq!(
+            (last.action.as_str(), last.outcome.result.as_str()),
+            ("start", "deny")
+        );
+        assert!(
+            last.outcome
+                .reason
+                .contains("tls.internal.sentinel_key: unknown key"),
+            "{last:?}"
+        );
+    }
+
+    #[test]
+    fn with_another_section_refused_a_copy_that_differs_names_the_refused_file() {
+        let _g = env_lock();
+        let d = issuing_fixture("tls-fell-back");
+        let seams = || BootSeams {
+            issuer_source: issuer_in_credentials,
+            ..seams_with(TestEnv::default())
+        };
+        let first = block_on_run_inner_with(&d.0, seams());
+        assert!(unbound_start(&first), "{first:?}");
+        let tls = "tls:\n  internal:\n    profile: preferred\n";
+        with_appended(&d, &format!("{tls}providers:\n  - name: openai\n"));
+        write_copy(&d, tls);
+        let from = journal_capture::since(0, "").1;
+        let r = block_on_run_inner_with(&d.0, seams());
+        let said = journal_capture::on_this_thread(from, "does not hold the tls section");
+        assert_eq!(said.len(), 1, "{said:?}");
+        let copy = test_external_path(&d.0);
+        assert!(
+            said[0].contains(&format!(
+                "the settings copy {} does not hold the tls section maknaed runs: \
+                 tls.internal.profile is preferred there; maknaed runs the tls section last \
+                 accepted, because maknae.yaml and its config.d were refused: ",
+                copy.display()
+            )) && said[0].contains("providers"),
+            "{said:?}"
+        );
+        assert!(!said[0].contains("first-start"), "{said:?}");
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m == COPY_FELL_BACK_RECORDED),
+            "{r:?}"
+        );
+        let last = trail_of(&d, "audit.jsonl").pop().unwrap();
+        assert_eq!(
+            (last.action.as_str(), last.outcome.reason.as_str()),
+            ("start", COPY_FELL_BACK_RECORDED)
+        );
     }
 
     #[test]
@@ -26733,6 +27357,7 @@ mod reload_fixture {
             revocation: Arc::clone(&revocation),
             liveness: Default::default(),
             external: Arc::new(vec!["profile=sentinel-574".into()]),
+            internal: Arc::new(vec!["profile=sentinel-internal".into()]),
         });
         boot_control(
             &reloader.links,
@@ -28882,6 +29507,32 @@ mod reload_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_shows_no_value_of_a_refused_tls() {
+        let fx = Fx::with_baseline("tls-sentinel-reload").await;
+        let from = journal_capture::since(0, "").1;
+        fx.write_yaml(
+            "",
+            "tls:\n  internal:\n    ca: vault\n    vault:\n      url: https://user:sentinel-t14@vault.site.test:8200\n",
+        );
+        bounded(fx.reloader.run()).await.unwrap();
+        let state = fx.reloader.baseline.current();
+        let pending = state.pending.clone().unwrap();
+        assert!(
+            matches!(&pending.state, crate::baseline::PendingState::Invalid { cause, .. }
+                if cause.contains("tls.internal.vault.url") && !cause.contains("sentinel-t14")),
+            "{pending:?}"
+        );
+        let shown = crate::baseline::show_view(Some(&pending), &state.accepted).unwrap();
+        assert!(!format!("{shown:?}").contains("sentinel-t14"), "{shown:?}");
+        assert!(!format!("{:?}", fx.status_lines()).contains("sentinel-t14"));
+        assert!(fx
+            .seen()
+            .iter()
+            .all(|s| !format!("{s:?}").contains("sentinel-t14")));
+        assert!(journal_capture::since(from, "sentinel-t14").0.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn every_edit_of_an_invalid_file_that_parses_is_a_new_set() {
         let fx = Fx::with_baseline("invalid-edits").await;
         let providers = |model: &str| {
@@ -29334,7 +29985,7 @@ mod reload_tests {
     }
 
     #[tokio::test]
-    async fn what_the_kernel_read_of_the_external_setting_reaches_every_admission() {
+    async fn what_the_kernel_read_of_each_tls_side_reaches_every_admission() {
         let fx = fixture("external_reaches", AUTHZ, Some(ROOT_ADMIN)).await;
         let agents = fx.reloader.agent_admission(
             Arc::new(crate::task::UnverifiedSigner),
@@ -29347,6 +29998,7 @@ mod reload_tests {
             },
         );
         assert_eq!(*agents.external, ["profile=sentinel-574"]);
+        assert_eq!(*agents.internal, ["profile=sentinel-internal"]);
     }
 
     #[tokio::test]
@@ -43315,39 +43967,64 @@ mod notice_verb_tests {
         matches!(result, RespResult::Err(e) if e.code == maknae_proto::ProtoErrCode::Unauthorized)
     }
 
-    async fn external_at_start(tag: &str, file: Option<&str>) -> Vec<String> {
-        let dir = tempfile::tempdir().unwrap();
-        if let Some(text) = file {
-            std::fs::write(dir.path().join("external.yaml"), text).unwrap();
-        }
-        let seam = ExternalSeam {
-            path: super::boot_gate_tests::test_external_path,
-            load: super::boot_gate_tests::owned_external,
-        };
+    async fn status_under(tag: &str, tls: &maknae_vault::TlsConfig) -> (Vec<String>, Vec<String>) {
         let mut k = kernel(tag, &["admin.status"]);
-        k.agents.external = Arc::new(seam.read_at_start(dir.path()).unwrap());
+        let lines = crate::tls_start::lines(tls);
+        k.agents.internal = Arc::new(lines.internal);
+        k.agents.external = Arc::new(lines.external);
         match k.ask(ROOT, Verb::AdminStatus).await.0 {
-            RespResult::Ok(Payload::Status(s)) => s.external,
+            RespResult::Ok(Payload::Status(s)) => (s.internal, s.external),
             other => panic!("not a status: {other:?}"),
         }
     }
 
     #[tokio::test]
-    async fn status_reports_the_external_setting_as_read_at_start() {
+    async fn status_names_each_sides_ca_profile_and_curve_setting() {
         assert_eq!(
-            external_at_start("external-none", None).await,
-            ["profile=preferred", "refuse_256_bit_curves=false"]
+            status_under("tls-default", &maknae_vault::TlsConfig::default()).await,
+            (
+                vec![
+                    "ca=maknae".to_string(),
+                    "profile=cnsa2".into(),
+                    "refuse_256_bit_curves=true".into()
+                ],
+                vec![
+                    "ca=maknae".to_string(),
+                    "profile=preferred".into(),
+                    "refuse_256_bit_curves=false".into()
+                ]
+            )
+        );
+        let mut tls = maknae_vault::TlsConfig::default();
+        tls.internal.ca = maknae_vault::CaChoice::Vault;
+        tls.internal.refuse_256_bit_curves = false;
+        tls.external.profile = maknae_crypto::ExternalProfile::Fips1403;
+        tls.external.refuse_256_bit_curves = true;
+        assert_eq!(
+            status_under("tls-vault", &tls).await,
+            (
+                vec![
+                    "ca=vault".to_string(),
+                    "profile=cnsa2".into(),
+                    "refuse_256_bit_curves=false".into()
+                ],
+                vec![
+                    "ca=maknae".to_string(),
+                    "profile=fips1403".into(),
+                    "refuse_256_bit_curves=true".into()
+                ]
+            )
         );
     }
 
     #[tokio::test]
-    async fn status_reports_the_file_the_kernel_read() {
-        let file = "tls:\n  \
-                    internal: { ca: maknae, profile: cnsa2, refuse_256_bit_curves: true }\n  \
-                    external: { profile: fips1403, refuse_256_bit_curves: true }\n";
+    async fn a_weaker_internal_profile_warns_in_status() {
+        let mut tls = maknae_vault::TlsConfig::default();
+        tls.internal.profile = maknae_crypto::InternalProfile::Fips1403;
+        let (internal, _) = status_under("tls-weaker", &tls).await;
         assert_eq!(
-            external_at_start("external-file", Some(file)).await,
-            ["profile=fips1403", "refuse_256_bit_curves=true"]
+            internal.last().map(String::as_str),
+            Some("warning=the internal profile is fips1403, weaker than cnsa2")
         );
     }
 

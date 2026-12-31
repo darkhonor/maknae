@@ -92,9 +92,11 @@ impl<'a> Layout<'a> {
 
     fn custody(&self, internal: CaChoice) -> PathBuf {
         match (internal, self.macos) {
-            (CaChoice::Vault, false) => PathBuf::from("/etc/maknae/private/maknaed-secret-id.cred"),
+            (CaChoice::Vault, false) => {
+                maknae_vault::daemon_sealed_credential(Path::new("/etc/maknae"))
+            }
             (CaChoice::Vault, true) => {
-                PathBuf::from("/etc/maknae/private/maknaed-secret-id.keychain")
+                maknae_vault::daemon_keychain_pointer(Path::new("/etc/maknae"))
             }
             (CaChoice::Maknae | CaChoice::CertManager, false) => {
                 SealedKey::Ca(Ca::Internal).credential_path()
@@ -4387,6 +4389,12 @@ pub(crate) mod tests {
                 (mechanism, secret_id),
                 "macos {macos}"
             );
+            let etc = Path::new("/etc/maknae");
+            let read_by_maknaed = match macos {
+                false => maknae_vault::daemon_sealed_credential(etc),
+                true => maknae_vault::daemon_keychain_pointer(etc),
+            };
+            assert_eq!(Path::new(secret_id), read_by_maknaed, "macos {macos}");
 
             configure(&l, "core:\n  deployment_id: dev-01\n");
             first_start(&store, &l, NOW + 60).await.unwrap();

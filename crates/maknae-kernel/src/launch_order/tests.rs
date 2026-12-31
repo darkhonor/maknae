@@ -1183,7 +1183,13 @@ fn each_helper_is_dialled_on_its_uids_production_sockets_as_its_agent() {
     );
     let (dir, client) = offline_client(&ca);
     let pin = crate::test_fixtures::offline_pin(dir.path());
-    let built = Launching::member_helper(&client, &pin, &maknae_vault::Crl::none()).unwrap();
+    let built = Launching::member_helper(
+        &client,
+        &pin,
+        &maknae_vault::Crl::none(),
+        maknae_crypto::Internal::default(),
+    )
+    .unwrap();
     assert!(built(&hobi, 2001).is_some());
 }
 
@@ -1373,7 +1379,7 @@ fn the_boot_member_runner_builds_both_rootful_runners() {
     let (dir, client) = offline_client(&ca);
     let pin = crate::test_fixtures::offline_pin(dir.path());
     let crl = maknae_vault::Crl::none();
-    let runner = Launching::member_runner(&client, &pin, &crl);
+    let runner = Launching::member_runner(&client, &pin, &crl, maknae_crypto::Internal::default());
     for audience in [
         maknae_vault::Audience::People,
         maknae_vault::Audience::Agents,
@@ -1677,13 +1683,40 @@ fn a_ca_pin_the_control_plane_cannot_trust_builds_no_member() {
     let pin = maknae_vault::CaBundle {
         int_der: vec![0x30],
     };
-    assert!(
-        Launching::member_runner(&client, &pin, &maknae_vault::Crl::none())(
-            maknae_vault::Audience::People
-        )
-        .is_err()
-    );
-    assert!(Launching::member_helper(&client, &pin, &maknae_vault::Crl::none()).is_err());
+    assert!(Launching::member_runner(
+        &client,
+        &pin,
+        &maknae_vault::Crl::none(),
+        maknae_crypto::Internal::default()
+    )(maknae_vault::Audience::People)
+    .is_err());
+    assert!(Launching::member_helper(
+        &client,
+        &pin,
+        &maknae_vault::Crl::none(),
+        maknae_crypto::Internal::default()
+    )
+    .is_err());
+}
+
+#[test]
+fn the_members_anchor_under_the_setting_they_are_given() {
+    use maknae_vault::test_pki::TestCa;
+    let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+    let (_dir, client) = offline_client(&ca);
+    let site = TestCa::root_on(&maknae_crypto::rcgen::PKCS_ECDSA_P384_SHA384);
+    let pin = site.pin();
+    let crl = maknae_vault::Crl::none();
+    let outside = maknae_crypto::Internal {
+        own_ca: false,
+        ..maknae_crypto::Internal::default()
+    };
+    let people = maknae_vault::Audience::People;
+    assert!(Launching::member_runner(&client, &pin, &crl, outside)(people).is_ok());
+    assert!(Launching::member_helper(&client, &pin, &crl, outside).is_ok());
+    let own = maknae_crypto::Internal::default();
+    assert!(Launching::member_runner(&client, &pin, &crl, own)(people).is_err());
+    assert!(Launching::member_helper(&client, &pin, &crl, own).is_err());
 }
 
 #[test]

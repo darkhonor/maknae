@@ -10,7 +10,7 @@ use maknae_graph::identity::hex;
 use maknae_proto::BaselineView;
 
 pub const ROOT_FILE: &str = "root-file";
-pub const FOLLOWED_AT_BOOT: [&str; 2] = ["audit", "deployment"];
+pub const FOLLOWED_AT_BOOT: [&str; 3] = ["audit", "deployment", "tls"];
 pub const SEEDED_EVENT: &str =
     "baseline seeded from maknae.yaml and config.d (no accepted baseline yet)";
 
@@ -313,7 +313,7 @@ pub fn at_boot(
         let cause = if mix == *acc {
             format!("the accepted baseline no longer validates: {cause}")
         } else {
-            format!("the file's audit and deployment sections cannot start: {cause}")
+            format!("the file's audit, deployment and tls sections cannot start: {cause}")
         };
         return Ok(Start {
             run: acc.clone(),
@@ -622,6 +622,8 @@ mod tests {
     const VAULT_B: &str = r#"{"addr":"https://b:8200"}"#;
     const DEPLOYMENT_A: &str = r#"{"mode":"linux-host"}"#;
     const DEPLOYMENT_B: &str = r#"{"mode":"container"}"#;
+    const TLS_A: &str = r#"{"internal":{"profile":"cnsa2"}}"#;
+    const TLS_B: &str = r#"{"internal":{"profile":"preferred"}}"#;
     const PRINCIPAL_A: &str = r#"{"name":"op","uid":1000}"#;
     const PRINCIPAL_B: &str = r#"{"name":"op2","uid":1001}"#;
     const PROVIDERS_1: &str = r#"[{"name":"openai"}]"#;
@@ -817,17 +819,19 @@ mod tests {
     }
 
     #[test]
-    fn audit_and_deployment_follow_the_file_at_boot_and_nothing_else_does() {
+    fn audit_deployment_and_tls_follow_the_file_at_boot_and_nothing_else_does() {
         let acc = s(&[
             ("core", CORE),
             ("audit", AUDIT_A),
             ("deployment", DEPLOYMENT_A),
+            ("tls", TLS_A),
             ("vault", VAULT_A),
         ]);
         let f = s(&[
             ("core", CORE_SECRET),
             ("audit", AUDIT_B),
             ("deployment", DEPLOYMENT_B),
+            ("tls", TLS_B),
         ]);
         let st = at_boot(Some(&acc), Ok(f.clone()), ok).unwrap();
         assert_eq!(
@@ -836,6 +840,7 @@ mod tests {
                 ("core", CORE),
                 ("audit", AUDIT_B),
                 ("deployment", DEPLOYMENT_B),
+                ("tls", TLS_B),
                 ("vault", VAULT_A),
             ])
         );
@@ -843,12 +848,16 @@ mod tests {
             st.events,
             vec![
                 "audit follows maknae.yaml at start".to_string(),
-                "deployment follows maknae.yaml at start".to_string()
+                "deployment follows maknae.yaml at start".to_string(),
+                "tls follows maknae.yaml at start".to_string()
             ]
         );
         assert!(
             matches!(st.pending.unwrap().state, PendingState::Valid { ref sections, .. } if sections == &vec!["core".to_string(), "vault".to_string()])
         );
+        let without = s(&[("core", CORE), ("audit", AUDIT_A)]);
+        let st = at_boot(Some(&acc), Ok(without.clone()), ok).unwrap();
+        assert!(!st.run.contains_key("tls"), "{:?}", st.run);
     }
 
     #[test]
@@ -1000,7 +1009,8 @@ mod tests {
         assert_eq!(
             p.state,
             PendingState::Invalid {
-                cause: "the file's audit and deployment sections cannot start: not prepared".into(),
+                cause: "the file's audit, deployment and tls sections cannot start: not prepared"
+                    .into(),
                 proposed: Some(s(&[("core", CORE), ("audit", AUDIT_B)]))
             }
         );

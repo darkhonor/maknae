@@ -231,13 +231,6 @@ impl KernelIssuer {
     /// does under `trust`, holding its leaves in `held`.
     ///
     /// [`check_returned`]: maknae_vault::check_returned
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "maknaed's start with an outside internal CA calls it"
-        )
-    )]
     pub(crate) fn outside(
         ca: Arc<dyn OutsideCa>,
         trust: Arc<ControlTrust>,
@@ -276,6 +269,7 @@ impl KernelIssuer {
     }
 
     /// Maknae's own issuer certificate, when it is Maknae's CA that signs.
+    #[cfg(test)]
     pub(crate) fn certificate_der(&self) -> Option<&[u8]> {
         match &self.signer {
             Signer::Here(issuer) => Some(issuer.certificate_der()),

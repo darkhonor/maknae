@@ -1248,6 +1248,13 @@ fn status_lines(s: &maknae_proto::StatusView) -> Vec<String> {
                 false => terminal_safe(&s.external.join(" ")),
             }
         ),
+        format!(
+            "internal_at_start     {}",
+            match s.internal.is_empty() {
+                true => "not reported".to_string(),
+                false => terminal_safe(&s.internal.join(" ")),
+            }
+        ),
     ];
     lines.extend(kernel_graph_line(
         s.kernel_graph_revision,
@@ -4044,6 +4051,7 @@ mod tests {
             incidents: 0,
             notices: 0,
             external: vec![],
+            internal: vec![],
         };
         let base = status_lines(&s);
         assert_eq!(
@@ -4055,9 +4063,17 @@ mod tests {
         reported.plane_key = Some("ml-dsa-87".into());
         assert!(status_lines(&reported).contains(&"plane_key             ml-dsa-87".to_string()));
         assert!(base.contains(&"external_at_start     not reported".to_string()));
+        assert!(base.contains(&"internal_at_start     not reported".to_string()));
         reported.external = vec![
+            "ca=maknae".into(),
             "profile=fips1403".into(),
             "refuse_256_bit_curves=true".into(),
+        ];
+        reported.internal = vec![
+            "ca=vault".into(),
+            "profile=preferred".into(),
+            "refuse_256_bit_curves=true".into(),
+            "warning=the internal profile is preferred, weaker than cnsa2\u{1b}[2J".into(),
         ];
         let lines = status_lines(&reported);
         let at = lines
@@ -4066,7 +4082,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             lines[at + 1],
-            "external_at_start     profile=fips1403 refuse_256_bit_curves=true"
+            "external_at_start     ca=maknae profile=fips1403 refuse_256_bit_curves=true"
+        );
+        assert_eq!(
+            lines[at + 2],
+            "internal_at_start     ca=vault profile=preferred refuse_256_bit_curves=true \
+             warning=the internal profile is preferred, weaker than cnsa2\\u{1b}[2J"
         );
         assert!(!base.iter().any(|l| l.starts_with("identity problem")));
         s.identity_problem_counts = vec!["unbound_conflict=0".into(), "released=0".into()];
@@ -4908,6 +4929,7 @@ mod tests {
             incidents: 0,
             notices: 0,
             external: vec![],
+            internal: vec![],
         };
         let lines = status_lines(&s);
         assert_eq!(
@@ -5188,6 +5210,7 @@ mod tests {
             incidents: 0,
             notices: 0,
             external: vec![],
+            internal: vec![],
         };
         let base = status_lines(&s);
         s.control = control;
@@ -5232,6 +5255,7 @@ mod tests {
             incidents: 0,
             notices: 0,
             external: vec![],
+            internal: vec![],
         };
         let base = status_lines(&s);
         s.liveness = liveness;
@@ -5780,6 +5804,7 @@ mod tests {
             incidents,
             notices,
             external: vec![],
+            internal: vec![],
         }
     }
 

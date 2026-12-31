@@ -675,6 +675,8 @@ files = [
   "crates/maknae-kernel/src/baseline.rs",
   # #490: the one validator boot and accept share; a gap here accepts a baseline that cannot start.
   "crates/maknae-kernel/src/baseline_check.rs",
+  # which CA the control plane anchors on at start; a wrong arm starts on a copy, an anchor or a shared issuing CA it should refuse.
+  "crates/maknae-kernel/src/tls_start.rs",
   # #490: what an accept swaps in for the next request; a stale copy serves a baseline that is no longer accepted.
   "crates/maknae-kernel/src/live.rs",
   # #491: which section the daemon enforces after a root edit and what the mirror proposes; a wrong arm releases a contained subject.
