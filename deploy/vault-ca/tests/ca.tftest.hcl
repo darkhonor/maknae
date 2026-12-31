@@ -25,10 +25,6 @@ run "the_two_sides_have_separate_issuing_cas" {
     target = vault_pki_secret_backend_intermediate_cert_request.client
     values = { csr = "CLIENT-CSR" }
   }
-  override_resource {
-    target = vault_pki_secret_backend_root_cert.root
-    values = { certificate = "SITE-ROOT" }
-  }
 
   assert {
     condition     = vault_mount.internal.path == "maknae-pki-int" && vault_mount.client.path == "maknae-pki-client" && vault_mount.root.path == "maknae-pki-root" && vault_mount.internal.type == "pki" && vault_mount.client.type == "pki" && vault_mount.root.type == "pki"
@@ -43,8 +39,8 @@ run "the_two_sides_have_separate_issuing_cas" {
     error_message = "one site root signs each issuing CA's own request"
   }
   assert {
-    condition     = vault_pki_secret_backend_intermediate_set_signed.internal.backend == "maknae-pki-int" && vault_pki_secret_backend_intermediate_set_signed.internal.certificate == "INTERNAL-ISSUING-CA\nSITE-ROOT" && vault_pki_secret_backend_intermediate_set_signed.client.backend == "maknae-pki-client" && vault_pki_secret_backend_intermediate_set_signed.client.certificate == "CLIENT-ISSUING-CA\nSITE-ROOT"
-    error_message = "each mount is given its own signed certificate"
+    condition     = vault_pki_secret_backend_intermediate_set_signed.internal.backend == "maknae-pki-int" && vault_pki_secret_backend_intermediate_set_signed.internal.certificate == "INTERNAL-ISSUING-CA" && vault_pki_secret_backend_intermediate_set_signed.client.backend == "maknae-pki-client" && vault_pki_secret_backend_intermediate_set_signed.client.certificate == "CLIENT-ISSUING-CA"
+    error_message = "each mount imports its own issuing CA certificate and nothing else"
   }
   assert {
     condition     = vault_pki_secret_backend_role.plane.name == "maknae-plane" && vault_pki_secret_backend_role.plane.backend == "maknae-pki-int" && vault_pki_secret_backend_role.client.name == "maknae-client" && vault_pki_secret_backend_role.client.backend == "maknae-pki-client"
@@ -73,6 +69,88 @@ run "the_cas_are_ml_dsa_87" {
   }
 }
 
+run "each_issuing_mount_signs_with_the_certificate_it_imported" {
+  command   = apply
+  state_key = "issuers"
+
+  override_resource {
+    target = vault_pki_secret_backend_intermediate_set_signed.internal
+    values = { imported_issuers = ["internal-issuer-id"] }
+  }
+  override_resource {
+    target = vault_pki_secret_backend_intermediate_set_signed.client
+    values = { imported_issuers = ["client-issuer-id"] }
+  }
+
+  assert {
+    condition     = vault_pki_secret_backend_config_issuers.internal.backend == "maknae-pki-int" && vault_pki_secret_backend_config_issuers.internal.default == "internal-issuer-id"
+    error_message = "the internal mount's default issuer is the one its set-signed imported"
+  }
+  assert {
+    condition     = vault_pki_secret_backend_config_issuers.client.backend == "maknae-pki-client" && vault_pki_secret_backend_config_issuers.client.default == "client-issuer-id"
+    error_message = "the client mount's default issuer is the one its set-signed imported"
+  }
+}
+
+run "the_issuing_cas_before_a_renewal" {
+  state_key = "renewal"
+
+  override_resource {
+    target = vault_pki_secret_backend_intermediate_set_signed.internal
+    values = { imported_issuers = ["internal-first"] }
+  }
+
+  override_resource {
+    target = vault_pki_secret_backend_intermediate_set_signed.client
+    values = { imported_issuers = ["client-first"] }
+  }
+}
+
+run "a_renewed_issuing_ca_certificate_becomes_the_default" {
+  state_key = "renewal"
+
+  plan_options {
+    replace = [
+      vault_pki_secret_backend_root_sign_intermediate.internal,
+      vault_pki_secret_backend_intermediate_set_signed.internal,
+      vault_pki_secret_backend_root_sign_intermediate.client,
+      vault_pki_secret_backend_intermediate_set_signed.client,
+    ]
+  }
+
+  override_resource {
+    target = vault_pki_secret_backend_intermediate_set_signed.internal
+    values = { imported_issuers = ["internal-renewed"] }
+  }
+
+  override_resource {
+    target = vault_pki_secret_backend_intermediate_set_signed.client
+    values = { imported_issuers = ["client-renewed"] }
+  }
+
+  assert {
+    condition     = vault_pki_secret_backend_config_issuers.internal.default == "internal-renewed" && vault_pki_secret_backend_config_issuers.client.default == "client-renewed"
+    error_message = "each mount must sign with the certificate the renewal imported"
+  }
+}
+
+run "expired_certificates_are_tidied_from_both_issuing_mounts" {
+  command = plan
+
+  assert {
+    condition     = vault_pki_secret_backend_config_auto_tidy.internal.backend == "maknae-pki-int" && vault_pki_secret_backend_config_auto_tidy.client.backend == "maknae-pki-client"
+    error_message = "both issuing mounts are tidied"
+  }
+  assert {
+    condition     = alltrue([for t in [vault_pki_secret_backend_config_auto_tidy.internal, vault_pki_secret_backend_config_auto_tidy.client] : t.enabled == true && t.tidy_cert_store == true && t.safety_buffer == "72h"])
+    error_message = "a certificate is removed 72 h after it expires, never before"
+  }
+  assert {
+    condition     = alltrue([for t in [vault_pki_secret_backend_config_auto_tidy.internal, vault_pki_secret_backend_config_auto_tidy.client] : coalesce(t.tidy_expired_issuers, false) == false])
+    error_message = "tidy removes no issuer"
+  }
+}
+
 run "each_ca_gets_its_lifetime_and_its_mount_allows_it" {
   command = plan
 
@@ -86,17 +164,17 @@ run "each_ca_gets_its_lifetime_and_its_mount_allows_it" {
   }
 }
 
-run "an_issuing_ca_may_last_as_long_as_its_root_and_as_one_leaf" {
+run "the_shortest_ca_lifetimes_are_accepted" {
   command = plan
 
   variables {
-    root_ttl_seconds = 259200
-    int_ttl_seconds  = 259200
+    int_ttl_seconds  = 2592000
+    root_ttl_seconds = 5184000
   }
 
   assert {
-    condition     = vault_pki_secret_backend_root_sign_intermediate.internal.ttl == "259200s" && vault_mount.client.max_lease_ttl_seconds == 259200
-    error_message = "equal lifetimes are the lower bound"
+    condition     = vault_pki_secret_backend_root_sign_intermediate.internal.ttl == "2592000s" && vault_mount.client.max_lease_ttl_seconds == 2592000
+    error_message = "30 days is the shortest issuing CA, and 30 days more the shortest root over it"
   }
 }
 
@@ -189,8 +267,62 @@ run "a_malformed_bind_cidr_is_refused" {
   expect_failures = [var.maknaed_bind_cidrs]
 }
 
-run "the_role_takes_no_name_from_the_request" {
+run "a_bind_cidr_with_an_out_of_range_prefix_is_refused" {
   command = plan
+
+  variables {
+    maknaed_bind_cidrs = ["10.0.0.5/33"]
+  }
+
+  expect_failures = [var.maknaed_bind_cidrs]
+}
+
+run "a_bind_cidr_of_every_ipv4_address_is_refused" {
+  command = plan
+
+  variables {
+    maknaed_bind_cidrs = ["0.0.0.0/0"]
+  }
+
+  expect_failures = [var.maknaed_bind_cidrs]
+}
+
+run "a_bind_cidr_of_every_ipv6_address_is_refused" {
+  command = plan
+
+  variables {
+    maknaed_bind_cidrs = ["::/0"]
+  }
+
+  expect_failures = [var.maknaed_bind_cidrs]
+}
+
+run "a_zero_prefix_beside_a_host_address_is_refused" {
+  command = plan
+
+  variables {
+    maknaed_bind_cidrs = ["10.0.0.5/32", "10.0.0.5/00"]
+  }
+
+  expect_failures = [var.maknaed_bind_cidrs]
+}
+
+run "a_bind_cidr_of_a_one_bit_prefix_is_accepted" {
+  command = plan
+
+  variables {
+    maknaed_bind_cidrs = ["128.0.0.0/1"]
+  }
+
+  assert {
+    condition     = vault_approle_auth_backend_role.maknaed.token_bound_cidrs == toset(["128.0.0.0/1"])
+    error_message = "only a zero-length prefix is refused"
+  }
+}
+
+run "the_role_takes_no_name_from_the_request" {
+  state_key = "roles"
+  command   = plan
 
   assert {
     condition     = alltrue([for r in [vault_pki_secret_backend_role.plane, vault_pki_secret_backend_role.client] : r.use_csr_sans == false && r.use_csr_common_name == false && r.require_cn == false])
@@ -481,11 +613,32 @@ run "an_issuing_ca_that_outlives_its_root_is_refused" {
   expect_failures = [vault_mount.internal, vault_mount.client]
 }
 
-run "an_issuing_ca_shorter_than_a_leaf_is_refused" {
+run "an_issuing_ca_of_one_leaf_lifetime_is_refused" {
   command = plan
 
   variables {
-    int_ttl_seconds = 259199
+    int_ttl_seconds = 259200
+  }
+
+  expect_failures = [vault_mount.internal, vault_mount.client]
+}
+
+run "an_issuing_ca_one_second_under_30_days_is_refused" {
+  command = plan
+
+  variables {
+    int_ttl_seconds = 2591999
+  }
+
+  expect_failures = [vault_mount.internal, vault_mount.client]
+}
+
+run "a_root_with_under_30_days_more_than_its_issuing_cas_is_refused" {
+  command = plan
+
+  variables {
+    int_ttl_seconds  = 157680000
+    root_ttl_seconds = 160271999
   }
 
   expect_failures = [vault_mount.internal, vault_mount.client]

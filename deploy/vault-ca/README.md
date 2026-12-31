@@ -38,17 +38,20 @@ anything, and does not reach the client CA: Maknae asks that CA for no certifica
 **Revocation.** Maknae keeps its own revocation list and asks Vault to revoke nothing. Vault may
 show a revoked certificate as valid until it expires, and this module configures no CRL.
 
+**Each issuing mount** signs with the issuing CA certificate it imported last, set as its default
+issuer, and Vault's auto-tidy removes a stored certificate 72 hours after it expires.
+
 ## Which CA to use
 
-**Recommended: an ML-DSA-87 issuing CA under the site root**, which is what this creates. Each
-side's issuing CA is the only anchor Maknae trusts for that side; the root above it is not trusted
-by the control plane.
+**Recommended: an ML-DSA-87 issuing CA**, which is what this creates. Each side's issuing CA is the
+only anchor Maknae trusts for that side. An RSA or ECDSA site root above an ML-DSA-87 issuing CA
+therefore gives nothing up.
 
-A site may instead sign with a classical issuing CA (RSA or ECDSA), or put a classical authority in
-the chain. Maknae accepts that, and gives this up: who a component is then rests on a classical
-signature, so whoever breaks that algorithm can forge a component's certificate. Component keys stay
-ML-DSA-87, and the key exchange and cipher do not change. While `refuse_256_bit_curves` is `true`,
-the internal default, a P-256 issuing CA is refused.
+The loss is when **the issuing CA itself** is classical (RSA or ECDSA). Maknae accepts it, but who a
+component is then rests on a classical signature, so whoever breaks that algorithm can forge a
+component's certificate. Component keys stay ML-DSA-87, and the key exchange and cipher do not
+change. While `refuse_256_bit_curves` is `true`, the internal default, a P-256 issuing CA is
+refused.
 
 The two sides never share an issuing CA: `maknaed` refuses to start when they do.
 
@@ -84,35 +87,72 @@ terraform apply \
 |---|---|
 | `deployment_id` | required; the same value as `maknae enroll --deployment-id` |
 | `vault_url` | required; the address `maknaed` reaches Vault at, written into the `tls` output |
-| `maknaed_bind_cidrs` | required; the addresses Vault sees `maknaed` connect from |
+| `maknaed_bind_cidrs` | required; the addresses Vault sees `maknaed` connect from, none with a `/0` prefix |
 | `root_mount_path`, `internal_mount_path`, `client_mount_path`, `approle_path` | the mount names above |
-| `root_ttl_seconds`, `int_ttl_seconds` | CA lifetimes; the root must be at least as long as the issuing CAs, and those at least 72 hours |
+| `root_ttl_seconds`, `int_ttl_seconds` | CA lifetimes, about 10 and 5 years; an issuing CA at least 30 days, and the root at least 30 days more than that |
 
-The CA certificates carry `prevent_destroy`, so Terraform refuses a change that would replace one,
-and `terraform destroy`.
+A lifetime applies **when a certificate is made**. Changing `root_ttl_seconds` or `int_ttl_seconds`
+later updates the mounts' maximum lease and reports success, but alters no certificate:
+`int_ttl_seconds` takes effect at the next renewal of an issuing CA, and the root is not renewed.
+
+`prevent_destroy` guards the root certificate and each issuing CA's **key**: Terraform refuses a
+change that would replace one of them, and `terraform destroy`. It does not guard the two issuing CA
+**certificates**, so that they can be renewed.
 
 ## Put it on the host
 
-1. Write the two issuing CA certificates where the `tls` block names them, owned by root:
+1. Run first start, which makes `/etc/maknae/tls/`:
+   ```bash
+   sudo maknae first-start
+   ```
+2. Write the two issuing CA certificates where the `tls` block names them, owned by root:
    ```bash
    terraform output -raw internal_issuing_ca_certificate > internal-issuing-ca.crt
    terraform output -raw external_issuing_ca_certificate > external-issuing-ca.crt
    sudo install -m 0644 internal-issuing-ca.crt external-issuing-ca.crt /etc/maknae/tls/
    ```
-2. `ca_file` in the block is `/etc/maknae/tls/vault-ca.crt`, the CA that checks Vault's own TLS
+3. `ca_file` in the block is `/etc/maknae/tls/vault-ca.crt`, the CA that checks Vault's own TLS
    certificate. `maknae enroll` writes that file from `--vault-ca` on every run, so install your
    Vault's CA there now and give enroll the same file. If the Vault that signs is **not** the one
    you pass to enroll as `--vault-url`, install its CA under another name in `/etc/maknae/tls/`
    and change `ca_file`, or enroll overwrites it.
-3. Merge the output of `terraform output -raw tls` into `/etc/maknae/maknae.yaml`. It sets `ca:
+4. Merge the output of `terraform output -raw tls` into `/etc/maknae/maknae.yaml`. It sets `ca:
    vault` on both sides and leaves each side's profile at its default. To keep Maknae's own CA for
    clients, leave out `external`. On Vault Enterprise, apply with `VAULT_NAMESPACE` set and add
    `namespace:` to each `vault` block.
-4. Attach the `maknae-enroll-ca` policy to the identity of the operator who enrolls the host, then
-   follow the [runbook](../../docs/runbook.md): `sudo maknae first-start`, then `sudo maknae
+5. Attach the `maknae-enroll-ca` policy to the identity of the operator who enrolls the host, then
+   follow the [runbook](../../docs/runbook.md): `sudo maknae first-start` again, then `sudo maknae
    enroll`, which mints `maknaed`'s SecretID and seals it, then start the services.
 
 The RoleID is not secret; it is in the `tls` block and the `maknaed_role_id` output.
+
+## Renew an issuing CA
+
+Vault refuses a certificate that would outlive its issuing CA, so renew well before the CA's last 72
+hours. The key stays and the certificate is replaced. For the internal side:
+
+1. Sign a new certificate, with the same `-var` values as before:
+   ```bash
+   terraform apply -replace=vault_pki_secret_backend_root_sign_intermediate.internal \
+     -var 'deployment_id=<your-deployment-id>' \
+     -var 'vault_url=https://vault.example:8200' \
+     -var 'maknaed_bind_cidrs=["<host>/32"]'
+   ```
+   It also imports the certificate and makes it the mount's default issuer.
+2. Reinstall `issuing_ca_file`, and check its end date: a new certificate cannot outlast the root,
+   and Vault shortens it to fit without an error.
+   ```bash
+   terraform output -raw internal_issuing_ca_certificate > internal-issuing-ca.crt
+   openssl x509 -noout -enddate -in internal-issuing-ca.crt
+   sudo install -m 0644 internal-issuing-ca.crt /etc/maknae/tls/
+   ```
+3. `sudo maknae first-start`
+4. Restart `maknaed`, and the other Maknae services before the old certificate expires.
+
+For the client CA, replace `...root_sign_intermediate.client` and reinstall
+`external_issuing_ca_certificate` as `external-issuing-ca.crt`. Replace only the signed certificate:
+replacing `intermediate_set_signed` by itself imports nothing new, so the apply fails for want of a
+default issuer, and so does every apply after it until the signed certificate is replaced.
 
 ## Offline validation (no Vault needed)
 
@@ -124,9 +164,10 @@ terraform test
 ```
 
 `terraform test` runs `tests/ca.tftest.hcl` under a mocked Vault provider. It pins the separate
-issuing CAs, the two policies byte for byte, the login's address binding, what the roles accept and
-the `tls` output. No CI workflow runs this module; run these before pushing. They do **not** contact
-Vault, so they do not prove that a live Vault behaves as configured.
+issuing CAs and their default issuers and tidying, the two policies byte for byte, the lifetime
+limits, the login's address binding, what the roles accept and the `tls` output. No CI workflow runs
+this module; run these before pushing. They do **not** contact Vault, so they do not prove that a
+live Vault behaves as configured.
 
 ## Verify on a live Vault (maintainer; not CI)
 
@@ -140,3 +181,6 @@ With a SecretID minted on `auth/maknae-approle/role/maknaed/secret-id`, log in f
   another deployment;
 - `issue/maknae-plane`, `revoke`, and `sign/maknae-client` on the client mount are refused;
 - a login from another address is refused.
+
+With an admin token, `issuer/default` on each issuing mount returns that side's issuing CA
+certificate, after the first apply and again after a renewal.

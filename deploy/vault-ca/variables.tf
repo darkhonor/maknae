@@ -18,11 +18,15 @@ variable "deployment_id" {
 
 variable "maknaed_bind_cidrs" {
   type        = list(string)
-  description = "Addresses maknaed may log in from, as Vault sees them: binds both its SecretID and its token. Required and never empty: the login is never unbound."
+  description = "Addresses maknaed may log in from, as Vault sees them: binds both its SecretID and its token. Required, never empty, and no entry may have a zero-length prefix."
 
   validation {
     condition     = length(var.maknaed_bind_cidrs) > 0 && alltrue([for c in var.maknaed_bind_cidrs : can(cidrhost(c, 0))])
     error_message = "maknaed_bind_cidrs must name at least one CIDR, each such as 10.0.0.5/32."
+  }
+  validation {
+    condition     = alltrue([for c in var.maknaed_bind_cidrs : try(tonumber(split("/", c)[1]) > 0, false)])
+    error_message = "maknaed_bind_cidrs may not contain a /0: it would bind the login to every address."
   }
 }
 
@@ -90,12 +94,12 @@ variable "approle_path" {
 
 variable "root_ttl_seconds" {
   type        = number
-  description = "Site root certificate lifetime and root mount max lease, in seconds. Default ~10y."
+  description = "Site root certificate lifetime and root mount max lease, in seconds. A certificate's lifetime is set when it is made: a later change does not alter it. Default ~10y."
   default     = 315360000
 }
 
 variable "int_ttl_seconds" {
   type        = number
-  description = "Lifetime of each issuing CA certificate and of its mount's max lease, in seconds. Default ~5y."
+  description = "Lifetime of each issuing CA certificate and of its mount's max lease, in seconds. A certificate's lifetime is set when it is made: a later change applies at its next renewal. Default ~5y."
   default     = 157680000
 }

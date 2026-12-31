@@ -2,6 +2,10 @@
 locals {
   # maknaed's longest certificate lifetime
   leaf_ttl_seconds = 259200
+
+  # 30 days: what an issuing CA lives at least, and what the root lives beyond it
+  min_issuing_ca_ttl_seconds = 2592000
+  min_root_headroom_seconds  = 2592000
 }
 
 resource "vault_mount" "root" {
@@ -33,12 +37,12 @@ resource "vault_mount" "internal" {
 
   lifecycle {
     precondition {
-      condition     = var.root_ttl_seconds >= var.int_ttl_seconds
-      error_message = "root_ttl_seconds (${var.root_ttl_seconds}) must be >= int_ttl_seconds (${var.int_ttl_seconds}): the root must outlive the CAs it signs."
+      condition     = var.root_ttl_seconds >= var.int_ttl_seconds + local.min_root_headroom_seconds
+      error_message = "root_ttl_seconds (${var.root_ttl_seconds}) must be at least ${local.min_root_headroom_seconds} more than int_ttl_seconds (${var.int_ttl_seconds}): Vault cuts an issuing CA short at the root's expiry."
     }
     precondition {
-      condition     = var.int_ttl_seconds >= local.leaf_ttl_seconds
-      error_message = "int_ttl_seconds (${var.int_ttl_seconds}) must be >= ${local.leaf_ttl_seconds}, the longest certificate lifetime maknaed asks for."
+      condition     = var.int_ttl_seconds >= local.min_issuing_ca_ttl_seconds
+      error_message = "int_ttl_seconds (${var.int_ttl_seconds}) must be >= ${local.min_issuing_ca_ttl_seconds}: Vault refuses a certificate that would outlive its issuing CA."
     }
   }
 }
@@ -64,9 +68,22 @@ resource "vault_pki_secret_backend_root_sign_intermediate" "internal" {
   depends_on = [vault_pki_secret_backend_root_cert.root]
 }
 
+# The issuing CA alone, so the one issuer imported is the one the mount signs with.
 resource "vault_pki_secret_backend_intermediate_set_signed" "internal" {
   backend     = vault_mount.internal.path
-  certificate = "${vault_pki_secret_backend_root_sign_intermediate.internal.certificate}\n${vault_pki_secret_backend_root_cert.root.certificate}"
+  certificate = vault_pki_secret_backend_root_sign_intermediate.internal.certificate
+}
+
+resource "vault_pki_secret_backend_config_issuers" "internal" {
+  backend = vault_mount.internal.path
+  default = one(vault_pki_secret_backend_intermediate_set_signed.internal.imported_issuers)
+}
+
+resource "vault_pki_secret_backend_config_auto_tidy" "internal" {
+  backend         = vault_mount.internal.path
+  enabled         = true
+  tidy_cert_store = true
+  safety_buffer   = "72h"
 }
 
 # ---- External side's issuing CA (clients) -------------------------------------
@@ -78,12 +95,12 @@ resource "vault_mount" "client" {
 
   lifecycle {
     precondition {
-      condition     = var.root_ttl_seconds >= var.int_ttl_seconds
-      error_message = "root_ttl_seconds (${var.root_ttl_seconds}) must be >= int_ttl_seconds (${var.int_ttl_seconds}): the root must outlive the CAs it signs."
+      condition     = var.root_ttl_seconds >= var.int_ttl_seconds + local.min_root_headroom_seconds
+      error_message = "root_ttl_seconds (${var.root_ttl_seconds}) must be at least ${local.min_root_headroom_seconds} more than int_ttl_seconds (${var.int_ttl_seconds}): Vault cuts an issuing CA short at the root's expiry."
     }
     precondition {
-      condition     = var.int_ttl_seconds >= local.leaf_ttl_seconds
-      error_message = "int_ttl_seconds (${var.int_ttl_seconds}) must be >= ${local.leaf_ttl_seconds}, the longest certificate lifetime maknaed asks for."
+      condition     = var.int_ttl_seconds >= local.min_issuing_ca_ttl_seconds
+      error_message = "int_ttl_seconds (${var.int_ttl_seconds}) must be >= ${local.min_issuing_ca_ttl_seconds}: Vault refuses a certificate that would outlive its issuing CA."
     }
   }
 }
@@ -109,9 +126,22 @@ resource "vault_pki_secret_backend_root_sign_intermediate" "client" {
   depends_on = [vault_pki_secret_backend_root_cert.root]
 }
 
+# The issuing CA alone, so the one issuer imported is the one the mount signs with.
 resource "vault_pki_secret_backend_intermediate_set_signed" "client" {
   backend     = vault_mount.client.path
-  certificate = "${vault_pki_secret_backend_root_sign_intermediate.client.certificate}\n${vault_pki_secret_backend_root_cert.root.certificate}"
+  certificate = vault_pki_secret_backend_root_sign_intermediate.client.certificate
+}
+
+resource "vault_pki_secret_backend_config_issuers" "client" {
+  backend = vault_mount.client.path
+  default = one(vault_pki_secret_backend_intermediate_set_signed.client.imported_issuers)
+}
+
+resource "vault_pki_secret_backend_config_auto_tidy" "client" {
+  backend         = vault_mount.client.path
+  enabled         = true
+  tidy_cert_store = true
+  safety_buffer   = "72h"
 }
 
 # ---- Signing roles: the name comes from the request's uri_sans alone ----------
@@ -122,10 +152,11 @@ resource "vault_pki_secret_backend_role" "plane" {
   key_type      = "ml-dsa"
   parameter_set = "ml-dsa-87"
 
-  allowed_uri_sans    = ["spiffe://${var.deployment_id}/*"]
-  use_csr_sans        = false
-  use_csr_common_name = false
-  require_cn          = false
+  allowed_uri_sans          = ["spiffe://${var.deployment_id}/*"]
+  allowed_uri_sans_template = false
+  use_csr_sans              = false
+  use_csr_common_name       = false
+  require_cn                = false
 
   allow_ip_sans               = false
   allow_localhost             = false
@@ -157,10 +188,11 @@ resource "vault_pki_secret_backend_role" "client" {
   key_type      = "ml-dsa"
   parameter_set = "ml-dsa-87"
 
-  allowed_uri_sans    = ["spiffe://${var.deployment_id}/*"]
-  use_csr_sans        = false
-  use_csr_common_name = false
-  require_cn          = false
+  allowed_uri_sans          = ["spiffe://${var.deployment_id}/*"]
+  allowed_uri_sans_template = false
+  use_csr_sans              = false
+  use_csr_common_name       = false
+  require_cn                = false
 
   allow_ip_sans               = false
   allow_localhost             = false
