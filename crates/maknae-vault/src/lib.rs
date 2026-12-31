@@ -163,8 +163,8 @@ pub use stream::{
     RawPlaneConn, RejectReason, ServerIdentity,
 };
 pub use tls_config::{
-    tls_from_section, CaChoice, CertManagerAuth, CertManagerConfig, IssuerRef, TlsConfig, TlsSide,
-    VaultCaAuth, VaultCaConfig,
+    tls_from_section, unsupported_ca, CaChoice, CertManagerAuth, CertManagerConfig, IssuerRef,
+    TlsConfig, TlsSide, VaultCaAuth, VaultCaConfig,
 };
 #[cfg(unix)]
 pub use token_record::{

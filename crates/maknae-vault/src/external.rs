@@ -10,7 +10,6 @@ use std::path::Path;
 
 pub const HOST_EXTERNAL_PATH: &str = "/etc/maknae-external/external.yaml";
 
-/// What a refusal of the file tells its reader to do.
 pub const REWRITE_THE_COPY: &str =
     "run `sudo maknae first-start`, which writes it again from the tls section of maknae.yaml";
 

@@ -423,6 +423,16 @@ fn side<P>(
 }
 
 /// The `tls` section of the files in `config_dir`. An absent section or side is the default.
+/// `cert_manager` parses on either side, and nothing can use it yet.
+pub fn unsupported_ca(tls: &TlsConfig) -> Result<(), String> {
+    for (side, ca) in [("internal", tls.internal.ca), ("external", tls.external.ca)] {
+        if ca == CaChoice::CertManager {
+            return Err(format!("tls.{side}.ca: cert_manager is not supported yet"));
+        }
+    }
+    Ok(())
+}
+
 pub fn tls_from_section(section: Option<&Value>, config_dir: &Path) -> Result<TlsConfig, String> {
     let defaults = TlsConfig::default();
     let Some(section) = section else {
@@ -452,6 +462,34 @@ pub fn tls_from_section(section: Option<&Value>, config_dir: &Path) -> Result<Tl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cert_manager_on_either_side_is_not_supported_yet() {
+        assert_eq!(unsupported_ca(&TlsConfig::default()), Ok(()));
+        for choice in [CaChoice::Maknae, CaChoice::Vault] {
+            let mut tls = TlsConfig::default();
+            tls.internal.ca = choice;
+            tls.external.ca = choice;
+            assert_eq!(unsupported_ca(&tls), Ok(()), "{choice:?}");
+        }
+        let mut tls = TlsConfig::default();
+        tls.internal.ca = CaChoice::CertManager;
+        assert_eq!(
+            unsupported_ca(&tls),
+            Err("tls.internal.ca: cert_manager is not supported yet".to_string())
+        );
+        let mut tls = TlsConfig::default();
+        tls.external.ca = CaChoice::CertManager;
+        assert_eq!(
+            unsupported_ca(&tls),
+            Err("tls.external.ca: cert_manager is not supported yet".to_string())
+        );
+        tls.internal.ca = CaChoice::CertManager;
+        assert_eq!(
+            unsupported_ca(&tls),
+            Err("tls.internal.ca: cert_manager is not supported yet".to_string())
+        );
+    }
 
     const DIR: &str = "/etc/maknae";
     const SIDES: [&str; 2] = ["internal", "external"];
