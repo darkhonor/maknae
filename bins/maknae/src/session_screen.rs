@@ -141,9 +141,10 @@ impl Caller for Screen {
 
     fn tick(&mut self, conversation: &mut Conversation) -> Step {
         let now = ms(self.start);
-        let changed = self.desk.tick(now, conversation) | self.pump(now, conversation);
+        let ticked = self.desk.tick(now, conversation);
+        let answered = self.pump(now, conversation);
         let spinning = self.list == Some(List::Tasks) && self.desk.animating();
-        if changed || spinning {
+        if ticked || answered || spinning {
             Step::Changed
         } else {
             Step::Unchanged
