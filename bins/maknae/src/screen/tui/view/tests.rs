@@ -1376,6 +1376,8 @@ fn a_menu_opened_over_a_held_view_never_ends_the_hold_or_gives_way_to_the_tag() 
             assert_eq!(all(&first), all(&second), "{h} {up}");
             let spare = conversation_rows(&before, input_top(&before).0) - 3;
             assert_eq!(all(&first).contains("Commands"), spare >= 3, "{h} {up}");
+            let tag = all(&first).contains("End to jump");
+            assert_eq!(tag, spare != 0 && spare != 3, "{h} {up}");
         }
     }
 }
