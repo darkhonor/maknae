@@ -344,40 +344,39 @@ impl DaemonFiles {
             .map(|item| item.account)
     }
 
-    fn remove_in(&self, dir: &Path, mode_mask: u32, file: &Path) -> Result<bool, EnrollError> {
+    fn remove_in(&self, dir: &Path, mode_mask: u32, file: &Path) -> Result<(), EnrollError> {
         let Some(anchor) = self.anchor(dir, mode_mask)? else {
-            return Ok(false);
+            return Ok(());
         };
         anchor
             .remove(file, None)
-            .map(|removed| removed.value)
+            .map(drop)
             .map_err(|e| io_error(&dir.join(file), e))
     }
 
     fn remove_record(&self) -> Result<(), EnrollError> {
         self.remove_in(&self.private, 0o027, &self.state_leaf())
-            .map(drop)
     }
 
     fn drop_in_dir() -> String {
         format!("{UNIT}.d")
     }
 
-    fn remove_drop_in(&self) -> Result<bool, EnrollError> {
+    fn remove_drop_in(&self) -> Result<(), EnrollError> {
         let Some(anchor) = self.anchor(&self.units, 0o022)? else {
-            return Ok(false);
+            return Ok(());
         };
         let dir = Self::drop_in_dir();
         let rel = Path::new(&dir).join(DROP_IN);
-        let removed = match anchor.remove(&rel, None) {
-            Ok(removed) => removed.value,
-            Err(e) if is_not_found(&e) => false,
+        match anchor.remove(&rel, None) {
+            Ok(_) => {}
+            Err(e) if is_not_found(&e) => {}
             Err(e) => return Err(io_error(&self.units.join(&rel), e)),
-        };
+        }
         anchor
             .remove_empty_dir(std::ffi::OsStr::new(&dir))
-            .map_err(|e| io_error(&self.units.join(&dir), e))?;
-        Ok(removed)
+            .map(drop)
+            .map_err(|e| io_error(&self.units.join(&dir), e))
     }
 
     /// A drop-in or custody that outlived its record, as a package purge leaves the drop-in.
@@ -412,19 +411,19 @@ impl DaemonFiles {
     }
 
     /// The unit stops loading the credential before the file goes, and the keychain item goes
-    /// before its pointer. `maknaed` is reloaded and restarted only when something was removed.
+    /// before its pointer. The reload and restart run each time: one that failed is run again.
     async fn deactivate<C: DaemonCustody>(
         &self,
         custody: &C,
         run: &dyn Run,
     ) -> Result<(), EnrollError> {
-        let unloaded = !self.macos && self.remove_drop_in()?;
-        if unloaded {
+        if !self.macos {
+            self.remove_drop_in()?;
             super::agent_unit::systemctl(run, &["daemon-reload"])?;
         }
         custody.forget().await?;
-        let removed = self.remove_in(&self.private, 0o027, &leaf(&self.custody_row()))?;
-        if self.macos || !(unloaded || removed) {
+        self.remove_in(&self.private, 0o027, &leaf(&self.custody_row()))?;
+        if self.macos {
             return Ok(());
         }
         try_restart(run, UNIT)
@@ -1987,11 +1986,7 @@ mod tests {
                 "{summary}"
             );
             assert!(!h.drop_in().exists() && !h.files.custody_path().exists());
-            let reloaded: &[&str] = match which {
-                "drop-in" => &[RELOAD, "forget", RESTART],
-                _ => &["forget", RESTART],
-            };
-            assert_eq!(fake.log(), strings(reloaded), "{which}");
+            assert_eq!(fake.log(), strings(&[RELOAD, "forget", RESTART]), "{which}");
             assert!(plan(&TlsConfig::default(), h.again()).unwrap().is_none());
         }
         let h = host("leftover-vault");
@@ -2261,21 +2256,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_host_only_withdrawal_with_nothing_left_to_remove_reloads_and_restarts_nothing() {
-        let h = host("host-only-again");
-        place(&h, &Fake::default()).await.unwrap();
-        h.write_record(&["acc-new"], other_vault());
-        let step = plan(&TlsConfig::default(), h.again()).unwrap().unwrap();
-        let first = Fake::default();
-        assert!(host_only(&step, &first).await.1.is_some());
-        assert_eq!(first.log(), strings(&[RELOAD, "forget", RESTART]));
-        let step = plan(&TlsConfig::default(), h.again()).unwrap().unwrap();
-        let again = Fake::default();
-        let (summary, failed) = host_only(&step, &again).await;
-        assert_eq!(summary, "summary");
-        assert!(failed.unwrap().to_string().contains("unreachable"));
-        assert_eq!(again.log(), strings(&["forget"]));
-        assert!(h.record().is_some());
+    async fn a_withdrawal_whose_reload_or_restart_failed_runs_both_again_at_the_next_enroll() {
+        for failing in [RELOAD, RESTART] {
+            let h = host("host-only-again");
+            place(&h, &Fake::default()).await.unwrap();
+            h.write_record(&["acc-new"], other_vault());
+            let step = plan(&TlsConfig::default(), h.again()).unwrap().unwrap();
+            let first = Fake::failing(&[failing]);
+            assert!(host_only(&step, &first).await.1.is_some(), "{failing}");
+            assert!(!h.drop_in().exists(), "{failing}");
+            assert!(h.record().is_some(), "{failing}");
+            let step = plan(&TlsConfig::default(), h.again()).unwrap().unwrap();
+            let again = Fake::default();
+            host_only(&step, &again).await;
+            assert_eq!(
+                again.log(),
+                strings(&[RELOAD, "forget", RESTART]),
+                "{failing}"
+            );
+        }
     }
 
     #[tokio::test]
