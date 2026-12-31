@@ -13,7 +13,7 @@ use maknae_crypto::ca::{CaError, Created, Root, Validity};
 use maknae_io::program::{command, Program};
 use maknae_io::{IoError, IoKind, StrategyPref, TargetRequired};
 use maknae_msgs::{detect_locale, Locale};
-use maknae_vault::{CaChoice, SealPubHome, TlsConfig};
+use maknae_vault::{CaChoice, SealPubHome, TlsConfig, TlsSide};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -1102,38 +1102,81 @@ pub(crate) fn configured_tls(
     }
 }
 
-fn outside_anchor(layout: &Layout<'_>, tls: &TlsConfig) -> Result<Option<Vec<u8>>, Error> {
-    let file = match (tls.internal.ca, &tls.internal.issuing_ca_file) {
-        (CaChoice::Maknae, _) => return Ok(None),
-        (CaChoice::Vault | CaChoice::CertManager, Some(file)) => layout.at(file),
-        (CaChoice::Vault | CaChoice::CertManager, None) => {
-            return Err(Error::Refused(format!(
-                "tls.internal.issuing_ca_file: missing; {NOTHING_WRITTEN}"
-            )))
-        }
-    };
-    let config_dir = layout.at(Path::new(CONFIG_DIR));
-    if let Some(resolved) =
-        maknae_io::root_owned_target_from(&config_dir, &file, layout.owner, maknae_io::Kind::File)
-            .ok()
-            .and_then(|found| resolved_file(&found))
-    {
-        if written_by_first_start(layout)?.contains(&resolved) {
-            return Err(Error::Refused(format!(
-                "tls.internal.issuing_ca_file {}: {} is a file first start writes; {NOTHING_WRITTEN}",
-                file.display(),
-                resolved.display()
-            )));
+/// The issuing CAs that are a site's files, as DER, each read as `maknaed` reads it.
+#[derive(Default)]
+struct OutsideCas {
+    internal: Option<Vec<u8>>,
+    external: Option<Vec<u8>>,
+}
+
+impl OutsideCas {
+    fn anchor(&self) -> Option<Vec<u8>> {
+        self.internal
+            .as_deref()
+            .map(|der| maknae_vault::certificate_pem(der).into_bytes())
+    }
+}
+
+fn outside_cas(layout: &Layout<'_>, tls: &TlsConfig) -> Result<OutsideCas, Error> {
+    Ok(OutsideCas {
+        internal: outside_ca(layout, &tls.internal, "internal")?,
+        external: outside_ca(layout, &tls.external, "external")?,
+    })
+}
+
+/// A side's `issuing_ca_file`, which may not be a file first start writes.
+fn outside_ca<P: Clone>(
+    layout: &Layout<'_>,
+    side: &TlsSide<P>,
+    name: &str,
+) -> Result<Option<Vec<u8>>, Error> {
+    let file = side.issuing_ca_file.as_ref().map(|file| layout.at(file));
+    if let (CaChoice::Vault | CaChoice::CertManager, Some(file)) = (side.ca, &file) {
+        let config_dir = layout.at(Path::new(CONFIG_DIR));
+        if let Some(resolved) = maknae_io::root_owned_target_from(
+            &config_dir,
+            file,
+            layout.owner,
+            maknae_io::Kind::File,
+        )
+        .ok()
+        .and_then(|found| resolved_file(&found))
+        {
+            if written_by_first_start(layout)?.contains(&resolved) {
+                return Err(Error::Refused(format!(
+                    "tls.{name}.issuing_ca_file {}: {} is a file first start writes; {NOTHING_WRITTEN}",
+                    file.display(),
+                    resolved.display()
+                )));
+            }
         }
     }
-    let der =
-        maknae_vault::load_owned_certificate(&file, layout.owner, &config_dir).map_err(|e| {
-            Error::Refused(format!(
-                "tls.internal.issuing_ca_file {}: {e}; {NOTHING_WRITTEN}",
-                file.display()
-            ))
-        })?;
-    Ok(Some(maknae_vault::certificate_pem(&der).into_bytes()))
+    let side = TlsSide {
+        issuing_ca_file: file,
+        ..side.clone()
+    };
+    maknae_vault::outside_issuing_ca(&side, name, layout.owner, &layout.at(Path::new("/")))
+        .map_err(|e| Error::Refused(format!("{e}; {NOTHING_WRITTEN}")))
+}
+
+/// Refuses two sides whose issuing CAs hold one key, where both are known: a site's file, or
+/// Maknae's own issuer already held. An issuer first start makes has a key of its own.
+fn sides_differ(outside: &OutsideCas, known: &[Option<Vec<u8>>; 3]) -> Result<(), Error> {
+    let held = |ca: Ca| {
+        Ca::ALL
+            .into_iter()
+            .zip(known)
+            .find(|(c, _)| *c == ca)
+            .and_then(|(_, pem)| pem.as_deref())
+            .and_then(|pem| maknae_vault::certificate_der_from_pem(pem).ok())
+    };
+    let internal = outside.internal.clone().or_else(|| held(Ca::Internal));
+    let external = outside.external.clone().or_else(|| held(Ca::Client));
+    if let (Some(internal), Some(external)) = (internal, external) {
+        maknae_vault::distinct_issuing_cas(&internal, &external)
+            .map_err(|e| Error::Refused(format!("{e}; {NOTHING_WRITTEN}")))?;
+    }
+    Ok(())
 }
 
 /// The files of [`first_start_rows`], each with its directory's links followed; a file whose
@@ -1188,11 +1231,13 @@ async fn first_start_on(
             None => (None, Some(cause)),
         },
     };
-    let anchor = match tls {
-        Some(tls) => outside_anchor(layout, tls)?,
-        None => None,
+    let outside = match tls {
+        Some(tls) => outside_cas(layout, tls)?,
+        None => OutsideCas::default(),
     };
+    let anchor = outside.anchor();
     let (present, mut known) = survey(store, layout, tls.map(|t| t.internal.ca)).await?;
+    sides_differ(&outside, &known)?;
     let steps = missing(&present).map_err(|why| refusal(layout, why))?;
     if let Some(cause) = kept {
         if let Some(ca) = steps.iter().find_map(|step| match step {
@@ -1358,7 +1403,7 @@ async fn ca_renew_on(
     tls: &TlsConfig,
     now: u64,
 ) -> Result<String, Error> {
-    let anchor = outside_anchor(layout, tls)?;
+    let anchor = outside_cas(layout, tls)?.anchor();
     let mut known = [None, None, None];
     for (i, ca) in Ca::ALL.into_iter().enumerate() {
         known[i] = read_certificate(layout, ca, Some(tls.internal.ca))?;
@@ -4252,6 +4297,140 @@ pub(crate) mod tests {
                 assert_eq!(snapshot(&p.0), before, "{case}");
             }
         }
+    }
+
+    const OUTSIDE_EXTERNAL: &str = "/etc/maknae/tls/external-issuing-ca.crt";
+
+    fn vault_on_both_sides(external: &str) -> String {
+        let vault = VAULT_INSIDE
+            .split_once("    vault:\n")
+            .map(|(_, block)| block)
+            .unwrap();
+        format!(
+            "{VAULT_INSIDE}  external:\n    ca: vault\n    issuing_ca_file: {external}\n    vault:\n{vault}"
+        )
+    }
+
+    fn place_at(l: &Layout<'_>, path: &str, contents: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = at(l, path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_external_issuing_ca_file_is_checked_before_anything_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        for case in ["missing", "not a certificate", "writable by its group"] {
+            let p = Prefix::new("external-file");
+            let l = layout(&p, false);
+            let store = Recording::default();
+            configure(&l, &vault_on_both_sides(OUTSIDE_EXTERNAL));
+            place_outside_anchor(&l, &outside_ca());
+            match case {
+                "missing" => {}
+                "not a certificate" => place_at(&l, OUTSIDE_EXTERNAL, b"not a pem\n"),
+                _ => {
+                    place_at(&l, OUTSIDE_EXTERNAL, &outside_ca());
+                    std::fs::set_permissions(
+                        at(&l, OUTSIDE_EXTERNAL),
+                        std::fs::Permissions::from_mode(0o660),
+                    )
+                    .unwrap();
+                }
+            }
+            let before = snapshot(&p.0);
+            let e = first_start(&store, &l, NOW).await.unwrap_err();
+            assert!(
+                e.starts_with(&format!(
+                    "tls.external.issuing_ca_file {}: ",
+                    at(&l, OUTSIDE_EXTERNAL).display()
+                )) && e.ends_with("; nothing was written"),
+                "{case}: {e}"
+            );
+            assert_eq!(*store.calls.borrow(), [], "{case}");
+            assert_eq!(snapshot(&p.0), before, "{case}");
+        }
+        let p = Prefix::new("external-file-good");
+        let l = layout(&p, false);
+        configure(&l, &vault_on_both_sides(OUTSIDE_EXTERNAL));
+        place_outside_anchor(&l, &outside_ca());
+        place_at(&l, OUTSIDE_EXTERNAL, &outside_ca());
+        first_start(&Recording::default(), &l, NOW).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_issuing_ca_on_both_sides_is_refused_before_anything_is_written() {
+        let one = "tls.internal and tls.external have one issuing CA: their certificates hold the \
+                   same public key; each side needs its own issuing CA; nothing was written";
+        let p = Prefix::new("one-ca-outside");
+        let l = layout(&p, false);
+        let store = Recording::default();
+        configure(&l, &vault_on_both_sides(OUTSIDE_ANCHOR));
+        place_outside_anchor(&l, &outside_ca());
+        let before = snapshot(&p.0);
+        assert_eq!(first_start(&store, &l, NOW).await.unwrap_err(), one);
+        assert_eq!(store.stored(), []);
+        assert_eq!(snapshot(&p.0), before);
+
+        let p = Prefix::new("one-ca-own");
+        let l = layout(&p, false);
+        let store = Recording::default();
+        first_start(&store, &l, NOW).await.unwrap();
+        let own = read(&at(&l, "/etc/maknae/tls/maknae-internal-issuer.crt"));
+        let external = OUTSIDE_EXTERNAL.replace("/etc/maknae/tls/", "/etc/maknae/site/");
+        configure(
+            &l,
+            &format!(
+                "tls:\n  external:\n{}",
+                vault_on_both_sides(&external)
+                    .split_once("  external:\n")
+                    .unwrap()
+                    .1
+            ),
+        );
+        place_at(&l, &external, &own);
+        let before = snapshot(&p.0);
+        store.clear_calls();
+        assert_eq!(first_start(&store, &l, NOW + 60).await.unwrap_err(), one);
+        assert_eq!(store.stored(), []);
+        assert_eq!(snapshot(&p.0), before);
+
+        let p = Prefix::new("one-ca-client");
+        let l = layout(&p, false);
+        let store = Recording::default();
+        first_start(&store, &l, NOW).await.unwrap();
+        configure(&l, VAULT_INSIDE);
+        place_outside_anchor(&l, &read(&at(&l, "/etc/maknae/tls/maknae-client-ca.crt")));
+        let before = snapshot(&p.0);
+        store.clear_calls();
+        assert_eq!(first_start(&store, &l, NOW + 60).await.unwrap_err(), one);
+        assert_eq!(store.stored(), []);
+        assert_eq!(snapshot(&p.0), before);
+    }
+
+    #[tokio::test]
+    async fn an_issuing_ca_file_is_owned_as_maknaed_requires_from_the_root_down() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = Prefix::new("from-root");
+        let l = layout(&p, false);
+        let store = Recording::default();
+        configure(&l, VAULT_INSIDE);
+        place_outside_anchor(&l, &outside_ca());
+        let etc = at(&l, "/etc");
+        std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let before = snapshot(&p.0);
+        let e = first_start(&store, &l, NOW).await.unwrap_err();
+        assert!(
+            e.starts_with(&format!(
+                "tls.internal.issuing_ca_file {}: ",
+                at(&l, OUTSIDE_ANCHOR).display()
+            )) && e.contains(&etc.display().to_string())
+                && e.ends_with("; nothing was written"),
+            "{e}"
+        );
+        assert_eq!(snapshot(&p.0), before);
     }
 
     #[tokio::test]
