@@ -143,8 +143,8 @@ async fn serve(
     }) {
         log.1.lock().unwrap().push((path.clone(), token));
     }
+    log.0.lock().unwrap().push((method.clone(), path.clone()));
     let (status, body) = route(&method, &path);
-    log.0.lock().unwrap().push((method, path));
     let head = format!(
         "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
