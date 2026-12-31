@@ -26,7 +26,7 @@ pub async fn dispatch(args: HelperArgs) -> Result<(), EnrollError> {
         })?;
     let job = ProvisionJob::from_yaml(&payload)?;
     match args.verb {
-        HelperVerb::Check(_) => cli_file(&job).map(drop),
+        HelperVerb::Check(_) => check(&job),
         HelperVerb::Provision(id) => provision(job, id.verbose),
     }
 }
@@ -116,8 +116,28 @@ fn cli_file(job: &ProvisionJob) -> Result<String, EnrollError> {
     .and_then(|doc| super::checked_emit(&path, &doc))
 }
 
+fn cli_rows(job: &ProvisionJob) -> Vec<artifact_table::Artifact> {
+    artifact_table::artifact_table(&job.cli_dir, job.macos)
+        .into_iter()
+        .filter(|a| a.path.starts_with(&job.cli_dir))
+        .collect()
+}
+
+/// What `provision` would refuse for the person's directories and file, before the host changes.
+fn check(job: &ProvisionJob) -> Result<(), EnrollError> {
+    check_dirs(&cli_rows(job))?;
+    cli_file(job).map(drop)
+}
+
+fn check_dirs(rows: &[artifact_table::Artifact]) -> Result<(), EnrollError> {
+    let me = nix::unistd::geteuid().as_raw();
+    rows.iter()
+        .filter(|r| r.content == artifact_table::ContentKind::Dir)
+        .try_for_each(|r| artifact_write::check_dir(&r.path, me))
+}
+
 fn provision(job: ProvisionJob, verbose: bool) -> Result<(), EnrollError> {
-    let table = artifact_table::artifact_table(&job.cli_dir, job.macos);
+    let cli_rows = cli_rows(&job);
     let cli_yaml = cli_file(&job)?;
 
     let mut contents = std::collections::BTreeMap::new();
@@ -127,11 +147,6 @@ fn provision(job: ProvisionJob, verbose: bool) -> Result<(), EnrollError> {
         job.vault_ca_pem.as_bytes().to_vec(),
     );
 
-    let cli_rows: Vec<_> = table
-        .iter()
-        .filter(|a| a.path.starts_with(&job.cli_dir))
-        .cloned()
-        .collect();
     if verbose {
         errln!(
             "write: {} CLI artifacts under {}",
@@ -278,6 +293,78 @@ mod tests {
             std::fs::read_to_string(d.join("tls/vault-ca.crt")).unwrap(),
             "pem\n"
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("maknae-helper-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn relative_to_cwd(path: &std::path::Path) -> std::path::PathBuf {
+        let up = std::env::current_dir().unwrap().components().count() - 1;
+        let mut rel: std::path::PathBuf = std::iter::repeat_n("..", up).collect();
+        rel.push(path.strip_prefix("/").unwrap());
+        rel
+    }
+
+    #[test]
+    fn provision_writes_through_a_symlinked_or_relative_cli_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("provision-paths");
+        let real = d.join("dotfiles/maknae");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("maknae.yaml"), "session:\n  theme: dark\n").unwrap();
+        std::fs::set_permissions(
+            real.join("maknae.yaml"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let link = d.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let rel = relative_to_cwd(&d.join("relative"));
+        assert!(rel.is_relative());
+        for cli_dir in [link.clone(), rel] {
+            let job = job(&cli_dir, None);
+            check(&job).unwrap();
+            provision(job, false).unwrap();
+            let after = maknae_config::load_str(
+                &std::fs::read_to_string(cli_dir.join("maknae.yaml")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                get(&after, &["vault", "kv_mount"]),
+                Some(&Value::Str("host-kv".into()))
+            );
+        }
+        let after =
+            maknae_config::load_str(&std::fs::read_to_string(real.join("maknae.yaml")).unwrap())
+                .unwrap();
+        assert_eq!(
+            get(&after, &["session", "theme"]),
+            Some(&Value::Str("dark".into()))
+        );
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(d.join("relative/maknae.yaml").is_file());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn check_refuses_a_cli_dir_provision_could_not_write() {
+        let d = scratch("check-dirs");
+        std::fs::write(d.join("file"), "x").unwrap();
+        for cli_dir in [std::path::PathBuf::from("/"), d.join("file")] {
+            let job = job(&cli_dir, None);
+            let e = check(&job).unwrap_err().to_string();
+            assert!(e.contains(&cli_dir.display().to_string()), "{e}");
+            assert!(provision(job, false).is_err());
+        }
+        assert!(check(&job(&d.join("absent"), None)).is_ok());
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -140,16 +140,21 @@ pub(crate) struct HostEnrollment {
     pub prompt_max_bytes: usize,
 }
 
-/// The host facts an agent's enrollment copies: `maknae.yaml`'s, and the Vault address from
-/// `egress-bounds.yaml`.
+/// The host facts an agent's enrollment copies: `maknae.yaml`'s, with each section a `config.d/`
+/// member supplies taken from `config_d` instead, and the Vault address from `egress-bounds.yaml`.
 pub(crate) fn parse_host_enrollment(
     text: &str,
+    config_d: &dyn Fn(&str) -> Result<Option<Value>, EnrollError>,
     vault_url: String,
 ) -> Result<HostEnrollment, EnrollError> {
     let doc = maknae_config::load_str(text)
         .map_err(|e| EnrollError::State(format!("maknae.yaml: {e:?}")))?;
+    let section = |name: &str| -> Result<Option<Value>, EnrollError> {
+        Ok(config_d(name)?.or_else(|| field(&doc, name).cloned()))
+    };
     let missing = |key: &str| EnrollError::HostNotEnrolled(format!("maknae.yaml has no {key}"));
-    let principal = field(&doc, "principal").ok_or_else(|| missing("principal"))?;
+    let principal = section("principal")?;
+    let principal = principal.as_ref().ok_or_else(|| missing("principal"))?;
     let principal_uid = match field(principal, "uid") {
         Some(Value::Int(n)) => u32::try_from(*n).ok(),
         _ => None,
@@ -159,7 +164,7 @@ pub(crate) fn parse_host_enrollment(
         .and_then(|c| str_field(c, "deployment_id"))
         .ok_or_else(|| missing("core.deployment_id"))?;
     maknae_vault::validate_deployment_id(&trust_domain)?;
-    let transport = maknae_config::transport_from_section(field(&doc, "transport"))
+    let transport = maknae_config::transport_from_section(section("transport")?.as_ref())
         .map_err(|e| EnrollError::State(format!("maknae.yaml: {e}")))?;
     Ok(HostEnrollment {
         vault_url,
@@ -187,6 +192,23 @@ pub(crate) fn client_plan(
         .agent_prefix
         .clone()
         .ok_or(EnrollError::AgentPrefixMissing)?;
+    let context_tokens = given(&args.context_tokens, "--context-tokens")?;
+    let output_tokens = args
+        .output_tokens
+        .or(prior.and_then(|p| p.provider.output_tokens));
+    maknae_agent::budget::ContextBudget::new(context_tokens, output_tokens).map_err(|e| {
+        let kept = match (args.output_tokens, output_tokens) {
+            (None, Some(_)) => format!(
+                ", with the provider.output_tokens kept from {AGENTS_DIR}/{}/{} (remove it there to clear it)",
+                args.id,
+                maknae_config::AGENT_CLIENT_FILE
+            ),
+            _ => String::new(),
+        };
+        EnrollError::State(format!(
+            "--context-tokens and --output-tokens{kept}: {e}"
+        ))
+    })?;
     Ok(ClientPlan {
         kv_mount: bounds.kv_mount.clone(),
         agent_prefix,
@@ -195,10 +217,8 @@ pub(crate) fn client_plan(
             model: given(&args.model, "--model")?,
             key_subpath: given(&args.key_subpath, "--key-subpath")?,
             key_field: given(&args.key_field, "--key-field")?,
-            context_tokens: given(&args.context_tokens, "--context-tokens")?,
-            output_tokens: args
-                .output_tokens
-                .or(prior.and_then(|p| p.provider.output_tokens)),
+            context_tokens,
+            output_tokens,
         },
         persona: args
             .persona
@@ -2142,7 +2162,11 @@ pub(crate) fn read_host() -> Result<HostEnrollment, EnrollError> {
     })?;
     let bounds = maknae_config::load_egress_bounds(Path::new(EGRESS_BOUNDS))
         .map_err(|e| EnrollError::State(format!("{EGRESS_BOUNDS}: {e}")))?;
-    parse_host_enrollment(&utf8(path, &out.value)?, bounds.vault_url)
+    parse_host_enrollment(
+        &utf8(path, &out.value)?,
+        &|name| crate::enroll::config_d(Path::new(ETC_DIR), 0, name),
+        bounds.vault_url,
+    )
 }
 
 pub(crate) fn check_mount(what: &str, mount: &str) -> Result<(), EnrollError> {
@@ -4055,8 +4079,9 @@ pub(crate) mod tests {
             .unwrap(),
         );
         let vault = || "https://v.example:8200".to_string();
+        let none = |_: &str| Ok(None);
         assert_eq!(
-            parse_host_enrollment(&text, vault()).unwrap(),
+            parse_host_enrollment(&text, &none, vault()).unwrap(),
             HostEnrollment {
                 vault_url: "https://v.example:8200".into(),
                 principal_uid: 1000,
@@ -4072,7 +4097,7 @@ pub(crate) mod tests {
         let moved = format!(
             "{text}transport:\n  agent_socket_path: /run/agents/a.sock\n  prompt_max_bytes: 262144\n"
         );
-        let got = parse_host_enrollment(&moved, vault()).unwrap();
+        let got = parse_host_enrollment(&moved, &none, vault()).unwrap();
         assert_eq!(
             (got.agent_socket_path, got.prompt_max_bytes),
             (PathBuf::from("/run/agents/a.sock"), 262_144)
@@ -4081,7 +4106,10 @@ pub(crate) mod tests {
             text.replace("deployment_id: dev-01", "deployment_id: Dev 01"),
             format!("{text}transport:\n  agent_socket_path: relative.sock\n"),
         ] {
-            assert!(parse_host_enrollment(&bad, vault()).is_err(), "{bad}");
+            assert!(
+                parse_host_enrollment(&bad, &none, vault()).is_err(),
+                "{bad}"
+            );
         }
         let no_principal = text.split("principal:").next().unwrap().to_string();
         assert!(!no_principal.contains("uid"));
@@ -4091,12 +4119,78 @@ pub(crate) mod tests {
         ] {
             assert!(
                 matches!(
-                    parse_host_enrollment(&missing, vault()),
+                    parse_host_enrollment(&missing, &none, vault()),
                     Err(EnrollError::HostNotEnrolled(_))
                 ),
                 "{missing}"
             );
         }
+    }
+
+    #[test]
+    fn an_agent_takes_the_hosts_transport_and_principal_as_maknaed_reads_them() {
+        let base = "core:\n  deployment_id: dev-01\nprincipal:\n  name: ops\n  uid: 1000\n\
+                    transport:\n  agent_socket_path: /run/base/a.sock\n  prompt_max_bytes: 262144\n";
+        let load = |t: &str| maknae_config::load_str(t).unwrap();
+        let config_d = |name: &str| -> Result<Option<Value>, EnrollError> {
+            Ok(match name {
+                "transport" => Some(load("agent_socket_path: /run/site/a.sock\n")),
+                "principal" => Some(load("name: site\nuid: 2000\n")),
+                _ => None,
+            })
+        };
+        let got = parse_host_enrollment(base, &config_d, "https://v.example:8200".into()).unwrap();
+        assert_eq!(got.agent_socket_path, PathBuf::from("/run/site/a.sock"));
+        assert_eq!(
+            got.prompt_max_bytes,
+            maknae_config::TransportConfig::default().prompt_max_bytes
+        );
+        assert_eq!(got.principal_uid, 2000);
+        let refused = |_: &str| -> Result<Option<Value>, EnrollError> {
+            Err(EnrollError::State("config.d refused".into()))
+        };
+        let e = parse_host_enrollment(base, &refused, "https://v.example:8200".into())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("config.d refused"), "{e}");
+    }
+
+    #[test]
+    fn a_kept_output_bound_the_new_window_cannot_hold_is_refused_naming_the_flag() {
+        let bounds = maknae_config::EgressBounds {
+            call_timeout_ms: maknae_config::DEFAULT_CALL_TIMEOUT_MS,
+            kv_mount: "maknae-kv".into(),
+            user_prefix: "maknae/users".into(),
+            agent_prefix: Some("maknae/agents".into()),
+            vault_url: "https://vault.example:8200".into(),
+        };
+        let mut prior = client_config();
+        prior.provider.output_tokens = Some(120_000);
+        let mut args = parse_args(&[]).unwrap();
+        args.context_tokens = Some(64_000);
+        let e = client_plan(&bounds, &args, Some(&prior))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("--output-tokens") && e.contains("agent.yaml"),
+            "{e}"
+        );
+        let args = parse_args(&["--output-tokens", "16000"]).unwrap();
+        assert_eq!(
+            client_plan(&bounds, &args, Some(&prior))
+                .unwrap()
+                .provider
+                .output_tokens,
+            Some(16_000)
+        );
+        let args = parse_args(&["--output-tokens", "125000"]).unwrap();
+        let e = client_plan(&bounds, &args, None).unwrap_err().to_string();
+        assert!(e.contains("--output-tokens"), "{e}");
+        let mut tiny = parse_args(&[]).unwrap();
+        tiny.context_tokens = Some(3_000);
+        assert!(client_plan(&bounds, &tiny, None).is_err());
+        prior.provider.output_tokens = Some(128_000 - 3_713);
+        assert!(client_plan(&bounds, &parse_args(&[]).unwrap(), Some(&prior)).is_ok());
     }
 
     #[cfg(target_os = "linux")]

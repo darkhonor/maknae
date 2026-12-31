@@ -1023,9 +1023,10 @@ fn fill_deployment(deployment: &mut Entries, macos: bool, userdb_available: bool
     }
 }
 
-fn account_source_none(doc: &Value) -> bool {
-    str_at(doc, &["deployment", "mode"]) == Some(LINUX_HOST)
-        && str_at(doc, &["deployment", "account_source"]) == Some("none")
+fn account_source_none(deployment: Option<&Value>) -> bool {
+    deployment.is_some_and(|d| {
+        str_at(d, &["mode"]) == Some(LINUX_HOST) && str_at(d, &["account_source"]) == Some("none")
+    })
 }
 
 const PROXY_ADDRESS: &str = "127.0.0.1:9797";
@@ -1154,6 +1155,29 @@ fn build_egress_bounds_yaml(
     Ok(Value::Map(doc))
 }
 
+/// The `section` a `config.d/` member of `etc` supplies, held to what `maknaed` requires
+/// of it with `owner` for root; `None` when `config.d/` or the member is absent.
+pub(crate) fn config_d(
+    etc: &Path,
+    owner: u32,
+    section: &str,
+) -> Result<Option<Value>, EnrollError> {
+    let dir = etc.join("config.d");
+    let present = maknae_io::presence(&dir).map_err(|e| EnrollError::Io {
+        path: dir.clone(),
+        source: e.to_string(),
+    })?;
+    if !present {
+        return Ok(None);
+    }
+    let required = maknae_io::TargetRequired {
+        owner: Some(owner),
+        ..maknae_config::ROOT_ARTIFACT
+    };
+    maknae_config::config_d_section(etc, section, &required)
+        .map_err(|e| unusable(&dir, &e.to_string()))
+}
+
 pub(crate) fn config_file_required(owner: u32) -> maknae_io::TargetRequired {
     maknae_io::TargetRequired {
         owner: Some(owner),
@@ -1220,16 +1244,8 @@ fn host_files<'a>(
     let bounds_path = etc.join(maknae_config::EGRESS_BOUNDS_FILE);
     let daemon_existing = read_config_file(&daemon_path, config_file_required(owner))?;
     let bounds_existing = read_config_file(&bounds_path, config_file_required(owner))?;
-    let config_d = etc.join("config.d");
-    let present = maknae_io::presence(&config_d).map_err(|e| EnrollError::Io {
-        path: config_d.clone(),
-        source: e.to_string(),
-    })?;
-    let config_d_transport = match present {
-        true => maknae_config::config_d_section(etc, "transport")
-            .map_err(|e| unusable(&config_d, &e.to_string()))?,
-        false => None,
-    };
+    let config_d_transport = config_d(etc, owner, "transport")?;
+    let config_d_deployment = config_d(etc, owner, "deployment")?;
     let daemon = build_daemon_yaml(
         daemon_existing.as_ref(),
         i.deployment_id,
@@ -1258,7 +1274,11 @@ fn host_files<'a>(
         inputs: *i,
         daemon: checked_emit(&daemon_path, &daemon)?,
         egress_bounds: checked_emit(&bounds_path, &bounds)?,
-        account_source_none: account_source_none(&daemon),
+        account_source_none: account_source_none(
+            config_d_deployment
+                .as_ref()
+                .or_else(|| at_path(&daemon, &["deployment"])),
+        ),
         kv_mount: read.kv_mount,
         user_prefix: read.user_prefix,
         socket_path: transport
@@ -2804,6 +2824,10 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
         .cli_dir
         .clone()
         .unwrap_or_else(|| operator.home.join(".maknae"));
+    let cli_dir = std::path::absolute(&cli_dir).map_err(|e| EnrollError::Io {
+        path: cli_dir.clone(),
+        source: e.to_string(),
+    })?;
     let macos = cfg!(target_os = "macos");
     let host = host_files(
         Path::new(agent::ETC_DIR),
@@ -5921,14 +5945,14 @@ mod settings_tests {
             &s("/srv/audit/maknae.jsonl")
         );
         assert_eq!(at(&after, &["deployment", "account_source"]), &s("none"));
-        assert!(account_source_none(&after));
+        assert!(account_source_none(at_path(&after, &["deployment"])));
         assert_eq!(at(&after, &["proxy"]), at(&load(file), &["proxy"]));
         let macos = "transport:\n  socket_path: /usr/local/var/run/site/maknaed.sock\n\
                      egress:\n  socket_path: /usr/local/var/run/site/egress.sock\n";
         let after = daemon(Some(macos), true, false);
         assert_eq!(at(&after, &["transport"]), at(&load(macos), &["transport"]));
         assert_eq!(at(&after, &["egress"]), at(&load(macos), &["egress"]));
-        assert!(!account_source_none(&after));
+        assert!(!account_source_none(at_path(&after, &["deployment"])));
     }
 
     #[test]
@@ -5944,7 +5968,10 @@ mod settings_tests {
             assert_eq!(at(&after, &["deployment", "mode"]), &s("linux-host"));
             let source = if userdb { "userdb" } else { "none" };
             assert_eq!(at(&after, &["deployment", "account_source"]), &s(source));
-            assert_eq!(account_source_none(&after), !userdb);
+            assert_eq!(
+                account_source_none(at_path(&after, &["deployment"])),
+                !userdb
+            );
             assert_eq!(at(&after, &["proxy", "address"]), &s("127.0.0.1:9898"));
             assert_eq!(
                 at(&after, &["proxy", "max_identities"]),
@@ -5962,7 +5989,7 @@ mod settings_tests {
             at(&container, &["deployment"]),
             &Value::Map(vec![("mode".into(), s("container"))])
         );
-        assert!(!account_source_none(&container));
+        assert!(!account_source_none(at_path(&container, &["deployment"])));
         let macos = daemon(
             Some("transport:\n  prompt_max_bytes: 4194304\n"),
             true,
@@ -6336,6 +6363,76 @@ mod settings_tests {
     }
 
     #[test]
+    fn the_account_source_notice_follows_the_deployment_maknaed_reads() {
+        let (etc, _) = agent::tests::scratch_anchor("config-d-deployment");
+        let op = op();
+        let linux = inputs(&op);
+        let userdb = || HostInputs {
+            userdb_available: true,
+            ..linux
+        };
+        assert!(
+            !host_files(&etc, me(), &userdb())
+                .unwrap()
+                .account_source_none
+        );
+        config_d_supplies(
+            &etc,
+            "deployment:\n  mode: linux-host\n  account_source: none\n",
+        );
+        let got = host_files(&etc, me(), &userdb()).unwrap();
+        assert!(got.account_source_none);
+        assert_eq!(
+            at(&load(&got.daemon), &["deployment", "account_source"]),
+            &s("userdb")
+        );
+        write(
+            &etc.join("maknae.yaml"),
+            "deployment:\n  mode: linux-host\n  account_source: none\n",
+            0o640,
+        );
+        config_d_supplies(&etc, "deployment:\n  mode: container\n");
+        assert!(
+            !host_files(&etc, me(), &userdb())
+                .unwrap()
+                .account_source_none
+        );
+    }
+
+    #[test]
+    fn config_d_is_held_to_what_maknaed_requires_of_it() {
+        let (etc, _) = agent::tests::scratch_anchor("config-d-required");
+        let op = op();
+        config_d_supplies(&etc, "transport:\n  socket_path: /run/site.sock\n");
+        assert!(host_files(&etc, me(), &inputs(&op)).is_ok());
+        let member = etc.join("config.d/10-site.yaml");
+        std::fs::set_permissions(&member, std::fs::Permissions::from_mode(0o660)).unwrap();
+        let e = host_files(&etc, me(), &inputs(&op))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(&etc.join("config.d").display().to_string()),
+            "{e}"
+        );
+        std::fs::set_permissions(&member, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let e = host_files(&etc, me().wrapping_add(1), &inputs(&op))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("config.d") || e.contains("maknae.yaml"), "{e}");
+        let e = config_d(&etc, me().wrapping_add(1), "transport")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(&etc.join("config.d").display().to_string()),
+            "{e}"
+        );
+        assert_eq!(
+            config_d(&etc.join("absent"), me(), "transport").unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn the_host_files_are_merged_again_from_what_is_on_disk_when_they_are_written() {
         let (etc, _) = agent::tests::scratch_anchor("host-writes");
         let op = op();
@@ -6360,7 +6457,11 @@ mod settings_tests {
             &format!("core:\n  deployment_id: old\n{HANDLING}transport:\n  socket_path: /run/later.sock\n  read_timeout_ms: 9000\n"),
             0o640,
         );
-        write(&bounds_path, "vault:\n  kv_mount: later-kv\n", 0o644);
+        write(
+            &bounds_path,
+            "vault:\n  kv_mount: later-kv\n  user_prefix: later/users\n",
+            0o644,
+        );
         let w = host_writes(&checked, &job, &etc, me()).unwrap();
         let text = |p: &Path| String::from_utf8(w.contents[p].clone()).unwrap();
         let daemon = load(&text(&daemon_path));
@@ -6380,9 +6481,15 @@ mod settings_tests {
         assert_eq!(
             w.job,
             ProvisionJob {
+                cli_dir: etc.join("cli"),
+                macos: false,
+                deployment_id: "dev-01".into(),
+                vault_url: "https://v.example:8200".into(),
+                userpass_mount: Some("site-userpass".into()),
                 kv_mount: "later-kv".into(),
+                user_prefix: "later/users".into(),
                 socket_path: Some("/run/later.sock".into()),
-                ..job.clone()
+                vault_ca_pem: "pem".into(),
             }
         );
         assert!(!w.account_source_none);
@@ -6501,7 +6608,11 @@ mod settings_tests {
             ("deployment:\n  mode: container\n", false),
             ("deployment:\n  account_source: none\n", false),
         ] {
-            assert_eq!(account_source_none(&load(text)), none, "{text}");
+            assert_eq!(
+                account_source_none(at_path(&load(text), &["deployment"])),
+                none,
+                "{text}"
+            );
         }
     }
 }

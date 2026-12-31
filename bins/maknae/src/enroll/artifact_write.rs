@@ -190,16 +190,7 @@ pub fn publish_file(
         )));
     };
     let io = |e: maknae_io::IoError| crate::enroll::agent::io_error(path, e);
-    let anchor = maknae_io::open_anchor(
-        dir,
-        maknae_io::AnchorRequired {
-            owner: Some(owner.uid),
-            mode_mask: Some(0o022),
-        },
-        maknae_io::StrategyPref::Auto,
-    )
-    .map_err(io)?;
-    anchor
+    resolved_dir(dir, owner.uid, Some(0o022))?
         .publish_owned(
             Path::new(name),
             None,
@@ -210,6 +201,33 @@ pub fn publish_file(
         .map_err(io)?;
     RELABEL.restorecon(path);
     Ok(())
+}
+
+/// Refuses an existing directory at `path` that applying a [`ContentKind::Dir`] row and
+/// [`publish_file`] under it would refuse: one `owner` does not own, or not a directory.
+pub fn check_dir(path: &Path, owner: u32) -> Result<(), EnrollError> {
+    let abs = std::path::absolute(path).map_err(|e| io_err(path, e))?;
+    if !maknae_io::presence(&abs).map_err(|e| io_err(path, e))? {
+        return Ok(());
+    }
+    resolved_dir(path, owner, None).map(drop)
+}
+
+fn resolved_dir(
+    dir: &Path,
+    owner: u32,
+    mode_mask: Option<u32>,
+) -> Result<maknae_io::Anchor, EnrollError> {
+    let abs = std::path::absolute(dir).map_err(|e| io_err(dir, e))?;
+    maknae_io::open_anchor_resolved(
+        &abs,
+        maknae_io::AnchorRequired {
+            owner: Some(owner),
+            mode_mask,
+        },
+        maknae_io::StrategyPref::Auto,
+    )
+    .map_err(|e| crate::enroll::agent::io_error(dir, e))
 }
 
 /// Flushes the file at `path`, and the directory entry naming it, to the disk.

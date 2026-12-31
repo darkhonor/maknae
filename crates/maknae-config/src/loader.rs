@@ -35,7 +35,7 @@ pub const CONFIG_ARTIFACT: maknae_io::TargetRequired = maknae_io::TargetRequired
 /// The requirement a root-controlled host artifact carries ([`crate::load_root_file`]):
 /// root-owned, regular, and not writable by group or other.
 #[cfg(unix)]
-pub(crate) const ROOT_ARTIFACT: maknae_io::TargetRequired = maknae_io::TargetRequired {
+pub const ROOT_ARTIFACT: maknae_io::TargetRequired = maknae_io::TargetRequired {
     owner: Some(0),
     mode_mask: Some(0o022),
     nlink_exactly_one: false,
@@ -309,14 +309,32 @@ fn config_d_files(
 }
 
 /// The `section` a `config.d/` member supplies, which replaces the one in `maknae.yaml`,
-/// selected and read as [`load_config`] selects and reads it. `None` when no member does.
+/// selected, read and held to `requirement` as [`load_config_root_owned`] does with
+/// [`ROOT_ARTIFACT`]. `None` when no member supplies it.
 #[cfg(unix)]
-pub fn config_d_section(dir: &Path, section: &str) -> Result<Option<Value>, ConfigError> {
+pub fn config_d_section(
+    dir: &Path,
+    section: &str,
+    requirement: &maknae_io::TargetRequired,
+) -> Result<Option<Value>, ConfigError> {
     let (anchor, root) = open_root(dir)?;
+    let files = config_d_files(&anchor, &root)?;
+    verify_selection_dirs(&anchor, &root, requirement).map_err(|failed| {
+        ConfigError::SourceNotRootOwned {
+            path: failed.display().to_string(),
+        }
+    })?;
     let mut found = None;
-    for p in config_d_files(&anchor, &root)? {
+    for p in files {
         let rel = p.strip_prefix(&root).map_err(io_err)?;
-        let body = decode_utf8(&read_from_anchor(&anchor, rel, Some(CONFIG_D_MEMBER))?)?;
+        let raw = read_from_anchor(&anchor, rel, Some(CONFIG_D_MEMBER))?;
+        let source = Source::ConfigD(p.clone());
+        verify_root_source(&anchor, &root, &source, &raw, requirement).map_err(|()| {
+            ConfigError::SourceNotRootOwned {
+                path: source_label(&source),
+            }
+        })?;
+        let body = decode_utf8(&raw)?;
         let map = match load_str(&body)? {
             Value::Null => continue,
             Value::Map(m) => m,
@@ -1639,15 +1657,20 @@ mod tests {
     #[test]
     fn the_config_d_section_is_the_one_the_scan_would_let_win() {
         let d = new_dir("cd-section");
-        assert_eq!(config_d_section(&d.0, "transport"), Ok(None));
+        assert_eq!(config_d_section(&d.0, "transport", &me()), Ok(None));
         let cd = d.0.join("config.d");
         std::fs::create_dir(&cd).unwrap();
+        std::fs::set_permissions(&cd, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(matches!(
+            config_d_section(&d.0, "transport", &me()),
+            Err(ConfigError::SourceNotRootOwned { .. })
+        ));
         std::fs::set_permissions(&cd, std::fs::Permissions::from_mode(0o750)).unwrap();
         put(&cd, "a.yaml", "", 0o640);
         put(&cd, "b.yml", "proxy:\n  address: x\n", 0o640);
         put(&cd, ".c.yaml", "transport:\n  socket_path: /dot\n", 0o640);
         put(&cd, "d.md", "transport:\n  socket_path: /md\n", 0o640);
-        assert_eq!(config_d_section(&d.0, "transport"), Ok(None));
+        assert_eq!(config_d_section(&d.0, "transport", &me()), Ok(None));
         put(
             &cd,
             "e.yaml",
@@ -1655,7 +1678,7 @@ mod tests {
             0o640,
         );
         assert_eq!(
-            config_d_section(&d.0, "transport"),
+            config_d_section(&d.0, "transport", &me()),
             Ok(Some(Value::Map(vec![(
                 "socket_path".into(),
                 Value::Str("/run/site.sock".into())
@@ -1663,20 +1686,44 @@ mod tests {
         );
         put(&cd, "f.yaml", "transport: {}\n", 0o640);
         assert_eq!(
-            config_d_section(&d.0, "transport"),
+            config_d_section(&d.0, "transport", &me()),
             Err(ConfigError::DuplicateSection {
                 section: "transport".into()
             })
         );
         put(&cd, "f.yaml", "- a list\n", 0o640);
         assert!(matches!(
-            config_d_section(&d.0, "transport"),
+            config_d_section(&d.0, "transport", &me()),
             Err(ConfigError::NotAMap { source_path }) if source_path.ends_with("f.yaml")
         ));
         put(&cd, "f.yaml", "{}\n", 0o646);
         assert!(matches!(
-            config_d_section(&d.0, "transport"),
+            config_d_section(&d.0, "transport", &me()),
             Err(ConfigError::InsecurePermissions { .. })
+        ));
+        put(&cd, "f.yaml", "{}\n", 0o640);
+        assert_eq!(
+            config_d_section(&d.0, "transport", &me()),
+            Ok(Some(Value::Map(vec![(
+                "socket_path".into(),
+                Value::Str("/run/site.sock".into())
+            )])))
+        );
+        for (path, mode) in [(&cd.join("f.yaml"), 0o660), (&cd, 0o770), (&d.0, 0o770)] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                matches!(
+                    config_d_section(&d.0, "transport", &me()),
+                    Err(ConfigError::SourceNotRootOwned { .. })
+                ),
+                "{path:?} {mode:o}"
+            );
+            let back = if path.is_dir() { 0o750 } else { 0o640 };
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(back)).unwrap();
+        }
+        assert!(matches!(
+            config_d_section(&d.0, "transport", &not_me()),
+            Err(ConfigError::SourceNotRootOwned { .. })
         ));
     }
 }
