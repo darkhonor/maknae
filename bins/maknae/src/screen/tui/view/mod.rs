@@ -259,8 +259,12 @@ impl View {
         viewport.fit(text_cols, region_end - region);
         let top = viewport.top(page);
         if new_below(page, viewport, top, text_cols, region_end - region) > 0 {
-            (tag_row, items, menu_top, region_end) = below(true);
-            viewport.fit(text_cols, region_end - region);
+            let tagged = below(true);
+            // A tag that cost the menu its last item would leave a taller region, and end a hold.
+            if tagged.1 > 0 || items == 0 {
+                (tag_row, items, menu_top, region_end) = tagged;
+                viewport.fit(text_cols, region_end - region);
+            }
         }
         if task_row {
             paint.task_line(cx + 1, menu_top - 1, col - 2, summary);

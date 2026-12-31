@@ -1356,6 +1356,31 @@ fn the_menu_sits_above_the_input_and_gives_way_before_the_conversation() {
 }
 
 #[test]
+fn a_menu_opened_over_a_held_view_never_ends_the_hold_or_gives_way_to_the_tag() {
+    for h in 11..30 {
+        for up in 1..5 {
+            let mut f = Fixture::new(TRUE);
+            for i in 0..30 {
+                f.page.store.push_note(&format!("note {i}")).unwrap();
+            }
+            f.shown(80, h);
+            f.scroll(Scroll::Up(up));
+            f.shown(80, h);
+            f.page.store.push_note("newest").unwrap();
+            let (before, _) = f.draw(80, h);
+            assert!(!f.viewport.following());
+            f.menu(&["/stop"]);
+            let (first, _) = f.draw(80, h);
+            assert!(!f.viewport.following(), "{h} {up}\n{}", all(&first));
+            let (second, _) = f.draw(80, h);
+            assert_eq!(all(&first), all(&second), "{h} {up}");
+            let spare = conversation_rows(&before, input_top(&before).0) - 3;
+            assert_eq!(all(&first).contains("Commands"), spare >= 3, "{h} {up}");
+        }
+    }
+}
+
+#[test]
 fn a_long_command_name_takes_half_the_menu_and_long_help_is_cut_inside_its_border() {
     let mut f = Fixture::said(TRUE);
     f.menu = vec![MenuItem {
