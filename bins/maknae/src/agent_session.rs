@@ -561,11 +561,19 @@ pub(crate) async fn run_session(name: &str, wait: bool) -> ExitCode {
     };
     let opening = plane.opening(wait);
     let (end, left) = open(plane.tasker, plane.logins, name, opening, io).await;
-    for line in left.lines((!screen).then_some(name)) {
+    for line in left.lines(ending_agent(screen, name)) {
         errln!("maknae: {line}");
     }
     end.exit_code()
 }
+
+/// The agent the ending of `maknae agent NAME` names: none after the screen,
+/// which may have tasked every agent.
+fn ending_agent(screen: bool, name: &str) -> Option<&str> {
+    (!screen).then_some(name)
+}
+
+const NO_SESSION: &str = "maknae: no session was opened; maknae --help lists the other commands";
 
 /// `maknae` alone on a terminal: the session over every agent, with nobody addressed.
 pub(crate) async fn run_bare() -> ExitCode {
@@ -573,6 +581,7 @@ pub(crate) async fn run_bare() -> ExitCode {
         Ok(plane) => plane,
         Err(e) => {
             errln!("maknae: {e}");
+            errln!("{NO_SESSION}");
             return ExitCode::FAILURE;
         }
     };
@@ -777,12 +786,15 @@ pub(crate) async fn open_bare<T: Tasker, S: TokenSupply>(
         mut notes,
         ..
     } = opening;
-    let refused = (End::Failed, Left::default());
+    let refused = || {
+        errln!("{NO_SESSION}");
+        (End::Failed, Left::default())
+    };
     let Some(roster) = read_roster(&tasker).await else {
-        return refused;
+        return refused();
     };
     if !banner_valid(&roster) {
-        return refused;
+        return refused();
     }
     let (kernel, cwd) = ready(tasker, logins, workdir, &mut notes).await;
     let facts = facts_of(&kernel, cwd.as_deref());
@@ -2818,6 +2830,23 @@ mod tests {
         };
         assert_eq!(cut.end(End::Left), End::Failed);
         assert_eq!(cut.lines(Some("hobi")), [CUT_OFF]);
+    }
+
+    #[test]
+    fn maknae_agent_names_its_agent_in_the_ending_only_without_a_terminal() {
+        let one = Left {
+            cut: false,
+            unsent: 1,
+            not_taken: 0,
+        };
+        assert_eq!(
+            one.lines(ending_agent(true, "hobi")),
+            ["1 request was not sent; it was not given to an agent"]
+        );
+        assert_eq!(
+            one.lines(ending_agent(false, "hobi")),
+            ["1 request was not sent; it was not given to hobi"]
+        );
     }
 
     #[test]
