@@ -16,7 +16,7 @@ pub struct ControlTrust {
 
 fn control_roots(pin: &CaBundle, own_ca: bool) -> Result<RootCertStore, VaultError> {
     let int = crate::verify::whole_certificate(&pin.int_der).ok_or(VaultError::Pem(
-        "the Maknae intermediate is not a valid X.509 certificate",
+        "the internal side's issuing CA is not a valid X.509 certificate",
     ))?;
     let spki = &int.tbs_certificate.subject_pki;
     if own_ca && !crate::csr::spki_is(spki, PlaneKey::MlDsa87) {
@@ -25,7 +25,7 @@ fn control_roots(pin: &CaBundle, own_ca: bool) -> Result<RootCertStore, VaultErr
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from(pin.int_der.clone()))
-        .map_err(|e| VaultError::Handshake(format!("pin intermediate anchor: {e}")))?;
+        .map_err(|e| VaultError::Handshake(format!("the internal side's issuing CA: {e}")))?;
     Ok(roots)
 }
 
@@ -152,7 +152,9 @@ mod tests {
         };
         assert!(matches!(
             ControlTrust::from_pin(&garbage, crate::Crl::none(), outside),
-            Err(VaultError::Pem(_))
+            Err(VaultError::Pem(
+                "the internal side's issuing CA is not a valid X.509 certificate"
+            ))
         ));
     }
 }
