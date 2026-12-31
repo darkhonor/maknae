@@ -339,15 +339,13 @@ impl<C: Caller> Driver<C> {
         let revision = self.editor.revision();
         let outcome = match key {
             Key::Ctrl('i') => self.complete(),
-            Key::Escape => {
-                self.editor.disarm_leave();
-                EditOutcome::Nothing
-            }
             _ => self.editor.apply(&key),
         };
         if key == Key::Escape || self.editor.revision() != revision {
             let step = self.caller.dismiss();
-            self.step(step);
+            if let Some(exit) = self.step(step) {
+                return Ok(Some(exit));
+            }
         }
         let full = matches!(outcome, EditOutcome::Full);
         let exit = match outcome {
@@ -632,6 +630,7 @@ mod tests {
         on_tick: Step,
         seen: Arc<Mutex<Seen>>,
         refused_leaves: u32,
+        leave_on_dismiss: bool,
     }
 
     impl Fake {
@@ -643,6 +642,7 @@ mod tests {
                     on_tick,
                     seen: Arc::clone(&seen),
                     refused_leaves: 0,
+                    leave_on_dismiss: false,
                 },
                 seen,
             )
@@ -736,7 +736,9 @@ mod tests {
         fn dismiss(&mut self) -> Step {
             let mut seen = self.seen.lock().unwrap();
             seen.dismissed += 1;
-            if std::mem::take(&mut seen.listed) {
+            if self.leave_on_dismiss {
+                Step::Leave
+            } else if std::mem::take(&mut seen.listed) {
                 Step::Changed
             } else {
                 Step::Unchanged
@@ -1167,6 +1169,37 @@ mod tests {
         assert!(model.until(&mut pty, closed), "an edit left the list open");
         pty.type_keys(b"\x03\x04");
         assert_eq!(ended(&done), Ok(Exit::Bye));
+    }
+
+    #[test]
+    fn escape_disarms_an_armed_leave() {
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let (caller, _seen) = Fake::new(Pace::Idle, Step::Unchanged);
+        let (_events, done) = drive(&pty, caller);
+        assert!(pty.out.wait_for(FRAME_END), "no first frame");
+        pty.type_keys(b"\x03\x1b");
+        std::thread::sleep(Duration::from_millis(300));
+        pty.type_keys(b"\x03");
+        assert!(
+            done.recv_timeout(Duration::from_millis(500)).is_err(),
+            "a Ctrl-C after Esc left"
+        );
+        pty.type_keys(b"\x03");
+        assert_eq!(ended(&done), Ok(Exit::Bye));
+    }
+
+    #[test]
+    fn a_dismiss_that_asks_to_leave_ends_the_session() {
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let (mut caller, seen) = Fake::new(Pace::Idle, Step::Unchanged);
+        caller.leave_on_dismiss = true;
+        let (_events, done) = drive(&pty, caller);
+        assert!(pty.out.wait_for(FRAME_END), "no first frame");
+        pty.type_keys(b"a");
+        assert_eq!(ended(&done), Ok(Exit::Bye));
+        assert_eq!(seen.lock().unwrap().dismissed, 1);
     }
 
     #[test]
