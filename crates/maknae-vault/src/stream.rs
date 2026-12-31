@@ -807,3 +807,35 @@ pub(crate) async fn accept_on(
     })?;
     finish_handshake_on(resolver, trust, auth, raw, peer_creds, handshake_timeout).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maknae_crypto::rustls::Error;
+
+    fn wrapped(e: Error) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+    }
+
+    #[test]
+    fn a_general_error_without_the_leaf_key_prefix_is_no_peer_certificate_refusal() {
+        let other = || Error::General("sentinel-general-refusal".into());
+        assert_eq!(peer_certificate_refusal(&other()), None);
+        assert_eq!(
+            classify_handshake_error(&wrapped(other())),
+            RejectReason::Handshake
+        );
+        assert!(matches!(
+            connect_error(wrapped(other())),
+            VaultError::Handshake(m) if m.contains("sentinel-general-refusal")
+        ));
+        let keyed = format!(
+            "{}: sentinel-leaf-key",
+            crate::peer_auth::PLANE_LEAF_KEY_PREFIX
+        );
+        assert_eq!(
+            peer_certificate_refusal(&Error::General(keyed.clone())),
+            Some(keyed)
+        );
+    }
+}
