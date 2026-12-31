@@ -2282,4 +2282,77 @@ mod tests {
             assert_eq!(run.book.tasks[1].mine, adopted, "{line}");
         }
     }
+
+    #[test]
+    fn the_cursor_plan_collects_every_five_seconds_while_idle() {
+        let mut run = Run::new(Standing::Enrolled);
+        let mut collects = 0;
+        while run.now < 60_000 {
+            run.now += 100;
+            let mut ops = 0;
+            while let Some(op) = run.book.next_op(run.now, &run.conv) {
+                ops += 1;
+                assert!(ops < 10, "no end to the ops at {}", run.now);
+                match op {
+                    Op::Collect { .. } => {
+                        collects += 1;
+                        run.answer(reports(vec![]));
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        assert_eq!(collects, 12);
+    }
+
+    #[test]
+    fn a_line_mode_book_is_settled_once_what_it_placed_was_acknowledged() {
+        let mut run = Run::new(Standing::Enrolled);
+        assert!(run.book.settled(false), "connected with nothing placed");
+        run.submit("one", 1, 1);
+        assert!(!run.book.settled(true), "its task has not reported");
+        run.now = COLLECT_OPEN_MS;
+        assert!(matches!(run.op(), Op::Collect { after: None, .. }));
+        run.answer(reports(vec![report(1, 4, "done", None)]));
+        assert!(!run.book.settled(false), "placed, not acknowledged");
+        run.draw_all();
+        run.book.hurry();
+        assert!(matches!(run.op(), Op::Collect { after: Some(_), .. }));
+        run.answer(reports(vec![]));
+        assert!(run.book.settled(false));
+        assert!(run.book.settled(true));
+    }
+
+    #[test]
+    fn only_the_re_read_after_a_lost_submit_adopts_what_it_finds() {
+        let mut run = Run::with(
+            Standing::Enrolled,
+            false,
+            vec![],
+            vec![view(1, 1, TaskState::Working)],
+        );
+        run.enter("tidy");
+        let _ = run.op();
+        run.answer(Err(REFUSED));
+        assert!(matches!(run.op(), Op::Poll { .. }));
+        run.answer(page(
+            vec![
+                view(1, 1, TaskState::Working),
+                view(2, 2, TaskState::Working),
+            ],
+            None,
+        ));
+        assert!(run.book.tasks[1].mine);
+        run.now += POLL_EVERY_MS;
+        assert!(matches!(run.op(), Op::Poll { .. }));
+        run.answer(page(
+            vec![
+                view(1, 1, TaskState::Working),
+                view(2, 2, TaskState::Working),
+                view(3, 3, TaskState::Working),
+            ],
+            None,
+        ));
+        assert!(!run.book.tasks[2].mine, "a task found later is not adopted");
+    }
 }

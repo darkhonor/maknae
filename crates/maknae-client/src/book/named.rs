@@ -1471,4 +1471,161 @@ mod tests {
         run.wait(1);
         assert_eq!(run.next(), Some(read(1)));
     }
+
+    #[test]
+    fn background_reads_in_flight_are_not_held_against_leaving() {
+        let mut run = Run::opened(vec![]);
+        reported_here(&mut run, 1, 1);
+        assert_eq!(run.next(), Some(read(1)));
+        assert_eq!(run.book.unanswered(), 0);
+        assert_eq!(run.book.leave(&mut run.conv), Entered::Leave);
+        run.answer(reports(vec![report(1, 9, "done")], None));
+        run.draw_all();
+        assert_eq!(run.next(), Some(ack(1, 9)));
+        assert_eq!(run.book.unanswered(), 0);
+        run.answer(reports(vec![], None));
+        run.book.inbox();
+        assert_eq!(run.next(), Some(INBOX));
+        assert_eq!(run.book.unanswered(), 0);
+        run.answer(reports(vec![], None));
+        run.book.relist();
+        assert_eq!(run.next(), Some(Kind::ListAll));
+        assert_eq!(run.book.unanswered(), 0);
+        run.answer(tasks(vec![]));
+        run.act(Action::List);
+        assert_eq!(run.next(), Some(Kind::ListAll));
+        assert_eq!(run.book.unanswered(), 1, "what was typed counts");
+    }
+
+    #[test]
+    fn a_newer_report_of_the_same_task_is_placed_and_acknowledged_under_its_own_cursor() {
+        let mut run = Run::opened(vec![]);
+        reported_here(&mut run, 1, 1);
+        assert_eq!(run.next(), Some(read(1)));
+        run.answer(reports(vec![report(1, 9, "first")], None));
+        run.draw_all();
+        assert_eq!(run.next(), Some(ack(1, 9)));
+        run.answer(reports(vec![report(1, 12, "again")], None));
+        assert_eq!(run.reports_shown(), [1, 1]);
+        assert_eq!(run.next(), None, "not seen yet");
+        run.draw_all();
+        assert_eq!(run.next(), Some(ack(1, 12)));
+    }
+
+    #[test]
+    fn two_reports_of_one_task_on_a_page_are_each_held_and_acknowledged_on_their_own() {
+        let mut run = Run::opened(vec![]);
+        run.book.inbox();
+        assert_eq!(run.next(), Some(INBOX));
+        run.answer(reports(
+            vec![report(11, 1, "one"), report(11, 2, "two")],
+            None,
+        ));
+        assert_eq!(run.reports_shown().len(), 2);
+        let second = run.conv.last().unwrap();
+        run.conv.seen(second, second);
+        assert_eq!(run.next(), Some(ack(11, 2)));
+        run.answer(Err(REFUSED));
+        assert_eq!(run.next(), None, "the refused one waits");
+        run.draw_all();
+        assert_eq!(run.next(), Some(ack(11, 1)));
+    }
+
+    #[test]
+    fn a_session_tasks_report_that_comes_by_the_inbox_is_placed_once_and_not_as_away() {
+        let mut run = Run::opened(vec![]);
+        run.submit(1, 1);
+        run.book.inbox();
+        assert_eq!(run.next(), Some(INBOX));
+        run.answer(reports(
+            vec![report(11, 2, "theirs"), report(1, 3, "mine")],
+            None,
+        ));
+        let heads: Vec<Body> = run
+            .entries()
+            .into_iter()
+            .map(|(_, body)| body)
+            .filter(|body| matches!(body, Body::Report { .. }))
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                Body::Report {
+                    task: run.number_of(11),
+                    away: true
+                },
+                Body::Report {
+                    task: 1,
+                    away: false
+                },
+            ]
+        );
+        run.wait(1_000);
+        assert!(!matches!(
+            run.next(),
+            Some(Kind::Collect { after: None, .. })
+        ));
+    }
+
+    #[test]
+    fn owed_counts_what_is_held_placed_and_wanted() {
+        let mut run = Run::opened_in(vec![], Numbers::default(), Conversation::new(3 * 256, 256));
+        all_reported_here(&mut run, 3);
+        assert_eq!(run.book.owed(), 3, "three wanted");
+        assert_eq!(run.next(), Some(read(1)));
+        run.answer(reports(vec![report(1, 4, &"a".repeat(700))], None));
+        assert_eq!(run.next(), Some(read(2)));
+        run.answer(reports(vec![report(2, 5, &"b".repeat(200))], None));
+        assert_eq!(run.book.reports_waiting(), 1);
+        assert_eq!(run.book.owed(), 3, "one placed, one held, one wanted");
+    }
+
+    #[test]
+    fn a_placed_report_not_yet_acknowledged_keeps_the_book_unsettled() {
+        let mut run = Run::opened(vec![]);
+        reported_here(&mut run, 1, 1);
+        assert!(run.book.settled(false));
+        assert_eq!(run.next(), Some(read(1)));
+        run.answer(reports(vec![report(1, 9, "done")], None));
+        assert!(!run.book.settled(false));
+        run.draw_all();
+        assert_eq!(run.next(), Some(ack(1, 9)));
+        run.answer(reports(vec![], None));
+        assert!(run.book.settled(false));
+    }
+
+    #[test]
+    fn a_task_just_before_the_sweep_start_is_outside_it() {
+        let mut run = Run::opened(vec![]);
+        run.submit(1, 4);
+        run.submit(2, 5);
+        run.act(Action::Stop { task: Some(1) });
+        assert_eq!(run.next(), Some(Kind::Typed));
+        run.answer(Ok(Answer::View(view(1, 4, TaskState::Closed))));
+        assert_eq!(run.next(), Some(read(1)));
+        run.answer(Err(REFUSED));
+        run.wait(1_000);
+        assert_eq!(run.next(), Some(Kind::Poll(Some(4))));
+        run.answer(page(vec![view(2, 5, TaskState::Working)]));
+        assert!(!run.notices().contains(&Notice::ReadElsewhere(1)));
+    }
+
+    #[test]
+    fn a_shown_task_a_whole_read_no_longer_holds_is_no_longer_shown() {
+        let mut run = Run::opened(vec![view(1, 1, TaskState::Working)]);
+        assert_eq!(run.book.tasks().len(), 1);
+        run.wait(1_000);
+        assert_eq!(run.next(), Some(Kind::Poll(Some(0))));
+        let said = run.notices();
+        run.answer(page(vec![]));
+        assert!(run.book.tasks().is_empty());
+        assert_eq!(run.notices(), said, "another session's task goes quietly");
+    }
+
+    #[test]
+    fn a_poll_is_asked_once_a_second_while_a_task_is_open() {
+        let mut run = Run::opened(vec![view(1, 1, TaskState::Working)]);
+        let polls = run.run_until(10_000, 100, |_| page(vec![view(1, 1, TaskState::Working)]));
+        assert_eq!(polls.len(), 11, "at 0 and each second to 10 s: {polls:?}");
+    }
 }
