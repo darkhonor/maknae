@@ -131,7 +131,8 @@ impl Screen {
     }
 
     /// Waits for the writer to be done with its frame, and says whether the
-    /// window shows it as drawn.
+    /// window shows it as drawn. A size that changed is taken, signalled or
+    /// not; after any answer but [`Shown::Whole`] the next frame draws every cell.
     pub(crate) async fn written(&mut self, session: &Session) -> Result<Shown, ScreenError> {
         let written = self
             .writer
@@ -139,13 +140,18 @@ impl Screen {
             .await
             .ok_or(TermError::Write(Errno::EIO))?;
         self.returned(written)?;
-        if self.redraw_owed {
-            return Ok(Shown::Changed);
+        let size = session.size();
+        match size {
+            Ok(size) if size != self.size => self.take(size),
+            Ok(_) | Err(_) => {}
         }
-        Ok(match session.size() {
-            Err(_) => Shown::Unknown,
-            Ok(size) if size == self.size => Shown::Whole,
-            Ok(_) => Shown::Changed,
+        Ok(match (self.redraw_owed, size) {
+            (true, _) => Shown::Changed,
+            (false, Ok(_)) => Shown::Whole,
+            (false, Err(_)) => {
+                self.redraw_owed = true;
+                Shown::Unknown
+            }
         })
     }
 
@@ -162,10 +168,23 @@ impl Screen {
     /// Takes the window's size again; the next frame clears and draws every
     /// cell. A size that cannot be read is returned and the old one kept.
     pub(crate) fn resize(&mut self, session: &Session) -> Result<(), ScreenError> {
+        match session.size() {
+            Ok(size) => {
+                self.take(size);
+                Ok(())
+            }
+            Err(e) => {
+                self.blank();
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Draws the next frame for `size`, clearing and sending every cell.
+    fn take(&mut self, size: TerminalSize) {
         self.blank();
-        self.size = session.size()?;
-        self.terminal.backend_mut().resize(self.size);
-        Ok(())
+        self.size = size;
+        self.terminal.backend_mut().resize(size);
     }
 
     /// After [`Session::suspend`] or [`Session::reenter`]: the next frame

@@ -559,7 +559,7 @@ mod tests {
     use crate::screen::{HeaderState, MenuItem, Summary};
     use crate::tasking::session::SPIN_MS;
     use crate::tasking::text::Words;
-    use maknae_client::TaskLine;
+    use maknae_client::{EntryId, TaskLine};
     use maknae_proto::{BannerColor, TaskState};
     use nix::sys::signal::{kill, Signal};
     use nix::sys::termios::{tcgetattr, tcsetattr, SetArg};
@@ -869,6 +869,93 @@ mod tests {
         assert_eq!((quiet, still), (0, 0), "frames were drawn in a loop");
         pty.type_keys(b"\x04");
         assert_eq!(ended(&done), Ok(Exit::Bye));
+    }
+
+    #[test]
+    fn a_size_changed_with_no_signal_is_taken_at_the_next_write_and_the_session_settles() {
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let (caller, _seen) = Fake::new(Pace::Idle, Step::Unchanged);
+        let (events, done) = drive(&pty, caller);
+        let mut model = first(&mut pty);
+        pty.set_size(30, 100);
+        model.term.resize(30, 100);
+        events.blocking_send("sentinel-887-unsignalled").unwrap();
+        assert!(
+            model.until(&mut pty, |t| {
+                t.row(29).contains("Enter send") && showing("sentinel-887-unsignalled")(t)
+            }),
+            "the screen never fit the new size"
+        );
+        let quiet = pty.out.arriving_within(Duration::from_millis(500));
+        assert_eq!(quiet, 0, "frames were drawn in a loop");
+        pty.type_keys(b"\x04");
+        assert_eq!(ended(&done), Ok(Exit::Bye));
+    }
+
+    /// Notes enough to put the report below row 12 of a 24-row window.
+    fn below_the_fold() -> (Page, EntryId) {
+        let mut page = empty();
+        for i in 0..30 {
+            page.store.push_note(&format!("note {i}")).unwrap();
+        }
+        let report = push_report(&mut page.store, "sentinel-887-regrown");
+        (page, report)
+    }
+
+    #[test]
+    fn a_window_shrunk_and_grown_back_unsignalled_marks_nothing_until_a_whole_frame_wrote_it() {
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let (page, report) = below_the_fold();
+        runtime().block_on(async {
+            let mut driver = opened(&pty, page);
+            let mut model = Model::new(24, 80);
+            for rows in [12, 24] {
+                driver.draw().unwrap();
+                pty.set_size(rows, 80);
+                let shown = written(&mut driver).await;
+                assert_eq!(shown, Shown::Changed, "{rows}");
+                driver.shown(shown).unwrap();
+                assert_eq!(driver.conversation.store.is_seen(report), Some(false));
+                model.frame(&mut pty);
+                model.term.resize(usize::from(rows), 80);
+            }
+            driver.draw().unwrap();
+            assert_eq!(written(&mut driver).await, Shown::Whole);
+            driver.shown(Shown::Whole).unwrap();
+            model.frame(&mut pty);
+            assert!(showing("sentinel-887-regrown")(&model.term));
+            assert!(model.term.row(23).contains("Enter send"));
+            assert_eq!(driver.conversation.store.is_seen(report), Some(true));
+        });
+    }
+
+    #[test]
+    fn a_window_whose_size_could_not_be_read_marks_nothing_until_a_whole_frame_wrote_it() {
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let (page, report) = below_the_fold();
+        runtime().block_on(async {
+            let mut driver = opened(&pty, page);
+            let mut model = Model::new(24, 80);
+            driver.draw().unwrap();
+            pty.set_size(0, 0);
+            let shown = written(&mut driver).await;
+            assert_eq!(shown, Shown::Unknown);
+            driver.shown(shown).unwrap();
+            assert!(!driver.dirty, "an unknown size draws again");
+            assert_eq!(driver.conversation.store.is_seen(report), Some(false));
+            model.frame(&mut pty);
+            model.term = Term::new(24, 80);
+            pty.set_size(24, 80);
+            driver.draw().unwrap();
+            assert_eq!(written(&mut driver).await, Shown::Whole);
+            driver.shown(Shown::Whole).unwrap();
+            model.frame(&mut pty);
+            assert!(showing("sentinel-887-regrown")(&model.term));
+            assert_eq!(driver.conversation.store.is_seen(report), Some(true));
+        });
     }
 
     #[test]
