@@ -14,7 +14,6 @@ pub enum LaunchSignatureError {
     Unsigned,
     Algorithm,
     NotKernel,
-    KeyMismatch,
     BadSignature,
     Encoding,
 }
@@ -46,7 +45,6 @@ pub fn verify_launch(
     verify_signed(trust, trust_domain, sig, &msg, now).map_err(|e| match e {
         TaskSignatureError::Algorithm => LaunchSignatureError::Algorithm,
         TaskSignatureError::NotKernel => LaunchSignatureError::NotKernel,
-        TaskSignatureError::KeyMismatch => LaunchSignatureError::KeyMismatch,
         TaskSignatureError::BadSignature => LaunchSignatureError::BadSignature,
         TaskSignatureError::Encoding
         | TaskSignatureError::AgentMismatch
@@ -317,15 +315,12 @@ mod tests {
         let mut unknown = signed.clone();
         unknown.signature.as_mut().unwrap().alg = "ed25519".into();
         assert_eq!(verify(&ca, &unknown), Err(LaunchSignatureError::Algorithm));
-        let mut mismatched = signed.clone();
-        mismatched.signature.as_mut().unwrap().leaf = maknae_proto::Bytes(
+        let mut p384 = signed.clone();
+        p384.signature.as_mut().unwrap().leaf = maknae_proto::Bytes(
             ca.kernel_leaf_der_with_key(&maknae_crypto::rcgen::PKCS_ECDSA_P384_SHA384)
                 .into(),
         );
-        assert_eq!(
-            verify(&ca, &mismatched),
-            Err(LaunchSignatureError::KeyMismatch)
-        );
+        assert_eq!(verify(&ca, &p384), Err(LaunchSignatureError::NotKernel));
         let mut huge = signed;
         huge.params.insert(
             "argv".into(),

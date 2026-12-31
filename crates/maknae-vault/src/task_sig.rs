@@ -18,7 +18,6 @@ pub enum TaskSignatureError {
     TaskMismatch,
     Algorithm,
     NotKernel,
-    KeyMismatch,
     BadSignature,
     Encoding,
 }
@@ -30,7 +29,6 @@ impl std::fmt::Display for TaskSignatureError {
             TaskSignatureError::TaskMismatch => "the addendum names another task",
             TaskSignatureError::Algorithm => "the signature names no plane key algorithm",
             TaskSignatureError::NotKernel => "the signing leaf is not a valid kernel leaf",
-            TaskSignatureError::KeyMismatch => "the signing leaf's key is not the named algorithm",
             TaskSignatureError::BadSignature => "the task signature does not verify",
             TaskSignatureError::Encoding => "the task could not be encoded for verification",
         })
@@ -107,7 +105,7 @@ fn kernel_leaf<'a>(
     now: Duration,
 ) -> Option<X509Certificate<'a>> {
     let verifier =
-        crate::tls::signature_verifier(trust, SanRule::for_plane(Plane::Kernel, trust_domain))
+        crate::tls::control_server_verifier(trust, SanRule::for_plane(Plane::Kernel, trust_domain))
             .ok()?;
     let chain: Vec<CertificateDer<'_>> = sig
         .chain
@@ -166,9 +164,6 @@ pub(crate) fn verify_signed(
 ) -> Result<(), TaskSignatureError> {
     let alg = PlaneKey::parse(&sig.alg).ok_or(TaskSignatureError::Algorithm)?;
     let leaf = kernel_leaf(trust, trust_domain, sig, now).ok_or(TaskSignatureError::NotKernel)?;
-    if !crate::csr::spki_is(leaf.public_key(), alg) {
-        return Err(TaskSignatureError::KeyMismatch);
-    }
     maknae_crypto::signature::verify(
         maknae_crypto::admitted(),
         alg.into(),
@@ -560,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn an_algorithm_that_is_not_the_leafs_key_fails() {
+    fn a_p384_kernel_leaf_is_no_kernels() {
         let k = PlaneKey::MlDsa87;
         let ca = TestCa::new(k);
         let mut signed = sign_task(&ca.kernel(k, None), task("suga")).unwrap();
@@ -570,16 +565,19 @@ mod tests {
         );
         assert_eq!(
             verify(&ca, "suga", &signed),
-            Err(TaskSignatureError::KeyMismatch)
+            Err(TaskSignatureError::NotKernel)
         );
     }
 
     #[test]
-    fn a_leaf_issued_by_a_key_on_a_256_bit_curve_is_no_kernels() {
-        use maknae_crypto::rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384};
+    fn a_leaf_issued_by_any_key_but_ml_dsa_87_is_no_kernels() {
+        use maknae_crypto::rcgen::{
+            PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_ML_DSA_87,
+        };
         let k = PlaneKey::MlDsa87;
         for (alg, want) in [
-            (&PKCS_ECDSA_P384_SHA384, Ok(())),
+            (&PKCS_ML_DSA_87, Ok(())),
+            (&PKCS_ECDSA_P384_SHA384, Err(TaskSignatureError::NotKernel)),
             (&PKCS_ECDSA_P256_SHA256, Err(TaskSignatureError::NotKernel)),
         ] {
             let pinned = TestCa::new(k);
@@ -673,10 +671,6 @@ mod tests {
             (
                 TaskSignatureError::NotKernel,
                 "the signing leaf is not a valid kernel leaf",
-            ),
-            (
-                TaskSignatureError::KeyMismatch,
-                "the signing leaf's key is not the named algorithm",
             ),
             (
                 TaskSignatureError::BadSignature,

@@ -35,18 +35,6 @@ pub fn control_policy() -> Result<&'static Resolved, CryptoError> {
         .map_err(|e| *e)
 }
 
-/// Service work: `preferred` less the 256-bit curves, for the certificate behind a kernel
-/// signature.
-pub fn signature_policy() -> Result<&'static Resolved, CryptoError> {
-    static POLICY: OnceLock<Result<Resolved, CryptoError>> = OnceLock::new();
-    POLICY
-        .get_or_init(|| {
-            crypto_profile_awslc4::resolve(Profile::Preferred, without_256_bit_curves())
-        })
-        .as_ref()
-        .map_err(|e| *e)
-}
-
 fn without_256_bit_curves() -> Options {
     let mut options = Options::default();
     options.refuse_256_bit_curves = true;

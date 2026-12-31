@@ -439,11 +439,11 @@ mod tests {
         let id = TaskId([0x29; 16]);
         let line = describe(&DriverEvent::Ended {
             task: Some(id),
-            ending: Ending::Unverified(VerifyClass::Key),
+            ending: Ending::Unverified(VerifyClass::NotKernel),
         })
         .unwrap();
         assert!(line.contains(&id.to_string()), "{line}");
-        assert!(line.contains("Unverified(Key)"), "{line}");
+        assert!(line.contains("Unverified(NotKernel)"), "{line}");
         assert_eq!(
             describe(&DriverEvent::Ended {
                 task: None,
