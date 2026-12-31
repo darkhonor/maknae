@@ -181,7 +181,6 @@ fn wrap_rows(
 }
 
 /// The rows `text` shows at `width`, made as an entry's are, into `out` (cleared first).
-#[cfg_attr(not(test), expect(dead_code, reason = "#887: the view's input rows"))]
 pub(crate) fn text_rows(text: &str, width: u16, out: &mut Vec<Row>) {
     out.clear();
     wrap_rows(
@@ -196,7 +195,6 @@ pub(crate) fn text_rows(text: &str, width: u16, out: &mut Vec<Row>) {
 
 /// Hands each character `row` of `text` shows to `put`, with the offset in
 /// `text` of the character it is shown for, until `put` says stop.
-#[cfg_attr(not(test), expect(dead_code, reason = "#887: the view's input rows"))]
 pub(crate) fn draw_text(text: &str, row: &Row, put: &mut dyn FnMut(usize, char) -> Flow) {
     let end = row.span.end;
     text_chars(text, row.from, &mut |at, c| {
@@ -229,7 +227,6 @@ pub(crate) struct Row {
     from: Mark,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "#887: the view's input rows"))]
 impl Row {
     /// The offset in the source text of the character the row starts in.
     pub(crate) fn source(&self) -> usize {
@@ -485,11 +482,6 @@ impl Page {
         } else {
             record.drawn = Some(drawn);
         }
-    }
-
-    /// The entries from `first` to `last` were drawn whole.
-    pub(crate) fn mark_seen(&mut self, first: EntryId, last: EntryId) {
-        self.store.seen(first, last);
     }
 
     fn index(&mut self, id: EntryId, width: u16) -> Option<&WrapIndex> {

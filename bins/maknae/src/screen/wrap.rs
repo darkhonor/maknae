@@ -117,6 +117,7 @@ fn taken(row: Option<Fill>, unit: &Unit<'_>, width: u16) -> Option<Fill> {
     fill.take(unit, width, width).then_some(fill)
 }
 
+#[cfg(test)]
 pub fn rows_for(text: &str, width: u16, out: &mut Vec<RowSpan>) {
     out.clear();
     let mut wrapper = Wrapper::new(width, 0);

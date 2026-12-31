@@ -62,7 +62,6 @@ pub(crate) enum Glyph {
     Warning,
     LinkUp,
     LinkDown,
-    Separator,
     Thumb,
     Track,
     Arrow,
@@ -120,7 +119,6 @@ impl Look {
             Glyph::Warning => ("! ", "! "),
             Glyph::LinkUp => ("●", "•"),
             Glyph::LinkDown => ("▲", "▲"),
-            Glyph::Separator => ("│", "│"),
             Glyph::Thumb => ("┃", "█"),
             Glyph::Track => ("│", "│"),
             Glyph::Arrow => ("→", ">"),
@@ -236,7 +234,7 @@ mod tests {
         Role::Logo(5),
     ];
     /// Each glyph, as drawn and on a console.
-    const GLYPHS: [(Glyph, &str, &str); 13] = [
+    const GLYPHS: [(Glyph, &str, &str); 12] = [
         (Glyph::Prompt, "❯ ", "> "),
         (Glyph::Request, "┃ ", "> "),
         (Glyph::ReportBar, "│ ", "│ "),
@@ -244,7 +242,6 @@ mod tests {
         (Glyph::Warning, "! ", "! "),
         (Glyph::LinkUp, "●", "•"),
         (Glyph::LinkDown, "▲", "▲"),
-        (Glyph::Separator, "│", "│"),
         (Glyph::Thumb, "┃", "█"),
         (Glyph::Track, "│", "│"),
         (Glyph::Arrow, "→", ">"),

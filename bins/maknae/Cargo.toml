@@ -68,7 +68,7 @@ rpassword = "7"
 # The SHA-256 maknaed hashes bindings.yaml's section with, so `policy sync` can compare it to the mirror's base.
 maknae-crypto = { path = "../../crates/maknae-crypto" }
 # The session screen's display-width table (#630). Exact pin: a table change moves
-# every wrap point and the column budget of every row the composer writes, so it
+# every wrap point and the column budget of every row the screen places, so it
 # is a reviewed change, not a lockfile drift. Ratatui's crates turn `cjk` on; it
 # adds `width_cjk` and leaves `width` unchanged.
 unicode-width = { version = "=0.2.3", default-features = false }

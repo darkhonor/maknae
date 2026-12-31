@@ -81,7 +81,6 @@ impl Editor {
     }
 
     /// Moves on every change of the text, never on a move of the cursor.
-    #[cfg_attr(not(test), expect(dead_code, reason = "#887: the view's input rows"))]
     pub(crate) fn revision(&self) -> u64 {
         self.revision
     }

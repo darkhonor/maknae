@@ -1,19 +1,14 @@
 //! The session screen (#630), over `maknae-client`'s conversation: key decoding,
 //! the line editor, rows and which of them were drawn, escaping, wrapping, the
-//! frame composer and the terminal driver, with the plain-line reader and writer
-//! for a session without a terminal.
+//! viewport, the Ratatui screen and the terminal driver, with the plain-line
+//! reader and writer for a session without a terminal.
 pub(crate) mod editor;
 pub(crate) mod escape;
-pub(crate) mod frame;
 pub(crate) mod keys;
 pub(crate) mod plain;
 pub(crate) mod rows;
 pub(crate) mod run;
 pub(crate) mod term;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "#887: the session moves onto this")
-)]
 pub(crate) mod tui;
 pub(crate) mod viewport;
 pub(crate) mod wrap;
@@ -27,13 +22,6 @@ use term::TermError;
 pub(crate) fn dup(fd: BorrowedFd<'_>, err: fn(Errno) -> TermError) -> Result<OwnedFd, TermError> {
     fd.try_clone_to_owned()
         .map_err(|e| err(Errno::from_raw(e.raw_os_error().unwrap_or(0))))
-}
-
-/// The header row: `left` from the first column, `right` against the last.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub struct HeaderLine {
-    pub left: String,
-    pub right: String,
 }
 
 /// The connection and the standing, as the header names them: one at a time.
@@ -77,9 +65,10 @@ pub struct MenuItem {
     pub help: String,
 }
 
-/// The screen's caller: what its header says and which commands a `/` offers.
-pub trait Commands {
-    fn header(&self) -> HeaderLine;
+/// The screen's caller: what its header and task line are worded from, and
+/// which commands a `/` offers.
+pub(crate) trait Commands {
+    fn summary(&self) -> Summary;
     fn menu(&self, prefix: &str) -> Vec<MenuItem>;
 }
 
@@ -116,10 +105,8 @@ pub(crate) mod testing {
         pub(crate) cursor: (usize, usize),
         pub(crate) cursor_shown: bool,
         spans: Vec<Vec<u8>>,
-        erased: Vec<bool>,
         emoji_wide: bool,
         wider: &'static [(char, usize)],
-        composer: bool,
         in_frame: bool,
         style: String,
         last_cell: Option<(usize, usize)>,
@@ -139,10 +126,8 @@ pub(crate) mod testing {
                 cursor: (0, 0),
                 cursor_shown: true,
                 spans: vec![vec![HEAD; cols]; rows],
-                erased: vec![false; rows],
                 emoji_wide: false,
                 wider: &[],
-                composer: false,
                 in_frame: false,
                 style: String::new(),
                 last_cell: None,
@@ -197,7 +182,6 @@ pub(crate) mod testing {
             for row in &mut self.spans {
                 row.resize(cols, HEAD);
             }
-            self.erased.resize(rows, false);
             self.cursor = (self.cursor.0.min(rows - 1), self.cursor.1.min(cols - 1));
             self.last_cell = None;
             self.at_end = false;
@@ -236,29 +220,14 @@ pub(crate) mod testing {
         fn sequence(&mut self, seq: &str) {
             let (rows, cols) = self.rows_cols();
             match seq {
-                "2J" | "?25h" | "?25l" | "?1049h" | "?1049l" | "?7l" | "?7h" | "?2004h"
-                | "?2004l" | "?1007h" | "?1007l"
-                    if self.composer =>
-                {
-                    panic!("foreign sequence ESC[{seq}")
-                }
                 "?2026h" => self.in_frame = true,
                 "?2026l" => self.in_frame = false,
                 "?25h" => self.cursor_shown = true,
                 "?25l" => self.cursor_shown = false,
                 "?1049h" | "2J" => self.clear(),
                 "?1049l" | "?7l" | "?7h" | "?2004h" | "?2004l" | "?1007h" | "?1007l" => {}
-                "K" => {
-                    let (r, c0) = self.cursor;
-                    for c in c0..cols {
-                        self.unlink(r, c);
-                        self.cells[r][c].clear();
-                        self.styles[r][c].clear();
-                    }
-                    self.erased[r] = true;
-                }
                 "0m" => self.style.clear(),
-                s if s.starts_with("0;") && s.ends_with('m') && !self.composer => {
+                s if s.starts_with("0;") && s.ends_with('m') => {
                     self.style.clear();
                     self.style.push_str(&s[2..]);
                     self.style.push('|');
@@ -270,15 +239,6 @@ pub(crate) mod testing {
                     self.cursor = (r - 1, c - 1);
                     self.last_cell = None;
                     self.at_end = false;
-                }
-                s if s == "7m"
-                    || s == "30m"
-                    || s == "97m"
-                    || (s.len() == 3 && s.starts_with('4'))
-                    || s.starts_with("48;2;") =>
-                {
-                    self.style.push_str(s);
-                    self.style.push('|');
                 }
                 s => panic!("foreign sequence ESC[{s}"),
             }
@@ -293,7 +253,6 @@ pub(crate) mod testing {
                 wider: self.wider,
                 in_frame: self.in_frame,
                 style: std::mem::take(&mut self.style),
-                erased: std::mem::take(&mut self.erased),
                 pending: std::mem::take(&mut self.pending),
                 ..Term::new(rows, cols)
             };
@@ -366,38 +325,50 @@ pub(crate) mod testing {
         }
     }
 
-    /// One whole frame of the composer's in a terminal of `rows` by `cols`:
-    /// every row erased and nothing after the frame.
-    pub(crate) fn emulate(bytes: &[u8], rows: usize, cols: usize) -> Term {
-        let mut t = Term::new(rows, cols);
-        t.composer = true;
-        t.feed(bytes);
-        assert!(t.pending.is_empty(), "cut sequence");
-        assert!(t.erased.iter().all(|e| *e), "a row was never erased");
-        assert!(bytes.ends_with(FRAME_END), "bytes after the frame");
-        assert_eq!(
-            bytes
-                .windows(FRAME_END.len())
-                .filter(|w| *w == FRAME_END)
-                .count(),
-            1,
-            "bytes after the frame"
-        );
-        t
+    /// The terminal as the bytes the pty has given so far draw it.
+    pub(crate) struct Model {
+        pub(crate) term: Term,
+        pub(crate) fed: usize,
     }
 
-    #[test]
-    fn the_composers_frame_may_hold_no_mode_clear_cursor_or_joined_style() {
-        let frame = |seq: &str| format!("\x1b[?2026h\x1b[1;1H\x1b[K{seq}\x1b[?2026l");
-        emulate(frame("\x1b[0m").as_bytes(), 1, 4);
-        for seq in [
-            "2J", "?25h", "?25l", "?1049h", "?1049l", "?7l", "?7h", "?2004h", "?2004l", "?1007h",
-            "?1007l", "0;1m",
-        ] {
-            let bytes = frame(&format!("\x1b[{seq}"));
-            let taken = std::panic::catch_unwind(|| emulate(bytes.as_bytes(), 1, 4));
-            assert!(taken.is_err(), "{seq}");
+    impl Model {
+        pub(crate) fn new(rows: usize, cols: usize) -> Model {
+            Model {
+                term: Term::new(rows, cols),
+                fed: 0,
+            }
         }
+
+        pub(crate) fn frame(&mut self, pty: &mut Pty) {
+            assert!(pty.out.wait_for(FRAME_END), "no frame within 10 s");
+            self.catch_up(pty);
+        }
+
+        pub(crate) fn catch_up(&mut self, pty: &Pty) {
+            let upto = pty.out.upto();
+            self.term.feed(&upto[self.fed..]);
+            self.fed = upto.len();
+        }
+
+        /// Takes each frame as it ends until the terminal `shows` what is
+        /// asked; false once [`WAIT`] has passed.
+        pub(crate) fn until(&mut self, pty: &mut Pty, shows: impl Fn(&Term) -> bool) -> bool {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                self.catch_up(pty);
+                if shows(&self.term) {
+                    return true;
+                }
+                if Instant::now() >= deadline || !pty.out.wait_for(FRAME_END) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Whether any row of `term` holds `text`.
+    pub(crate) fn showing(text: &str) -> impl Fn(&Term) -> bool + '_ {
+        move |term| term.rows().iter().any(|row| row.contains(text))
     }
 
     static ONE_SESSION: Mutex<()> = Mutex::new(());

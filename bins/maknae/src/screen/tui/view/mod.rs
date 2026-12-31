@@ -17,7 +17,7 @@ use std::iter::{once, repeat_n};
 use std::ops::Range;
 use zeroize::Zeroizing;
 
-pub(crate) use crate::screen::frame::TOO_SMALL;
+const TOO_SMALL: &str = "terminal too small";
 
 pub(crate) const MIN_COLS: u16 = 40;
 /// Logo 2, rule 1, conversation 3, input box 3, bottom row 1.

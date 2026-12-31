@@ -1,5 +1,5 @@
 use super::text::{self, Words};
-use crate::screen::{Counts, HeaderLine, HeaderState, Summary};
+use crate::screen::{Counts, HeaderState, Summary};
 use maknae_client::{Answer, Book, Conversation, Entered, Failure, Link, Op, Standing};
 use maknae_proto::BoardUnseen;
 use zeroize::Zeroizing;
@@ -11,7 +11,7 @@ pub(crate) const SPIN_MS: u64 = 100;
 pub(crate) struct Session {
     book: Book,
     words: Words,
-    status: Vec<String>,
+    /// The last clock reading.
     now: u64,
 }
 
@@ -26,7 +26,6 @@ impl Session {
         Session {
             book: Book::new(standing, announce),
             words: Words::new(agent),
-            status: Vec::new(),
             now: 0,
         }
     }
@@ -39,27 +38,10 @@ impl Session {
         &self.words
     }
 
-    /// One row per shown task, its indicator as at the last clock reading.
-    pub(crate) fn status(&self) -> &[String] {
-        &self.status
-    }
-
-    pub(crate) fn header(&self) -> HeaderLine {
-        let summary = self.summary();
-        let right = match summary.reports_waiting {
-            0 if summary.notice_waiting => "a notice is waiting: scroll down to read on".into(),
-            0 => String::new(),
-            1 => "1 report waiting: scroll down to read on".into(),
-            n => format!("{n} reports waiting: scroll down to read on"),
-        };
-        HeaderLine {
-            left: format!(
-                "{} · {}",
-                self.words.agent(),
-                text::header_state(summary.state)
-            ),
-            right,
-        }
+    /// The tasks shown, newest last.
+    #[cfg(test)]
+    pub(crate) fn tasks(&self) -> Vec<maknae_client::TaskLine> {
+        self.book.tasks()
     }
 
     pub(crate) fn summary(&self) -> Summary {
@@ -109,7 +91,7 @@ impl Session {
         conv: &mut Conversation,
     ) -> Entered {
         let entered = self.book.enter(line, now, conv);
-        self.render(now);
+        self.now = now;
         entered
     }
 
@@ -128,7 +110,7 @@ impl Session {
         conv: &mut Conversation,
     ) {
         self.book.done(answer, now, conv);
-        self.render(now);
+        self.now = now;
     }
 
     pub(crate) fn unseen(&mut self, unseen: BoardUnseen, conv: &mut Conversation) {
@@ -140,24 +122,13 @@ impl Session {
     pub(crate) fn tick(&mut self, now: u64, conv: &mut Conversation) -> bool {
         let changed = self.book.tick(now, conv);
         let turned = now / SPIN_MS != self.now / SPIN_MS;
-        self.render(now);
+        self.now = now;
         changed || turned && self.book.tasks().iter().any(|t| t.running)
     }
 
-    /// The login ended. No tick follows, so the status rows are cleared here.
+    /// The login ended.
     pub(crate) fn stop(&mut self, conv: &mut Conversation) {
         self.book.signed_out(conv);
-        self.render(self.now);
-    }
-
-    fn render(&mut self, now: u64) {
-        self.now = now;
-        self.status = self
-            .book
-            .tasks()
-            .iter()
-            .map(|task| self.words.status(task, now))
-            .collect();
     }
 
     pub(crate) fn animating(&self) -> bool {
@@ -247,7 +218,11 @@ mod tests {
     #[test]
     fn a_tick_with_only_a_held_task_is_false_though_the_spinner_would_turn() {
         let (mut session, mut conv) = session_with(TaskState::Held);
-        assert_eq!(session.status(), ["· #1 held 0:00"]);
+        let newest = session.summary().newest.unwrap();
+        assert_eq!(
+            (text::task_words(&newest), newest.running),
+            ("#1 held 0:00".into(), false)
+        );
         assert!(!session.tick(SPIN_MS, &mut conv));
         let (mut session, mut conv) = session_with(TaskState::Working);
         assert!(session.tick(SPIN_MS, &mut conv));

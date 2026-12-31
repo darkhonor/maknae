@@ -98,7 +98,6 @@ pub(crate) fn task_words(task: &TaskLine) -> String {
 }
 
 /// A notice that needs the person: one the screen marks as a warning.
-#[cfg_attr(not(test), expect(dead_code, reason = "#887: the view's gutter"))]
 pub(crate) fn warns(notice: &Notice) -> bool {
     match notice {
         Notice::Held(_)
@@ -461,11 +460,6 @@ impl Words {
             }
             Body::Notice(notice) => self.notice(&mut out, notice),
         }
-    }
-
-    /// A shown task's status row, its indicator as at `at_ms`.
-    pub(crate) fn status(&self, task: &TaskLine, at_ms: u64) -> String {
-        collect(|out| out.status(task, at_ms))
     }
 
     fn head(&self, out: &mut Out<'_>, task: u32, away: bool) {

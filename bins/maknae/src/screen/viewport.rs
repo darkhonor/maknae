@@ -37,23 +37,15 @@ struct Hold {
 #[derive(Debug, Default)]
 pub struct Viewport {
     anchor: Option<Hold>,
+    /// The hold [`Viewport::top`] let go of for a frame not yet known shown.
+    released: Option<Hold>,
     width: u16,
     height: u16,
-    /// Counts [`Page::lead`] in an item's rows.
-    spaced: bool,
 }
 
 impl Viewport {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    #[cfg_attr(not(test), expect(dead_code, reason = "#887: the session's viewport"))]
-    pub(crate) fn spaced() -> Self {
-        Self {
-            spaced: true,
-            ..Self::default()
-        }
     }
 
     /// The size of the region the next [`Viewport::top`] and scrolls work in.
@@ -62,7 +54,6 @@ impl Viewport {
         self.height = height;
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "#887: the view's bottom row"))]
     pub(crate) fn following(&self) -> bool {
         self.anchor.is_none()
     }
@@ -86,6 +77,7 @@ impl Viewport {
     /// stays held, at most at the last page, until [`Viewport::top`] finds
     /// the rest fits the region drawn.
     pub fn scroll(&mut self, conv: &mut Page, by: Scroll) {
+        self.released = None;
         let (rows, height) = (self.rows(), u32::from(self.height));
         let keep = self.anchor.is_some() && matches!(by, Scroll::Down(_) | Scroll::PageDown);
         let to = match by {
@@ -130,9 +122,20 @@ impl Viewport {
                 self.anchor = Some(rows.hold(conv, pos));
                 return Some(pos);
             }
-            self.anchor = None;
+            self.released = self.anchor.take();
         }
         self.bottom(conv)
+    }
+
+    /// The frame drawn was shown as drawn: a hold it let go of is gone.
+    pub(crate) fn shown(&mut self) {
+        self.released = None;
+    }
+
+    /// The frame drawn was not known shown: a hold it let go of, and no scroll
+    /// since, is taken again for the next frame to decide.
+    pub(crate) fn not_shown(&mut self) {
+        self.anchor = self.anchor.or(self.released.take());
     }
 
     /// The first row of the last page.
@@ -147,36 +150,24 @@ impl Viewport {
     }
 
     fn rows(&self) -> Rows {
-        Rows {
-            width: self.width,
-            spaced: self.spaced,
-        }
+        Rows { width: self.width }
     }
 }
 
-/// How an item's rows are counted: its text rows at `width`, after Maknae's own when `spaced`.
+/// How an item's rows are counted: Maknae's own, then its text rows at `width`.
 #[derive(Clone, Copy)]
 struct Rows {
     width: u16,
-    spaced: bool,
 }
 
 impl Rows {
-    fn lead(self, conv: &Page, item: EntryId) -> u32 {
-        if self.spaced {
-            conv.lead(item).rows()
-        } else {
-            0
-        }
-    }
-
     fn shown(self, conv: &mut Page, item: EntryId) -> u32 {
-        self.lead(conv, item) + conv.item_rows(item, self.width)
+        conv.lead(item).rows() + conv.item_rows(item, self.width)
     }
 
     /// The row `hold` keeps, as the item now shows.
     fn pos(self, conv: &mut Page, hold: Hold) -> Pos {
-        let lead = self.lead(conv, hold.item);
+        let lead = conv.lead(hold.item).rows();
         let row = match hold.at {
             At::Lead(n) => lead - n.min(lead),
             At::Text(r) => lead + r.min(conv.item_rows(hold.item, self.width).saturating_sub(1)),
@@ -188,7 +179,7 @@ impl Rows {
     }
 
     fn hold(self, conv: &Page, pos: Pos) -> Hold {
-        let lead = self.lead(conv, pos.item);
+        let lead = conv.lead(pos.item).rows();
         let at = match pos.row.checked_sub(lead) {
             Some(row) => At::Text(row),
             None => At::Lead(lead - pos.row),
@@ -390,7 +381,7 @@ mod tests {
             .iter()
             .map(|t| conv.store.push_note(&t.repeat(64)).unwrap())
             .collect();
-        conv.mark_seen(ids[0], ids[2]);
+        conv.store.seen(ids[0], ids[2]);
         let mut v = fitted(40, 4);
         v.scroll(&mut conv, Scroll::Top);
         assert_eq!(region(&mut v, &mut conv)[0], "a".repeat(40));
@@ -456,7 +447,7 @@ mod tests {
             }
             (tops, v)
         };
-        let (up, v) = steps(Viewport::spaced(), &mut conv, Scroll::Up(1), 6);
+        let (up, v) = steps(Viewport::new(), &mut conv, Scroll::Up(1), 6);
         assert_eq!(
             up,
             [
@@ -483,8 +474,6 @@ mod tests {
         );
         let (_, v) = steps(v, &mut conv, Scroll::Down(1), 1);
         assert!(v.following());
-        let (up, _) = steps(Viewport::new(), &mut conv, Scroll::Up(1), 2);
-        assert_eq!(up, [at(report, 1), at(report, 0), at(n4, 0)]);
     }
 
     #[test]
@@ -494,7 +483,7 @@ mod tests {
         let note = conv.store.push_note("a\nb\nc").unwrap();
         conv.store.push_note("tail").unwrap();
         let held = |conv: &mut Page, down| {
-            let mut v = Viewport::spaced();
+            let mut v = Viewport::new();
             v.fit(40, 2);
             v.scroll(conv, Scroll::Top);
             v.scroll(conv, Scroll::Down(down));
@@ -513,6 +502,42 @@ mod tests {
         assert_eq!(second.top(&mut conv), Some(Pos { item: note, row: 1 }));
         assert_eq!(region(&mut second, &mut conv)[0], "b");
         assert!(!blank.following() && !second.following());
+    }
+
+    #[test]
+    fn a_hold_let_go_of_comes_back_until_its_frame_is_shown_and_a_scroll_wins() {
+        let mut conv = lines(30);
+        let let_go = |conv: &mut Page| {
+            let mut v = fitted(40, 8);
+            v.scroll(conv, Scroll::Up(2));
+            assert_eq!(region(&mut v, conv)[0], "line 20");
+            v.fit(40, 10);
+            v.top(conv);
+            assert!(v.following());
+            v
+        };
+        let mut v = let_go(&mut conv);
+        v.not_shown();
+        assert!(!v.following());
+        v.fit(40, 8);
+        assert_eq!(region(&mut v, &mut conv)[0], "line 20");
+        let mut v = let_go(&mut conv);
+        v.shown();
+        v.not_shown();
+        assert!(v.following());
+        let mut v = let_go(&mut conv);
+        v.scroll(&mut conv, Scroll::Down(1));
+        v.not_shown();
+        assert!(v.following());
+        let mut v = let_go(&mut conv);
+        v.not_shown();
+        v.not_shown();
+        v.top(&mut conv);
+        assert!(v.following(), "the rest fits the region again");
+        v.not_shown();
+        v.shown();
+        v.not_shown();
+        assert!(!v.following(), "taken back once, a hold is the view's own");
     }
 
     #[test]

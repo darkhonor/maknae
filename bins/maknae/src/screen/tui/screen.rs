@@ -195,8 +195,8 @@ mod tests {
     use super::*;
     use crate::screen::term::{ENTER, LEAVE, LEAVE_WAIT};
     use crate::screen::testing::{
-        modes, one_session, pty, resumed, stopped, stopped_restored_then_continued, Child, Pty,
-        Term, CHILD, FRAME_END, JOB, PROMPTLY, WAIT,
+        modes, one_session, pty, resumed, stopped, stopped_restored_then_continued, Child, Model,
+        Pty, Term, CHILD, FRAME_END, JOB, PROMPTLY, WAIT,
     };
     use crate::screen::tui::encode::frame_capacity;
     use crate::screen::tui::place::place_row;
@@ -248,32 +248,6 @@ mod tests {
         rt.block_on(async { tokio::time::timeout(WAIT, screen.written(session)).await })
             .expect("the writer finished within 10 s")
             .unwrap()
-    }
-
-    /// The terminal as the bytes the pty has given so far draw it.
-    struct Model {
-        term: Term,
-        fed: usize,
-    }
-
-    impl Model {
-        fn new(rows: usize, cols: usize) -> Model {
-            Model {
-                term: Term::new(rows, cols),
-                fed: 0,
-            }
-        }
-
-        fn frame(&mut self, pty: &mut Pty) {
-            assert!(pty.out.wait_for(FRAME_END), "no frame within 10 s");
-            self.catch_up(pty);
-        }
-
-        fn catch_up(&mut self, pty: &Pty) {
-            let upto = pty.out.upto();
-            self.term.feed(&upto[self.fed..]);
-            self.fed = upto.len();
-        }
     }
 
     struct Open {

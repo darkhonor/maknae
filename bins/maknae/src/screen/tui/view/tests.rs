@@ -66,7 +66,7 @@ impl Fixture {
             },
             summary: summary(HeaderState::Connected),
             page: Page::new(Conversation::new(1 << 16, 4096), Words::new("hobi")),
-            viewport: Viewport::spaced(),
+            viewport: Viewport::new(),
             editor: Editor::new(1 << 12),
             menu: Vec::new(),
         }
@@ -1865,10 +1865,10 @@ fn the_dropped_notice_heads_the_conversation_once_output_is_dropped() {
     let mut f = Fixture::new(TRUE);
     f.page = Page::new(Conversation::new(64 * 3, 64), Words::new("hobi"));
     let a = f.page.store.push_note(&"a".repeat(64)).unwrap();
-    f.page.mark_seen(a, a);
+    f.page.store.seen(a, a);
     for i in 0..2 {
         let id = f.page.store.push_note(&format!("{i}").repeat(64)).unwrap();
-        f.page.mark_seen(id, id);
+        f.page.store.seen(id, id);
     }
     let new = f.page.store.push_note("new").unwrap();
     assert!(f.page.store.dropped_earlier());
