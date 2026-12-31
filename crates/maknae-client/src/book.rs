@@ -913,10 +913,7 @@ impl Book {
             (Asked::Poll { from, pages }, Ok(Answer::Page(page))) => {
                 self.polled(from, pages, page, now, conv)
             }
-            (Asked::Poll { .. }, Err(_)) => {
-                self.sweep = None;
-                self.reread = true;
-            }
+            (Asked::Poll { .. }, Err(_)) => self.poll_failed(now),
             (Asked::ListAll { opening }, Ok(Answer::Tasks(all))) => {
                 self.listed(opening, all, now, conv)
             }
@@ -925,7 +922,7 @@ impl Book {
             }
             (Asked::ListAll { opening: true }, Err(_)) => match &mut self.plan {
                 Plan::Cursor(_) => self.reread = true,
-                Plan::Named(named) => named.idle(now),
+                Plan::Named(named) => named.list_failed(now),
             },
             (asked @ (Asked::Ack { .. } | Asked::Read | Asked::Inbox), answer) => {
                 self.named_done(asked, answer, now, conv)
@@ -981,13 +978,28 @@ impl Book {
             (Asked::Stop(n), Err(e)) => self.steer_failed(Sent::Stop(n), &e, conv),
             (Asked::Drop(n), Err(e)) => self.steer_failed(Sent::Drop(n), &e, conv),
             (Asked::StopAll, Err(e)) => self.steer_failed(Sent::StopAll, &e, conv),
-            (_, Ok(_)) => {
+            (asked, Ok(_)) => {
                 self.connection = Link::Unreadable;
                 self.say(conv, Notice::UnexpectedAnswer);
-                self.reread = true;
+                match (asked, &mut self.plan) {
+                    (Asked::ListAll { opening: true }, Plan::Named(named)) => {
+                        named.list_failed(now)
+                    }
+                    (Asked::Poll { .. }, _) => self.poll_failed(now),
+                    _ => self.reread = true,
+                }
             }
         }
         self.refresh(now);
+    }
+
+    /// The tasks are polled again; under the named plan no sooner than [`COLLECT_IDLE_MS`].
+    fn poll_failed(&mut self, now: u64) {
+        self.sweep = None;
+        self.reread = true;
+        if matches!(self.plan, Plan::Named(_)) {
+            self.next_poll = now + COLLECT_IDLE_MS;
+        }
     }
 
     /// The person's board has `unseen` posts not yet seen; none is not said.

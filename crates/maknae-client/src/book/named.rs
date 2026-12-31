@@ -59,6 +59,12 @@ impl Named {
         self.not_before = now + COLLECT_IDLE_MS;
     }
 
+    /// A list of the tasks failed: it is asked again, no sooner than [`COLLECT_IDLE_MS`].
+    pub(super) fn list_failed(&mut self, now: u64) {
+        self.idle(now);
+        self.relist = true;
+    }
+
     pub(super) fn placed(&mut self, report: &TaskReportView, id: EntryId) {
         self.placed.push_back(Placed {
             task: report.task.clone(),
@@ -371,8 +377,8 @@ impl Book {
             let before = self
                 .tasks
                 .iter()
-                .take(adopting.numbered)
-                .any(|t| t.task == view.task);
+                .enumerate()
+                .any(|(at, t)| t.task == view.task && (at < adopting.numbered || t.mine));
             if !past || before || !(adopting.read || open) {
                 continue;
             }
@@ -1627,5 +1633,74 @@ mod tests {
         let mut run = Run::opened(vec![view(1, 1, TaskState::Working)]);
         let polls = run.run_until(10_000, 100, |_| page(vec![view(1, 1, TaskState::Working)]));
         assert_eq!(polls.len(), 11, "at 0 and each second to 10 s: {polls:?}");
+    }
+
+    #[test]
+    fn a_lost_submit_is_adopted_though_a_later_submit_was_accepted_before_the_re_read() {
+        let mut run = Run::opened(vec![]);
+        run.lose_submit();
+        run.submit(6, 6);
+        assert!(matches!(run.next(), Some(Kind::Poll(_))));
+        run.answer(page(vec![
+            view(5, 5, TaskState::Reported),
+            view(6, 6, TaskState::Working),
+        ]));
+        assert!(here(&run, 5), "the lost one");
+        assert!(run.task_of(5).mine);
+        assert_eq!(run.next(), Some(read(5)));
+    }
+
+    #[test]
+    fn polls_refused_after_a_refused_submit_are_asked_at_most_every_five_seconds() {
+        for wrong in [false, true] {
+            let mut run = Run::opened(vec![]);
+            run.lose_submit();
+            let start = run.now;
+            let polls = run.run_until(start + MINUTE, 100, |_| {
+                if wrong {
+                    tasks(vec![])
+                } else {
+                    Err(REFUSED)
+                }
+            });
+            assert!(
+                polls.iter().all(|k| matches!(k, Kind::Poll(_))),
+                "{polls:?}"
+            );
+            assert!((12..=13).contains(&polls.len()), "{wrong}: {}", polls.len());
+            assert!(run.book.tasks().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_relist_whose_list_fails_is_asked_again_after_five_seconds() {
+        let idle = crate::book::COLLECT_IDLE_MS;
+        let mut run = Run::opened(vec![]);
+        run.book.relist();
+        assert_eq!(run.next(), Some(Kind::ListAll));
+        run.answer(Err(REFUSED));
+        run.wait(idle - 1);
+        assert_eq!(run.next(), None);
+        run.wait(1);
+        assert_eq!(run.next(), Some(Kind::ListAll));
+    }
+
+    #[test]
+    fn a_list_answered_with_something_else_is_a_failed_list() {
+        let idle = crate::book::COLLECT_IDLE_MS;
+        let mut run = Run::named(Numbers::default(), Conversation::new(1 << 20, 4096));
+        let wrong = |run: &mut Run| {
+            assert_eq!(run.next(), Some(Kind::ListAll));
+            run.answer(page(vec![]));
+            assert_eq!(run.notices().last(), Some(&Notice::UnexpectedAnswer));
+            run.wait(idle - 1);
+            assert_eq!(run.next(), None);
+            run.wait(1);
+            assert_eq!(run.next(), Some(Kind::ListAll));
+        };
+        wrong(&mut run);
+        run.answer(tasks(vec![]));
+        run.book.relist();
+        wrong(&mut run);
     }
 }
