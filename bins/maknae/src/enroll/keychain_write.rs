@@ -43,6 +43,7 @@ fn item_shape_error(e: maknae_vault::VaultError, shape: EnrollError) -> EnrollEr
 
 pub(crate) fn validate_item_content(plane: KeychainPlane, s: &str) -> Result<(), EnrollError> {
     match plane {
+        KeychainPlane::Daemon => validate_secret_id(s),
         KeychainPlane::Egress => maknae_vault::seal_key_from_hex(s)
             .map(drop)
             .map_err(|e| item_shape_error(e, EnrollError::SealKeyShape)),
@@ -62,7 +63,9 @@ pub(crate) fn validate_item_content(plane: KeychainPlane, s: &str) -> Result<(),
 /// The signing identifier `verify_release` pins for an item's trusted binary.
 pub(crate) fn signing_identifier(item: KeychainPlane) -> &'static str {
     match item {
-        KeychainPlane::Graph | KeychainPlane::Issuer => DAEMON_SIGNING_IDENTIFIER,
+        KeychainPlane::Daemon | KeychainPlane::Graph | KeychainPlane::Issuer => {
+            DAEMON_SIGNING_IDENTIFIER
+        }
         KeychainPlane::Egress | KeychainPlane::EgressIdentity => KeychainPlane::Egress.service(),
         KeychainPlane::ProxyIdentity => PROXY_SIGNING_IDENTIFIER,
         KeychainPlane::RootCa | KeychainPlane::ClientIssuer => MAKNAE_SIGNING_IDENTIFIER,
@@ -74,7 +77,7 @@ pub(crate) fn signing_identifier(item: KeychainPlane) -> &'static str {
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn trusted_binary(item: KeychainPlane) -> &'static str {
     match item {
-        KeychainPlane::Graph | KeychainPlane::Issuer => DAEMON_BINARY,
+        KeychainPlane::Daemon | KeychainPlane::Graph | KeychainPlane::Issuer => DAEMON_BINARY,
         KeychainPlane::Egress | KeychainPlane::EgressIdentity => EGRESS_BINARY,
         KeychainPlane::ProxyIdentity => PROXY_BINARY,
         KeychainPlane::RootCa | KeychainPlane::ClientIssuer => MAKNAE_BINARY,
@@ -267,7 +270,8 @@ pub(crate) async fn add_plane_items(
 ) -> Result<(), EnrollError> {
     match plane {
         KeychainPlane::Egress => add_seal_key_items(items, secret).await,
-        KeychainPlane::Graph
+        KeychainPlane::Daemon
+        | KeychainPlane::Graph
         | KeychainPlane::EgressIdentity
         | KeychainPlane::ProxyIdentity
         | KeychainPlane::Issuer
@@ -1221,7 +1225,8 @@ mod tests {
         use maknae_vault::{KeychainPlane, KEYCHAIN_ACCOUNT};
         fn deleted(p: KeychainPlane) -> bool {
             match p {
-                KeychainPlane::Egress
+                KeychainPlane::Daemon
+                | KeychainPlane::Egress
                 | KeychainPlane::EgressIdentity
                 | KeychainPlane::ProxyIdentity
                 | KeychainPlane::Issuer
@@ -1231,6 +1236,7 @@ mod tests {
             }
         }
         let planes = [
+            KeychainPlane::Daemon,
             KeychainPlane::Egress,
             KeychainPlane::Graph,
             KeychainPlane::EgressIdentity,
@@ -1362,6 +1368,29 @@ mod tests {
                 "{plane:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn maknaeds_secret_id_is_one_item_trusted_to_maknaed_alone() {
+        let plane = KeychainPlane::Daemon;
+        assert_eq!(
+            (trusted_binary(plane), signing_identifier(plane)),
+            ("/usr/local/bin/maknaed", "io.maknae.maknaed")
+        );
+        validate_item_content(plane, UUID).unwrap();
+        for bad in ["", "abc", "4F3C2A10-9B7E-4D21-8C55-0A1B2C3D4E5F", "00ff"] {
+            assert!(
+                matches!(
+                    validate_item_content(plane, bad),
+                    Err(EnrollError::SecretIdShape)
+                ),
+                "{bad:?}"
+            );
+        }
+        let items = FakeItems::default();
+        replace_plane_items(&items, plane, UUID).await.unwrap();
+        assert_eq!(items.calls(), ["delete secret-id", "add secret-id"]);
+        assert_eq!(*items.added.borrow(), UUID);
     }
 
     #[test]

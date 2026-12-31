@@ -108,11 +108,11 @@ pub use issuer_key_io::read_issuer_key;
 #[cfg(target_os = "macos")]
 pub use keychain::read_plane_key;
 pub use keychain_policy::{
-    agent_identity_keychain_item, agent_keychain_item, gate, graph_keychain_pointer,
-    issuer_keychain_pointer, parse_pointer, pointer_document, read_agent_gated,
-    read_agent_identity_gated, read_egress_seal_key_gated, read_gated, KeychainDelete,
-    KeychainItem, KeychainPlane, AGENT_IDENTITY_KEYCHAIN_SERVICE, CLI_TOKEN_KEYCHAIN_ITEM,
-    KEYCHAIN_ACCOUNT, KEYCHAIN_ACCOUNT_REST, SYSTEM_KEYCHAIN,
+    agent_identity_keychain_item, agent_keychain_item, daemon_keychain_pointer, gate,
+    graph_keychain_pointer, issuer_keychain_pointer, parse_pointer, pointer_document,
+    read_agent_gated, read_agent_identity_gated, read_egress_seal_key_gated, read_gated,
+    KeychainDelete, KeychainItem, KeychainPlane, AGENT_IDENTITY_KEYCHAIN_SERVICE,
+    CLI_TOKEN_KEYCHAIN_ITEM, KEYCHAIN_ACCOUNT, KEYCHAIN_ACCOUNT_REST, SYSTEM_KEYCHAIN,
 };
 pub use maknae_io::peer_identity::{
     creds_match_listener_uid, creds_match_uid, listener_uid_is, peer_uid_is,
@@ -126,7 +126,7 @@ pub use peer_auth::{ChannelPeer, PeerAuth, Role, SanRule};
 pub use pki_sign::{check_returned, Asked, Clock, Returned, VaultCa, VAULT_CLOCK_ALLOWANCE};
 pub use plane::{agent_uri_san, helper_uri_san, Audience, Plane, PlaneSubject, HELPER_ROLE_PREFIX};
 pub use refusal::crypto_refusal_message;
-pub use seal_key_io::{read_egress_seal_key, read_egress_secret_id};
+pub use seal_key_io::{read_daemon_secret_id, read_egress_seal_key, read_egress_secret_id};
 #[cfg(unix)]
 pub use seal_pub_io::{read_public_issuer, read_seal_pub};
 #[cfg(unix)]
@@ -136,11 +136,12 @@ pub use seal_pub_store::{
 };
 pub use secret_io::read_agent_secret;
 pub use secret_source::{
-    credentials_directory_env, generate_graph_key, graph_key_from_bytes, graph_key_from_hex,
-    issuer_key_from_hex, issuer_sealed_credential, resolve_agent_secret_source,
-    resolve_egress_seal_key_source, resolve_graph_key_source, resolve_issuer_key_source,
-    seal_key_from_hex, seal_key_to_hex, EgressSealKeySource, GraphKeySource, IssuerKeySource,
-    SecretSourceError, AGENT_IDENTITY_KEY_CRED_NAME, CLIENT_ISSUER_KEY_CRED_NAME,
+    credentials_directory_env, daemon_sealed_credential, generate_graph_key, graph_key_from_bytes,
+    graph_key_from_hex, issuer_key_from_hex, issuer_sealed_credential, resolve_agent_secret_source,
+    resolve_daemon_secret_source, resolve_egress_seal_key_source, resolve_graph_key_source,
+    resolve_issuer_key_source, seal_key_from_hex, seal_key_to_hex, DaemonSecretSource,
+    EgressSealKeySource, GraphKeySource, IssuerKeySource, SecretSourceError,
+    AGENT_IDENTITY_KEY_CRED_NAME, CLIENT_ISSUER_KEY_CRED_NAME, DAEMON_SECRET_ID_CRED_NAME,
     EGRESS_IDENTITY_KEY_CRED_NAME, EGRESS_SEAL_KEY_CRED_NAME, EGRESS_SECRET_ID_CRED_NAME,
     GRAPH_KEY_BYTES, GRAPH_KEY_CRED_NAME, HELPER_IDENTITY_KEY_CRED_NAME, ISSUER_KEY_CRED_NAME,
     MAX_AGENT_SECRET_BYTES, MAX_ISSUER_KEY_BYTES, PROXY_IDENTITY_KEY_CRED_NAME,

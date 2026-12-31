@@ -787,7 +787,7 @@ PROBE
     # --- uninstall, asserted --------------------------------------------------
     # Planted: phase 2 never enrolls, so an absence check would pass on nothing.
     local svc app
-    for svc in io.maknae.maknae-egress io.maknae.maknae-egress.identity-key io.maknae.maknae-proxy.identity-key io.maknae.maknaed.issuer io.maknae.maknae.root-ca-key io.maknae.maknae.client-issuer-key; do
+    for svc in io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-egress.identity-key io.maknae.maknae-proxy.identity-key io.maknae.maknaed.issuer io.maknae.maknae.root-ca-key io.maknae.maknae.client-issuer-key; do
         app="${svc#io.maknae.}"
         security add-generic-password -U -a secret-id -s "$svc" -T "/usr/local/bin/${app%%.*}" \
             -w smoke-sentinel /Library/Keychains/System.keychain \
@@ -818,7 +818,7 @@ PROBE
     [ ! -e "/Library/LaunchDaemons/${LABEL}.plist" ] && ok "plist removed" || fail "plist still present"
     [ ! -e /usr/local/lib/maknae ] && ok "FIPS dylib removed" || fail "FIPS dylib still present"
     local src
-    for svc in io.maknae.maknae-egress io.maknae.maknae-egress.identity-key io.maknae.maknae-proxy.identity-key io.maknae.maknaed.issuer io.maknae.maknae.root-ca-key io.maknae.maknae.client-issuer-key; do
+    for svc in io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-egress.identity-key io.maknae.maknae-proxy.identity-key io.maknae.maknaed.issuer io.maknae.maknae.root-ca-key io.maknae.maknae.client-issuer-key; do
         src=0
         security find-generic-password -a secret-id -s "$svc" /Library/Keychains/System.keychain \
             >/dev/null 2>&1 || src=$?

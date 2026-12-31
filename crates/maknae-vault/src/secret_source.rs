@@ -12,6 +12,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+pub const DAEMON_SECRET_ID_CRED_NAME: &str = "maknaed-secret-id";
 pub const EGRESS_SEAL_KEY_CRED_NAME: &str = "maknae-egress-seal-key";
 pub const EGRESS_SECRET_ID_CRED_NAME: &str = "maknae-egress-secret-id";
 pub const EGRESS_IDENTITY_KEY_CRED_NAME: &str = "maknae-egress-identity-key";
@@ -70,6 +71,54 @@ pub(crate) fn resolve_egress_secret_id_source(
         Some(dir) => Ok(dir.join(EGRESS_SECRET_ID_CRED_NAME)),
         None => Err(VaultError::CredentialSource(
             "no egress SecretID source: $CREDENTIALS_DIRECTORY is unset".to_string(),
+        )),
+    }
+}
+
+/// Where `maknaed` reads its Vault SecretID when Vault is the internal CA: its unit's credential,
+/// or the macOS System-keychain item its pointer names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonSecretSource {
+    CredentialsDirectory(PathBuf),
+    Keychain(PathBuf),
+}
+
+/// The sealed SecretID `maknae enroll` writes and the drop-in it writes loads.
+pub fn daemon_sealed_credential(config_dir: &Path) -> PathBuf {
+    config_dir
+        .join("private")
+        .join(format!("{DAEMON_SECRET_ID_CRED_NAME}.cred"))
+}
+
+/// `$CREDENTIALS_DIRECTORY/maknaed-secret-id` when the variable is set, else on macOS the
+/// keychain pointer under `config_dir`; an unset variable off macOS, or an exported-empty one,
+/// is refused.
+pub fn resolve_daemon_secret_source(
+    credentials_dir: Option<&Path>,
+    config_dir: &Path,
+) -> Result<DaemonSecretSource, VaultError> {
+    daemon_secret_source_on(credentials_dir, config_dir, cfg!(target_os = "macos"))
+}
+
+pub(crate) fn daemon_secret_source_on(
+    credentials_dir: Option<&Path>,
+    config_dir: &Path,
+    keychain: bool,
+) -> Result<DaemonSecretSource, VaultError> {
+    match credentials_dir {
+        Some(dir) if dir.as_os_str().is_empty() => Err(VaultError::CredentialSource(
+            "$CREDENTIALS_DIRECTORY is exported but empty — refusing rather than falling through"
+                .to_string(),
+        )),
+        Some(dir) => Ok(DaemonSecretSource::CredentialsDirectory(
+            dir.join(DAEMON_SECRET_ID_CRED_NAME),
+        )),
+        None if keychain => Ok(DaemonSecretSource::Keychain(
+            crate::keychain_policy::daemon_keychain_pointer(config_dir),
+        )),
+        None => Err(VaultError::CredentialSource(
+            "$CREDENTIALS_DIRECTORY is unset; maknaed's Vault SecretID comes only from the credential `sudo maknae enroll` places"
+                .to_string(),
         )),
     }
 }
@@ -759,6 +808,59 @@ mod tests {
         let b = generate_graph_key().unwrap().into_zeroizing();
         assert_ne!(*a, *b);
         assert_ne!(*a, [0u8; GRAPH_KEY_BYTES]);
+    }
+
+    #[test]
+    fn the_daemon_secret_id_comes_from_its_credential_or_the_kernels_keychain_pointer() {
+        let etc = Path::new("/etc/maknae");
+        assert_eq!(DAEMON_SECRET_ID_CRED_NAME, "maknaed-secret-id");
+        assert_eq!(
+            daemon_sealed_credential(etc),
+            PathBuf::from("/etc/maknae/private/maknaed-secret-id.cred")
+        );
+        let unit = Path::new("/run/credentials/maknaed.service");
+        for keychain in [false, true] {
+            assert_eq!(
+                daemon_secret_source_on(Some(unit), etc, keychain).unwrap(),
+                DaemonSecretSource::CredentialsDirectory(PathBuf::from(
+                    "/run/credentials/maknaed.service/maknaed-secret-id"
+                ))
+            );
+        }
+        assert_eq!(
+            daemon_secret_source_on(None, etc, true).unwrap(),
+            DaemonSecretSource::Keychain(PathBuf::from(
+                "/etc/maknae/private/maknaed-secret-id.keychain"
+            ))
+        );
+        assert!(matches!(
+            daemon_secret_source_on(None, etc, false),
+            Err(VaultError::CredentialSource(m)) if m.contains("$CREDENTIALS_DIRECTORY is unset") && m.contains("sudo maknae enroll")
+        ));
+        assert_eq!(
+            resolve_daemon_secret_source(None, etc).is_ok(),
+            cfg!(target_os = "macos"),
+            "only macOS keeps maknaed's SecretID in a keychain"
+        );
+        assert_eq!(
+            resolve_daemon_secret_source(Some(unit), etc).unwrap(),
+            DaemonSecretSource::CredentialsDirectory(unit.join(DAEMON_SECRET_ID_CRED_NAME))
+        );
+    }
+
+    #[test]
+    fn an_exported_empty_credentials_directory_is_refused() {
+        let etc = Path::new("/etc/maknae");
+        for keychain in [false, true] {
+            assert!(
+                matches!(
+                    daemon_secret_source_on(Some(Path::new("")), etc, keychain),
+                    Err(VaultError::CredentialSource(m)) if m.contains("exported but empty")
+                ),
+                "{keychain}"
+            );
+        }
+        assert!(resolve_daemon_secret_source(Some(Path::new("")), etc).is_err());
     }
 
     #[test]

@@ -86,6 +86,20 @@ impl OperatorClient {
         ca_path: &std::path::Path,
         token: MaknaeSecret,
     ) -> Result<Self, VaultError> {
+        Self::in_namespace(url, ca_path, &token, None)
+    }
+
+    /// As [`Self::new`], with every request carrying `X-Vault-Namespace` when `namespace` is
+    /// given.
+    pub fn in_namespace(
+        url: &str,
+        ca_path: &std::path::Path,
+        token: &MaknaeSecret,
+        namespace: Option<&str>,
+    ) -> Result<Self, VaultError> {
+        if let Some(namespace) = namespace {
+            crate::transit::service_mount("Vault namespace", namespace)?;
+        }
         assert_fips_provider()?;
         // The same scheme guard as the two plane clients (self-review round 7
         // found this the one constructor without it): a plaintext address is
@@ -115,6 +129,7 @@ impl OperatorClient {
             // `secrets_login.rs`'s `login_settings` for why that one is a statement
             // against a feature change rather than a live control.
             .identity(None)
+            .namespace(namespace.map(str::to_string))
             .timeout(Some(std::time::Duration::from_secs(30)))
             .build()
             .map_err(|e| {
@@ -481,6 +496,66 @@ mod tests {
               TTL expires, or until it is destroyed by that accessor"
             ]
         );
+    }
+
+    fn ca_file(stub: &crate::stub_vault::StubVault) -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &stub.ca_pem).unwrap();
+        file
+    }
+
+    #[tokio::test]
+    async fn every_request_names_the_namespace_when_one_is_given() {
+        let stub = crate::stub_vault::StubVault::start(|_, path| {
+            match path {
+            "/v1/auth/maknae-approle/role/maknaed/role-id" => {
+                (200, r#"{"request_id":"q","lease_id":"","renewable":false,"lease_duration":0,"data":{"role_id":"role-1"},"wrap_info":null,"warnings":null,"auth":null}"#.to_string())
+            }
+            _ => (404, "{}".to_string()),
+        }
+        });
+        let ca = ca_file(&stub);
+        let token = operator_token(Zeroizing::new("hvs.OP".into())).unwrap();
+        for namespace in [Some("team-a/maknae"), None] {
+            let client =
+                OperatorClient::in_namespace(&stub.url, ca.path(), &token, namespace).unwrap();
+            assert_eq!(
+                client
+                    .read_role_id("maknae-approle", "maknaed")
+                    .await
+                    .unwrap(),
+                "role-1"
+            );
+            let last = stub.received().pop().unwrap();
+            assert_eq!(
+                (last.path.as_str(), last.namespace.as_deref()),
+                ("/v1/auth/maknae-approle/role/maknaed/role-id", namespace)
+            );
+        }
+        assert_eq!(
+            stub.tokens_seen().last().map(|(_, t)| t.as_str()),
+            Some("hvs.OP")
+        );
+    }
+
+    #[test]
+    fn a_namespace_that_is_not_a_vault_path_is_refused_before_any_request() {
+        maknae_crypto::init().unwrap();
+        let token = operator_token(Zeroizing::new("hvs.OP".into())).unwrap();
+        for bad in ["", "a b", "a\nb", "../x", "/lead"] {
+            assert!(
+                matches!(
+                    OperatorClient::in_namespace(
+                        "https://127.0.0.1:1",
+                        std::path::Path::new("/nonexistent/ca.pem"),
+                        &token,
+                        Some(bad),
+                    ),
+                    Err(VaultError::InvalidMount(_))
+                ),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
