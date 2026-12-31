@@ -198,8 +198,16 @@ impl Desk {
                         self.act(who, Action::Submit { text: copy }, now, conv);
                     }
                 }
-                (None, _) if self.complete => self.refuse(conv, Notice::NotAnAgent),
-                (None, _) => self.refuse(conv, Notice::ListIncomplete),
+                (None, text) => {
+                    let why = match self.complete {
+                        true => Notice::NotAnAgent,
+                        false => Notice::ListIncomplete,
+                    };
+                    match text {
+                        Some(_) => self.refuse(conv, why),
+                        None => self.say(conv, None, why),
+                    }
+                }
             },
             Typed::Line(Parsed::Add { number, text }) => {
                 if let Some(who) = self.owner(number, Command::Add, conv) {
@@ -777,7 +785,25 @@ mod tests {
             assert!(!text.contains("SENTINEL"), "{text:?}");
             assert!(!format!("{body:?}").contains("SENTINEL"), "{body:?}");
         }
-        assert_eq!(run.desk.not_taken(), 4);
+        assert_eq!(run.desk.not_taken(), 3, "@SENTINEL alone was no request");
+    }
+
+    #[test]
+    fn an_unlisted_name_alone_is_said_and_not_counted_as_not_taken() {
+        for (undecided, notice) in [(0, Notice::NotAnAgent), (1, Notice::ListIncomplete)] {
+            let mut run = Run::new(&enrolled(&["hobi"]), undecided, Some("hobi"));
+            run.enter("@jin");
+            assert_eq!(run.notices(), [(None, notice.clone())]);
+            assert_eq!(
+                run.desk.not_taken(),
+                0,
+                "{notice:?}: nothing was to be sent"
+            );
+            run.enter("@jin tidy");
+            assert_eq!(run.notices().last(), Some(&(None, notice.clone())));
+            assert_eq!(run.desk.not_taken(), 1, "{notice:?}: a request was");
+            assert_eq!(run.next(), None);
+        }
     }
 
     #[test]
