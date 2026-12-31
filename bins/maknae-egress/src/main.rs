@@ -83,9 +83,10 @@ fn main() {
     // `maknae-llm` and `maknae-vault` both assert `.fips()` at the moment a
     // credential rides TLS; without this install every call would refuse.
     // The same ordering as `maknae_kernel::run`.
-    if let Err(e) = maknae_vault::init_crypto(Path::new(maknae_vault::HOST_EXTERNAL_PATH)) {
-        fail(e);
-    }
+    let settings = match maknae_vault::init_crypto(Path::new(maknae_vault::HOST_EXTERNAL_PATH)) {
+        Ok(s) => s,
+        Err(e) => fail(e),
+    };
 
     // The error names the file (or the path that failed) itself.
     let (bounds, plane) = match maknae_config::load_egress_deputy(&bounds_path) {
@@ -194,6 +195,7 @@ fn main() {
         0,
         Path::new("/"),
         credentials_dir.as_deref(),
+        settings.internal,
     ) {
         Ok(p) => p,
         Err(e) => fail(e),

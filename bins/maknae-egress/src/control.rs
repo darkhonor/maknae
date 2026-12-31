@@ -50,6 +50,7 @@ pub fn plane(
     owner: u32,
     from: &Path,
     credentials_dir: Option<&str>,
+    internal: maknae_crypto::Internal,
 ) -> Result<Plane, String> {
     let pin = maknae_vault::load_owned_ca_pin_in(ca_dir, owner, from)
         .map_err(|e| format!("the plane issuer pin: {e}"))?;
@@ -60,6 +61,7 @@ pub fn plane(
         trust_domain,
         &pin,
         key,
+        internal,
     )
 }
 
@@ -68,9 +70,10 @@ fn plane_over(
     trust_domain: &str,
     pin: &CaBundle,
     key: IdentityKey,
+    internal: maknae_crypto::Internal,
 ) -> Result<Plane, String> {
     let crl = maknae_vault::Crl::none();
-    let trust = ControlTrust::from_pin(pin, Arc::clone(&crl), maknae_crypto::Internal::default())
+    let trust = ControlTrust::from_pin(pin, Arc::clone(&crl), internal)
         .map_err(|e| format!("the plane issuer pin: {e}"))?;
     let issuer = SocketIssuer::new(issue_socket, SUBJECT, key, Arc::clone(&trust), trust_domain);
     let client = PlaneClient::with_source(SUBJECT, trust_domain, Arc::new(issuer))
@@ -739,6 +742,7 @@ mod tests {
                 me,
                 dir.path(),
                 creds.path().to_str(),
+                maknae_crypto::Internal::default(),
             )
             .err()
             .expect("no start")
@@ -767,7 +771,15 @@ mod tests {
         {
             let why = refused("not a trust domain");
             assert!(why.starts_with("the plane client: "), "{why}");
-            let plane = plane(DOMAIN, dir.path(), me, dir.path(), creds.path().to_str()).unwrap();
+            let plane = plane(
+                DOMAIN,
+                dir.path(),
+                me,
+                dir.path(),
+                creds.path().to_str(),
+                maknae_crypto::Internal::default(),
+            )
+            .unwrap();
             assert_eq!(
                 plane.kernel,
                 SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN)
@@ -797,11 +809,47 @@ mod tests {
         );
         for (owner, mode) in [(me + 1, 0o644), (me, 0o664)] {
             std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(mode)).unwrap();
-            let why = plane(DOMAIN, dir.path(), owner, dir.path(), None)
-                .err()
-                .expect("no start");
+            let why = plane(
+                DOMAIN,
+                dir.path(),
+                owner,
+                dir.path(),
+                None,
+                maknae_crypto::Internal::default(),
+            )
+            .err()
+            .expect("no start");
             assert!(why.starts_with(&named), "{why}");
         }
+    }
+
+    #[test]
+    fn the_egress_anchors_under_the_setting_it_is_given() {
+        maknae_crypto::init().unwrap();
+        let anchor = TestCa::root_on(&maknae_crypto::rcgen::PKCS_ECDSA_P384_SHA384);
+        let over = |internal| {
+            plane_over(
+                PathBuf::from("/nonexistent/issue.sock"),
+                TRUST_DOMAIN,
+                &anchor.pin(),
+                IdentityKey::generate().unwrap(),
+                internal,
+            )
+        };
+        let outside = maknae_crypto::Internal {
+            own_ca: false,
+            ..maknae_crypto::Internal::default()
+        };
+        assert!(over(outside).is_ok());
+        assert_eq!(
+            over(maknae_crypto::Internal::default())
+                .err()
+                .expect("no start"),
+            format!(
+                "the plane issuer pin: {}",
+                maknae_vault::VaultError::ControlAnchor("ecdsa-p384-sha384".into())
+            )
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -820,6 +868,7 @@ mod tests {
             TRUST_DOMAIN,
             &ca.pin(),
             IdentityKey::generate().unwrap(),
+            maknae_crypto::Internal::default(),
         )
         .unwrap();
         let (say, said) = said();
@@ -887,6 +936,7 @@ mod tests {
             TRUST_DOMAIN,
             &ca.pin(),
             IdentityKey::generate().unwrap(),
+            maknae_crypto::Internal::default(),
         )
         .unwrap();
         let (say, said) = said();

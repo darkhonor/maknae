@@ -938,21 +938,25 @@ pub(crate) fn cli_config() -> Result<(PathBuf, Document, TransportConfig), Strin
 
 /// The host's public issuer as trust, and the kernel's name in the CLI's trust domain.
 pub(crate) fn kernel_trust(document: &Document) -> Result<(Arc<ControlTrust>, SanRule), String> {
-    trust_from(document, maknae_vault::read_public_issuer)
+    let copy = Path::new(maknae_vault::HOST_EXTERNAL_PATH);
+    let settings =
+        maknae_vault::load_settings(copy).map_err(|e| format!("{}: {e}", copy.display()))?;
+    trust_from(
+        document,
+        maknae_vault::read_public_issuer,
+        settings.internal,
+    )
 }
 
 fn trust_from(
     document: &Document,
     issuer: impl FnOnce() -> Result<CaBundle, VaultError>,
+    internal: maknae_crypto::Internal,
 ) -> Result<(Arc<ControlTrust>, SanRule), String> {
     let deployment_id = maknae_vault::deployment_id_of(document).map_err(|e| e.to_string())?;
     let issuer = issuer().map_err(|e| e.to_string())?;
-    let trust = ControlTrust::from_pin(
-        &issuer,
-        maknae_vault::Crl::none(),
-        maknae_crypto::Internal::default(),
-    )
-    .map_err(|e| e.to_string())?;
+    let trust = ControlTrust::from_pin(&issuer, maknae_vault::Crl::none(), internal)
+        .map_err(|e| e.to_string())?;
     let kernel = SanRule::for_plane(maknae_vault::Plane::Kernel, &deployment_id);
     Ok((trust, kernel))
 }
@@ -2972,8 +2976,35 @@ mod tests {
         }
 
         fn trust(&self, document: &Document) -> Result<(Arc<ControlTrust>, SanRule), String> {
-            trust_from(document, || Ok(self.ca.pin()))
+            trust_from(
+                document,
+                || Ok(self.ca.pin()),
+                maknae_crypto::Internal::default(),
+            )
         }
+    }
+
+    #[tokio::test]
+    async fn the_cli_anchors_under_the_setting_it_is_given() {
+        let kernel = StandIn::new("anchor-setting");
+        let (_, document, _) = kernel.config().unwrap();
+        let anchor =
+            maknae_vault::test_pki::TestCa::root_on(&maknae_crypto::rcgen::PKCS_ECDSA_P384_SHA384);
+        let outside = maknae_crypto::Internal {
+            own_ca: false,
+            ..maknae_crypto::Internal::default()
+        };
+        assert!(trust_from(&document, || Ok(anchor.pin()), outside).is_ok());
+        assert_eq!(
+            trust_from(
+                &document,
+                || Ok(anchor.pin()),
+                maknae_crypto::Internal::default()
+            )
+            .err()
+            .unwrap(),
+            maknae_vault::VaultError::ControlAnchor("ecdsa-p384-sha384".into()).to_string()
+        );
     }
 
     impl Drop for StandIn {

@@ -555,15 +555,12 @@ pub fn trust_bundle(
     ca_dir: &Path,
     owner: u32,
     from: &Path,
+    internal: maknae_crypto::Internal,
 ) -> Result<Arc<maknae_vault::ControlTrust>, String> {
     let ca = maknae_vault::load_owned_ca_pin_in(&ca_dir.join("tls"), owner, from)
         .map_err(|e| e.to_string())?;
-    maknae_vault::ControlTrust::from_pin(
-        &ca,
-        maknae_vault::Crl::none(),
-        maknae_crypto::Internal::default(),
-    )
-    .map_err(|e| e.to_string())
+    maknae_vault::ControlTrust::from_pin(&ca, maknae_vault::Crl::none(), internal)
+        .map_err(|e| e.to_string())
 }
 
 /// The uid every launch's pulls must reach the proxy as.
@@ -590,23 +587,27 @@ pub fn rootful_only(site: &LaunchFile, file: &Path) -> Result<(), String> {
     }
 }
 
-/// Reads what the runner trusts, checks the host and serves its sockets until one fails or a
-/// signal stops it.
-pub fn main(args: impl IntoIterator<Item = String>, etc: &Path) -> Result<(), End> {
+/// Reads the TLS settings in `copy` and what the runner trusts, checks the host and serves its
+/// sockets until one fails or a signal stops it.
+pub fn main(args: impl IntoIterator<Item = String>, etc: &Path, copy: &Path) -> Result<(), End> {
     let audience = crate::parse_args(args)?;
+    let settings = maknae_vault::init_crypto(copy)?;
     let trust = crate::trust::host_trust(etc)?;
-    start(audience, trust)
+    start(audience, trust, settings.internal)
 }
 
 /// Runs the runner for `audience` until one of its sockets fails or a signal stops it.
-pub fn start(audience: Audience, trust: HostTrust) -> Result<(), End> {
+pub fn start(
+    audience: Audience,
+    trust: HostTrust,
+    internal: maknae_crypto::Internal,
+) -> Result<(), End> {
     use maknae_launch::podman::exec::{HostExec, HostProc};
     use maknae_launch::podman::render::CONFINE_BINARY;
     use maknae_launch::podman::runtime::{CATATONIT, REGISTRY_DROP_INS, SITE_KEYS_FROM};
     use maknae_launch::podman::target::Site;
 
     maknae_io::deny_core_dumps().map_err(|e| format!("core dumps cannot be denied: {e}"))?;
-    maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
     if maknae_io::effective_uid() != 0 {
         return Err(RuntimeRefusal::RunnerNotRoot.to_string().into());
     }
@@ -620,7 +621,7 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<(), End> {
             .map(|user| user.map(|user| user.uid.as_raw()))
             .map_err(io::Error::from)
     })?;
-    let bundle = trust_bundle(&trust.ca_dir, 0, Path::new("/"))?;
+    let bundle = trust_bundle(&trust.ca_dir, 0, Path::new("/"), internal)?;
     let selinux =
         boot::selinux(Path::new(maknae_io::SELINUX_ENFORCE)).map_err(|e| e.to_string())?;
     let socket = socket_label(selinux, Path::new(OWN_CONTEXT))?;
@@ -936,8 +937,11 @@ mod tests {
         std::fs::write(&pin, ca.pem()).unwrap();
         std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
         let me = maknae_io::effective_uid();
-        assert!(trust_bundle(&at.join("etc"), me, &at).is_ok());
-        let other = trust_bundle(&at.join("etc"), me + 1, &at).err().unwrap();
+        let default = maknae_crypto::Internal::default();
+        assert!(trust_bundle(&at.join("etc"), me, &at, default).is_ok());
+        let other = trust_bundle(&at.join("etc"), me + 1, &at, default)
+            .err()
+            .unwrap();
         assert!(
             other.starts_with(&format!(
                 "the CA pin {} cannot be trusted: ",
@@ -950,7 +954,9 @@ mod tests {
             std::fs::Permissions::from_mode(0o664),
         )
         .unwrap();
-        let writable = trust_bundle(&at.join("etc"), me, &at).err().unwrap();
+        let writable = trust_bundle(&at.join("etc"), me, &at, default)
+            .err()
+            .unwrap();
         assert!(
             writable.starts_with(&format!(
                 "the CA pin {} cannot be trusted: ",
@@ -964,7 +970,55 @@ mod tests {
         )
         .unwrap();
         std::fs::write(tls.join("maknae-int-ca.crt"), b"not a pem").unwrap();
-        assert!(trust_bundle(&at.join("etc"), me, &at).is_err());
+        assert!(trust_bundle(&at.join("etc"), me, &at, default).is_err());
+    }
+
+    #[test]
+    fn the_tool_runner_anchors_under_the_setting_it_is_given() {
+        let (_t, at) = base();
+        let anchor =
+            maknae_vault::test_pki::TestCa::root_on(&maknae_crypto::rcgen::PKCS_ECDSA_P384_SHA384);
+        let tls = at.join("etc/tls");
+        dir(&at.join("etc"), 0o755);
+        dir(&tls, 0o755);
+        let pin = tls.join(maknae_vault::INT_CA_FILE);
+        std::fs::write(&pin, anchor.pem()).unwrap();
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let me = maknae_io::effective_uid();
+        let outside = maknae_crypto::Internal {
+            own_ca: false,
+            ..maknae_crypto::Internal::default()
+        };
+        assert!(trust_bundle(&at.join("etc"), me, &at, outside).is_ok());
+        assert_eq!(
+            trust_bundle(&at.join("etc"), me, &at, maknae_crypto::Internal::default())
+                .err()
+                .unwrap(),
+            maknae_vault::VaultError::ControlAnchor("ecdsa-p384-sha384".into()).to_string()
+        );
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_read_stops_the_component() {
+        let (_t, at) = base();
+        let copy = at.join("external.yaml");
+        let args = || ["--audience".to_string(), "people".to_string()];
+        for (text, mode) in [
+            ("tls:\n  internal: { profile: cnsa2 }\n", 0o666),
+            ("tls:\n  internal: { profile: sentinel-profile }\n", 0o644),
+        ] {
+            std::fs::write(&copy, text).unwrap();
+            std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(mode)).unwrap();
+            let ended = main(args(), &at.join("etc"), &copy)
+                .err()
+                .expect("no start");
+            assert!(
+                ended
+                    .to_string()
+                    .starts_with(&format!("{}: ", copy.display())),
+                "{ended}"
+            );
+        }
     }
 
     struct Planted {

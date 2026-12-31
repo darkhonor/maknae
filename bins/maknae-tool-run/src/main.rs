@@ -16,7 +16,11 @@ fn main() -> ExitCode {
     let ended: Result<(), maknae_launch_gate::exit::End> =
         Err(String::from("rootful tool execution is not built on macOS (#478)").into());
     #[cfg(target_os = "linux")]
-    let ended = maknae_tool_run::run::main(args, std::path::Path::new(maknae_tool_run::trust::ETC));
+    let ended = maknae_tool_run::run::main(
+        args,
+        std::path::Path::new(maknae_tool_run::trust::ETC),
+        std::path::Path::new(maknae_vault::HOST_EXTERNAL_PATH),
+    );
     ExitCode::from(maknae_launch_gate::exit::status(
         "maknae-tool-run",
         ended,

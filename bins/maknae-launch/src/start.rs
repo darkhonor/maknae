@@ -1,4 +1,5 @@
 use maknae_launch_gate::exit::End;
+use std::sync::Arc;
 
 pub fn dispatch(mut args: impl Iterator<Item = String>) -> Result<(), End> {
     match args.nth(1).as_deref() {
@@ -25,9 +26,8 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
     use crate::podman::target::{Places, Podman, Site};
     use maknae_config::{LAUNCH_DIR, LAUNCH_FILE};
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
 
-    maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
+    let internal = maknae_vault::init_crypto(Path::new(maknae_vault::HOST_EXTERNAL_PATH))?.internal;
     let uid = maknae_io::effective_uid();
     let runtime_dir =
         boot::open_dir("--runtime-dir", &dirs.runtime, uid).map_err(|e| e.to_string())?;
@@ -81,13 +81,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
         maknae_vault::read_public_issuer,
     )
     .map_err(|e| e.to_string())?;
-    let crl = maknae_vault::Crl::none();
-    let trust = maknae_vault::ControlTrust::from_pin(
-        &ca,
-        Arc::clone(&crl),
-        maknae_crypto::Internal::default(),
-    )
-    .map_err(|e| e.to_string())?;
+    let (trust, crl) = control_trust(&ca, internal)?;
     let control = Arc::clone(&trust);
     let tmpfs = maknae_io::is_tmpfs(&runtime_dir).map_err(|e| e.to_string())?;
     let selinux =
@@ -216,3 +210,36 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
 }
 
 const OWN_CONTEXT: &str = "/proc/self/attr/current";
+
+/// The trust anchored on `ca` under `internal`, and the revocation list it checks against.
+fn control_trust(
+    ca: &maknae_vault::CaBundle,
+    internal: maknae_crypto::Internal,
+) -> Result<(Arc<maknae_vault::ControlTrust>, Arc<maknae_vault::Crl>), String> {
+    let crl = maknae_vault::Crl::none();
+    let trust = maknae_vault::ControlTrust::from_pin(ca, Arc::clone(&crl), internal)
+        .map_err(|e| e.to_string())?;
+    Ok((trust, crl))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_launch_helper_anchors_under_the_setting_it_is_given() {
+        let anchor =
+            maknae_vault::test_pki::TestCa::root_on(&maknae_crypto::rcgen::PKCS_ECDSA_P384_SHA384);
+        let outside = maknae_crypto::Internal {
+            own_ca: false,
+            ..maknae_crypto::Internal::default()
+        };
+        assert!(control_trust(&anchor.pin(), outside).is_ok());
+        assert_eq!(
+            control_trust(&anchor.pin(), maknae_crypto::Internal::default())
+                .err()
+                .unwrap(),
+            maknae_vault::VaultError::ControlAnchor("ecdsa-p384-sha384".into()).to_string()
+        );
+    }
+}

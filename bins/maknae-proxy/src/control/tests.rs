@@ -568,6 +568,7 @@ fn the_proxy_refuses_to_start_without_its_identity_key_or_its_issuer_pin() {
             me(),
             dir.path(),
             creds.path().to_str(),
+            maknae_crypto::Internal::default(),
         )
         .err()
         .expect("no start")
@@ -596,7 +597,15 @@ fn the_proxy_refuses_to_start_without_its_identity_key_or_its_issuer_pin() {
     {
         let why = refused("not a trust domain");
         assert!(why.starts_with("the plane client: "), "{why}");
-        let plane = plane(DOMAIN, dir.path(), me(), dir.path(), creds.path().to_str()).unwrap();
+        let plane = plane(
+            DOMAIN,
+            dir.path(),
+            me(),
+            dir.path(),
+            creds.path().to_str(),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap();
         assert_eq!(
             plane.kernel,
             SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN)
@@ -625,11 +634,47 @@ fn the_proxy_refuses_by_name_an_issuer_pin_another_could_change() {
     );
     for (owner, mode) in [(me() + 1, 0o644), (me(), 0o664)] {
         std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(mode)).unwrap();
-        let why = plane(DOMAIN, dir.path(), owner, dir.path(), None)
-            .err()
-            .expect("no start");
+        let why = plane(
+            DOMAIN,
+            dir.path(),
+            owner,
+            dir.path(),
+            None,
+            maknae_crypto::Internal::default(),
+        )
+        .err()
+        .expect("no start");
         assert!(why.starts_with(&named), "{why}");
     }
+}
+
+#[test]
+fn the_proxy_anchors_under_the_setting_it_is_given() {
+    maknae_crypto::init().unwrap();
+    let anchor = TestCa::root_on(&maknae_crypto::rcgen::PKCS_ECDSA_P384_SHA384);
+    let over = |internal| {
+        plane_over(
+            PathBuf::from("/nonexistent/issue.sock"),
+            TRUST_DOMAIN,
+            &anchor.pin(),
+            IdentityKey::generate().unwrap(),
+            internal,
+        )
+    };
+    let outside = maknae_crypto::Internal {
+        own_ca: false,
+        ..maknae_crypto::Internal::default()
+    };
+    assert!(over(outside).is_ok());
+    assert_eq!(
+        over(maknae_crypto::Internal::default())
+            .err()
+            .expect("no start"),
+        format!(
+            "the plane issuer pin: {}",
+            maknae_vault::VaultError::ControlAnchor("ecdsa-p384-sha384".into())
+        )
+    );
 }
 
 fn issuing_ca() -> TestCa {
@@ -652,6 +697,7 @@ async fn the_proxy_refused_its_leaf_asks_again_and_listens_once_it_holds_one() {
         TRUST_DOMAIN,
         &ca.pin(),
         IdentityKey::generate().unwrap(),
+        maknae_crypto::Internal::default(),
     )
     .unwrap();
     let (journal, lines) = lines();
@@ -713,6 +759,7 @@ async fn a_stop_while_the_proxy_waits_for_its_leaf_exits_zero_having_served_noth
         TRUST_DOMAIN,
         &ca.pin(),
         IdentityKey::generate().unwrap(),
+        maknae_crypto::Internal::default(),
     )
     .unwrap();
     let (journal, lines) = lines();
