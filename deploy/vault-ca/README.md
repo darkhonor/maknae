@@ -89,7 +89,7 @@ terraform apply \
 | Variable | |
 |---|---|
 | `deployment_id` | required; the same value as `maknae enroll --deployment-id` |
-| `vault_url` | required; the address `maknaed` reaches Vault at, written into the `tls` output |
+| `vault_url` | required; the address `maknaed` reaches Vault at, written into the `tls` output. With no port it is 443, which `maknae enroll` refuses on a host with Maknae's SELinux policy, since 443 cannot be labeled for Vault there |
 | `maknaed_bind_cidrs` | required; the addresses Vault sees `maknaed` connect from, none with a `/0` prefix |
 | `root_mount_path`, `internal_mount_path`, `client_mount_path`, `approle_path` | the mount names above |
 | `root_ttl_seconds`, `int_ttl_seconds` | CA lifetimes, about 10 and 5 years; an issuing CA at least 30 days, and the root at least 30 days more than that |

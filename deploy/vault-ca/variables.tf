@@ -32,7 +32,7 @@ variable "maknaed_bind_cidrs" {
 
 variable "vault_url" {
   type        = string
-  description = "The URL maknaed reaches this Vault at. It goes into the tls output; the provider itself reads VAULT_ADDR."
+  description = "The URL maknaed reaches this Vault at. It goes into the tls output; the provider itself reads VAULT_ADDR. With no port it is 443, which maknae enroll refuses on a host with Maknae's SELinux policy, since 443 cannot be labeled for Vault there."
 
   validation {
     condition     = can(regex("^https://[^/?#:@\\s][^/?#@\\s]*/?$", var.vault_url))

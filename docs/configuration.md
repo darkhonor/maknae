@@ -182,6 +182,9 @@ The host side, `<config-dir>` (`/etc/maknae` when packaged):
 │   ├── maknae-egress-seal-key.cred        # Linux only: the deputy's seal key, sealed by systemd-creds, 0400 root:root
 │   ├── maknae-egress-secret-id.cred       # Linux, only while minting: the deputy's AppRole SecretID, 0400 root:root
 │   ├── maknae-egress-enroll-state.yaml    # Linux: the minting SecretIDs enroll has issued and not yet destroyed, 0600 root:root
+│   ├── maknaed-secret-id.cred             # Linux, only while tls.internal.ca is vault: maknaed's AppRole SecretID, sealed by systemd-creds, 0400 root:root
+│   ├── maknaed-secret-id.keychain         # macOS, only while tls.internal.ca is vault: points at the System-keychain item holding maknaed's SecretID, 0640 root:_maknae
+│   ├── maknaed-enroll-state.yaml          # maknaed's SecretIDs enroll has issued and not yet destroyed, and the Vault that holds them, 0600 root:root
 │   └── agent-<id>-seal-key.cred           # Linux: an Agent Daemon's private seal key, 0400 root:root
 └── config.d/             # optional overlay directory of SECTION files
     ├── 10-provider.yaml  # the `providers` section (§6.1, worked example in §9.3)
@@ -1772,7 +1775,7 @@ An absent section, an absent side and an absent key take the defaults: Maknae's 
 | `refuse_256_bit_curves` | no, default `true` inside and `false` outside | `true` or `false`. `true` refuses P-256, X25519 and Ed25519. |
 | `ca` | no, default `maknae` | `maknae`, `vault` or `cert_manager`. `cert_manager` is checked like the others and stops `maknaed` at start as not supported yet. |
 | `issuing_ca_file` | with `vault` or `cert_manager` | The certificate of the CA that signs this side's certificates. On the internal side it is the only anchor the control plane trusts; nothing trusts a root above it. |
-| `vault.url` | yes, in a `vault` block | An `https` URL of the server alone: no userinfo, path, query or fragment. |
+| `vault.url` | yes, in a `vault` block | An `https` URL of the server alone: no userinfo, path, query or fragment. With no port it is port 443, which a host with Maknae's SELinux policy cannot label for Vault (443 is `http_port_t`): there `maknae enroll` refuses it, naming `tls.internal.vault.url`, before anything changes. Elsewhere it works. |
 | `vault.ca_file` | yes, in a `vault` block | The CA certificate that checks the Vault server at `url`. |
 | `vault.namespace` | no | A Vault Enterprise namespace. |
 | `vault.auth.type` | yes, in a `vault` block | `approle`. |

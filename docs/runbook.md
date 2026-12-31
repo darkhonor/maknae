@@ -686,16 +686,33 @@ It closes with `` Log out and back in (or run `newgrp maknae`), then run `maknae
 
 When `tls.internal.ca` is `vault` ([configuration, 6.10](configuration.md#610-the-tls-section)), `maknaed` logs in to the Vault at `tls.internal.vault.url` with the AppRole role `maknaed` (`deploy/vault-ca`) and has its leaf signed there. Enroll gives it that login:
 
-- It labels the port of `tls.internal.vault.url` (step 2), reads the role's RoleID and refuses, with nothing written, unless it is `tls.internal.vault.auth.role_id`.
-- It mints a SecretID on the role, seals it to the TPM2 as `/etc/maknae/private/maknaed-secret-id.cred` (`root:root 0400`; on macOS, the System-keychain item `io.maknae.maknaed`, trusted to `maknaed` alone, named by `/etc/maknae/private/maknaed-secret-id.keychain`), and records its accessor and the Vault that holds it in `/etc/maknae/private/maknaed-enroll-state.yaml`. Nothing else on the host can use the SecretID.
+- On a host with Maknae's SELinux policy it labels the port of `tls.internal.vault.url` (step 2); a URL with no port is port 443, which is `http_port_t` and cannot be labeled, so there enroll refuses it, naming `tls.internal.vault.url`, before anything changes. Then it reads the role's RoleID and refuses, with no file written and no SecretID minted, unless it is `tls.internal.vault.auth.role_id`.
+- It mints a SecretID on the role, seals it to the TPM2 and replaces `/etc/maknae/private/maknaed-secret-id.cred` (`root:root 0400`) whole; on macOS it adds a System-keychain item of `io.maknae.maknaed`, trusted to `maknaed` alone, beside the one in use, points `/etc/maknae/private/maknaed-secret-id.keychain` at it, and only then deletes the old item. It records its accessor and the Vault that holds it in `/etc/maknae/private/maknaed-enroll-state.yaml`. Nothing else on the host can use the SecretID.
 - On Linux it writes `/etc/systemd/system/maknaed.service.d/50-vault-ca.conf`, which loads the credential and starts `maknaed` after `network-online.target`, and restarts `maknaed` if it runs. On macOS restart it yourself: `sudo launchctl kickstart -k system/io.maknae.maknaed`.
-- It then destroys every earlier SecretID of the role, so a SecretID is replaced at each enroll, never renewed. The role is meant for one host.
+- It then destroys every earlier SecretID of the role, so a SecretID is replaced at each enroll, never renewed. On macOS nothing restarts `maknaed`, so the earlier SecretIDs stay valid, and recorded, until the next enroll, and enroll says how many. The role is meant for one host.
 
-**Which token it asks for.** Enroll trusts the CA Vault with `tls.internal.vault.ca_file`; when that is `/etc/maknae/tls/vault-ca.crt`, the copy enroll writes, it uses `--vault-ca`. The CA Vault is `--vault-url`'s Vault when the two URLs are the same (a trailing `/` aside) and `tls.internal.vault` names no namespace: then one token, from the prompt or `--token-file`, serves both. Otherwise enroll asks at the terminal for a token for the Vault at that URL and namespace, and never sends it `--token-file`; with no terminal it refuses before anything changes, naming that Vault. The token needs `deploy/vault-ca`'s `maknae-enroll-ca` policy.
+**Which token it asks for.** Enroll trusts the CA Vault with `tls.internal.vault.ca_file`; when that is `/etc/maknae/tls/vault-ca.crt`, the copy enroll writes, it uses `--vault-ca`. The CA Vault is `--vault-url`'s Vault when the two URLs are the same (a trailing `/` aside) and `tls.internal.vault` names no namespace: then one token, from the prompt or `--token-file`, serves both. Otherwise enroll asks at the terminal for a token for the Vault at that URL and namespace, and never sends it `--token-file`; the first prompt then names `--vault-url`'s Vault. With no terminal a placement is refused before anything changes, naming that Vault. A URL with no port is the same as one naming 443. The token needs `deploy/vault-ca`'s `maknae-enroll-ca` policy.
 
-**Taking it back.** When `tls.internal.ca` is no longer `vault`, enroll removes the drop-in and the credential (on macOS the keychain item and its pointer), restarts `maknaed` if it runs, destroys every SecretID of the role in the Vault the record names, with a token for that Vault, and removes the record last. To move the login to another Vault or AppRole mount, take it back first: set `tls.internal.ca` to `maknae` and enroll, then set it to `vault` and enroll again.
+**Taking it back.** When `tls.internal.ca` is no longer `vault`, enroll removes the drop-in and the credential (on macOS the keychain item and its pointer), restarts `maknaed` if it runs, destroys every SecretID of the role in the Vault the record names, with a token for that Vault, and removes the record last. The drop-in and the credential go before Vault is reached, so `maknaed` starts without the login whatever happens next. When enroll cannot reach that Vault (its CA file is gone, or it needs a token that enroll has no terminal to ask for), it still removes the login from the host and finishes the rest of the enrollment, the Egress Daemon's minting step included, then fails naming the record, whose SecretIDs stay valid in that Vault. Enroll again at a terminal to finish, or, if that Vault is gone, destroy each SecretID the record lists by its accessor and remove the record:
 
-**When enroll is interrupted.** A SecretID is recorded as pending before it is sealed. If the seal fails, enroll destroys it; if that fails too, it names the accessor, and the next enroll destroys it. A SecretID that could not be retired stays recorded and the next enroll retires it.
+```bash
+sudo cat /etc/maknae/private/maknaed-enroll-state.yaml
+vault write auth/<mount>/role/maknaed/secret-id-accessor/destroy secret_id_accessor=<accessor>
+sudo rm /etc/maknae/private/maknaed-enroll-state.yaml
+```
+
+To move the login to another Vault or AppRole mount, take it back first: set `tls.internal.ca` to `maknae` and enroll, then set it to `vault` and enroll again. Enroll refuses a placement whose record names another Vault or mount, naming the record and the same way out.
+
+**A drop-in with no login.** A package purge (deb) or erase (rpm) removes the drop-in, but a drop-in or credential can still outlive its record, as when the record was removed by hand. `maknaed` does not start while its drop-in names a credential that is gone. When `tls.internal.ca` is not `vault`, enroll removes a drop-in or credential that no record names, and says so.
+
+**When enroll is interrupted.** A SecretID is recorded as pending before it is sealed. If the seal fails, enroll destroys it; if that fails too, it names the accessor, and the next enroll destroys it. A SecretID that could not be retired stays recorded and the next enroll retires it. A first placement that fails leaves no record. Enroll checks the CA Vault with `tls.internal.vault.ca_file` even when it is `--vault-url`'s Vault.
+
+A mint whose answer is lost (the connection drops after Vault created the SecretID) leaves a SecretID that is in no record and held by nobody. `deploy/vault-ca` sets `secret_id_ttl = 0`, so it never expires; the next placement destroys every SecretID it lists for the role. To remove it sooner, list the role's accessors and destroy each one the record does not name:
+
+```bash
+vault list auth/<mount>/role/maknaed/secret-id
+vault write auth/<mount>/role/maknaed/secret-id-accessor/destroy secret_id_accessor=<accessor>
+```
 
 ### 3b. Upgrading a host whose principal carries `home`
 
