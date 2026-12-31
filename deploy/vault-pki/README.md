@@ -85,7 +85,8 @@ terraform plan  -var 'maknae_users={"alice"={password_version=1}}' -var 'egress_
 terraform apply -var 'maknae_users={"alice"={password_version=1}}' -var 'egress_bind_cidrs=["<host>/32"]'
 ```
 
-`egress_bind_cidrs` has no default: it names the addresses the Egress Daemon may log in from.
+`egress_bind_cidrs` has no default: it names the addresses the Egress Daemon may log in from. No
+entry may have a zero-length prefix (`/0`).
 TTLs, mount paths, `userpass_mount`, `kv_mount_path` and `user_prefix` have dev defaults you
 can override with additional `-var`s (all TTLs are **seconds**). `userpass_mount`,
 `kv_mount_path` and `user_prefix` must equal the values passed to `maknae enroll`

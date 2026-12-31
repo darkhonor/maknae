@@ -144,12 +144,16 @@ variable "egress_approle_path" {
 }
 
 variable "egress_bind_cidrs" {
-  description = "Addresses maknae-egress may log in from: binds both its SecretID and its token. Required and never empty: the egress login is never unbound."
+  description = "Addresses maknae-egress may log in from: binds both its SecretID and its token. Required, never empty, and no entry may have a zero-length prefix."
   type        = list(string)
 
   validation {
     condition     = length(var.egress_bind_cidrs) > 0 && alltrue([for c in var.egress_bind_cidrs : can(cidrhost(c, 0))])
     error_message = "egress_bind_cidrs must name at least one CIDR, each such as 10.0.0.5/32."
+  }
+  validation {
+    condition     = alltrue([for c in var.egress_bind_cidrs : try(tonumber(split("/", c)[1]) > 0, false)])
+    error_message = "egress_bind_cidrs may not contain a /0: it would bind the login to every address."
   }
 }
 
