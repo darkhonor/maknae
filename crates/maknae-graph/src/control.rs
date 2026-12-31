@@ -197,7 +197,7 @@ pub struct Revoked {
     pub until: u64,
 }
 
-/// The identity name an unexpired leaf was issued to, when it ends in unix seconds, and the
+/// The identity name a leaf was issued to, when it ends in unix seconds, and the
 /// SHA-256 of the registered identity key that asked for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issued {

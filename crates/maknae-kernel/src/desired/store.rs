@@ -81,7 +81,7 @@ pub(crate) struct Loaded {
     pub(crate) notices: BTreeMap<u64, Notice>,
     pub(crate) incidents: BTreeMap<u64, Incident>,
     pub(crate) revoked: BTreeMap<Vec<u8>, Revoked>,
-    /// The unexpired leaves issued to agents and their helpers, by serial.
+    /// The leaves held for agents and their helpers, by serial.
     pub(crate) issued: BTreeMap<Vec<u8>, Issued>,
     /// The store's revision at open; not part of the layer.
     pub(crate) revision: u64,

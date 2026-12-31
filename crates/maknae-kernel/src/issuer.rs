@@ -175,8 +175,9 @@ impl KernelIssuer {
     }
 
     /// `subject`'s leaf for `public_key`, asked for by the registered key `identity` hashes,
-    /// signed at `now` for its lifetime, and held; counted against its name's bound in the same step. Room past the bound is made from the oldest
-    /// ended leaves first, so an agent's or helper's unexpired leaf is never dropped.
+    /// signed at `now` for its lifetime, and held; counted against its name's bound in the same
+    /// step. Room past the bound is made from the oldest ended leaves first, so an agent's or
+    /// helper's unexpired leaf is never dropped.
     pub(crate) fn sign_for(
         &self,
         subject: &PlaneSubject,
@@ -248,15 +249,19 @@ impl KernelIssuer {
         self.leaves().keys().cloned().collect()
     }
 
-    /// The leaf `serial` of `name`, which was never sent, is held no longer.
-    pub(crate) fn discard(&self, name: &str, serial: &[u8]) {
+    /// The leaf `serial` of `name` is held no longer; true when it was until now.
+    pub(crate) fn discard(&self, name: &str, serial: &[u8]) -> bool {
         let mut held = self.leaves();
-        if let Some(leaves) = held.get_mut(name) {
-            leaves.retain(|leaf| leaf.serial != serial);
-            if leaves.is_empty() {
-                held.remove(name);
-            }
+        let Some(leaves) = held.get_mut(name) else {
+            return false;
+        };
+        let before = leaves.len();
+        leaves.retain(|leaf| leaf.serial != serial);
+        let discarded = leaves.len() < before;
+        if leaves.is_empty() {
+            held.remove(name);
         }
+        discarded
     }
 
     /// The leaves held for `name` that `which` picks, still held.

@@ -9924,6 +9924,8 @@ pub(crate) struct Revocation {
     desired: Arc<crate::desired::Desired>,
     presented: Arc<dyn Presenting>,
     pub(crate) registry: Arc<dyn crate::issue_socket::Registry>,
+    /// Admits the saves the issue socket waits for.
+    saving: Arc<tokio::sync::Mutex<BlockingBreaker>>,
     publishing: std::sync::Mutex<()>,
     /// The `cert.revoke` records not yet written, oldest first.
     unrecorded: std::sync::Mutex<Vec<Unrecorded>>,
@@ -9994,6 +9996,7 @@ impl Revocation {
             desired,
             presented,
             registry,
+            saving: Arc::default(),
             publishing: std::sync::Mutex::new(()),
             unrecorded: std::sync::Mutex::default(),
             next_record: std::sync::atomic::AtomicU64::new(0),
@@ -10020,50 +10023,71 @@ impl Revocation {
             if view.agent_uid(&agent).is_none() {
                 let why = format!("by unenroll of agent {}", agent.as_str());
                 gone.extend(self.withdraw(&name, &why, |_| true));
-            } else if let Some(key) = self.registry.public_key(&name) {
-                gone.extend(self.withdraw_replaced(&name, maknae_crypto::sha256(&key)));
+            } else {
+                gone.extend(self.withdraw_replaced(&name));
             }
         }
         self.list_withdrawn(gone);
     }
 
-    /// Revokes every leaf held for `name` that a key other than the one `identity` hashes asked
-    /// for, and publishes the list when any was. True when any was.
-    pub(crate) fn revoke_replaced(&self, name: &str, identity: [u8; 32]) -> bool {
-        let gone = self.withdraw_replaced(name, identity);
+    /// Revokes every leaf held for `agent` or its helper that a key other than the one
+    /// registered now asked for, and publishes the list when any was. True when any was.
+    pub(crate) fn revoke_replaced(&self, agent: &maknae_config::AgentId) -> bool {
+        let names = [
+            maknae_vault::PlaneSubject::Agent(agent.clone()),
+            maknae_vault::PlaneSubject::Helper(agent.clone()),
+        ];
+        let gone: Vec<_> = names
+            .iter()
+            .flat_map(|subject| self.withdraw_replaced(&subject.identity_name()))
+            .collect();
         let any = !gone.is_empty();
         self.list_withdrawn(gone);
         any
     }
 
-    fn withdraw_replaced(&self, name: &str, identity: [u8; 32]) -> Vec<(String, String)> {
-        self.withdraw(name, "its identity key was replaced", |leaf| {
-            leaf.identity.is_some_and(|asked| asked != identity)
-        })
+    fn withdraw_replaced(&self, name: &str) -> Vec<(String, String)> {
+        use crate::issue_socket::Registered;
+        match self.registry.registered(name) {
+            Registered::Key(key) => {
+                let registered = maknae_crypto::sha256(&key);
+                self.withdraw(name, "its identity key was replaced", |leaf| {
+                    leaf.identity.is_some_and(|asked| asked != registered)
+                })
+            }
+            Registered::Absent => self.withdraw(name, "its identity key was removed", |_| true),
+            Registered::Unreadable => Vec::new(),
+        }
     }
 
     /// Stores the leaves of `name` that `which` picks as revoked, then holds them no longer, so
-    /// a commit between the two still names each; and what each one's record says.
+    /// a commit between the two still names each; and what the record says of each one this call
+    /// took out.
     fn withdraw(
         &self,
         name: &str,
         why: &str,
         which: impl Fn(&crate::issuer::Held) -> bool,
     ) -> Vec<(String, String)> {
-        let withdrawn = self.issuer.picked(name, which).into_iter().map(|held| {
-            let reason = format!(
-                "revoked: serial {}, until {}; {why}",
-                lower_hex(&held.serial),
-                held.not_after,
-            );
-            self.desired.revoke(
-                held.serial.clone(),
-                held.not_after,
-                crate::desired::Initiator::Kernel,
-            );
-            self.issuer.discard(name, &held.serial);
-            (name.to_string(), reason)
-        });
+        let withdrawn = self
+            .issuer
+            .picked(name, which)
+            .into_iter()
+            .filter_map(|held| {
+                let reason = format!(
+                    "revoked: serial {}, until {}; {why}",
+                    lower_hex(&held.serial),
+                    held.not_after,
+                );
+                self.desired.revoke(
+                    held.serial.clone(),
+                    held.not_after,
+                    crate::desired::Initiator::Kernel,
+                );
+                self.issuer
+                    .discard(name, &held.serial)
+                    .then(|| (name.to_string(), reason))
+            });
         withdrawn.collect()
     }
 
@@ -10086,9 +10110,14 @@ impl Revocation {
     pub(crate) async fn save_leaves(&self, bound: Duration) -> Result<(), String> {
         self.desired.leaves_changed();
         let desired = Arc::clone(&self.desired);
-        crate::blocking_guard::within_blocking(bound, move || desired.save())
-            .await?
-            .map_err(|e| e.to_string())
+        let save = move || desired.save();
+        match admit_blocking(&self.saving, bound, "leaf save", save).await {
+            Ok(saved) => saved.map_err(|e| e.to_string()),
+            Err(Offload::Open) => Err("the save's circuit breaker is open".into()),
+            Err(Offload::AtCapacity) => Err("the save's worker budget is exhausted".into()),
+            Err(Offload::Join) => Err("the save failed (join)".into()),
+            Err(Offload::TimedOut) => Err("the save timed out".into()),
+        }
     }
 
     /// Tries once each `cert.revoke` record queued and not being written when it is called; one
@@ -34863,19 +34892,23 @@ mod revocation_tests {
         assert_eq!(unrecorded(), recorded, "a leaf is revoked once");
     }
 
-    /// One registered identity key for every name.
-    struct OneKey(Vec<u8>);
+    /// One answer for every name.
+    struct OneKey(crate::issue_socket::Registered);
 
     impl crate::issue_socket::Registry for OneKey {
-        fn public_key(&self, _: &str) -> Option<Vec<u8>> {
-            Some(self.0.clone())
+        fn registered(&self, _: &str) -> crate::issue_socket::Registered {
+            self.0.clone()
         }
     }
 
-    /// A kernel started over `control`, `registered` the identity key every name has.
+    fn key(key: &[u8]) -> crate::issue_socket::Registered {
+        crate::issue_socket::Registered::Key(key.to_vec())
+    }
+
+    /// A kernel started over `control`, `registered` the registry's answer for every name.
     fn started(
         control: &crate::desired::MemControl,
-        registered: &[u8],
+        registered: crate::issue_socket::Registered,
     ) -> (Arc<Desired>, Arc<Revocation>) {
         let desired = Desired::over(control, 1).unwrap();
         let (cert, key) = crate::test_fixtures::issuer_material();
@@ -34886,7 +34919,7 @@ mod revocation_tests {
             issuer,
             Arc::clone(&desired),
             Arc::new(|| None),
-            Arc::new(OneKey(registered.to_vec())),
+            Arc::new(OneKey(registered)),
         );
         (desired, r)
     }
@@ -34913,21 +34946,21 @@ mod revocation_tests {
         use maknae_vault::PlaneSubject;
         let control = crate::desired::MemControl::default();
         let hobi = maknae_config::AgentId::parse("hobi").unwrap();
-        let first = started(&control, b"first");
+        let first = started(&control, key(b"first"));
         let old = [
             stored_leaf(&first, PlaneSubject::Agent(hobi.clone()), b"first"),
             stored_leaf(&first, PlaneSubject::Helper(hobi.clone()), b"first"),
         ];
         let enrolled = crate::enrollment::FixedEnrollment([(hobi.clone(), 2001)].into());
 
-        let (_, r) = started(&control, b"first");
+        let (_, r) = started(&control, key(b"first"));
         r.revoke_departed(&enrolled);
         assert!(old.iter().all(|serial| !r.crl.lists(serial)));
         r.revoke_departed(&crate::enrollment::FixedEnrollment(Default::default()));
         assert!(old.iter().all(|serial| r.crl.lists(serial)));
         r.desired.save().unwrap();
 
-        let third = started(&control, b"second");
+        let third = started(&control, key(b"second"));
         let new = stored_leaf(&third, PlaneSubject::Agent(hobi), b"second");
         third.1.revoke_departed(&enrolled);
         third.1.publish(unix_now()).unwrap();
@@ -34940,9 +34973,9 @@ mod revocation_tests {
         use maknae_vault::PlaneSubject;
         let control = crate::desired::MemControl::default();
         let hobi = maknae_config::AgentId::parse("hobi").unwrap();
-        let first = started(&control, b"first");
+        let first = started(&control, key(b"first"));
         let old = stored_leaf(&first, PlaneSubject::Agent(hobi.clone()), b"first");
-        let (_, r) = started(&control, b"second");
+        let (_, r) = started(&control, key(b"second"));
         r.revoke_departed(&crate::enrollment::FixedEnrollment([(hobi, 2001)].into()));
         assert!(r.crl.lists(&old));
         let reasons: Vec<String> = r.unrecorded().iter().map(|u| u.reason.clone()).collect();
@@ -34953,6 +34986,29 @@ mod revocation_tests {
         );
         r.desired.save().unwrap();
         assert!(control.layer().issued.is_empty());
+    }
+
+    #[test]
+    fn an_enrolled_agents_leaf_ends_with_its_removed_key_and_not_with_an_unread_registry() {
+        use crate::issue_socket::Registered;
+        let control = crate::desired::MemControl::default();
+        let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+        let first = started(&control, key(b"first"));
+        let leaf = stored_leaf(
+            &first,
+            maknae_vault::PlaneSubject::Agent(hobi.clone()),
+            b"first",
+        );
+        let enrolled = crate::enrollment::FixedEnrollment([(hobi, 2001)].into());
+        let (_, unread) = started(&control, Registered::Unreadable);
+        unread.revoke_departed(&enrolled);
+        assert!(!unread.crl.lists(&leaf));
+        let (_, removed) = started(&control, Registered::Absent);
+        removed.revoke_departed(&enrolled);
+        assert!(removed.crl.lists(&leaf));
+        assert!(removed.unrecorded()[0]
+            .reason
+            .ends_with("; its identity key was removed"));
     }
 
     /// Keeps every record it is given; with `stalled`, never finishes an append.

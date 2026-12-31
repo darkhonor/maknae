@@ -112,9 +112,25 @@ pub(crate) fn os_names(expected: &Expected, peer: &OsPeer) -> bool {
             .is_none_or(|context| context.split(':').nth(2) == Some(expected.domain))
 }
 
+/// What is registered for a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Registered {
+    Key(Vec<u8>),
+    Absent,
+    /// The registry, or its entry, could not be read or trusted.
+    Unreadable,
+}
+
 /// Where a component's registered identity key is found.
 pub(crate) trait Registry: Send + Sync {
-    fn public_key(&self, name: &str) -> Option<Vec<u8>>;
+    fn registered(&self, name: &str) -> Registered;
+
+    fn public_key(&self, name: &str) -> Option<Vec<u8>> {
+        match self.registered(name) {
+            Registered::Key(key) => Some(key),
+            Registered::Absent | Registered::Unreadable => None,
+        }
+    }
 }
 
 /// `<dir>/<name>.pub`, read at each request through `dir`: the directory and the file owned by
@@ -134,7 +150,7 @@ impl FileRegistry {
 }
 
 impl Registry for FileRegistry {
-    fn public_key(&self, name: &str) -> Option<Vec<u8>> {
+    fn registered(&self, name: &str) -> Registered {
         let target = maknae_io::TargetRequired {
             owner: Some(self.owner),
             mode_mask: Some(0o022),
@@ -142,30 +158,39 @@ impl Registry for FileRegistry {
             regular_file: true,
             max_bytes: Some(REGISTRY_FILE_BYTES),
         };
-        let dir = maknae_io::open_anchor(
+        let Ok(dir) = maknae_io::open_anchor(
             &self.dir,
             maknae_io::AnchorRequired {
                 owner: Some(self.owner),
                 mode_mask: Some(0o022),
             },
             maknae_io::StrategyPref::Auto,
-        )
-        .ok()?;
-        let read = dir
-            .read(Path::new(&format!("{name}.pub")), None, target)
-            .ok()?;
-        maknae_vault::identity_public_from_hex(std::str::from_utf8(&read.value).ok()?).ok()
+        ) else {
+            return Registered::Unreadable;
+        };
+        let read = match dir.read(Path::new(&format!("{name}.pub")), None, target) {
+            Ok(read) => read,
+            Err(maknae_io::IoError::Io {
+                kind: maknae_io::IoKind::NotFound,
+                ..
+            }) => return Registered::Absent,
+            Err(_) => return Registered::Unreadable,
+        };
+        std::str::from_utf8(&read.value)
+            .ok()
+            .and_then(|hex| maknae_vault::identity_public_from_hex(hex).ok())
+            .map_or(Registered::Unreadable, Registered::Key)
     }
 }
 
-/// Registers no one.
+/// A registry that cannot be read.
 #[cfg(test)]
 pub(crate) struct NoKeys;
 
 #[cfg(test)]
 impl Registry for NoKeys {
-    fn public_key(&self, _: &str) -> Option<Vec<u8>> {
-        None
+    fn registered(&self, _: &str) -> Registered {
+        Registered::Unreadable
     }
 }
 
@@ -481,10 +506,10 @@ async fn serve_connection<E: AuditEmit + Send + Sync>(
     answer(&mut stream, &reply, issuing.io).await;
 }
 
-/// The leaf `proved` asks for: signed, its agent still enrolled and its
-/// identity key still registered once signed, stored in the graph
-/// when it is an agent's or a helper's, and recorded; every leaf an earlier identity key of that
-/// name asked for is revoked first. `Err(None)` only when the leaf's own record could not be
+/// The leaf `proved` asks for: signed, its agent still enrolled and its identity key still
+/// registered once signed, stored in the graph when it is an agent's or a helper's, and
+/// recorded. Every leaf of that agent and its helper asked for by a key no longer registered is
+/// revoked first. `Err(None)` only when the leaf's own record could not be
 /// appended.
 async fn issue<E: AuditEmit + Send + Sync>(
     issuing: &Issuing<E>,
@@ -500,12 +525,14 @@ async fn issue<E: AuditEmit + Send + Sync>(
     let now = crate::run::unix_now();
     let name = subject.identity_name();
     let stored = match subject {
-        PlaneSubject::Agent(_) | PlaneSubject::Helper(_) => Some(*identity),
+        PlaneSubject::Agent(id) | PlaneSubject::Helper(id) => {
+            if revocation.revoke_replaced(id) {
+                trail.record_revocations(revocation).await;
+            }
+            Some(*identity)
+        }
         PlaneSubject::Fixed(_) => None,
     };
-    if stored.is_some_and(|identity| revocation.revoke_replaced(&name, identity)) {
-        trail.record_revocations(revocation).await;
-    }
     let leaf = trail
         .issue_unless(
             &revocation.issuer,
@@ -672,13 +699,14 @@ mod tests {
     }
 
     impl Registry for Keys {
-        fn public_key(&self, name: &str) -> Option<Vec<u8>> {
+        fn registered(&self, name: &str) -> Registered {
             let mut left = self.1.lock().unwrap();
             if *left == Some(0) {
-                return Some(b"another key".to_vec());
+                return Registered::Key(b"another key".to_vec());
             }
             *left = left.map(|n| n - 1);
-            self.0.lock().unwrap().get(name).cloned()
+            let key = self.0.lock().unwrap().get(name).cloned();
+            key.map_or(Registered::Absent, Registered::Key)
         }
     }
 
@@ -1111,12 +1139,15 @@ mod tests {
             ours.public_key("maknae-egress"),
             Some(maknae_vault::identity_public_from_hex(&key.public_hex()).unwrap())
         );
-        assert_eq!(ours.public_key("maknae-proxy"), None);
+        assert_eq!(ours.registered("maknae-proxy"), Registered::Absent);
         let someone_elses = FileRegistry {
             dir: dir.path().to_path_buf(),
             owner: me().wrapping_add(1),
         };
-        assert_eq!(someone_elses.public_key("maknae-egress"), None);
+        assert_eq!(
+            someone_elses.registered("maknae-egress"),
+            Registered::Unreadable
+        );
         put(&key.public_hex(), 0o664);
         assert_eq!(ours.public_key("maknae-egress"), None, "group-writable");
         put(&key.public_hex(), 0o646);
@@ -1950,35 +1981,44 @@ mod tests {
         let trail = Trail::new();
         let control = MemControl::default();
         let view = || FixedEnrollment([(hobi(), me())].into());
-        let agent = PlaneSubject::Agent(hobi());
+        let (agent, helper) = (PlaneSubject::Agent(hobi()), PlaneSubject::Helper(hobi()));
         let issued = |c: &PlaneClient| c.leaf_serial().unwrap();
         let before =
             serving_signing(at_no_component(), view(), &trail, uid_only, None, &control).await;
         let first_key = before.keys.register(&agent);
         let old = component(&before, agent.clone(), first_key);
         old.mint().await.unwrap();
+        let old_helper = component(&before, helper.clone(), before.keys.register(&helper));
+        old_helper.mint().await.unwrap();
         assert!(control.layer().issued.contains_key(&issued(&old)));
 
         let s = serving_signing(at_no_component(), view(), &trail, uid_only, None, &control).await;
+        s.keys.register(&helper);
         let new = component(&s, agent.clone(), s.keys.register(&agent));
         new.mint().await.unwrap();
         assert!(s.revocation.crl.lists(&issued(&old)));
+        assert!(s.revocation.crl.lists(&issued(&old_helper)));
         assert!(!s.revocation.crl.lists(&issued(&new)));
         new.mint().await.unwrap();
         let layer = control.layer();
         assert_eq!(
             layer.revoked.into_keys().collect::<Vec<_>>(),
-            [issued(&old)],
+            std::collections::BTreeSet::from([issued(&old), issued(&old_helper)])
+                .into_iter()
+                .collect::<Vec<_>>(),
             "the same key's earlier leaf is not revoked"
         );
         assert_eq!(layer.issued.len(), 2);
         let revokes = trail.of(crate::issuer::REVOKE_ACTION);
-        assert_eq!(revokes.len(), 1);
-        assert_eq!(revokes[0].object.as_deref(), Some("maknae-agent-hobi"));
-        assert!(revokes[0]
+        let objects: Vec<_> = revokes.iter().map(|r| r.object.as_deref()).collect();
+        assert_eq!(
+            objects,
+            [Some("maknae-agent-hobi"), Some("maknae-helper-hobi")]
+        );
+        assert!(revokes.iter().all(|r| r
             .outcome
             .reason
-            .ends_with("; its identity key was replaced"));
+            .ends_with("; its identity key was replaced")));
     }
 
     #[tokio::test]
