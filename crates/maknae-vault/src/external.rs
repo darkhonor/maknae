@@ -25,6 +25,7 @@ pub struct Settings {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalError {
+    Absent,
     Read(ConfigError),
     Refused(String),
 }
@@ -32,6 +33,7 @@ pub enum ExternalError {
 impl std::fmt::Display for ExternalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Absent => f.write_str("it does not exist"),
             Self::Read(e) => write!(f, "cannot read it: {e}"),
             Self::Refused(why) => f.write_str(why),
         }
@@ -113,17 +115,18 @@ pub fn settings_from_document(v: &Value) -> Result<Settings, ExternalError> {
     }
 }
 
-fn from_loaded(loaded: Result<Value, ConfigError>) -> Result<Settings, ExternalError> {
+/// The settings in a file as a loader returned it; an absent file is refused.
+pub fn settings_from_loaded(loaded: Result<Value, ConfigError>) -> Result<Settings, ExternalError> {
     match loaded {
         Ok(doc) => settings_from_document(&doc),
-        Err(ConfigError::NotFound { .. }) => Ok(Settings::default()),
+        Err(ConfigError::NotFound { .. }) => Err(ExternalError::Absent),
         Err(e) => Err(ExternalError::Read(e)),
     }
 }
 
-/// The settings in the root-owned file at `path`; the defaults when there is none.
+/// [`settings_from_loaded`] over the root-owned file at `path`.
 pub fn load_settings(path: &Path) -> Result<Settings, ExternalError> {
-    from_loaded(maknae_config::load_root_file(path))
+    settings_from_loaded(maknae_config::load_root_file(path))
 }
 
 /// [`init_holding`] over the root-owned copy at `path`.
@@ -387,14 +390,15 @@ mod tests {
     }
 
     #[test]
-    fn only_absence_is_the_default() {
+    fn an_absent_copy_is_refused_and_not_the_default() {
         let absent = Err(maknae_config::ConfigError::NotFound {
             path: "external.yaml".into(),
         });
-        assert_eq!(from_loaded(absent), Ok(Settings::default()));
+        assert_eq!(settings_from_loaded(absent), Err(ExternalError::Absent));
+        assert_eq!(ExternalError::Absent.to_string(), "it does not exist");
         let refused = maknae_config::ConfigError::Io("sentinel-external-io".into());
         assert_eq!(
-            from_loaded(Err(refused.clone())),
+            settings_from_loaded(Err(refused.clone())),
             Err(ExternalError::Read(refused.clone()))
         );
         assert_eq!(
@@ -404,13 +408,13 @@ mod tests {
         let file = render_settings(&fips_outside_vault_inside());
         let doc = maknae_config::load_str(&file);
         assert_eq!(
-            from_loaded(doc).unwrap().external.profile,
+            settings_from_loaded(doc).unwrap().external.profile,
             ExternalProfile::Fips1403
         );
 
         let dir = tempfile::tempdir().unwrap();
         let gone = dir.path().join("external.yaml");
-        assert_eq!(load_settings(&gone), Ok(Settings::default()));
+        assert_eq!(load_settings(&gone), Err(ExternalError::Absent));
         std::fs::write(&gone, &file).unwrap();
         let own = load_settings(&gone);
         if nix::unistd::geteuid().is_root() {
@@ -421,10 +425,23 @@ mod tests {
     }
 
     #[test]
-    fn init_crypto_installs_the_default_when_there_is_no_file_and_names_one_it_refuses() {
+    fn init_crypto_refuses_an_absent_copy_and_names_one_it_refuses() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("external.yaml");
-        assert_eq!(init_crypto(&path), Ok(Settings::default()));
+        assert_eq!(
+            init_crypto(&path),
+            Err(format!(
+                "{}: it does not exist; {REWRITE_THE_COPY}",
+                path.display()
+            ))
+        );
+        assert_eq!(
+            init_crypto_holding(&path),
+            Ok(Err(format!(
+                "{}: it does not exist; {REWRITE_THE_COPY}",
+                path.display()
+            )))
+        );
         std::fs::write(&path, "tls:\n  external:\n    profile: cnsa2\n").unwrap();
         let e = init_crypto(&path).unwrap_err();
         assert!(e.starts_with(&format!("{}: ", path.display())), "{e}");
@@ -464,12 +481,6 @@ mod tests {
             refuse_256_bit_curves: true,
         })
         .unwrap();
-        assert_eq!(
-            init_crypto_holding(&path),
-            Err(crate::crypto_refusal_message(
-                &maknae_crypto::CryptoError::PolicyDrift
-            ))
-        );
         assert_eq!(
             init_holding(&path, |_| Ok(Settings::default())),
             Err(crate::crypto_refusal_message(

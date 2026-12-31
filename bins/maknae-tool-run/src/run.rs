@@ -1836,9 +1836,14 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(usage.starts_with("usage:"), "{usage}");
-        let untrusted = main(args(&["--audience", "agents"]), dir.path(), &copy)
+        let absent = main(args(&["--audience", "agents"]), dir.path(), &copy)
             .unwrap_err()
             .to_string();
+        assert!(
+            absent.contains(&format!("{}: it does not exist; ", copy.display())),
+            "{absent}"
+        );
+        let untrusted = crate::trust::host_trust(dir.path()).err().unwrap();
         assert!(
             untrusted.contains("the host configuration in"),
             "{untrusted}"

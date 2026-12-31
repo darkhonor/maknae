@@ -923,14 +923,13 @@ fn absolute_path(path: PathBuf) -> Result<String, String> {
         .map_err(|_| "path is not valid UTF-8".into())
 }
 
-/// The FIPS provider installed, then the CLI's document and its transport section.
+/// The CLI's document, then the FIPS provider installed, then the transport section.
 pub(crate) fn cli_config() -> Result<(PathBuf, Document, TransportConfig), String> {
-    maknae_vault::init_crypto(Path::new(maknae_vault::HOST_EXTERNAL_PATH))?;
-
     let dir = resolve_config_dir();
 
     // Loaded once with every section registered, never again under a narrower registry.
     let document = load_config(&dir, &cli_config_specs()).map_err(|e| e.to_string())?;
+    maknae_vault::init_crypto(Path::new(maknae_vault::HOST_EXTERNAL_PATH))?;
     let transport =
         transport_from_section(document.section(TRANSPORT_SECTION)).map_err(|e| e.to_string())?;
     Ok((dir, document, transport))

@@ -19026,6 +19026,8 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             let _ = std::fs::remove_dir_all(&p);
             std::fs::create_dir_all(p.join("tls")).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o750)).unwrap();
+            let copy = maknae_vault::render_settings(&maknae_vault::TlsConfig::default());
+            std::fs::write(p.join("external.yaml"), copy).unwrap();
             Dir(p)
         }
     }
@@ -22002,15 +22004,16 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     pub(super) fn owned_external(
         path: &Path,
     ) -> Result<maknae_vault::Settings, maknae_vault::ExternalError> {
-        match std::fs::read_to_string(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
-            Err(e) => Err(maknae_vault::ExternalError::Read(
-                maknae_config::ConfigError::Io(e.to_string()),
-            )),
-            Ok(text) => maknae_vault::settings_from_document(
-                &maknae_config::load_str(&text).map_err(maknae_vault::ExternalError::Read)?,
-            ),
-        }
+        let loaded = match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(maknae_config::ConfigError::NotFound {
+                    path: path.display().to_string(),
+                })
+            }
+            Err(e) => Err(maknae_config::ConfigError::Io(e.to_string())),
+            Ok(text) => maknae_config::load_str(&text),
+        };
+        maknae_vault::settings_from_loaded(loaded)
     }
 
     pub(super) fn test_launch_paths(config_dir: &Path) -> LaunchPaths {
@@ -22763,10 +22766,29 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     }
 
     #[test]
+    fn an_absent_copy_stops_the_start_naming_first_start() {
+        let _g = env_lock();
+        let d = issuing_fixture("copy-absent");
+        std::fs::remove_file(test_external_path(&d.0)).unwrap();
+        let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        let said = format!(
+            "the settings copy {}: it does not exist; {}",
+            test_external_path(&d.0).display(),
+            maknae_vault::REWRITE_THE_COPY
+        );
+        assert!(matches!(&r, Err(RunError::Other(m)) if *m == said), "{r:?}");
+        assert_eq!(denied_start(&d), said);
+        assert_eq!(issued_in(&d), 0);
+    }
+
+    #[test]
     fn the_default_start_is_unchanged_with_no_tls_section() {
         let _g = env_lock();
         let d = issuing_fixture("tls-absent");
-        assert!(!test_external_path(&d.0).exists());
+        assert_eq!(
+            std::fs::read_to_string(test_external_path(&d.0)).unwrap(),
+            maknae_vault::render_settings(&maknae_vault::TlsConfig::default())
+        );
         let from = journal_capture::since(0, "").1;
         let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
         assert!(unbound_start(&r), "{r:?}");

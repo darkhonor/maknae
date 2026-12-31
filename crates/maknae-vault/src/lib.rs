@@ -95,8 +95,8 @@ pub use env::{scrub_with, NEVER_SCRUB_ENV, SCRUBBED_ENV};
 pub use error::VaultError;
 pub use external::{
     init_crypto, init_crypto_holding, init_holding, load_settings, render_settings,
-    settings_from_document, settings_of, side_status, ExternalError, Settings, HOST_EXTERNAL_PATH,
-    REWRITE_THE_COPY,
+    settings_from_document, settings_from_loaded, settings_of, side_status, ExternalError,
+    Settings, HOST_EXTERNAL_PATH, REWRITE_THE_COPY,
 };
 pub use graph_key_io::read_graph_key;
 #[cfg(unix)]
