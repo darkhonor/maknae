@@ -10,6 +10,10 @@ use std::path::Path;
 
 pub const HOST_EXTERNAL_PATH: &str = "/etc/maknae-external/external.yaml";
 
+/// What a refusal of the file tells its reader to do.
+pub const REWRITE_THE_COPY: &str =
+    "run `sudo maknae first-start`, which writes it again from the tls section of maknae.yaml";
+
 const INTERNAL_KEYS: [&str; 3] = ["ca", "profile", "refuse_256_bit_curves"];
 const EXTERNAL_KEYS: [&str; 2] = ["profile", "refuse_256_bit_curves"];
 
@@ -125,7 +129,8 @@ pub fn load_settings(path: &Path) -> Result<Settings, ExternalError> {
 
 /// [`load_settings`], then [`maknae_crypto::init_with`] under its external setting.
 pub fn init_crypto(path: &Path) -> Result<Settings, String> {
-    let settings = load_settings(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let settings =
+        load_settings(path).map_err(|e| format!("{}: {e}; {REWRITE_THE_COPY}", path.display()))?;
     maknae_crypto::init_with(settings.external).map_err(|e| crate::crypto_refusal_message(&e))?;
     Ok(settings)
 }
@@ -399,12 +404,16 @@ mod tests {
         assert!(e.starts_with(&format!("{}: ", path.display())), "{e}");
         if nix::unistd::geteuid().is_root() {
             assert!(
-                e.ends_with("tls.external.profile: \"cnsa2\" is not one of preferred or fips1403"),
+                e.contains("tls.external.profile: \"cnsa2\" is not one of preferred or fips1403; "),
                 "{e}"
             );
         } else {
             assert!(e.contains(": cannot read it: "), "{e}");
         }
+        assert!(
+            e.ends_with("; run `sudo maknae first-start`, which writes it again from the tls section of maknae.yaml"),
+            "{e}"
+        );
     }
 
     #[test]

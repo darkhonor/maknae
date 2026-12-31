@@ -12793,8 +12793,9 @@ impl ExternalSeam {
             .map(|settings| external_status(settings.external))
             .map_err(|e| {
                 format!(
-                    "the outgoing-connection settings file {} was refused: {e}",
-                    path.display()
+                    "the outgoing-connection settings file {} was refused: {e}; {}",
+                    path.display(),
+                    maknae_vault::REWRITE_THE_COPY
                 )
             })
     }
@@ -24048,7 +24049,8 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         };
         assert!(
             m.contains(&path.display().to_string())
-                && m.contains("tls.external.profile: \"cnsa2\" is not one of"),
+                && m.contains("tls.external.profile: \"cnsa2\" is not one of")
+                && m.ends_with("; run `sudo maknae first-start`, which writes it again from the tls section of maknae.yaml"),
             "{m}"
         );
         assert_eq!(refusal_exit_code(e), 1);
