@@ -71,6 +71,8 @@ const LARGE_COLS: u16 = 65;
 const SMALL_FIRST_COLS: u16 = 62;
 const TAGLINE: &str = "the youngest in the room. asks the kernel first.";
 const HINT_COLS: u16 = 9;
+/// The fewest columns a pill on the bottom row's right is shortened to before it is left out.
+const SAID_COLS_MIN: u16 = 8;
 const TOO_SHORT: &str = " the window is too short for the list ";
 
 /// What the session knows of where it runs, read once at its start.
@@ -994,21 +996,29 @@ impl Paint<'_, '_> {
                 Part::new(" commands", Role::Dim),
             ]);
         }
-        let right = match right {
-            Some(pill) => vec![pill],
+        let spare = self
+            .fit(&pill, w - 1)
+            .map_or(0, |cols| (w - 1 - cols).saturating_sub(1));
+        let at = match right {
+            Some(said) if self.fit(&[said], spare).is_some() => {
+                Some(self.right(0, y, w - 1, &[said]))
+            }
+            Some(said) if spare >= SAID_COLS_MIN => {
+                self.parts(w - 1 - spare, y, spare, &[said]);
+                Some(w - 1 - spare)
+            }
+            Some(_) => None,
             None => {
-                let with_at = [&keys_shown[..], &at_keys, &tail].concat();
-                let room = self
-                    .fit(&with_at, w - 1)
-                    .map_or(0, |cols| (w - 1 - cols).saturating_sub(1));
-                if self.fit(&pill, room).is_some() {
-                    with_at
-                } else {
-                    [&keys_shown[..], &tail].concat()
-                }
+                let shown = [
+                    [&keys_shown[..], &at_keys, &tail].concat(),
+                    [&keys_shown[..], &tail].concat(),
+                    keys_shown.clone(),
+                ]
+                .into_iter()
+                .find(|keys| self.fit(keys, spare).is_some());
+                shown.map(|keys| self.right(0, y, w - 1, &keys))
             }
         };
-        let at = self.right(0, y, w - 1, &right);
         let more = facts
             .binds
             .len()
@@ -1016,7 +1026,7 @@ impl Paint<'_, '_> {
             .filter(|n| *n > 0)
             .map(|n| format!(" +{n}"))
             .unwrap_or_default();
-        let room = at.saturating_sub(1);
+        let room = at.map_or(w - 1, |at| at.saturating_sub(1));
         let mut used = self.parts(0, y, room, &pill);
         if !full || self.fit(&pill, room).is_none() {
             return;

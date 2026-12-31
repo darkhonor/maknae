@@ -937,13 +937,18 @@ fn with_no_row_for_the_news_the_bottom_row_says_what_waits() {
         f.summary.notice_waiting = notice;
         let (buf, _) = f.draw(40, 10);
         let bottom = row(&buf, 9);
-        let task = if notice && waiting > 0 {
-            " TASK → …"
-        } else {
-            " TASK → hobi "
-        };
-        assert!(bottom.starts_with(task), "{bottom:?}");
+        assert!(bottom.starts_with(" TASK → hobi "), "{bottom:?}");
         match pill {
+            Some(pill) if pill.chars().count() > 25 => {
+                assert!(bottom.ends_with('…'), "{bottom:?}");
+                assert!(bottom.contains(&pill[..20]), "{bottom:?}");
+                let (buf, _) = f.draw(60, 10);
+                assert!(
+                    row(&buf, 9).ends_with(pill.trim_end()),
+                    "{:?}",
+                    row(&buf, 9)
+                );
+            }
             Some(pill) => {
                 assert!(bottom.ends_with(pill.trim_end()), "{bottom:?}");
                 assert!(!bottom.contains("Enter"), "{bottom:?}");
@@ -2484,6 +2489,13 @@ fn a_window_with_no_spare_row_draws_no_list_and_the_bottom_row_says_so() {
     assert!(list_top(&buf).is_none(), "{}", all(&buf));
     assert!(!all(&buf).contains("#2 hobi"), "{}", all(&buf));
     assert!(
+        row(&buf, 9).ends_with(" the window is too short…"),
+        "{:?}",
+        row(&buf, 9)
+    );
+    let (buf, _) = f.draw(60, 10);
+    assert!(list_top(&buf).is_none(), "{}", all(&buf));
+    assert!(
         row(&buf, 9).ends_with(short.trim_end()),
         "{:?}",
         row(&buf, 9)
@@ -2890,4 +2902,72 @@ fn the_menu_holds_all_ten_commands() {
     );
     assert!(!all(&buf).contains(" more "), "{}", all(&buf));
     assert!(all(&buf).contains(" Tab completes "), "{}", all(&buf));
+}
+
+#[test]
+fn at_40_columns_the_pill_keeps_the_agents_name_and_the_right_side_gives_way() {
+    let agent_bg = Some(TRUE.style(Role::AgentPill).bg.unwrap());
+    let whole = |buf: &Buffer| {
+        let bottom = row(buf, 9);
+        assert!(bottom.starts_with(" TASK → hobi"), "{bottom:?}");
+        assert!(!bottom.chars().take(13).any(|c| c == '…'), "{bottom:?}");
+        assert_eq!(Some(buf[(12, 9)].bg), agent_bg, "{bottom:?}");
+        bottom
+    };
+    let mut f = Fixture::said(TRUE);
+    f.summary.reports_waiting = 2;
+    f.summary.notice_waiting = true;
+    let (buf, _) = f.draw(40, 10);
+    let bottom = whole(&buf);
+    assert!(
+        bottom.ends_with('…') || !bottom.contains("waiting"),
+        "{bottom:?}"
+    );
+    let mut f = Fixture::said(TRUE);
+    f.listing = Some(task_list(3));
+    let (buf, _) = f.draw(40, 10);
+    whole(&buf);
+    let (buf, _) = Fixture::said(TRUE).draw(40, 10);
+    assert!(whole(&buf).ends_with("Enter send  / commands"));
+
+    let mut f = Fixture::said(TRUE);
+    f.aim = Aimed::Agent {
+        name: "j".repeat(30),
+        standing: None,
+        sends: true,
+    };
+    let (buf, _) = f.draw(40, 10);
+    assert_eq!(
+        row(&buf, 9),
+        format!(" TASK → {} ", "j".repeat(30)).trim_end()
+    );
+    f.aim = Aimed::Agent {
+        name: "j".repeat(24),
+        standing: None,
+        sends: true,
+    };
+    f.summary.reports_waiting = 2;
+    let (buf, _) = f.draw(40, 10);
+    assert_eq!(row(&buf, 9), format!(" TASK → {}", "j".repeat(24)));
+    f.aim = Aimed::Agent {
+        name: "j".repeat(17),
+        standing: None,
+        sends: true,
+    };
+    let (buf, _) = f.draw(40, 10);
+    assert_eq!(
+        row(&buf, 9),
+        format!(" TASK → {}   2 reports …", "j".repeat(17))
+    );
+    f.summary.reports_waiting = 0;
+    f.aim = Aimed::Agent {
+        name: "j".repeat(60),
+        standing: None,
+        sends: true,
+    };
+    let (buf, _) = f.draw(40, 10);
+    let bottom = row(&buf, 9);
+    assert!(bottom.starts_with(" TASK → jjj"), "{bottom:?}");
+    assert!(bottom.ends_with('…'), "{bottom:?}");
+    assert_eq!(bottom.chars().count(), 39, "{bottom:?}");
 }
