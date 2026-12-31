@@ -71,7 +71,7 @@ Three flags name the Vault layout, and each **must equal** what your Vault holds
 | `--kv-mount` | `maknae-kv` | the KV v2 mount (`kv_mount_path`) |
 | `--user-prefix` | `maknae/users` | the prefix of the users' key paths (`user_prefix`) |
 
-Enroll writes `--kv-mount` and `--user-prefix` into `/etc/maknae/egress-bounds.yaml` (`root:root 0644`), and all three into the `vault` block of your own `~/.maknae/maknae.yaml`. You do not write `egress-bounds.yaml` by hand, except to add the optional `call_timeout_ms` for a slow self-hosted model (`docs/configuration.md` §6.1.3); the next enroll drops it again (#525).
+Enroll writes `--kv-mount` and `--user-prefix` into `/etc/maknae/egress-bounds.yaml` (`root:root 0644`), and all three into the `vault` block of your own `~/.maknae/maknae.yaml`. A later enroll without a flag keeps the value those files hold, and uses the default only where they hold none. You do not write `egress-bounds.yaml` by hand, except to add the optional `call_timeout_ms` for a slow self-hosted model (`docs/configuration.md` §6.1.3), which a re-enroll keeps.
 
 First start generated the Egress Daemon's sealing key pair and published the public key, `seal.pub`, where every user's CLI reads it: `/etc/pki/maknae/seal.pub` on the Red Hat family, `/etc/ssl/maknae/seal.pub` on the Debian family, and `/Library/Application Support/Maknae/pki/seal.pub` on macOS. Enroll keeps the pair. With `--rotate-seal-key` it replaces it and prints:
 
@@ -112,7 +112,7 @@ sudo chmod 0640 /etc/maknae/config.d/10-provider.yaml
 - **`reasoning_effort`** is optional. Some models need it: `gpt-5.6-luna` refuses the agent's tools unless it is `none`. Leave it out if your model does not need it.
 - **No key goes in this file.** A field named like a key (`api_key`, `token`, `secret` and others) refuses boot. Each user's key lives in Vault under their own login (step U2).
 - **Root owns this file** on purpose. The agent runs as the user, so a user cannot redirect where their content goes by editing their own files.
-- **The daemon's prompt cap**, `transport.prompt_max_bytes` in `/etc/maknae/maknae.yaml`, defaults to 1 MiB. That carries a context window of up to about 174,000 tokens. For a larger window, raise it to `context_tokens × 6` (at most 16 MiB), where `context_tokens` is what users declare in step U3. `sudo maknae enroll` rewrites this file, so after any re-enroll, set it again.
+- **The daemon's prompt cap**, `transport.prompt_max_bytes` in `/etc/maknae/maknae.yaml`, defaults to 1 MiB. That carries a context window of up to about 174,000 tokens. For a larger window, raise it to `context_tokens × 6` (at most 16 MiB), where `context_tokens` is what users declare in step U3. A re-enroll keeps it.
 - **On macOS, `/etc/maknae/maknae.yaml` already has a `transport:` block:** enroll writes `transport.socket_path` there. If you raise `transport.prompt_max_bytes` here, add it under that existing block, not as a second `transport:` key — a repeated top-level key refuses the whole file to load with `duplicate config key 'transport' at LINE:COL`, and `maknaed` restarts every 5 s without starting.
 
 ### 4. Allow the prompt
@@ -618,7 +618,7 @@ sudo maknae enroll \
   --rotate-seal-key
 ```
 
-Then restart the Egress Daemon with the command enroll prints; until then every turn is refused with `OpenFailed(Seal)`. A re-enroll also rewrites the root `maknae.yaml` (set any raised `transport.prompt_max_bytes` again) and rewrites the `vault` block of your own `~/.maknae/maknae.yaml`. It does not touch `providers.yaml` or any other user's files.
+Then restart the Egress Daemon with the command enroll prints; until then every turn is refused with `OpenFailed(Seal)`. A re-enroll keeps the settings in the root `maknae.yaml`, `egress-bounds.yaml` and your own `~/.maknae/maknae.yaml`, but not their comments ([runbook step 3](runbook.md#3-enroll)). It does not touch `providers.yaml` or any other user's files.
 
 ## On macOS
 

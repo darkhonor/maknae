@@ -67,7 +67,7 @@ A task bound to a GitHub forge is now checked against GitHub at submission, as i
     mode: macos-host
   ```
 
-Re-enrolling with `sudo maknae enroll` writes the same section; on Linux it chooses `userdb` or `none` by whether the `systemd-userdbd.socket` unit is installed. On SELinux and AppArmor hosts the upgrade's policy and profile grant the new reads (`/etc/passwd` and the userdbd socket).
+Re-enrolling with `sudo maknae enroll` keeps a section you added, and writes one only where a key is missing: `mode`, and on `linux-host` `account_source`, which it chooses as `userdb` or `none` by whether the `systemd-userdbd.socket` unit is installed. On macOS it always sets `mode: macos-host`. On SELinux and AppArmor hosts the upgrade's policy and profile grant the new reads (`/etc/passwd` and the userdbd socket).
 
 ---
 

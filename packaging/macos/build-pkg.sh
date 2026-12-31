@@ -219,9 +219,9 @@ cat >> "$D/usr/local/share/maknae/defaults/maknae.yaml" <<'MACOS_TRANSPORT'
 
 transport:
   # macOS only. maknae-config's compiled default is /run/maknae/maknaed.sock, and
-  # /run does not exist on macOS. `maknae enroll` rewrites this file and sets the
-  # same value; it is pinned here so an un-enrolled read never names a path this
-  # platform cannot host. The PARENT directory's group is load-bearing — see
+  # /run does not exist on macOS. `maknae enroll` keeps this value and fills the
+  # same one when it is missing; it is pinned here so an un-enrolled read never
+  # names a path this platform cannot host. The PARENT directory's group is load-bearing — see
   # packaging/macos/scripts/preinstall.
   socket_path: /usr/local/var/run/maknae/maknaed.sock
 MACOS_TRANSPORT
