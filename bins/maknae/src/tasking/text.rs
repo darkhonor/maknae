@@ -1827,6 +1827,30 @@ mod tests {
     }
 
     #[test]
+    fn the_pill_names_every_standing_but_enrolled() {
+        for (standing, word) in [
+            (Standing::Enrolled, None),
+            (Standing::Removed, Some("removed")),
+            (Standing::Contained, Some("on hold")),
+            (Standing::Withdrawn, Some("no longer yours to task")),
+        ] {
+            assert_eq!(standing_word(standing), word, "{standing:?}");
+        }
+    }
+
+    #[test]
+    fn over_every_agent_a_line_that_names_no_agent_names_none_of_them() {
+        let words = Words::desk(&["hobi".into(), "jin".into()]);
+        assert_eq!(words.agent(), "");
+        let mut line = String::new();
+        words.line(None, &Body::Notice(Notice::AgentRemoved), &mut |piece| {
+            line.push_str(piece)
+        });
+        assert_eq!(line, " was removed");
+        assert_eq!(Words::new("hobi").agent(), "hobi");
+    }
+
+    #[test]
     fn a_name_learned_later_is_kept_escaped_and_a_known_one_is_never_renamed() {
         let request = Body::Request { add_to: Some(4) };
         let mut words = Words::desk(&["hobi".into()]);
