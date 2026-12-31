@@ -1334,6 +1334,7 @@ mod tests {
                 int_der: cert.to_vec(),
             },
             maknae_vault::Crl::none(),
+            maknae_crypto::Internal::default(),
         )
         .unwrap();
         let dir = tempfile::tempdir_in("/tmp").unwrap();

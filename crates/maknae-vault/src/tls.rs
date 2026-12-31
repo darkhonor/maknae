@@ -1,6 +1,6 @@
-//! The plane's rustls configurations: TLS 1.3 under `maknae_crypto::control_policy()` (`cnsa2`),
-//! anchored on the Maknae issuer alone, with no resumption. The private key never leaves the
-//! crate: the `CertifiedKey` is built here from the `pub(crate)` key accessor.
+//! The plane's rustls configurations: under the internal setting the `ControlTrust` carries,
+//! anchored on the internal side's issuing CA alone, with no resumption. The private key never
+//! leaves the crate: the `CertifiedKey` is built here from the `pub(crate)` key accessor.
 use crate::peer_auth::SanIdentity;
 use crate::resolver::PlaneCertResolver;
 use crate::{ControlTrust, Crl, PeerAuth, PlaneClient, PlaneIdentity, SanRule, VaultError};
@@ -11,10 +11,10 @@ use maknae_crypto::rustls::pki_types::{
 };
 use maknae_crypto::rustls::server::NoServerSessionStorage;
 use maknae_crypto::rustls::sign::CertifiedKey;
-use maknae_crypto::rustls::{ClientConfig, ServerConfig};
+use maknae_crypto::rustls::{client, server, ClientConfig, ConfigBuilder, ServerConfig};
 use maknae_crypto::tls::{
-    client_cert_verifier_builder, server_cert_verifier_builder, ServerVerifierBuilder,
-    ServerVerifierHandle,
+    client_cert_verifier_builder, server_cert_verifier_builder, ClientVerifierHandle, Policy,
+    ServerVerifierBuilder, ServerVerifierHandle,
 };
 use std::sync::Arc;
 
@@ -71,21 +71,58 @@ pub(crate) fn server_config(
     resolver: Arc<PlaneCertResolver>,
 ) -> Result<Arc<ServerConfig>, VaultError> {
     assert_fips_provider()?;
-    let p = &maknae_crypto::control_policy()?.tls;
-    let builder =
-        client_cert_verifier_builder(trust.roots(), p)?.with_crls(revocation_list(&trust.crl()));
-    let builder = match auth {
-        PeerAuth::Certless => builder.allow_unauthenticated(),
-        PeerAuth::PlaneLeaf { accept } => {
-            builder.with_peer_identity(Arc::new(SanIdentity(accept.clone())))
-        }
+    let verifier = match auth {
+        PeerAuth::Certless => client_verifier(trust, None)?,
+        PeerAuth::PlaneLeaf { accept } => control_client_verifier(trust, accept.clone())?,
     };
-    let verifier = builder
-        .build()
-        .map_err(|e| VaultError::Handshake(format!("client verifier: {e}")))?;
     Ok(Arc::new(without_resumption(
-        maknae_crypto::tls::strict_server_builder(p, verifier)?.with_cert_resolver(resolver),
+        server_end(&trust.policy().tls, verifier)?.with_cert_resolver(resolver),
     )))
+}
+
+/// The verifier a listener checks a client's leaf with: `rule`'s name under `trust`.
+pub(crate) fn control_client_verifier(
+    trust: &ControlTrust,
+    rule: SanRule,
+) -> Result<Arc<ClientVerifierHandle>, VaultError> {
+    client_verifier(trust, Some(rule))
+}
+
+fn client_verifier(
+    trust: &ControlTrust,
+    rule: Option<SanRule>,
+) -> Result<Arc<ClientVerifierHandle>, VaultError> {
+    let builder = client_cert_verifier_builder(trust.roots(), &trust.policy().tls)?
+        .with_crls(revocation_list(&trust.crl()));
+    let builder = match rule {
+        None => builder.allow_unauthenticated(),
+        Some(rule) => builder.with_peer_identity(Arc::new(SanIdentity(rule))),
+    };
+    builder
+        .build()
+        .map_err(|e| VaultError::Handshake(format!("client verifier: {e}")))
+}
+
+fn server_end(
+    p: &Policy,
+    verifier: Arc<ClientVerifierHandle>,
+) -> Result<ConfigBuilder<ServerConfig, server::WantsServerCert>, VaultError> {
+    Ok(match p.peer_certificate_rule {
+        Some(_) => maknae_crypto::tls::strict_server_builder(p, verifier)?,
+        None => maknae_crypto::tls::server_builder(p)?.with_client_cert_verifier(verifier),
+    })
+}
+
+fn client_end(
+    p: &Policy,
+    verifier: Arc<ServerVerifierHandle>,
+) -> Result<ConfigBuilder<ClientConfig, client::WantsClientCert>, VaultError> {
+    Ok(match p.peer_certificate_rule {
+        Some(_) => maknae_crypto::tls::strict_client_builder(p, verifier)?,
+        None => maknae_crypto::tls::client_builder(p)?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier),
+    })
 }
 
 pub(crate) fn control_client_config(
@@ -124,9 +161,7 @@ fn client_config_over(
     client_auth: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
 ) -> Result<Arc<ClientConfig>, VaultError> {
     assert_fips_provider()?;
-    let p = &maknae_crypto::control_policy()?.tls;
-    let builder =
-        maknae_crypto::tls::strict_client_builder(p, control_server_verifier(trust, accept)?)?;
+    let builder = client_end(&trust.policy().tls, control_server_verifier(trust, accept)?)?;
     let mut config = match client_auth {
         Some((chain, key)) => builder
             .with_client_auth_cert(chain, key)
@@ -142,8 +177,7 @@ pub(crate) fn control_server_verifier(
     trust: &ControlTrust,
     accept: SanRule,
 ) -> Result<Arc<ServerVerifierHandle>, VaultError> {
-    let builder =
-        server_cert_verifier_builder(trust.roots(), &maknae_crypto::control_policy()?.tls)?;
+    let builder = server_cert_verifier_builder(trust.roots(), &trust.policy().tls)?;
     server_verifier_over(builder, &trust.crl(), accept)
 }
 

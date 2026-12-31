@@ -399,7 +399,12 @@ impl Rig {
             Arc::new(move |l: &str| journal.lock().unwrap().push(l.to_string())),
             self.within,
         ));
-        let trust = ControlTrust::from_pin(&self.int.pin(), maknae_vault::Crl::none()).unwrap();
+        let trust = ControlTrust::from_pin(
+            &self.int.pin(),
+            maknae_vault::Crl::none(),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap();
         let (chain, key) = self.as_plane(maknae_vault::Plane::Egress);
         let serving = {
             let _entered = rt.enter();

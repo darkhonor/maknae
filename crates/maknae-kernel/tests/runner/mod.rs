@@ -147,7 +147,12 @@ impl Runner {
     pub fn start(ca: &TestCa, script: Script) -> Runner {
         maknae_crypto::init().unwrap();
         let int = ca.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
-        let trust = ControlTrust::from_pin(&int.pin(), maknae_vault::Crl::none()).unwrap();
+        let trust = ControlTrust::from_pin(
+            &int.pin(),
+            maknae_vault::Crl::none(),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap();
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let order_path = dir.path().join("run.sock");
         let relay_path = dir.path().join("relay.sock");

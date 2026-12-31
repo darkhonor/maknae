@@ -12881,8 +12881,12 @@ fn member_dials(
     client: &Arc<maknae_vault::PlaneClient>,
     (ca, crl): (&maknae_vault::CaBundle, &Arc<maknae_vault::Crl>),
 ) -> Result<crate::desired::link::Dials, String> {
-    let trust =
-        maknae_vault::ControlTrust::from_pin(ca, Arc::clone(crl)).map_err(|e| e.to_string())?;
+    let trust = maknae_vault::ControlTrust::from_pin(
+        ca,
+        Arc::clone(crl),
+        maknae_crypto::Internal::default(),
+    )
+    .map_err(|e| e.to_string())?;
     Ok(crate::desired::link::Dials {
         launching: launching.clone(),
         egress: members.egress.map(|uid| {
@@ -14605,8 +14609,12 @@ async fn boot_after_sink(
     let ca = maknae_vault::CaBundle {
         int_der: issuer.certificate_der().to_vec(),
     };
-    let trust = maknae_vault::ControlTrust::from_pin(&ca, Arc::clone(&crl))
-        .map_err(|e| RunError::Other(e.to_string()))?;
+    let trust = maknae_vault::ControlTrust::from_pin(
+        &ca,
+        Arc::clone(&crl),
+        maknae_crypto::Internal::default(),
+    )
+    .map_err(|e| RunError::Other(e.to_string()))?;
     let leaves = crate::issuer::KernelLeaves::new(
         Arc::clone(&issuer),
         crate::issuer::IssueTrail {
@@ -43817,6 +43825,7 @@ mod cert_tests {
                 int_der: crate::test_fixtures::issuer_material().0.to_vec(),
             },
             crl,
+            maknae_crypto::Internal::default(),
         )
         .unwrap()
     }

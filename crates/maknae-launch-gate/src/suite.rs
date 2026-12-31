@@ -214,7 +214,8 @@ impl Rig {
 
     /// A gate whose trust checks the kernel's signature against `crl`.
     pub fn open_gate_revoking(&self, crl: Arc<maknae_vault::Crl>) -> Result<Gate, GateError> {
-        let trust = ControlTrust::from_pin(&self.pin(), crl).expect("the rig's pin");
+        let trust = ControlTrust::from_pin(&self.pin(), crl, maknae_crypto::Internal::default())
+            .expect("the rig's pin");
         Gate::open(
             &self.state_dir(),
             trust,

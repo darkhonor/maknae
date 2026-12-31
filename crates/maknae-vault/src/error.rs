@@ -75,10 +75,10 @@ pub enum VaultError {
     Handshake(String),
     /// The peer leaf's plane URI-SAN was wrong/absent/extra (wraps the T1 verifier error).
     PeerIdentity(crate::VerifyError),
-    /// A certificate in the peer's verified chain is outside the control plane's profile.
+    /// A certificate in the peer's verified chain is outside the control plane's profile, or the
+    /// peer's leaf key is not ML-DSA-87.
     PeerCertificate(String),
-    /// The pinned Maknae intermediate's key, named, is not ML-DSA-87; the control plane
-    /// anchors nothing else.
+    /// The pinned issuer's key, named, is not ML-DSA-87 while the internal CA is Maknae's own.
     ControlAnchor(String),
     /// An `OperatorClient` operation (client build, RoleID read, SecretID
     /// mint/destroy, CA-chain fetch) failed against Vault.

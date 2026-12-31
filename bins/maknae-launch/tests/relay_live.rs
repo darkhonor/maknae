@@ -799,7 +799,12 @@ async fn invoke(entry: &str, script: &str) -> Permit {
         transport_from_section(doc.section(TRANSPORT_SECTION)).unwrap();
     let deployment_id = maknae_vault::deployment_id_of(&doc).unwrap();
     let ca = read_public_issuer().unwrap();
-    let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
+    let trust = ControlTrust::from_pin(
+        &ca,
+        maknae_vault::Crl::none(),
+        maknae_crypto::Internal::default(),
+    )
+    .unwrap();
     let kernel = maknae_vault::SanRule::for_plane(maknae_vault::Plane::Kernel, &deployment_id);
     let mut stream = PlaneConnector::connect_certless(&transport.socket_path, &trust, kernel)
         .await
@@ -1029,7 +1034,12 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         &[],
         true,
         GateInputs {
-            trust: ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap(),
+            trust: ControlTrust::from_pin(
+                &ca,
+                maknae_vault::Crl::none(),
+                maknae_crypto::Internal::default(),
+            )
+            .unwrap(),
             trust_domain: inputs.trust_domain,
             uid,
             is_agent: false,

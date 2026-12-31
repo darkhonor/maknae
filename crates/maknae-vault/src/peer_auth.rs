@@ -3,11 +3,13 @@ use crate::plane::{Audience, Plane};
 use crate::verify::{
     leaf_not_after, leaf_serial, verify_san, verify_uri_san, VerifiedSan, VerifyError,
 };
+use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rustls::pki_types::CertificateDer;
 use maknae_crypto::tls::{PeerIdentity, PeerLeaf};
 use std::time::SystemTime;
 
 pub(crate) const PLANE_URI_SAN_PREFIX: &str = "plane URI-SAN";
+pub(crate) const PLANE_LEAF_KEY_PREFIX: &str = "plane leaf key";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SanRule {
@@ -30,7 +32,24 @@ pub(crate) struct SanIdentity(pub(crate) SanRule);
 
 impl PeerIdentity for SanIdentity {
     fn check(&self, leaf: &PeerLeaf<'_>) -> Result<(), maknae_crypto::rustls::Error> {
+        leaf_key_holds(leaf.der())?;
         identity_holds(&self.0, leaf.der(), leaf.uri_names())
+    }
+}
+
+fn leaf_key_holds(der: &[u8]) -> Result<(), maknae_crypto::rustls::Error> {
+    let refuse = |why: String| {
+        maknae_crypto::rustls::Error::General(format!("{PLANE_LEAF_KEY_PREFIX}: {why}"))
+    };
+    let cert = crate::verify::whole_certificate(der)
+        .ok_or_else(|| refuse("the leaf is not one X.509 certificate".into()))?;
+    let spki = &cert.tbs_certificate.subject_pki;
+    match crate::csr::spki_is(spki, PlaneKey::MlDsa87) {
+        true => Ok(()),
+        false => Err(refuse(format!(
+            "the leaf's key is {}; Maknae's components accept only ml-dsa-87",
+            crate::csr::spki_name(spki)
+        ))),
     }
 }
 

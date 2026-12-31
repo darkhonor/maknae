@@ -947,8 +947,12 @@ fn trust_from(
 ) -> Result<(Arc<ControlTrust>, SanRule), String> {
     let deployment_id = maknae_vault::deployment_id_of(document).map_err(|e| e.to_string())?;
     let issuer = issuer().map_err(|e| e.to_string())?;
-    let trust =
-        ControlTrust::from_pin(&issuer, maknae_vault::Crl::none()).map_err(|e| e.to_string())?;
+    let trust = ControlTrust::from_pin(
+        &issuer,
+        maknae_vault::Crl::none(),
+        maknae_crypto::Internal::default(),
+    )
+    .map_err(|e| e.to_string())?;
     let kernel = SanRule::for_plane(maknae_vault::Plane::Kernel, &deployment_id);
     Ok((trust, kernel))
 }

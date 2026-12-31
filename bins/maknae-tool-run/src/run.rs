@@ -558,7 +558,12 @@ pub fn trust_bundle(
 ) -> Result<Arc<maknae_vault::ControlTrust>, String> {
     let ca = maknae_vault::load_owned_ca_pin_in(&ca_dir.join("tls"), owner, from)
         .map_err(|e| e.to_string())?;
-    maknae_vault::ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).map_err(|e| e.to_string())
+    maknae_vault::ControlTrust::from_pin(
+        &ca,
+        maknae_vault::Crl::none(),
+        maknae_crypto::Internal::default(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// The uid every launch's pulls must reach the proxy as.

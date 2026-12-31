@@ -82,8 +82,12 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
     )
     .map_err(|e| e.to_string())?;
     let crl = maknae_vault::Crl::none();
-    let trust =
-        maknae_vault::ControlTrust::from_pin(&ca, Arc::clone(&crl)).map_err(|e| e.to_string())?;
+    let trust = maknae_vault::ControlTrust::from_pin(
+        &ca,
+        Arc::clone(&crl),
+        maknae_crypto::Internal::default(),
+    )
+    .map_err(|e| e.to_string())?;
     let control = Arc::clone(&trust);
     let tmpfs = maknae_io::is_tmpfs(&runtime_dir).map_err(|e| e.to_string())?;
     let selinux =

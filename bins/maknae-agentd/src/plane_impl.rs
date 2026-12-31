@@ -347,7 +347,8 @@ pub fn issuer_trust(
     let ca = maknae_vault::load_owned_ca_pin_in(&config_dir.join("tls"), owner, from)
         .map_err(|e| e.to_string())?;
     let crl = maknae_vault::Crl::none();
-    let trust = ControlTrust::from_pin(&ca, Arc::clone(&crl)).map_err(|e| e.to_string())?;
+    let trust = ControlTrust::from_pin(&ca, Arc::clone(&crl), maknae_crypto::Internal::default())
+        .map_err(|e| e.to_string())?;
     Ok((trust, crl))
 }
 

@@ -70,7 +70,7 @@ fn plane_over(
     key: IdentityKey,
 ) -> Result<Plane, String> {
     let crl = maknae_vault::Crl::none();
-    let trust = ControlTrust::from_pin(pin, Arc::clone(&crl))
+    let trust = ControlTrust::from_pin(pin, Arc::clone(&crl), maknae_crypto::Internal::default())
         .map_err(|e| format!("the plane issuer pin: {e}"))?;
     let issuer = SocketIssuer::new(issue_socket, SUBJECT, key, Arc::clone(&trust), trust_domain);
     let client = PlaneClient::with_source(SUBJECT, trust_domain, Arc::new(issuer))

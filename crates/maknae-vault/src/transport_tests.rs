@@ -1,7 +1,8 @@
 #![cfg(test)]
 
-//! In-process negative suite for both channel classes, each under `cnsa2` anchored on the Maknae
-//! issuer: mutual TLS for machine peers, server-authenticated TLS for the certless client.
+//! In-process negative suite for both channel classes, under the internal setting and anchored on
+//! the internal issuing CA: mutual TLS for machine peers, server-authenticated TLS for the
+//! certless client.
 //! Unit-module so it can reach pub(crate) config constructors. This is ADR-0005's negative suite:
 //! happy path + each negative fails closed.
 #![allow(clippy::disallowed_methods)]
@@ -91,7 +92,7 @@ fn mk_leaf_extra_san(ca: &Ca, uri: &str) -> (Vec<CertificateDer<'static>>, Vec<u
 }
 
 fn trust(ca: &CaBundle) -> Arc<ControlTrust> {
-    ControlTrust::from_pin(ca, crate::Crl::none()).unwrap()
+    ControlTrust::from_pin(ca, crate::Crl::none(), maknae_crypto::Internal::default()).unwrap()
 }
 
 fn plane_leaf(expect: Plane) -> PeerAuth {
@@ -777,6 +778,28 @@ mod accept_reject {
     }
 
     #[tokio::test]
+    async fn a_listener_reports_a_leaf_that_is_not_ml_dsa_87_as_a_peer_certificate() {
+        let p = control_pki();
+        let trust = p.int.trust_under(maknae_crypto::Internal {
+            profile: maknae_crypto::InternalProfile::Preferred,
+            ..maknae_crypto::Internal::default()
+        });
+        let server = Server::serving("control-leaf-key", ml(&p.int, KERNEL));
+        let (chain, key) = p.int.leaf_der(AGENT, &rcgen::PKCS_ECDSA_P384_SHA384);
+        let client = crate::tls::control_client_config_with(
+            &trust,
+            SanRule::for_plane(Plane::Kernel, "d"),
+            chain,
+            PrivateKeyDer::Pkcs8(key.into()),
+        )
+        .unwrap();
+        assert_eq!(
+            server.attempt_control(&trust, client).await,
+            Err(RejectReason::PeerCertificate)
+        );
+    }
+
+    #[tokio::test]
     async fn a_control_listener_does_not_trust_the_root() {
         let p = control_pki();
         let server = Server::serving("control-sibling", ml(&p.int, KERNEL));
@@ -822,7 +845,9 @@ fn control_pki_under(root: TestCa) -> ControlPki {
     provider();
     let int = root.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
     let pin = int.pin();
-    let trust = ControlTrust::from_pin(&pin, crate::Crl::none()).unwrap();
+    let trust =
+        ControlTrust::from_pin(&pin, crate::Crl::none(), maknae_crypto::Internal::default())
+            .unwrap();
     ControlPki {
         root,
         int,
@@ -917,6 +942,47 @@ async fn a_control_connector_refuses_an_ecdsa_link_in_the_server_chain() {
         }
         Err(other) => panic!("expected PeerCertificate, got {other:?}"),
         Ok(_) => panic!("an ECDSA link in the kernel's chain must be refused"),
+    }
+}
+
+#[tokio::test]
+async fn a_control_connector_reports_a_server_leaf_that_is_not_ml_dsa_87_as_a_peer_certificate() {
+    use tokio_rustls::TlsAcceptor;
+    let p = control_pki();
+    let trust = p.int.trust_under(maknae_crypto::Internal {
+        profile: maknae_crypto::InternalProfile::Preferred,
+        ..maknae_crypto::Internal::default()
+    });
+    let (chain, key) = p.int.leaf_der(KERNEL, &rcgen::PKCS_ECDSA_P384_SHA384);
+    let key =
+        maknae_crypto::tls::load_private_key(&trust.policy().tls, PrivateKeyDer::Pkcs8(key.into()))
+            .unwrap();
+    let resolver = Arc::new(crate::resolver::PlaneCertResolver::new_empty());
+    resolver.slot().store(Some(Arc::new(
+        maknae_crypto::rustls::sign::CertifiedKey::new(chain, key),
+    )));
+    let auth = PeerAuth::PlaneLeaf {
+        accept: agent_rule(),
+    };
+    let server = crate::tls::server_config(&trust, &auth, resolver).unwrap();
+    let (achain, akey) = ml(&p.int, "spiffe://d/plane/agent/hobi");
+    let client = crate::tls::control_client_config_with(
+        &trust,
+        SanRule::for_plane(Plane::Kernel, "d"),
+        achain,
+        PrivateKeyDer::Pkcs8(akey.into()),
+    )
+    .unwrap();
+    let (c, s) = tokio::io::duplex(64 * 1024);
+    let srv = tokio::spawn(async move { TlsAcceptor::from(server).accept(s).await.map(|_| ()) });
+    let got = crate::stream::connect_tls(client, c).await;
+    let _ = srv.await;
+    match got {
+        Err(crate::VaultError::PeerCertificate(m)) => {
+            assert!(m.contains("ecdsa-p384-sha384"), "{m}")
+        }
+        Err(other) => panic!("expected PeerCertificate, got {other:?}"),
+        Ok(_) => panic!("a P-384 kernel leaf must be refused"),
     }
 }
 
@@ -2045,7 +2111,7 @@ mod revocation {
     }
 
     fn control_trust(p: &ControlPki, crl: &Arc<Crl>) -> Arc<ControlTrust> {
-        ControlTrust::from_pin(&p.pin, Arc::clone(crl)).unwrap()
+        ControlTrust::from_pin(&p.pin, Arc::clone(crl), maknae_crypto::Internal::default()).unwrap()
     }
 
     pub(super) struct Listening {
@@ -2568,5 +2634,245 @@ mod sockets {
             server.map(|s| s.peer().clone()),
             Err(RejectReason::Handshake)
         );
+    }
+}
+
+mod internal_setting {
+    use super::*;
+    use maknae_crypto::{Internal, InternalProfile};
+
+    const AGENT: &str = "spiffe://d/plane/agent/hobi";
+    const P384: &rcgen::SignatureAlgorithm = &rcgen::PKCS_ECDSA_P384_SHA384;
+
+    type Leaf = (Vec<CertificateDer<'static>>, Vec<u8>);
+
+    fn setting(profile: InternalProfile, own_ca: bool) -> Internal {
+        Internal {
+            profile,
+            own_ca,
+            ..Internal::default()
+        }
+    }
+
+    fn outside() -> Internal {
+        setting(InternalProfile::Cnsa2, false)
+    }
+
+    fn ends(
+        anchor: &TestCa,
+        internal: Internal,
+        (kchain, kkey): Leaf,
+        (achain, akey): Leaf,
+    ) -> Result<
+        (
+            Arc<maknae_crypto::rustls::ServerConfig>,
+            Arc<maknae_crypto::rustls::ClientConfig>,
+        ),
+        crate::VaultError,
+    > {
+        provider();
+        let trust = ControlTrust::from_pin(&anchor.pin(), crate::Crl::none(), internal)?;
+        let auth = PeerAuth::PlaneLeaf {
+            accept: agent_rule(),
+        };
+        let key = maknae_crypto::tls::load_private_key(
+            &trust.policy().tls,
+            PrivateKeyDer::Pkcs8(kkey.into()),
+        )?;
+        let resolver = Arc::new(crate::resolver::PlaneCertResolver::new_empty());
+        resolver.slot().store(Some(Arc::new(
+            maknae_crypto::rustls::sign::CertifiedKey::new(kchain, key),
+        )));
+        let server = crate::tls::server_config(&trust, &auth, resolver)?;
+        let client = crate::tls::control_client_config_with(
+            &trust,
+            SanRule::for_plane(Plane::Kernel, "d"),
+            achain,
+            PrivateKeyDer::Pkcs8(akey.into()),
+        )?;
+        Ok((server, client))
+    }
+
+    async fn connect(
+        anchor: &TestCa,
+        internal: Internal,
+        kernel: Leaf,
+        agent: Leaf,
+    ) -> Result<(), String> {
+        let (server, client) = ends(anchor, internal, kernel, agent).map_err(|e| e.to_string())?;
+        handshake(server, client).await
+    }
+
+    fn classical(ca: &TestCa, uri: &str) -> Leaf {
+        ca.leaf_der(uri, P384)
+    }
+
+    #[tokio::test]
+    async fn an_ml_dsa_87_leaf_under_a_classical_authority_is_accepted_with_an_outside_ca() {
+        for anchor in [TestCa::root_on(P384), TestCa::rsa_4096_sha256()] {
+            let got = connect(&anchor, outside(), ml(&anchor, KERNEL), ml(&anchor, AGENT)).await;
+            assert_eq!(got, Ok(()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_leaf_that_is_not_ml_dsa_87_is_refused_under_cnsa2_with_either_ca() {
+        let outside_ca = TestCa::root_on(P384);
+        let own_ca = TestCa::new(MLDSA87);
+        for (anchor, internal) in [(&outside_ca, outside()), (&own_ca, Internal::default())] {
+            let server = connect(
+                anchor,
+                internal,
+                classical(anchor, KERNEL),
+                ml(anchor, AGENT),
+            )
+            .await;
+            assert!(
+                matches!(&server, Err(e) if e.contains("HandshakeFailure")),
+                "{server:?}"
+            );
+            let client = connect(
+                anchor,
+                internal,
+                ml(anchor, KERNEL),
+                classical(anchor, AGENT),
+            )
+            .await;
+            assert_eq!(client, Err(NO_CLIENT_CERT.to_string()));
+            let both = connect(anchor, internal, ml(anchor, KERNEL), ml(anchor, AGENT)).await;
+            assert_eq!(both, Ok(()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_leaf_that_is_not_ml_dsa_87_is_refused_under_preferred_and_fips1403() {
+        let outside_ca = TestCa::root_on(P384);
+        let own_ca = TestCa::new(MLDSA87);
+        for profile in [InternalProfile::Preferred, InternalProfile::Fips1403] {
+            for (anchor, own) in [(&outside_ca, false), (&own_ca, true)] {
+                let internal = setting(profile, own);
+                let refusals = [
+                    connect(
+                        anchor,
+                        internal,
+                        classical(anchor, KERNEL),
+                        ml(anchor, AGENT),
+                    )
+                    .await,
+                    connect(
+                        anchor,
+                        internal,
+                        ml(anchor, KERNEL),
+                        classical(anchor, AGENT),
+                    )
+                    .await,
+                ];
+                for got in refusals {
+                    assert!(
+                        matches!(&got, Err(e) if e.contains(crate::peer_auth::PLANE_LEAF_KEY_PREFIX)),
+                        "{profile:?} own_ca={own}: {got:?}"
+                    );
+                }
+                let both = connect(anchor, internal, ml(anchor, KERNEL), ml(anchor, AGENT)).await;
+                assert_eq!(both, Ok(()), "{profile:?} own_ca={own}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ml_dsa_87_leaf_connects_under_each_internal_profile() {
+        let ca = TestCa::new(MLDSA87);
+        for profile in [
+            InternalProfile::Cnsa2,
+            InternalProfile::Preferred,
+            InternalProfile::Fips1403,
+        ] {
+            let internal = setting(profile, true);
+            let (server, client) = ends(&ca, internal, ml(&ca, KERNEL), ml(&ca, AGENT)).unwrap();
+            let want = &maknae_crypto::resolve_internal(internal).unwrap().tls;
+            assert_eq!(
+                maknae_crypto::tls::assert_provider_matches(server.crypto_provider(), want),
+                Ok(()),
+                "{profile:?}"
+            );
+            assert_eq!(
+                maknae_crypto::tls::assert_provider_matches(client.crypto_provider(), want),
+                Ok(()),
+                "{profile:?}"
+            );
+            assert_eq!(handshake(server, client).await, Ok(()), "{profile:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_p256_issuing_ca_is_refused_while_256_bit_curves_are_and_accepted_when_not() {
+        let anchor = TestCa::root_on(&rcgen::PKCS_ECDSA_P256_SHA256);
+        let under = |refuse_256_bit_curves| Internal {
+            refuse_256_bit_curves,
+            ..outside()
+        };
+        let refused = connect(
+            &anchor,
+            under(true),
+            ml(&anchor, KERNEL),
+            ml(&anchor, AGENT),
+        )
+        .await;
+        assert!(
+            matches!(&refused, Err(e) if e.contains("invalid peer certificate")),
+            "{refused:?}"
+        );
+        let accepted = connect(
+            &anchor,
+            under(false),
+            ml(&anchor, KERNEL),
+            ml(&anchor, AGENT),
+        )
+        .await;
+        assert_eq!(accepted, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_p256_root_above_the_anchored_issuing_ca_is_not_read() {
+        let root = TestCa::root_on(&rcgen::PKCS_ECDSA_P256_SHA256);
+        let issuing = root.intermediate("issuing", P384);
+        assert!(outside().refuse_256_bit_curves);
+        let got = connect(
+            &issuing,
+            outside(),
+            ml(&issuing, KERNEL),
+            ml(&issuing, AGENT),
+        )
+        .await;
+        assert_eq!(got, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn two_ends_built_from_one_trust_agree_whichever_builder_is_used() {
+        let ca = TestCa::new(MLDSA87);
+        for (profile, own) in [
+            (InternalProfile::Cnsa2, true),
+            (InternalProfile::Fips1403, true),
+            (InternalProfile::Cnsa2, false),
+            (InternalProfile::Preferred, true),
+        ] {
+            let internal = setting(profile, own);
+            let (server, client) = ends(&ca, internal, ml(&ca, KERNEL), ml(&ca, AGENT))
+                .unwrap_or_else(|e| panic!("{profile:?} own_ca={own}: {e}"));
+            assert_eq!(handshake(server, client).await, Ok(()), "{profile:?}");
+            let trust = ca.trust_under(internal);
+            let (chain, key) = ml(&ca, KERNEL);
+            let certless_server =
+                crate::tls::server_config(&trust, &PeerAuth::Certless, resolver_for(chain, key))
+                    .unwrap_or_else(|e| panic!("{profile:?} own_ca={own}: {e}"));
+            let certless_client =
+                crate::tls::certless_client_config(&trust, SanRule::for_plane(Plane::Kernel, "d"))
+                    .unwrap_or_else(|e| panic!("{profile:?} own_ca={own}: {e}"));
+            assert_eq!(
+                handshake(certless_server, certless_client).await,
+                Ok(()),
+                "{profile:?} own_ca={own}"
+            );
+        }
     }
 }

@@ -468,7 +468,12 @@ async fn person_link(login: &PersonLogin) -> PersonLink {
             .unwrap();
     let deployment_id = maknae_vault::deployment_id_of(&login.doc).unwrap();
     let ca = maknae_vault::read_public_issuer().unwrap();
-    let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
+    let trust = ControlTrust::from_pin(
+        &ca,
+        maknae_vault::Crl::none(),
+        maknae_crypto::Internal::default(),
+    )
+    .unwrap();
     PersonLink {
         transport,
         trust,
@@ -504,7 +509,12 @@ async fn agent_plane() -> AgentFront {
     login.log_in().await.expect("the agent logs in to Vault");
     let ca =
         maknae_vault::load_owned_ca_pin_in(&config_dir.join("tls"), 0, Path::new("/")).unwrap();
-    let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
+    let trust = ControlTrust::from_pin(
+        &ca,
+        maknae_vault::Crl::none(),
+        maknae_crypto::Internal::default(),
+    )
+    .unwrap();
     let key =
         maknae_vault::read_agent_identity_key(&id, uid).expect("the unit holds the identity key");
     let subject = maknae_vault::PlaneSubject::Agent(id.clone());

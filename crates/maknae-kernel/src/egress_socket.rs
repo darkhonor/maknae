@@ -1992,8 +1992,12 @@ mod tests {
             use crate::desired::link::StandingDial;
             let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
             let int = ca.intermediate("maknae-int", &PKCS_ML_DSA_87);
-            let trust = maknae_vault::ControlTrust::from_pin(&int.pin(), maknae_vault::Crl::none())
-                .unwrap();
+            let trust = maknae_vault::ControlTrust::from_pin(
+                &int.pin(),
+                maknae_vault::Crl::none(),
+                maknae_crypto::Internal::default(),
+            )
+            .unwrap();
             let (_dir, client) = offline_client(&ca);
             let me = maknae_io::effective_uid();
             let control = EgressControl::new(me, client, Arc::clone(&trust));
@@ -2040,7 +2044,12 @@ mod tests {
             let listener = maknae_vault::PlaneListener::control_from_inherited(
                 fd,
                 maknae_vault::ServerIdentity::from_leaf_for_test(chain, served),
-                maknae_vault::ControlTrust::from_pin(&pin, maknae_vault::Crl::none()).unwrap(),
+                maknae_vault::ControlTrust::from_pin(
+                    &pin,
+                    maknae_vault::Crl::none(),
+                    maknae_crypto::Internal::default(),
+                )
+                .unwrap(),
                 maknae_vault::SanRule::for_plane(Plane::Kernel, "dev-01"),
             )
             .unwrap();
@@ -2049,7 +2058,12 @@ mod tests {
                 end: maknae_vault::MemberEnd::egress(me).with_walk_for_test(sockets.path(), me),
                 path,
                 client,
-                trust: maknae_vault::ControlTrust::from_pin(&pin, Arc::clone(&crl)).unwrap(),
+                trust: maknae_vault::ControlTrust::from_pin(
+                    &pin,
+                    Arc::clone(&crl),
+                    maknae_crypto::Internal::default(),
+                )
+                .unwrap(),
             }) as Arc<dyn StandingDial>;
             let fixed = Arc::new(Fixed([(Component::Egress, dial)].into()));
             let desired = crate::desired::Desired::in_memory(7).unwrap();
@@ -2111,8 +2125,12 @@ mod tests {
         async fn the_kernel_refuses_a_control_server_without_the_egress_role() {
             let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
             let int = ca.intermediate("maknae-int", &PKCS_ML_DSA_87);
-            let trust = maknae_vault::ControlTrust::from_pin(&int.pin(), maknae_vault::Crl::none())
-                .unwrap();
+            let trust = maknae_vault::ControlTrust::from_pin(
+                &int.pin(),
+                maknae_vault::Crl::none(),
+                maknae_crypto::Internal::default(),
+            )
+            .unwrap();
             let (_dir, client) = offline_client(&ca);
             let me = maknae_io::effective_uid();
             let control = EgressControl::new(me, client, Arc::clone(&trust));

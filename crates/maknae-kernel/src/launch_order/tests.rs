@@ -1161,7 +1161,12 @@ fn each_helper_is_dialled_on_its_uids_production_sockets_as_its_agent() {
     let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
     let (dir, client) = offline_client(&ca);
     let pin = crate::test_fixtures::offline_pin(dir.path());
-    let trust = ControlTrust::from_pin(&pin, maknae_vault::Crl::none()).unwrap();
+    let trust = ControlTrust::from_pin(
+        &pin,
+        maknae_vault::Crl::none(),
+        maknae_crypto::Internal::default(),
+    )
+    .unwrap();
     let hobi = AgentId::parse("hobi").unwrap();
     let helper = MemberSockets::helper(hobi.clone(), 2001, client, trust);
     assert_eq!(
@@ -1323,7 +1328,12 @@ fn each_runner_is_dialled_on_its_audiences_production_sockets() {
     let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
     let (dir, client) = offline_client(&ca);
     let pin = crate::test_fixtures::offline_pin(dir.path());
-    let trust = ControlTrust::from_pin(&pin, maknae_vault::Crl::none()).unwrap();
+    let trust = ControlTrust::from_pin(
+        &pin,
+        maknae_vault::Crl::none(),
+        maknae_crypto::Internal::default(),
+    )
+    .unwrap();
     let people = MemberSockets::runner(
         maknae_vault::Audience::People,
         Arc::clone(&client),
@@ -1476,7 +1486,12 @@ async fn the_kernel_refuses_a_helper_leaf_for_another_agent() {
     bounded(async move {
         let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
         let int = ca.intermediate("maknae-int", &PKCS_ML_DSA_87);
-        let trust = ControlTrust::from_pin(&int.pin(), maknae_vault::Crl::none()).unwrap();
+        let trust = ControlTrust::from_pin(
+            &int.pin(),
+            maknae_vault::Crl::none(),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap();
         let (_dir, client) = offline_client(&ca);
         let me = maknae_io::effective_uid();
         let hobi = AgentId::parse("hobi").unwrap();
@@ -1816,7 +1831,12 @@ async fn a_runner_whose_production_sockets_cannot_be_reached_is_a_dial_failure()
         let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
         let (dir, client) = offline_client(&ca);
         let pin = crate::test_fixtures::offline_pin(dir.path());
-        let trust = ControlTrust::from_pin(&pin, maknae_vault::Crl::none()).unwrap();
+        let trust = ControlTrust::from_pin(
+            &pin,
+            maknae_vault::Crl::none(),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap();
         let people = MemberSockets::runner(maknae_vault::Audience::People, client, trust);
         assert!(matches!(people.order().await, Err(LaunchError::Dial(_))));
         assert!(matches!(people.relay().await, Err(LaunchError::Dial(_))));

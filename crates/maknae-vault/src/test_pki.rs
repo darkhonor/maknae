@@ -35,6 +35,14 @@ impl TestCa {
         Self::self_signed(alg, root_params())
     }
 
+    /// A self-signed RSA-4096 root that signs with SHA-256 and PKCS#1 v1.5.
+    pub fn rsa_4096_sha256() -> Self {
+        let kp =
+            rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_4096)
+                .unwrap();
+        Self::self_signed_by(kp, root_params())
+    }
+
     /// A self-signed certificate `maknaed` accepts as its internal issuer.
     pub fn issuer() -> Self {
         let mut params = root_params();
@@ -50,7 +58,10 @@ impl TestCa {
         alg: &'static rcgen::SignatureAlgorithm,
         params: rcgen::CertificateParams,
     ) -> Self {
-        let kp = rcgen::KeyPair::generate_for(alg).unwrap();
+        Self::self_signed_by(rcgen::KeyPair::generate_for(alg).unwrap(), params)
+    }
+
+    fn self_signed_by(kp: rcgen::KeyPair, params: rcgen::CertificateParams) -> Self {
         let cert = params.self_signed(&kp).unwrap();
         TestCa {
             pem: cert.pem(),
@@ -127,7 +138,12 @@ impl TestCa {
 
     /// The trust that anchors `self` as the issuer, with no list installed.
     pub fn trust(&self) -> Arc<ControlTrust> {
-        ControlTrust::from_pin(&self.pin(), crate::Crl::none()).unwrap()
+        self.trust_under(maknae_crypto::Internal::default())
+    }
+
+    /// The trust that anchors `self` under `internal`, with no list installed.
+    pub fn trust_under(&self, internal: maknae_crypto::Internal) -> Arc<ControlTrust> {
+        ControlTrust::from_pin(&self.pin(), crate::Crl::none(), internal).unwrap()
     }
 
     pub fn leaf(&self, uri: &str, alg: PlaneKey, years: Option<Years>) -> PlaneIdentity {

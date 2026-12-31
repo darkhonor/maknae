@@ -363,7 +363,12 @@ impl Plane {
         let transport = transport_from_section(doc.section(TRANSPORT_SECTION)).unwrap();
         let deployment_id = maknae_vault::deployment_id_of(&doc).unwrap();
         let ca = read_public_issuer().unwrap();
-        let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
+        let trust = ControlTrust::from_pin(
+            &ca,
+            maknae_vault::Crl::none(),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap();
         Plane {
             trust,
             kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, &deployment_id),

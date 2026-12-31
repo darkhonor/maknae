@@ -176,9 +176,15 @@ fn pki() -> Pki {
 }
 
 fn pki_over(int: TestCa, pin: &maknae_vault::CaBundle) -> Pki {
-    let trust = ControlTrust::from_pin(pin, maknae_vault::Crl::none()).unwrap();
+    let trust = ControlTrust::from_pin(
+        pin,
+        maknae_vault::Crl::none(),
+        maknae_crypto::Internal::default(),
+    )
+    .unwrap();
     let crl = maknae_vault::Crl::none();
-    let member = ControlTrust::from_pin(pin, Arc::clone(&crl)).unwrap();
+    let member =
+        ControlTrust::from_pin(pin, Arc::clone(&crl), maknae_crypto::Internal::default()).unwrap();
     Pki {
         int,
         trust,

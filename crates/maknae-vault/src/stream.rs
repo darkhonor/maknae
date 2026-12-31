@@ -32,7 +32,7 @@ pub enum RejectReason {
     WrongPlane,
     /// The peer's leaf was expired / not yet valid.
     ExpiredOrInvalidCert,
-    /// The peer's chain did not validate against the Maknae issuer (unknown issuer, bad
+    /// The peer's chain did not validate against the anchored issuing CA (unknown issuer, bad
     /// signature, revoked).
     ChainOrCa,
     /// The peer presented a certificate on a channel class that requests none.
@@ -46,7 +46,8 @@ pub enum RejectReason {
     /// Bytes arrived from a process other than the one that connected (Linux
     /// `SCM_CREDENTIALS` disagreed with `SO_PEERCRED`, or were absent).
     SenderMismatch,
-    /// A certificate in the peer's verified chain is outside the listener's profile.
+    /// A certificate in the peer's verified chain is outside the listener's profile, or the
+    /// peer's leaf key is not ML-DSA-87.
     PeerCertificate,
     /// A member admits only the kernel: the leaf, the uid or the SELinux domain was not its.
     NotTheKernel,
@@ -103,17 +104,22 @@ fn classify_handshake_error(e: &std::io::Error) -> RejectReason {
     }
 }
 
-fn peer_certificate_refusal(e: &maknae_crypto::rustls::Error) -> Option<&maknae_crypto::TlsError> {
-    let maknae_crypto::rustls::Error::InvalidCertificate(
-        maknae_crypto::rustls::CertificateError::Other(other),
-    ) = e
-    else {
-        return None;
-    };
-    other
-        .0
-        .downcast_ref::<maknae_crypto::TlsError>()
-        .filter(|t| matches!(t, maknae_crypto::TlsError::PeerCertificate { .. }))
+fn peer_certificate_refusal(e: &maknae_crypto::rustls::Error) -> Option<String> {
+    match e {
+        maknae_crypto::rustls::Error::InvalidCertificate(
+            maknae_crypto::rustls::CertificateError::Other(other),
+        ) => other
+            .0
+            .downcast_ref::<maknae_crypto::TlsError>()
+            .filter(|t| matches!(t, maknae_crypto::TlsError::PeerCertificate { .. }))
+            .map(ToString::to_string),
+        maknae_crypto::rustls::Error::General(msg)
+            if msg.starts_with(crate::peer_auth::PLANE_LEAF_KEY_PREFIX) =>
+        {
+            Some(msg.clone())
+        }
+        _ => None,
+    }
 }
 
 fn connect_error(e: std::io::Error) -> VaultError {
@@ -122,7 +128,7 @@ fn connect_error(e: std::io::Error) -> VaultError {
         .and_then(|inner| inner.downcast_ref::<maknae_crypto::rustls::Error>())
         .and_then(peer_certificate_refusal);
     match refusal {
-        Some(t) => VaultError::PeerCertificate(t.to_string()),
+        Some(t) => VaultError::PeerCertificate(t),
         None => VaultError::Handshake(e.to_string()),
     }
 }
@@ -466,7 +472,7 @@ impl Drop for PlaneListener {
 
 impl PlaneListener {
     /// Bind a listener open to `access`, presenting `identity`'s live leaf and authenticating
-    /// the peer as `auth` requires, under `cnsa2` anchored on `trust`'s issuer.
+    /// the peer as `auth` requires, under `trust`'s internal setting and anchored on its issuer.
     ///
     /// `SocketAccess::Group(Some(gid))` group-owns the bound socket's pathname (codex round-7
     /// P1) so the 0660 mode actually gates on that group rather than the daemon process's
@@ -704,8 +710,8 @@ fn expected_sender(_creds: &PeerCreds) -> Result<Option<maknae_plane::ExpectedSe
 pub struct PlaneConnector;
 
 impl PlaneConnector {
-    /// Connect presenting no certificate: `cnsa2`, the server's leaf verified against `trust`'s
-    /// issuer alone and its plane SAN against `expect`.
+    /// Connect presenting no certificate, under `trust`'s internal setting: the server's leaf
+    /// verified against `trust`'s issuer alone and its plane SAN against `expect`.
     pub async fn connect_certless(
         path: &Path,
         trust: &Arc<ControlTrust>,
@@ -715,8 +721,8 @@ impl PlaneConnector {
         Self::connect_over(path, cfg, expect, trust.crl(), |_| Ok(None)).await
     }
 
-    /// Connect presenting `client`'s leaf: `cnsa2`, the server's leaf verified against `trust`'s
-    /// issuer alone and its plane SAN against `expect`.
+    /// Connect presenting `client`'s leaf, under `trust`'s internal setting: the server's leaf
+    /// verified against `trust`'s issuer alone and its plane SAN against `expect`.
     pub async fn connect_control(
         path: &Path,
         client: &PlaneClient,
