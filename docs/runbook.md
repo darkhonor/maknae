@@ -658,7 +658,7 @@ sudo maknae enroll \
   - Writes `/etc/maknae/egress-bounds.yaml` from `--vault-url`, `--deployment-id`, `--kv-mount` and `--user-prefix` (step 4), the proxy's `/etc/maknae/proxy/plane.yaml` (its trust domain), and the Vault CA as `/etc/maknae/tls/vault-ca.crt` and `/etc/maknae/egress/vault-ca.crt`.
   - Creates the kernel graph key when none is in place, sealed to the TPM2 at `/etc/maknae/private/maknaed-graph-key.cred` (on macOS, the System-keychain item `io.maknae.maknaed.graph`). It never rotates an existing one, because a new key cannot read the existing store ([the kernel graph store refuses to start](#the-kernel-graph-store-refuses-to-start)).
   - Keeps the Egress Daemon's sealing key, which first start made. With `--rotate-seal-key` it replaces the pair and prints `` Generated the Egress Daemon's sealing key and published its public key at {path}. An Egress Daemon that is already running still holds the previous key: restart it with `sudo {restart}` ``, with `{restart}` = `systemctl try-restart maknae-egress.service`.
-  - Writes your CLI configuration, `~/.maknae/maknae.yaml` (with the `vault` block carrying `url`, `user_auth`, `kv_mount` and `user_prefix`) and `~/.maknae/tls/vault-ca.crt`. It writes no token and no certificate: you log in yourself (step 9), and the CLI reads the host's public issuer.
+  - Writes your CLI configuration, `~/.maknae/maknae.yaml` (with the `vault` block carrying `url`, `auth`, `kv_mount` and `user_prefix`) and `~/.maknae/tls/vault-ca.crt`. It writes no token and no certificate: you log in yourself (step 9), and the CLI reads the host's public issuer.
   - Adds you to the `maknae` group.
   - Writes `/etc/maknae/bindings.yaml` with you under `admin` (`bindings: { admin: [<you>] }`), so the host has explicit bindings and `maknae contain` works. A re-enroll adds you to `admin` only if you are not already there and never removes an entry; when it changes the file it rewrites it in canonical form, which drops root's comments and puts one header line first, `# written by sudo maknae enroll: <you> holds admin` (an unchanged file is left alone). It prints `Wrote <you> to bindings.yaml as admin`, or `<you> already holds admin in bindings.yaml; bindings.yaml was not changed`, and the reload command to run if `maknaed` is running.
   - Where `minting.yaml` configures a GitHub App (Linux only), places the Egress Daemon's minting login. Where it no longer does, removes that login and destroys its SecretIDs in Vault. Neither happens on a host that never minted.
@@ -699,7 +699,7 @@ sudo cat /etc/maknae/egress-bounds.yaml
 
 The file is `0644`, but `/etc/maknae` is `root:_maknae 0750`, enroll adds you to `maknae`, not `_maknae`, and the directory's ACL lets only `_maknae-egress` traverse it. So you read it with `sudo`.
 
-It holds `vault.url`, `vault.trust_domain`, `kv_mount` and `user_prefix`, and optionally `call_timeout_ms` (`docs/configuration.md` §6.1.3). Do not edit the first four by hand: the next enroll rewrites the file, and drops `call_timeout_ms` (#525).
+It holds `vault.url`, `vault.kv_mount`, `vault.user_prefix` and `deployment_id`, and optionally `call_timeout_ms` (`docs/configuration.md` §6.1.3). Do not edit the first four by hand: the next enroll rewrites the file, and drops `call_timeout_ms` (#525).
 
 **What must match.** Each Vault layout flag of step 3 must **equal** what your Vault holds: `--userpass-mount` the userpass mount, `--kv-mount` the KV v2 mount, `--user-prefix` the prefix of the users' key paths (with `deploy/vault-pki`: `userpass_mount`, `kv_mount_path`, `user_prefix`, `deploy/vault-pki/variables.tf`). Enroll checks the flags' grammar, not that they equal your Vault's layout. Enroll writes the same `kv_mount` and `user_prefix` into this file and into your `~/.maknae/maknae.yaml`, and a user whose copy differs from this file seals a key the Egress Daemon cannot open (`docs/configuration.md` §6.1.2).
 
@@ -2249,7 +2249,7 @@ An Agent Daemon runs under its own service account, one per agent, and reaches `
 
 3. **Enroll it.**
 
-   `/etc/maknae/egress-bounds.yaml` must set `agent_prefix` (for example `agent_prefix: maknae/agents`); enroll refuses without it. Load the agent's API key in Vault at `<kv_mount>/data/<agent_prefix>/hobi/<subpath>`. The provider you name must be authorized on the host ([Chapter 4 step 5](#5-authorize-the-provider)), and `user`, the role the agent is bound to, must hold it in `destinations:` ([step 7](#7-grant-the-prompt)); otherwise every task stops `prompt-refused`, and the trail's `session.prompt` record gives the reason. To give the agent an admin-written persona, install `/etc/maknae/agents/hobi/persona.md` as `root:_maknae 0640` before this step.
+   `/etc/maknae/egress-bounds.yaml` must set `vault.agent_prefix` (for example `agent_prefix: maknae/agents` in its `vault` block); enroll refuses without it. Load the agent's API key in Vault at `<kv_mount>/data/<agent_prefix>/hobi/<subpath>`. The provider you name must be authorized on the host ([Chapter 4 step 5](#5-authorize-the-provider)), and `user`, the role the agent is bound to, must hold it in `destinations:` ([step 7](#7-grant-the-prompt)); otherwise every task stops `prompt-refused`, and the trail's `session.prompt` record gives the reason. To give the agent an admin-written persona, install `/etc/maknae/agents/hobi/persona.md` as `root:_maknae 0640` before this step.
 
    ```bash
    sudo maknae enroll agent hobi --account hobi --bind-cidr <this host's address>/32 \
@@ -2373,7 +2373,7 @@ The Egress Daemon can mint short-lived GitHub App installation tokens for an age
 
 11. **Delete the PEM** GitHub gave you. Transit now holds the only copy; a lost key is replaced by generating a new one in GitHub and importing it under a new Transit key name.
 
-12. **Write `minting.yaml`** as `root:_maknae-egress 0640`. `vault.approle_mount` is the Egress Daemon's own AppRole mount (step 6), never `maknaed`'s or an agent's; enroll refuses either:
+12. **Write `minting.yaml`** as `root:_maknae-egress 0640`. `vault.auth.mount` is the Egress Daemon's own AppRole mount (step 6), never `maknaed`'s or an agent's; enroll refuses either:
 
     `host` is the forge's `host` from `maknae.yaml` `forges:`, and it must have an `apis` entry with the same `api`:
 
@@ -2383,7 +2383,9 @@ The Egress Daemon can mint short-lived GitHub App installation tokens for an age
         provider: github
         api: https://api.github.com
     vault:
-      approle_mount: maknae-egress-approle
+      auth:
+        type: approle
+        mount: maknae-egress-approle
     github_apps:
       acme:
         app_id: <app id>

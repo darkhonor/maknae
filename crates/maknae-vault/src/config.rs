@@ -44,10 +44,10 @@ pub struct UserAuth {
 
 fn mount_refusal(mount: &str) -> Option<String> {
     if let Err(why) = maknae_config::mount_path_is_acceptable(mount) {
-        return Some(format!("vault.user_auth.mount {why}"));
+        return Some(format!("vault.auth.mount {why}"));
     }
     if !crate::api_shape::url_path_is_safe(mount) {
-        return Some("vault.user_auth.mount has a character outside [A-Za-z0-9._/-]".into());
+        return Some("vault.auth.mount has a character outside [A-Za-z0-9._/-]".into());
     }
     None
 }
@@ -100,27 +100,20 @@ pub fn user_auth_from_value(user_auth: Option<&Value>) -> Result<UserAuth, Vault
     };
     let Value::Map(entries) = value else {
         return Err(VaultError::ConfigShape {
-            key: "vault.user_auth",
+            key: "vault.auth",
             want: "a map",
         });
     };
-    maknae_config::reject_unknown_keys("vault.user_auth", entries, &USER_AUTH_KEYS)?;
-    let method = str_entry(entries, "type", "vault.user_auth.type")?
-        .ok_or(VaultError::MissingKey("vault.user_auth.type"))?;
-    let mount =
-        str_entry(entries, "mount", "vault.user_auth.mount")?.unwrap_or(DEFAULT_USERPASS_MOUNT);
+    maknae_config::reject_unknown_keys("vault.auth", entries, &USER_AUTH_KEYS)?;
+    let method = str_entry(entries, "type", "vault.auth.type")?
+        .ok_or(VaultError::MissingKey("vault.auth.type"))?;
+    let mount = str_entry(entries, "mount", "vault.auth.mount")?.unwrap_or(DEFAULT_USERPASS_MOUNT);
     UserAuth::new(UserAuthMethod::parse(method)?, mount)
 }
 
 /// #210: the keys this section's parser reads — the closed vocabulary, held
-/// EQUAL to `VaultConfig`'s fields by a test below.
-pub(crate) const VAULT_KEYS: [&str; 5] = [
-    "url",
-    "deployment_id",
-    "user_auth",
-    "kv_mount",
-    "user_prefix",
-];
+/// to `VaultConfig`'s fields by a test below.
+pub(crate) const VAULT_KEYS: [&str; 4] = ["url", "auth", "kv_mount", "user_prefix"];
 
 /// Vault's own messages for a refused request. vaultrs's `Display` for `APIError` carries
 /// only the status code, so the messages are read from the variant.
@@ -330,14 +323,8 @@ pub fn vault_config_from_document(doc: &Document) -> Result<VaultConfig, VaultEr
         .ok_or(VaultError::MissingKey("vault.url"))?
         .to_string();
     validate_vault_url(&url)?;
-    let deployment_id = doc
-        .section("core")
-        .and_then(|c| get_str(c, "deployment_id"))
-        .or_else(|| get_str(vault, "deployment_id"))
-        .ok_or(VaultError::MissingKey("deployment_id"))?
-        .to_string();
-    validate_deployment_id(&deployment_id)?;
-    let user_auth = UserAuthConfig::from(&user_auth_from_value(get_value(vault, "user_auth"))?);
+    let deployment_id = deployment_id_of(doc)?;
+    let user_auth = UserAuthConfig::from(&user_auth_from_value(get_value(vault, "auth"))?);
     let kv_mount = kv_location(
         vault,
         "kv_mount",
@@ -597,13 +584,37 @@ mod tests {
     }
 
     #[test]
-    fn deployment_id_falls_back_to_vault_section() {
-        let d = TempDir::new("fallback");
-        d.write(
-            "maknae.yaml",
-            "vault:\n  url: https://v.example:8200\n  deployment_id: dev-02\n",
-        );
-        assert_eq!(load(&d.0).unwrap().deployment_id, "dev-02");
+    fn an_old_spelling_is_refused_as_an_unknown_key() {
+        for (tag, block, old) in [
+            (
+                "old-user-auth",
+                "  user_auth:\n    type: userpass\n",
+                "user_auth",
+            ),
+            (
+                "old-deployment-id",
+                "  deployment_id: dev-02\n",
+                "deployment_id",
+            ),
+        ] {
+            let d = TempDir::new(tag);
+            d.write(
+                "maknae.yaml",
+                &format!(
+                    "core:\n  deployment_id: dev-01\nvault:\n  url: https://v.example:8200\n{block}"
+                ),
+            );
+            match load(&d.0) {
+                Err(VaultError::Config(maknae_config::ConfigError::UnknownKey {
+                    section,
+                    key,
+                })) => {
+                    assert_eq!((section.as_str(), key.as_str()), (VAULT_SECTION, old));
+                }
+                Err(e) => panic!("{old}: expected Err(Config(UnknownKey)), got Err({e:?})"),
+                Ok(_) => panic!("{old} was accepted"),
+            }
+        }
     }
 
     #[test]
@@ -625,7 +636,10 @@ mod tests {
     #[test]
     fn missing_url_fails_closed() {
         let d = TempDir::new("noaddr");
-        d.write("maknae.yaml", "vault:\n  deployment_id: dev-01\n");
+        d.write(
+            "maknae.yaml",
+            "core:\n  deployment_id: dev-01\nvault:\n  kv_mount: maknae-kv\n",
+        );
         assert!(matches!(
             load(&d.0),
             Err(VaultError::MissingKey("vault.url"))
@@ -638,7 +652,7 @@ mod tests {
         d.write("maknae.yaml", "vault:\n  url: https://v.example:8200\n");
         assert!(matches!(
             load(&d.0),
-            Err(VaultError::MissingKey("deployment_id"))
+            Err(VaultError::MissingKey("core.deployment_id"))
         ));
     }
 
@@ -647,7 +661,7 @@ mod tests {
         let d = TempDir::new("glob");
         d.write(
             "maknae.yaml",
-            "vault:\n  url: https://v.example:8200\n  deployment_id: \"*\"\n",
+            "core:\n  deployment_id: \"*\"\nvault:\n  url: https://v.example:8200\n",
         );
         assert!(matches!(
             load(&d.0),
@@ -722,7 +736,11 @@ mod tests {
                 let (ident, _) = rest.split_once(':').unwrap_or_else(|| {
                     panic!("cannot parse field-shaped line `{l}` — teach the extractor")
                 });
-                Some(ident.to_string())
+                match ident {
+                    "deployment_id" => None,
+                    "user_auth" => Some("auth".to_string()),
+                    other => Some(other.to_string()),
+                }
             })
             .collect();
         let mut from_list: Vec<String> = VAULT_KEYS.iter().map(|k| k.to_string()).collect();
@@ -849,7 +867,7 @@ mod tests {
         assert_eq!(a.mount(), "corp-userpass");
         assert!(matches!(
             user_auth_from_value(Some(&ua_map(&[("mount", ua_str("userpass"))]))),
-            Err(VaultError::MissingKey("vault.user_auth.type"))
+            Err(VaultError::MissingKey("vault.auth.type"))
         ));
     }
 
@@ -880,14 +898,14 @@ mod tests {
         assert!(matches!(
             user_auth_from_value(Some(&ua_str("userpass"))),
             Err(VaultError::ConfigShape {
-                key: "vault.user_auth",
+                key: "vault.auth",
                 want: "a map"
             })
         ));
         assert!(matches!(
             user_auth_from_value(Some(&ua_map(&[("type", Value::Int(5))]))),
             Err(VaultError::ConfigShape {
-                key: "vault.user_auth.type",
+                key: "vault.auth.type",
                 ..
             })
         ));
@@ -897,7 +915,7 @@ mod tests {
                 ("mount", Value::Int(5))
             ]))),
             Err(VaultError::ConfigShape {
-                key: "vault.user_auth.mount",
+                key: "vault.auth.mount",
                 ..
             })
         ));
@@ -920,7 +938,7 @@ mod tests {
                 ("mount", ua_str(bad)),
             ]))) {
                 Err(VaultError::InvalidMount(m)) => {
-                    assert!(m.starts_with("vault.user_auth.mount "), "{bad:?}: {m}")
+                    assert!(m.starts_with("vault.auth.mount "), "{bad:?}: {m}")
                 }
                 Err(e) => panic!("{bad:?}: wrong refusal {e}"),
                 Ok(_) => panic!("{bad:?} must be refused"),
@@ -933,14 +951,11 @@ mod tests {
         let rows: [(&str, Option<&str>); 5] = [
             ("userpass", None),
             ("team/userpass", None),
-            ("", Some("vault.user_auth.mount is empty")),
-            (
-                "a/../b",
-                Some("vault.user_auth.mount has a '.' or '..' segment"),
-            ),
+            ("", Some("vault.auth.mount is empty")),
+            ("a/../b", Some("vault.auth.mount has a '.' or '..' segment")),
             (
                 "a#b",
-                Some("vault.user_auth.mount has a character outside [A-Za-z0-9._/-]"),
+                Some("vault.auth.mount has a character outside [A-Za-z0-9._/-]"),
             ),
         ];
         for (mount, want) in rows {
@@ -960,7 +975,7 @@ mod tests {
     }
 
     #[test]
-    fn vault_user_auth_defaults_to_userpass_on_maknae_userpass() {
+    fn vault_auth_defaults_to_userpass_on_maknae_userpass() {
         let d = TempDir::new("ua-default");
         d.write(
             "maknae.yaml",
@@ -978,11 +993,11 @@ mod tests {
     }
 
     #[test]
-    fn vault_user_auth_is_read_beside_url() {
+    fn vault_auth_is_read_beside_url() {
         let d = TempDir::new("ua-read");
         d.write(
             "maknae.yaml",
-            "core:\n  deployment_id: dev-01\nvault:\n  url: https://v.example:8200\n  user_auth:\n    type: userpass\n    mount: corp-userpass\n",
+            "core:\n  deployment_id: dev-01\nvault:\n  url: https://v.example:8200\n  auth:\n    type: userpass\n    mount: corp-userpass\n",
         );
         let c = load(&d.0).unwrap();
         assert_eq!(c.user_auth.mount, "corp-userpass");
@@ -990,14 +1005,11 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_vault_user_auth_refuses_the_whole_vault_config() {
+    fn a_bad_vault_auth_refuses_the_whole_vault_config() {
         let cases: [(&str, &str); 3] = [
-            ("ua-ldap", "  user_auth:\n    type: ldap\n"),
-            (
-                "ua-mount",
-                "  user_auth:\n    type: userpass\n    mount: a#b\n",
-            ),
-            ("ua-scalar", "  user_auth: userpass\n"),
+            ("ua-ldap", "  auth:\n    type: ldap\n"),
+            ("ua-mount", "  auth:\n    type: userpass\n    mount: a#b\n"),
+            ("ua-scalar", "  auth: userpass\n"),
         ];
         let mut got = Vec::new();
         for (tag, block) in cases {
@@ -1018,8 +1030,8 @@ mod tests {
             got,
             [
                 "unknown ldap",
-                "vault.user_auth.mount has a character outside [A-Za-z0-9._/-]",
-                "vault.user_auth a map",
+                "vault.auth.mount has a character outside [A-Za-z0-9._/-]",
+                "vault.auth a map",
             ]
         );
     }

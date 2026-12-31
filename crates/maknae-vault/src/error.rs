@@ -267,7 +267,7 @@ impl std::fmt::Display for VaultError {
             VaultError::Keychain { status } => write!(f, "keychain read failed: status {status}"),
             VaultError::UnknownUserAuth(t) => write!(
                 f,
-                "vault.user_auth.type {t:?} is not supported: the only method is `userpass`"
+                "vault.auth.type {t:?} is not supported: the only method is `userpass`"
             ),
             VaultError::ConfigShape { key, want } => write!(f, "config key {key} must be {want}"),
             VaultError::InvalidUsername(m) => write!(f, "invalid Vault username: {m}"),
@@ -481,7 +481,7 @@ mod tests {
             VaultError::Keychain { status: -25308 },
             VaultError::UnknownUserAuth("ldap".into()),
             VaultError::ConfigShape {
-                key: "vault.user_auth",
+                key: "vault.auth",
                 want: "a map",
             },
             VaultError::InvalidUsername("\"Alice\" has an upper-case letter".into()),

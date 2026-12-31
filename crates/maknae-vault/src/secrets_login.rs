@@ -285,10 +285,10 @@ impl SecretsLogin {
         assert_fips_provider()?;
         validate_vault_url(&login.url)?;
         maknae_config::mount_path_is_acceptable(&login.approle_mount)
-            .map_err(|why| VaultError::InvalidMount(format!("agent approle_mount {why}")))?;
+            .map_err(|why| VaultError::InvalidMount(format!("agent vault.auth.mount {why}")))?;
         if login.role_id.trim().is_empty() {
             return Err(VaultError::ConfigShape {
-                key: "role_id",
+                key: "vault.auth.role_id",
                 want: "a non-empty AppRole RoleID",
             });
         }
@@ -663,7 +663,7 @@ mod tests {
 
     #[test]
     fn an_agent_login_is_its_client_files_vault_fields() {
-        let text = "agent_id: hobi\nvault:\n  url: https://vault.example:8200\n  approle_mount: maknae-agent-approle\n  role_id: role-uuid-1\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ntrust_domain: maknae.example\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 262144\nprovider:\n  provider: openai\n  model: gpt-5.6\n  key:\n    subpath: openai/hobi\n    field: api_key\n  context_tokens: 128000\n";
+        let text = "agent_id: hobi\nvault:\n  url: https://vault.example:8200\n  auth:\n    type: approle\n    mount: maknae-agent-approle\n    role_id: role-uuid-1\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ndeployment_id: maknae.example\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 262144\nprovider:\n  provider: openai\n  model: gpt-5.6\n  key:\n    subpath: openai/hobi\n    field: api_key\n  context_tokens: 128000\n";
         let hobi = maknae_config::AgentId::parse("hobi").unwrap();
         let cfg = maknae_config::parse_agent_client(&hobi, text).unwrap();
         let login = AgentLogin::from_client(Path::new("/etc/maknae"), &cfg);
@@ -773,7 +773,7 @@ mod tests {
                 approle_mount: "auth/maknae-agent-approle".into(),
                 ..agent_login(dir.path(), DEAD_VAULT)
             }),
-            Some(VaultError::InvalidMount(m)) if m.starts_with("agent approle_mount")
+            Some(VaultError::InvalidMount(m)) if m.starts_with("agent vault.auth.mount")
         ));
         for role_id in ["", "  "] {
             assert!(matches!(
@@ -781,7 +781,10 @@ mod tests {
                     role_id: role_id.into(),
                     ..agent_login(dir.path(), DEAD_VAULT)
                 }),
-                Some(VaultError::ConfigShape { key: "role_id", .. })
+                Some(VaultError::ConfigShape {
+                    key: "vault.auth.role_id",
+                    ..
+                })
             ));
         }
     }

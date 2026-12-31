@@ -121,7 +121,7 @@ impl std::fmt::Display for SiemOffloadUnsupported {
 pub enum EgressBoundsRefusal {
     /// Providers are authorized but `egress-bounds.yaml` is absent or could not be read.
     Undeclared(String),
-    /// The bounds file's parser refused it, or this gate's own `user_prefix`/`vault.url` check did.
+    /// The bounds file's parser refused it, or this gate's own `vault.user_prefix`/`vault.url` check did.
     Refused(String),
 }
 
@@ -171,12 +171,13 @@ fn key_prefix_gate(name: &str, prefix: &str) -> Result<(), EgressBoundsRefusal> 
 
 /// The key prefixes of `egress-bounds.yaml`, which reach reads without any provider.
 pub fn key_prefixes_boot_gate(b: &maknae_config::EgressBounds) -> Result<(), EgressBoundsRefusal> {
-    key_prefix_gate("user_prefix", &b.user_prefix)?;
+    key_prefix_gate("vault.user_prefix", &b.user_prefix)?;
     if let Some(agent_prefix) = &b.agent_prefix {
-        key_prefix_gate("agent_prefix", agent_prefix)?;
+        key_prefix_gate("vault.agent_prefix", agent_prefix)?;
         if maknae_config::prefixes_overlap(agent_prefix, &b.user_prefix) {
             return Err(EgressBoundsRefusal::Refused(
-                "agent_prefix overlaps user_prefix: neither may equal or contain the other".into(),
+                "vault.agent_prefix overlaps vault.user_prefix: neither may equal or contain the other"
+                    .into(),
             ));
         }
     }
@@ -453,7 +454,7 @@ mod tests {
         ] {
             match super::egress_bounds_boot_gate(&set(), Some(&bounds(bad)), 280_000) {
                 Err(super::EgressBoundsRefusal::Refused(m)) => {
-                    assert!(m.starts_with("user_prefix "), "{bad:?}: {m}")
+                    assert!(m.starts_with("vault.user_prefix "), "{bad:?}: {m}")
                 }
                 other => panic!("expected Refused for {bad:?}, got {other:?}"),
             }
@@ -500,7 +501,7 @@ mod tests {
         ] {
             match super::egress_bounds_boot_gate(&set(), Some(&with_agents(bad)), 280_000) {
                 Err(super::EgressBoundsRefusal::Refused(m)) => {
-                    assert!(m.starts_with("agent_prefix "), "{bad:?}: {m}")
+                    assert!(m.starts_with("vault.agent_prefix "), "{bad:?}: {m}")
                 }
                 other => panic!("expected Refused for {bad:?}, got {other:?}"),
             }
@@ -513,7 +514,7 @@ mod tests {
             match super::egress_bounds_boot_gate(&set(), Some(&with_agents(bad)), 280_000) {
                 Err(super::EgressBoundsRefusal::Refused(m)) => {
                     assert!(
-                        m.starts_with("agent_prefix overlaps user_prefix"),
+                        m.starts_with("vault.agent_prefix overlaps vault.user_prefix"),
                         "{bad:?}: {m}"
                     )
                 }

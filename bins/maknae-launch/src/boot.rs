@@ -1223,7 +1223,7 @@ mod tests {
         assert!(before <= read && read <= after, "{before} {read} {after}");
     }
 
-    const CLIENT: &str = "agent_id: hobi\nvault:\n  url: https://vault.example:8200\n  approle_mount: maknae-agent-approle\n  role_id: role-uuid-1\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ntrust_domain: sentinel-806-agent\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 262144\nprovider:\n  provider: openai\n  model: gpt-5.6\n  key:\n    subpath: openai/hobi\n    field: api_key\n  context_tokens: 128000\n  output_tokens: 16000\npersona: self\n";
+    const CLIENT: &str = "agent_id: hobi\nvault:\n  url: https://vault.example:8200\n  auth:\n    type: approle\n    mount: maknae-agent-approle\n    role_id: role-uuid-1\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ndeployment_id: sentinel-806-agent\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 262144\nprovider:\n  provider: openai\n  model: gpt-5.6\n  key:\n    subpath: openai/hobi\n    field: api_key\n  context_tokens: 128000\n  output_tokens: 16000\npersona: self\n";
 
     fn id(s: &str) -> AgentId {
         AgentId::parse(s).unwrap()
@@ -1351,7 +1351,7 @@ mod tests {
         let file = dir.join("maknae.yaml");
         std::fs::write(
             &file,
-            "core:\n  deployment_id: sentinel-806-public\nvault:\n  url: https://v.example:8200\n  user_auth:\n    type: userpass\n    mount: userpass\n  kv_mount: maknae-kv\n  user_prefix: maknae/users\n",
+            "core:\n  deployment_id: sentinel-806-public\nvault:\n  url: https://v.example:8200\n  auth:\n    type: userpass\n    mount: userpass\n  kv_mount: maknae-kv\n  user_prefix: maknae/users\n",
         )
         .unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();

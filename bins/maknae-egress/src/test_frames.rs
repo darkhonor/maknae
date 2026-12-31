@@ -499,7 +499,9 @@ pub(crate) async fn send(
 
 pub(crate) const MINTING_YAML: &str = concat!(
     "vault:\n",
-    "  approle_mount: approle-mint\n",
+    "  auth:\n",
+    "    type: approle\n",
+    "    mount: approle-mint\n",
     "apis:\n",
     "  github.example:\n",
     "    provider: github\n",

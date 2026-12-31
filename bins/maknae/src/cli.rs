@@ -4482,11 +4482,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_cli_reads_vault_user_auth_beside_addr() {
+    fn the_cli_reads_vault_auth_beside_url() {
         let d = cfg_dir(
             "vault-user-auth",
             "core:\n  deployment_id: dev-01\n\
-             vault:\n  url: https://v.example:8200\n  user_auth:\n    type: userpass\n    mount: corp-userpass\n",
+             vault:\n  url: https://v.example:8200\n  auth:\n    type: userpass\n    mount: corp-userpass\n",
         );
         let doc = load_config(&d.0, &cli_config_specs()).expect("loads");
         let vc = maknae_vault::vault_config_from_document(&doc).expect("parses");

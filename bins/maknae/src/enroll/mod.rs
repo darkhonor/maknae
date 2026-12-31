@@ -1013,7 +1013,7 @@ fn build_cli_yaml(
             "vault",
             artifact_write::yaml_map(vec![
                 ("url", Yaml::String(vault_url.to_string())),
-                ("user_auth", user_auth_yaml(userpass_mount)),
+                ("auth", user_auth_yaml(userpass_mount)),
                 ("kv_mount", Yaml::String(kv_mount.to_string())),
                 ("user_prefix", Yaml::String(user_prefix.to_string())),
             ]),
@@ -1048,22 +1048,25 @@ fn build_egress_bounds_yaml(
     user_prefix: &str,
 ) -> String {
     artifact_write::emit_yaml(artifact_write::yaml_map(vec![
-        ("vault", plane_vault_section(vault_url, trust_domain)),
-        ("kv_mount", Yaml::String(kv_mount.to_string())),
-        ("user_prefix", Yaml::String(user_prefix.to_string())),
+        (
+            "vault",
+            plane_vault_section(vault_url, kv_mount, user_prefix),
+        ),
+        ("deployment_id", Yaml::String(trust_domain.to_string())),
     ]))
 }
 
-fn plane_vault_section(vault_url: &str, trust_domain: &str) -> Yaml {
+fn plane_vault_section(vault_url: &str, kv_mount: &str, user_prefix: &str) -> Yaml {
     artifact_write::yaml_map(vec![
         ("url", Yaml::String(vault_url.to_string())),
-        ("trust_domain", Yaml::String(trust_domain.to_string())),
+        ("kv_mount", Yaml::String(kv_mount.to_string())),
+        ("user_prefix", Yaml::String(user_prefix.to_string())),
     ])
 }
 
 fn build_proxy_plane_yaml(trust_domain: &str) -> String {
     artifact_write::emit_yaml(artifact_write::yaml_map(vec![(
-        "trust_domain",
+        "deployment_id",
         Yaml::String(trust_domain.to_string()),
     )]))
 }
@@ -3290,9 +3293,7 @@ mod tests {
         let e = egress_minting::check_mount("auth/maknae-egress-approle", &[]).unwrap_err();
         let m = e.to_string();
         assert!(
-            m.starts_with(
-                "invalid Vault mount: minting.yaml vault.approle_mount starts with 'auth'"
-            ),
+            m.starts_with("invalid Vault mount: minting.yaml vault.auth.mount starts with 'auth'"),
             "{m}"
         );
         assert!(!m.contains("vault-url") && !m.contains("host:port"), "{m}");
@@ -3740,7 +3741,7 @@ mod tests {
         };
         assert_eq!(
             vault.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
-            ["url", "user_auth", "kv_mount", "user_prefix"]
+            ["url", "auth", "kv_mount", "user_prefix"]
         );
     }
 

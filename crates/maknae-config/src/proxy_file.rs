@@ -281,9 +281,9 @@ pub fn proxy_plane_from_document(v: &Value) -> Result<ProxyPlane, ConfigError> {
     let Value::Map(m) = v else {
         return Err(refuse("expected a mapping at the top level".into()));
     };
-    crate::reject_unknown_keys(&format!("proxy/{PROXY_PLANE_FILE}"), m, &["trust_domain"])?;
+    crate::reject_unknown_keys(&format!("proxy/{PROXY_PLANE_FILE}"), m, &["deployment_id"])?;
     Ok(ProxyPlane {
-        trust_domain: crate::bounds::trust_domain_in(m, "", refuse)?,
+        trust_domain: crate::bounds::deployment_id_in(m, refuse)?,
     })
 }
 
@@ -693,7 +693,7 @@ mod tests {
         );
     }
 
-    const PLANE: &str = "trust_domain: dev-01\n";
+    const PLANE: &str = "deployment_id: dev-01\n";
 
     fn plane(text: &str) -> Result<ProxyPlane, ConfigError> {
         proxy_plane_from_document(&crate::load_str(text).unwrap())
@@ -707,7 +707,18 @@ mod tests {
     }
 
     #[test]
-    fn the_proxys_plane_file_holds_the_trust_domain_and_any_vault_key_is_refused() {
+    fn an_old_spelling_is_refused_as_an_unknown_key() {
+        assert_eq!(
+            plane("trust_domain: dev-01\n"),
+            Err(ConfigError::UnknownKey {
+                section: "proxy/plane.yaml".into(),
+                key: "trust_domain".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn the_proxys_plane_file_holds_the_deployment_id_and_any_vault_key_is_refused() {
         assert_eq!(
             plane(PLANE).unwrap(),
             ProxyPlane {
@@ -719,7 +730,7 @@ mod tests {
                 format!("{PLANE}vault:\n  url: https://vault.example:8200\n"),
                 "vault",
             ),
-            ("vault:\n  trust_domain: dev-01\n".to_string(), "vault"),
+            ("vault:\n  deployment_id: dev-01\n".to_string(), "vault"),
             (format!("{PLANE}pki_int_mount: pki-int\n"), "pki_int_mount"),
             (format!("{PLANE}plane_key: ml-dsa-87\n"), "plane_key"),
             (format!("{PLANE}secret_id: s\n"), "secret_id"),
@@ -735,27 +746,27 @@ mod tests {
         }
         assert_eq!(
             plane_reason(plane("{}\n")),
-            "'trust_domain' is required and must be a string"
+            "'deployment_id' is required and must be a string"
         );
         assert_eq!(
-            plane_reason(plane("trust_domain: 1\n")),
-            "'trust_domain' is required and must be a string"
+            plane_reason(plane("deployment_id: 1\n")),
+            "'deployment_id' is required and must be a string"
         );
         for bad in ["\"\"", "\"dev 01\""] {
             assert_eq!(
-                plane_reason(plane(&format!("trust_domain: {bad}\n"))),
+                plane_reason(plane(&format!("deployment_id: {bad}\n"))),
                 format!(
-                    "'trust_domain' must be non-empty, without whitespace, at most {} bytes",
+                    "'deployment_id' must be non-empty, without whitespace, at most {} bytes",
                     crate::MAX_KEY_PREFIX_BYTES
                 ),
                 "{bad}"
             );
         }
         let edge = "a".repeat(crate::MAX_KEY_PREFIX_BYTES);
-        assert!(plane(&format!("trust_domain: {edge}\n")).is_ok());
-        assert!(plane(&format!("trust_domain: {edge}a\n")).is_err());
+        assert!(plane(&format!("deployment_id: {edge}\n")).is_ok());
+        assert!(plane(&format!("deployment_id: {edge}a\n")).is_err());
         assert_eq!(
-            plane_reason(plane("- trust_domain\n")),
+            plane_reason(plane("- deployment_id\n")),
             "expected a mapping at the top level"
         );
         assert_eq!(

@@ -5,7 +5,9 @@ use maknae_proto::{CredentialRef, ReachRequest, ReachSide, RepoAsk, SealedKey};
 
 pub(crate) const MINTING: &str = concat!(
     "vault:\n",
-    "  approle_mount: approle-mint\n",
+    "  auth:\n",
+    "    type: approle\n",
+    "    mount: approle-mint\n",
     "apis:\n",
     "  github.com:\n",
     "    provider: github\n",

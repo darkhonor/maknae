@@ -212,7 +212,8 @@ pub fn prefixes_overlap(a: &str, b: &str) -> bool {
     a == b || path_is_within_prefix(a, b) || path_is_within_prefix(b, a)
 }
 
-const VAULT_KEYS: [&str; 2] = ["url", "trust_domain"];
+const TOP_KEYS: [&str; 3] = ["vault", "deployment_id", "call_timeout_ms"];
+const VAULT_KEYS: [&str; 4] = ["url", "kv_mount", "user_prefix", "agent_prefix"];
 
 /// The Egress Daemon's plane facts (#874): the trust domain its leaf names, as `maknae enroll`
 /// writes it.
@@ -221,35 +222,29 @@ pub struct EgressPlane {
     pub trust_domain: String,
 }
 
-/// The `vault` block's plane facts, each required.
+/// The plane facts, each required.
 pub fn plane_from_document(v: &Value) -> Result<EgressPlane, ConfigError> {
-    let vault = match v {
-        Value::Map(m) => m.iter().find(|(k, _)| k == "vault").map(|(_, v)| v),
-        _ => None,
-    };
-    let Some(Value::Map(vm)) = vault else {
-        return Err(err("'vault' is required and must be a mapping"));
+    let Value::Map(m) = v else {
+        return Err(err("expected a mapping at the top level"));
     };
     Ok(EgressPlane {
-        trust_domain: trust_domain_in(vm, "vault.", ConfigError::InvalidEgressBounds)?,
+        trust_domain: deployment_id_in(m, ConfigError::InvalidEgressBounds)?,
     })
 }
 
-/// `trust_domain` of the mapping `m`, named `<prefix>trust_domain` in each refusal raised
-/// through `refuse`.
-pub(crate) fn trust_domain_in(
+/// `deployment_id` of the mapping `m`, each refusal raised through `refuse`.
+pub(crate) fn deployment_id_in(
     m: &[(String, Value)],
-    prefix: &str,
     refuse: fn(String) -> ConfigError,
 ) -> Result<String, ConfigError> {
-    let Some((_, Value::Str(v))) = m.iter().find(|(k, _)| k == "trust_domain") else {
-        return Err(refuse(format!(
-            "'{prefix}trust_domain' is required and must be a string"
-        )));
+    let Some((_, Value::Str(v))) = m.iter().find(|(k, _)| k == "deployment_id") else {
+        return Err(refuse(
+            "'deployment_id' is required and must be a string".into(),
+        ));
     };
     if v.is_empty() || v.chars().any(char::is_whitespace) || v.len() > MAX_KEY_PREFIX_BYTES {
         return Err(refuse(format!(
-            "'{prefix}trust_domain' must be non-empty, without whitespace, at most {MAX_KEY_PREFIX_BYTES} bytes"
+            "'deployment_id' must be non-empty, without whitespace, at most {MAX_KEY_PREFIX_BYTES} bytes"
         )));
     }
     Ok(v.clone())
@@ -290,53 +285,43 @@ pub fn bounds_from_document(v: &Value) -> Result<EgressBounds, ConfigError> {
     // and now raises the same error. It kept its own spelling until round-1
     // review pointed out that "one sentence for a wrong key, wherever it
     // appears" was false while these two sites survived.
-    crate::reject_unknown_keys(
-        EGRESS_BOUNDS_FILE,
-        m,
-        &[
-            "user_prefix",
-            "agent_prefix",
-            "kv_mount",
-            "vault",
-            "call_timeout_ms",
-        ],
-    )?;
-    let prefix = |name: &str, v: &String| -> Result<String, ConfigError> {
-        key_prefix_is_acceptable(v).map_err(|why| err(format!("'{name}' {why}")))?;
-        Ok(v.clone())
-    };
-    let required = |name: &str| -> Result<String, ConfigError> {
-        let Some((_, Value::Str(v))) = m.iter().find(|(k, _)| k == name) else {
-            return Err(err(format!("'{name}' is required and must be a string")));
-        };
-        prefix(name, v)
-    };
-    let kv_mount = required("kv_mount")?;
-    let user_prefix = required("user_prefix")?;
-    let agent_prefix = match m.iter().find(|(k, _)| k == "agent_prefix") {
-        None => None,
-        Some((_, Value::Str(v))) => Some(prefix("agent_prefix", v)?),
-        Some(_) => return Err(err("'agent_prefix' must be a string")),
-    };
-    if let Some(a) = &agent_prefix {
-        if prefixes_overlap(a, &user_prefix) {
-            return Err(err(
-                "'agent_prefix' overlaps 'user_prefix': neither may equal or contain the other",
-            ));
-        }
-    }
-    // #240b: the deputy's Vault connection. Required — a deployment that
-    // registers a provider needs the deputy to log in, and an absent block is
-    // a refusal here rather than a first-request failure. Every key inside it
+    crate::reject_unknown_keys(EGRESS_BOUNDS_FILE, m, &TOP_KEYS)?;
+    // #240b: the deputy's Vault connection and where the keys live. Every key inside it
     // is enumerated: a `token` or a `secret_id` written here would be a
     // credential in configuration, and nothing may accept one silently.
     let Some((_, vault)) = m.iter().find(|(k, _)| k == "vault") else {
-        return Err(err("'vault' is required (url)"));
+        return Err(err("'vault' is required (url, kv_mount, user_prefix)"));
     };
     let Value::Map(vm) = vault else {
         return Err(err("'vault' must be a mapping"));
     };
     crate::reject_unknown_keys(&format!("{EGRESS_BOUNDS_FILE}/vault"), vm, &VAULT_KEYS)?;
+    let prefix = |name: &str, v: &String| -> Result<String, ConfigError> {
+        key_prefix_is_acceptable(v).map_err(|why| err(format!("'vault.{name}' {why}")))?;
+        Ok(v.clone())
+    };
+    let required = |name: &str| -> Result<String, ConfigError> {
+        let Some((_, Value::Str(v))) = vm.iter().find(|(k, _)| k == name) else {
+            return Err(err(format!(
+                "'vault.{name}' is required and must be a string"
+            )));
+        };
+        prefix(name, v)
+    };
+    let kv_mount = required("kv_mount")?;
+    let user_prefix = required("user_prefix")?;
+    let agent_prefix = match vm.iter().find(|(k, _)| k == "agent_prefix") {
+        None => None,
+        Some((_, Value::Str(v))) => Some(prefix("agent_prefix", v)?),
+        Some(_) => return Err(err("'vault.agent_prefix' must be a string")),
+    };
+    if let Some(a) = &agent_prefix {
+        if prefixes_overlap(a, &user_prefix) {
+            return Err(err(
+                "'vault.agent_prefix' overlaps 'vault.user_prefix': neither may equal or contain the other",
+            ));
+        }
+    }
     let vault_url = vault_url_in(vm, ConfigError::InvalidEgressBounds)?;
     let call_timeout_ms = match m.iter().find(|(k, _)| k == "call_timeout_ms") {
         None => DEFAULT_CALL_TIMEOUT_MS,
@@ -372,30 +357,34 @@ mod tests {
         doc2_vault(mount, prefix, Some("https://vault.example:8200"))
     }
 
-    fn doc2_vault(mount: &str, prefix: &str, url: Option<&str>) -> Value {
-        let mut m = vec![
+    fn vault_entries(mount: &str, prefix: &str) -> Vec<(String, Value)> {
+        vec![
             ("kv_mount".into(), Value::Str(mount.into())),
             ("user_prefix".into(), Value::Str(prefix.into())),
-        ];
-        if let Some(a) = url {
-            m.push((
-                "vault".into(),
-                Value::Map(vec![("url".to_string(), Value::Str(a.into()))]),
-            ));
-        }
-        Value::Map(m)
+        ]
     }
 
-    fn with_vault(vm: Vec<(String, Value)>) -> Value {
-        Value::Map(vec![
-            ("kv_mount".into(), Value::Str("maknae-kv".into())),
-            ("user_prefix".into(), Value::Str("maknae/users".into())),
-            ("vault".into(), Value::Map(vm)),
-        ])
+    fn doc2_vault(mount: &str, prefix: &str, url: Option<&str>) -> Value {
+        let mut vm = vault_entries(mount, prefix);
+        if let Some(a) = url {
+            vm.push(("url".to_string(), Value::Str(a.into())));
+        }
+        Value::Map(vec![("vault".into(), Value::Map(vm))])
+    }
+
+    /// The shipped keys' `vault` block plus `extra`.
+    fn with_vault(extra: Vec<(String, Value)>) -> Value {
+        let mut vm = vault_entries("maknae-kv", "maknae/users");
+        vm.extend(extra);
+        Value::Map(vec![("vault".into(), Value::Map(vm))])
+    }
+
+    fn url_entry(url: &str) -> (String, Value) {
+        ("url".to_string(), Value::Str(url.into()))
     }
 
     #[test]
-    fn the_vault_block_is_required_and_carries_only_url() {
+    fn the_vault_block_is_required_and_carries_the_url_and_key_storage() {
         let b = bounds_from_document(&doc2_vault(
             "maknae-kv",
             "maknae/users",
@@ -403,8 +392,10 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(b.vault_url, "https://v:8200");
+        let e = bounds_from_document(&Value::Map(vec![])).unwrap_err();
+        assert!(e.to_string().contains("'vault' is required"), "{e}");
         let e = bounds_from_document(&doc2_vault("maknae-kv", "maknae/users", None)).unwrap_err();
-        assert!(e.to_string().contains("'vault'"), "{e}");
+        assert!(e.to_string().contains("'vault.url' is required"), "{e}");
         for bad in ["", " ", "https://v :8200"] {
             let e = bounds_from_document(&doc2_vault("maknae-kv", "maknae/users", Some(bad)))
                 .unwrap_err();
@@ -420,14 +411,14 @@ mod tests {
             Some(&format!("{long_url}h"))
         ))
         .is_err());
-        assert!(bounds_from_document(&Value::Map(vec![
-            ("kv_mount".into(), Value::Str("maknae-kv".into())),
-            ("user_prefix".into(), Value::Str("maknae/users".into())),
-            ("vault".into(), Value::Str("https://v:8200".into())),
-        ]))
-        .is_err());
+        let e = bounds_from_document(&Value::Map(vec![(
+            "vault".into(),
+            Value::Str("https://v:8200".into()),
+        )]))
+        .unwrap_err();
+        assert!(e.to_string().contains("'vault' must be a mapping"), "{e}");
         let e = bounds_from_document(&with_vault(vec![
-            ("url".into(), Value::Str("https://v:8200".into())),
+            url_entry("https://v:8200"),
             ("token".into(), Value::Str("x".into())),
         ]))
         .unwrap_err();
@@ -447,17 +438,51 @@ mod tests {
         );
     }
 
-    fn plane_vault(trust_domain: Option<Value>) -> Value {
-        let mut vault = vec![("url".to_string(), Value::Str("https://v:8200".into()))];
-        if let Some(v) = trust_domain {
-            vault.push(("trust_domain".to_string(), v));
+    #[test]
+    fn an_old_spelling_is_refused_as_an_unknown_key() {
+        let shipped = || with_vault(vec![url_entry("https://v:8200")]);
+        assert!(bounds_from_document(&shipped()).is_ok());
+        for key in ["kv_mount", "user_prefix", "agent_prefix"] {
+            let Value::Map(mut m) = shipped() else {
+                unreachable!()
+            };
+            m.push((key.into(), Value::Str("maknae/old".into())));
+            assert_eq!(
+                bounds_from_document(&Value::Map(m)),
+                Err(ConfigError::UnknownKey {
+                    section: EGRESS_BOUNDS_FILE.into(),
+                    key: key.into(),
+                })
+            );
         }
-        with_vault(vault)
+        for key in ["trust_domain", "deployment_id"] {
+            let v = with_vault(vec![
+                url_entry("https://v:8200"),
+                (key.into(), Value::Str("dev-01".into())),
+            ]);
+            assert_eq!(
+                bounds_from_document(&v),
+                Err(ConfigError::UnknownKey {
+                    section: "egress-bounds.yaml/vault".into(),
+                    key: key.into(),
+                })
+            );
+        }
+    }
+
+    fn plane_doc(deployment_id: Option<Value>) -> Value {
+        let Value::Map(mut m) = with_vault(vec![url_entry("https://v:8200")]) else {
+            unreachable!()
+        };
+        if let Some(v) = deployment_id {
+            m.push(("deployment_id".to_string(), v));
+        }
+        Value::Map(m)
     }
 
     #[test]
-    fn the_egress_plane_facts_ride_the_vault_block_and_each_is_required() {
-        let v = plane_vault(Some(Value::Str("dev-01".into())));
+    fn the_egress_plane_fact_is_the_top_level_deployment_id_and_is_required() {
+        let v = plane_doc(Some(Value::Str("dev-01".into())));
         assert_eq!(
             plane_from_document(&v).unwrap(),
             EgressPlane {
@@ -465,41 +490,31 @@ mod tests {
             }
         );
         assert!(bounds_from_document(&v).is_ok());
-        let e = plane_from_document(&plane_vault(None)).unwrap_err();
+        let e = plane_from_document(&plane_doc(None)).unwrap_err();
         assert!(
             e.to_string()
-                .contains("'vault.trust_domain' is required and must be a string"),
+                .contains("'deployment_id' is required and must be a string"),
             "{e}"
         );
-        assert!(bounds_from_document(&plane_vault(None)).is_ok());
+        assert!(bounds_from_document(&plane_doc(None)).is_ok());
         for bad in ["", "a b"] {
-            let e = plane_from_document(&plane_vault(Some(Value::Str(bad.into())))).unwrap_err();
-            assert!(
-                e.to_string().contains("'vault.trust_domain' must be"),
-                "{e}"
-            );
+            let e = plane_from_document(&plane_doc(Some(Value::Str(bad.into())))).unwrap_err();
+            assert!(e.to_string().contains("'deployment_id' must be"), "{e}");
         }
         let long = "a".repeat(MAX_KEY_PREFIX_BYTES + 1);
-        assert!(plane_from_document(&plane_vault(Some(Value::Str(long)))).is_err());
+        assert!(plane_from_document(&plane_doc(Some(Value::Str(long)))).is_err());
         let edge = "a".repeat(MAX_KEY_PREFIX_BYTES);
-        assert!(plane_from_document(&plane_vault(Some(Value::Str(edge)))).is_ok());
-        assert!(plane_from_document(&plane_vault(Some(Value::Int(1)))).is_err());
-        for no_vault in [
-            Value::Str("x".into()),
-            Value::Map(vec![("kv_mount".into(), Value::Str("k".into()))]),
-            Value::Map(vec![("vault".into(), Value::Str("https://v".into()))]),
-        ] {
-            let e = plane_from_document(&no_vault).unwrap_err();
-            assert!(e.to_string().contains("'vault' is required"), "{e}");
-        }
+        assert!(plane_from_document(&plane_doc(Some(Value::Str(edge)))).is_ok());
+        assert!(plane_from_document(&plane_doc(Some(Value::Int(1)))).is_err());
+        let e = plane_from_document(&Value::Str("x".into())).unwrap_err();
+        assert!(e.to_string().contains("expected a mapping"), "{e}");
     }
 
     #[test]
     fn the_bounds_file_refuses_a_pki_mount_or_plane_key() {
         for key in ["pki_int_mount", "plane_key", "approle_mount"] {
             let v = with_vault(vec![
-                ("url".into(), Value::Str("https://v:8200".into())),
-                ("trust_domain".into(), Value::Str("dev-01".into())),
+                url_entry("https://v:8200"),
                 (key.into(), Value::Str("maknae-pki-int".into())),
             ]);
             match bounds_from_document(&v) {
@@ -514,36 +529,18 @@ mod tests {
 
     #[test]
     fn the_pre_switch_spellings_are_refused_by_name() {
-        match bounds_from_document(&Value::Map(vec![
-            ("kv_mount".into(), Value::Str("maknae-kv".into())),
-            (
-                "key_vault_path_prefix".into(),
-                Value::Str("maknae/providers".into()),
-            ),
-            (
-                "vault".into(),
-                Value::Map(vec![("url".into(), Value::Str("https://v:8200".into()))]),
-            ),
-        ])) {
-            Err(ConfigError::UnknownKey { section, key }) => {
-                assert_eq!(section, EGRESS_BOUNDS_FILE);
-                assert_eq!(key, "key_vault_path_prefix");
+        for key in ["key_vault_path_prefix", "approle_mount"] {
+            let Value::Map(mut m) = with_vault(vec![url_entry("https://v:8200")]) else {
+                unreachable!()
+            };
+            m.insert(0, (key.into(), Value::Str("maknae/providers".into())));
+            match bounds_from_document(&Value::Map(m)) {
+                Err(ConfigError::UnknownKey { section, key: k }) => {
+                    assert_eq!(section, EGRESS_BOUNDS_FILE);
+                    assert_eq!(k, key);
+                }
+                other => panic!("expected UnknownKey {key}, got {other:?}"),
             }
-            other => panic!("expected UnknownKey key_vault_path_prefix, got {other:?}"),
-        }
-        match bounds_from_document(&Value::Map(vec![
-            ("kv_mount".into(), Value::Str("maknae-kv".into())),
-            ("approle_mount".into(), Value::Str("maknae-approle".into())),
-            (
-                "vault".into(),
-                Value::Map(vec![("url".into(), Value::Str("https://v:8200".into()))]),
-            ),
-        ])) {
-            Err(ConfigError::UnknownKey { section, key }) => {
-                assert_eq!(section, EGRESS_BOUNDS_FILE);
-                assert_eq!(key, "approle_mount");
-            }
-            other => panic!("expected UnknownKey approle_mount, got {other:?}"),
         }
     }
 
@@ -582,19 +579,19 @@ mod tests {
             let e = bounds_from_document(&doc2(bad, "maknae/users")).unwrap_err();
             assert!(
                 e.to_string()
-                    .contains("'kv_mount' has a character outside [A-Za-z0-9._/-]"),
+                    .contains("'vault.kv_mount' has a character outside [A-Za-z0-9._/-]"),
                 "{bad:?}: {e}"
             );
             let e = bounds_from_document(&doc2("maknae-kv", &format!("maknae/{bad}"))).unwrap_err();
             assert!(
                 e.to_string()
-                    .contains("'user_prefix' has a character outside [A-Za-z0-9._/-]"),
+                    .contains("'vault.user_prefix' has a character outside [A-Za-z0-9._/-]"),
                 "{bad:?}: {e}"
             );
         }
         for (mount, prefix, key) in [
-            ("maknae kv", "maknae/users", "'kv_mount'"),
-            ("maknae-kv", "maknae/us ers", "'user_prefix'"),
+            ("maknae kv", "maknae/users", "'vault.kv_mount'"),
+            ("maknae-kv", "maknae/us ers", "'vault.user_prefix'"),
         ] {
             let e = bounds_from_document(&doc2(mount, prefix)).unwrap_err();
             assert!(
@@ -605,7 +602,10 @@ mod tests {
     }
 
     fn doc(prefix: &str) -> Value {
-        Value::Map(vec![("user_prefix".into(), Value::Str(prefix.into()))])
+        Value::Map(vec![(
+            "vault".into(),
+            Value::Map(vec![("user_prefix".into(), Value::Str(prefix.into()))]),
+        )])
     }
 
     /// THE containment control. A bare `starts_with` admits a sibling path
@@ -675,21 +675,19 @@ mod tests {
     }
 
     fn with_agent_prefix(v: Value) -> Value {
-        let Value::Map(mut m) = doc2("maknae-kv", "maknae/users") else {
-            unreachable!()
-        };
-        m.push(("agent_prefix".into(), v));
-        Value::Map(m)
+        with_vault(vec![
+            url_entry("https://vault.example:8200"),
+            ("agent_prefix".into(), v),
+        ])
     }
 
     #[test]
     fn agent_prefix_never_overlaps_the_user_prefix() {
         let with = |user: &str, agent: &str| {
-            let Value::Map(mut m) = doc2("maknae-kv", user) else {
-                unreachable!()
-            };
-            m.push(("agent_prefix".into(), Value::Str(agent.into())));
-            bounds_from_document(&Value::Map(m))
+            let mut vm = vault_entries("maknae-kv", user);
+            vm.push(url_entry("https://vault.example:8200"));
+            vm.push(("agent_prefix".into(), Value::Str(agent.into())));
+            bounds_from_document(&Value::Map(vec![("vault".into(), Value::Map(vm))]))
         };
         for (user, agent) in [
             ("maknae/users", "maknae/users"),
@@ -700,7 +698,7 @@ mod tests {
             let e = with(user, agent).unwrap_err();
             assert!(
                 e.to_string()
-                    .contains("'agent_prefix' overlaps 'user_prefix'"),
+                    .contains("'vault.agent_prefix' overlaps 'vault.user_prefix'"),
                 "{user} / {agent}: {e}"
             );
         }
@@ -742,7 +740,10 @@ mod tests {
             Value::Int(3),
         ] {
             let e = bounds_from_document(&with_agent_prefix(bad.clone())).unwrap_err();
-            assert!(e.to_string().contains("'agent_prefix'"), "{bad:?}: {e}");
+            assert!(
+                e.to_string().contains("'vault.agent_prefix'"),
+                "{bad:?}: {e}"
+            );
         }
     }
 
@@ -843,16 +844,20 @@ mod tests {
                 .is_ok()
         );
         // a non-string value for either field
-        assert!(bounds_from_document(&Value::Map(vec![
-            ("kv_mount".into(), Value::Str(OK_MOUNT.into())),
-            ("user_prefix".into(), Value::Int(3)),
-        ]))
-        .is_err());
-        assert!(bounds_from_document(&Value::Map(vec![
-            ("kv_mount".into(), Value::Int(3)),
-            ("user_prefix".into(), Value::Str("a/b".into())),
-        ]))
-        .is_err());
+        for (mount, prefix) in [
+            (Value::Str(OK_MOUNT.into()), Value::Int(3)),
+            (Value::Int(3), Value::Str("a/b".into())),
+        ] {
+            assert!(bounds_from_document(&Value::Map(vec![(
+                "vault".into(),
+                Value::Map(vec![
+                    url_entry("https://vault.example:8200"),
+                    ("kv_mount".into(), mount),
+                    ("user_prefix".into(), prefix),
+                ]),
+            )]))
+            .is_err());
+        }
         // a document carrying ONLY the prefix is refused — the mount is not
         // optional and has no default, so an old file fails closed rather than
         // composing against a guessed mount.
@@ -860,11 +865,11 @@ mod tests {
         // an unknown key is refused BY NAME rather than ignored — asserted as
         // the name, not merely as `is_err()`, which is what this comment has
         // always claimed and never checked (#210 round-1 review).
-        match bounds_from_document(&Value::Map(vec![
-            ("kv_mount".into(), Value::Str(OK_MOUNT.into())),
-            ("user_prefix".into(), Value::Str("a/b".into())),
-            ("mystery".into(), Value::Bool(true)),
-        ])) {
+        let Value::Map(mut m) = doc2(OK_MOUNT, "a/b") else {
+            unreachable!()
+        };
+        m.push(("mystery".into(), Value::Bool(true)));
+        match bounds_from_document(&Value::Map(m)) {
             Err(ConfigError::UnknownKey { section, key }) => {
                 assert_eq!(section, "egress-bounds.yaml");
                 assert_eq!(key, "mystery");

@@ -230,13 +230,12 @@ pub(crate) fn agent_client_yaml(c: &AgentClientConfig) -> String {
             "vault",
             yaml_map(vec![
                 ("url", s(&c.vault_url)),
-                ("approle_mount", s(&c.approle_mount)),
-                ("role_id", s(&c.role_id)),
+                ("auth", auth_yaml(&c.approle_mount, Some(&c.role_id))),
                 ("kv_mount", s(&c.kv_mount)),
                 ("agent_prefix", s(&c.agent_prefix)),
             ]),
         ),
-        ("trust_domain", s(&c.trust_domain)),
+        ("deployment_id", s(&c.trust_domain)),
         (
             "agent_socket_path",
             s(&c.agent_socket_path.to_string_lossy()),
@@ -277,7 +276,7 @@ pub(crate) struct AgentState {
 impl AgentState {
     pub(crate) fn to_yaml(&self) -> String {
         let mut pairs = vec![
-            ("approle_mount", Yaml::String(self.approle_mount.clone())),
+            ("auth", auth_yaml(&self.approle_mount, None)),
             ("role", Yaml::String(self.role.clone())),
             ("live", yaml_list(&self.live)),
             ("pending", yaml_list(&self.pending)),
@@ -304,7 +303,7 @@ impl AgentState {
         const WHAT: &str = "agent enroll state";
         let doc = load(text, WHAT)?;
         Ok(Self {
-            approle_mount: req_str(&doc, "approle_mount", WHAT)?,
+            approle_mount: approle_mount_of(&doc, WHAT)?,
             role: req_str(&doc, "role", WHAT)?,
             live: req_list(&doc, "live", WHAT)?,
             pending: req_list(&doc, "pending", WHAT)?,
@@ -373,9 +372,8 @@ impl AgentRecord {
             ("agent_id", Yaml::String(self.agent_id.clone())),
             ("account", Yaml::String(self.account.clone())),
             ("uid", Yaml::Integer(i64::from(self.uid))),
-            ("approle_mount", Yaml::String(self.approle_mount.clone())),
+            ("auth", auth_yaml(&self.approle_mount, Some(&self.role_id))),
             ("role_name", Yaml::String(self.role_name.clone())),
-            ("role_id", Yaml::String(self.role_id.clone())),
             ("bind_cidrs", yaml_list(&self.bind_cidrs)),
             ("role", Yaml::String(self.role.key().to_string())),
             ("source", Yaml::String(self.source.as_str().to_string())),
@@ -406,14 +404,43 @@ impl AgentRecord {
             agent_id: req_str(&doc, "agent_id", WHAT)?,
             account: req_str(&doc, "account", WHAT)?,
             uid,
-            approle_mount: req_str(&doc, "approle_mount", WHAT)?,
+            approle_mount: approle_mount_of(&doc, WHAT)?,
             role_name: req_str(&doc, "role_name", WHAT)?,
-            role_id: req_str(&doc, "role_id", WHAT)?,
+            role_id: auth_str(&doc, "role_id", WHAT)?,
             bind_cidrs: req_list(&doc, "bind_cidrs", WHAT)?,
             role,
             source,
         })
     }
+}
+
+fn auth_yaml(mount: &str, role_id: Option<&str>) -> Yaml {
+    let s = |v: &str| Yaml::String(v.to_string());
+    let mut pairs = vec![
+        ("type", s(maknae_config::APPROLE_AUTH_TYPE)),
+        ("mount", s(mount)),
+    ];
+    if let Some(role_id) = role_id {
+        pairs.push(("role_id", s(role_id)));
+    }
+    yaml_map(pairs)
+}
+
+fn auth_str(doc: &Value, key: &str, what: &str) -> Result<String, EnrollError> {
+    field(doc, "auth")
+        .and_then(|auth| str_field(auth, key))
+        .ok_or_else(|| EnrollError::State(format!("{what}: auth.{key} is missing")))
+}
+
+fn approle_mount_of(doc: &Value, what: &str) -> Result<String, EnrollError> {
+    let kind = auth_str(doc, "type", what)?;
+    if kind != maknae_config::APPROLE_AUTH_TYPE {
+        return Err(EnrollError::State(format!(
+            "{what}: auth.type {kind:?} is not {:?}",
+            maknae_config::APPROLE_AUTH_TYPE
+        )));
+    }
+    auth_str(doc, "mount", what)
 }
 
 fn yaml_list(items: &[String]) -> Yaml {
@@ -563,12 +590,12 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
             return Err(refuse("account", &r.account, &plan.account));
         }
         if r.approle_mount != plan.mount {
-            return Err(refuse("approle_mount", &r.approle_mount, &plan.mount));
+            return Err(refuse("auth.mount", &r.approle_mount, &plan.mount));
         }
     }
     if !prior_state.approle_mount.is_empty() && prior_state.approle_mount != plan.mount {
         return Err(refuse(
-            "approle_mount",
+            "auth.mount",
             &prior_state.approle_mount,
             &plan.mount,
         ));
@@ -2994,7 +3021,7 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(
             matches!(&e, EnrollError::AgentRekeyRefused { field, recorded, given, .. }
-                if *field == "approle_mount" && recorded == "old-mount" && given == MOUNT),
+                if *field == "auth.mount" && recorded == "old-mount" && given == MOUNT),
             "{e:?}"
         );
         assert!(fake.log().is_empty());
@@ -3010,7 +3037,7 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(
             matches!(&e, EnrollError::AgentRekeyRefused { field, recorded, .. }
-                if *field == "approle_mount" && recorded == "old-mount"),
+                if *field == "auth.mount" && recorded == "old-mount"),
             "{e:?}"
         );
         assert!(fake.log().is_empty());
@@ -3187,7 +3214,7 @@ pub(crate) mod tests {
         assert_eq!(AgentState::parse(&s.to_yaml()).unwrap(), s);
         for bad in ["[-1]", "[\"610\"]", "610"] {
             let text = format!(
-                "approle_mount: m\nrole: r\nlive: []\npending: []\nretiring: []\nretired_uids: {bad}\n"
+                "auth:\n  type: approle\n  mount: m\nrole: r\nlive: []\npending: []\nretiring: []\nretired_uids: {bad}\n"
             );
             let e = AgentState::parse(&text).unwrap_err();
             assert!(e.to_string().contains("retired_uids"), "{bad}: {e}");
@@ -3883,6 +3910,44 @@ pub(crate) mod tests {
         }
     }
 
+    const OLD_STATE: &str = "approle_mount: m\nrole: r\nlive: []\npending: []\nretiring: []\n";
+    const OLD_RECORD: &str = "agent_id: hobi\naccount: hobi-svc\nuid: 990\napprole_mount: m\nrole_name: agent-hobi\nrole_id: r-1\nbind_cidrs: []\nrole: user\nsource: tpm2\n";
+
+    fn refused<T: std::fmt::Debug>(got: Result<T, EnrollError>) -> String {
+        match got {
+            Err(EnrollError::State(why)) => why,
+            other => panic!("expected a State refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_record_or_state_written_with_approle_mount_is_refused() {
+        assert_eq!(
+            refused(AgentState::parse(OLD_STATE)),
+            "agent enroll state: auth.type is missing"
+        );
+        assert_eq!(
+            refused(AgentRecord::parse(OLD_RECORD)),
+            "agent record: auth.type is missing"
+        );
+    }
+
+    #[test]
+    fn a_record_or_state_with_another_auth_type_is_refused() {
+        let state = state(&["a"], &[], &[]).to_yaml();
+        let record = record().to_yaml();
+        for (text, what) in [(&state, "agent enroll state"), (&record, "agent record")] {
+            let other = text.replace("type: approle", "type: userpass");
+            assert_ne!(&other, text, "{text}");
+            let want = format!("{what}: auth.type \"userpass\" is not \"approle\"");
+            let got = match what {
+                "agent record" => refused(AgentRecord::parse(&other)),
+                _ => refused(AgentState::parse(&other)),
+            };
+            assert_eq!(got, want);
+        }
+    }
+
     #[test]
     fn state_and_record_yaml_round_trip() {
         let s = state(&["a", "b"], &["p"], &["r1", "r2"]);
@@ -3900,10 +3965,10 @@ pub(crate) mod tests {
         for bad in [
             "",
             "- a\n",
-            "approle_mount: m\nrole: r\nlive: []\npending: []\n",
-            "approle_mount: m\nrole: r\nlive: x\npending: []\nretiring: []\n",
-            "approle_mount: m\nrole: r\nlive: [1]\npending: []\nretiring: []\n",
-            "approle_mount: [\n",
+            "auth:\n  type: approle\n  mount: m\nrole: r\nlive: []\npending: []\n",
+            "auth:\n  type: approle\n  mount: m\nrole: r\nlive: x\npending: []\nretiring: []\n",
+            "auth:\n  type: approle\n  mount: m\nrole: r\nlive: [1]\npending: []\nretiring: []\n",
+            "auth: [\n",
         ] {
             assert!(
                 matches!(AgentState::parse(bad), Err(EnrollError::State(_))),

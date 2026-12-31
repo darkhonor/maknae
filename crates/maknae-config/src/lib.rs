@@ -93,8 +93,8 @@ pub use agents::{
     tasks_right_canonical, AccountRefusal, AgentClientConfig, AgentEnrollment, AgentId,
     AgentPolicy, AgentProvider, AgentRole, AgentsLoad, HostAccounts, InvalidAgentId, PersonaMode,
     SkippedAgentEntry, TaskerRef, AGENTS_DIR, AGENT_CLIENT_FILE, AGENT_ENTITY_PREFIX,
-    ENROLLMENT_FILE, NON_LOGIN_SHELLS, PERSONA_FILE, POLICY_FILE, RESERVED_AGENT_IDS,
-    STARTER_POLICY, TASKS_RIGHT_ACTIONS, TASKS_RIGHT_PATHS,
+    APPROLE_AUTH_TYPE, ENROLLMENT_FILE, NON_LOGIN_SHELLS, PERSONA_FILE, POLICY_FILE,
+    RESERVED_AGENT_IDS, STARTER_POLICY, TASKS_RIGHT_ACTIONS, TASKS_RIGHT_PATHS,
 };
 pub use argpattern::{first_denied, ArgPattern, ArgPatternError, ArgToken, Bound, DenyArg};
 pub use audit_cfg::{

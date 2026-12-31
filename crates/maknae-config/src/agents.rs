@@ -595,6 +595,9 @@ impl PersonaMode {
     }
 }
 
+/// `auth.type` of every Vault login a daemon or agent makes.
+pub const APPROLE_AUTH_TYPE: &str = "approle";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentProvider {
     pub provider: String,
@@ -627,19 +630,14 @@ pub struct AgentClientConfig {
 const CLIENT_KEYS: [&str; 7] = [
     "agent_id",
     "vault",
-    "trust_domain",
+    "deployment_id",
     "agent_socket_path",
     "prompt_max_bytes",
     "provider",
     "persona",
 ];
-const CLIENT_VAULT_KEYS: [&str; 5] = [
-    "url",
-    "approle_mount",
-    "role_id",
-    "kv_mount",
-    "agent_prefix",
-];
+const CLIENT_VAULT_KEYS: [&str; 4] = ["url", "auth", "kv_mount", "agent_prefix"];
+const CLIENT_AUTH_KEYS: [&str; 3] = ["type", "mount", "role_id"];
 const CLIENT_PROVIDER_KEYS: [&str; 5] = [
     "provider",
     "model",
@@ -665,6 +663,12 @@ pub fn parse_agent_client(dir: &AgentId, text: &str) -> Result<AgentClientConfig
     };
     let vault = section("vault")?;
     crate::reject_unknown_keys("agent.vault", vault, &CLIENT_VAULT_KEYS)?;
+    let auth = match field(vault, "auth") {
+        Some(Value::Map(m)) => m,
+        Some(_) => return Err(invalid("`vault.auth` must be a mapping")),
+        None => return Err(invalid("`vault.auth` is missing")),
+    };
+    crate::reject_unknown_keys("agent.vault.auth", auth, &CLIENT_AUTH_KEYS)?;
     let provider = section("provider")?;
     crate::reject_unknown_keys("agent.provider", provider, &CLIENT_PROVIDER_KEYS)?;
     let key = match field(provider, "key") {
@@ -694,14 +698,21 @@ pub fn parse_agent_client(dir: &AgentId, text: &str) -> Result<AgentClientConfig
         }
         Ok(v.clone())
     };
-    let mount = |key: &str| -> Result<String, ConfigError> {
-        let v = text_in(vault, "vault.", key)?;
-        crate::mount_path_is_acceptable(&v)
-            .map_err(|why| invalid(&format!("`vault.{key}` {why}")))?;
-        if !crate::vault_path_is_safe(&v) {
+    let approle_mount = || -> Result<String, ConfigError> {
+        let kind = text_in(auth, "vault.auth.", "type")?;
+        if kind != crate::APPROLE_AUTH_TYPE {
             return Err(invalid(&format!(
-                "`vault.{key}` has a character outside [A-Za-z0-9._/-]"
+                "`vault.auth.type` {kind:?} is not `{}`",
+                crate::APPROLE_AUTH_TYPE
             )));
+        }
+        let v = text_in(auth, "vault.auth.", "mount")?;
+        crate::mount_path_is_acceptable(&v)
+            .map_err(|why| invalid(&format!("`vault.auth.mount` {why}")))?;
+        if !crate::vault_path_is_safe(&v) {
+            return Err(invalid(
+                "`vault.auth.mount` has a character outside [A-Za-z0-9._/-]",
+            ));
         }
         Ok(v)
     };
@@ -793,11 +804,11 @@ pub fn parse_agent_client(dir: &AgentId, text: &str) -> Result<AgentClientConfig
     Ok(AgentClientConfig {
         agent: dir.clone(),
         vault_url: text_in(vault, "vault.", "url")?,
-        approle_mount: mount("approle_mount")?,
-        role_id: text_in(vault, "vault.", "role_id")?,
+        approle_mount: approle_mount()?,
+        role_id: text_in(auth, "vault.auth.", "role_id")?,
         kv_mount: kv("kv_mount")?,
         agent_prefix: kv("agent_prefix")?,
-        trust_domain: text_in(&map, "", "trust_domain")?,
+        trust_domain: text_in(&map, "", "deployment_id")?,
         agent_socket_path: socket,
         prompt_max_bytes,
         provider: AgentProvider {
@@ -1339,7 +1350,7 @@ mod tests {
 
     fn enrollment(id: &str, account: &str, uid: u32, role: &str) -> String {
         format!(
-            "agent_id: {id}\naccount: {account}\nuid: {uid}\nrole: {role}\napprole_mount: maknae-agent-approle\nrole_name: agent-{id}\nrole_id: r-1\nbind_cidrs: [\"10.0.0.5/32\"]\nsource: tpm2\n"
+            "agent_id: {id}\naccount: {account}\nuid: {uid}\nrole: {role}\nauth:\n  type: approle\n  mount: maknae-agent-approle\n  role_id: r-1\nrole_name: agent-{id}\nbind_cidrs: [\"10.0.0.5/32\"]\nsource: tpm2\n"
         )
     }
 
@@ -2025,7 +2036,7 @@ mod tests {
         );
     }
 
-    const CLIENT: &str = "agent_id: hobi\nvault:\n  url: https://vault.example:8200\n  approle_mount: maknae-agent-approle\n  role_id: role-uuid-1\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ntrust_domain: maknae.example\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 262144\nprovider:\n  provider: openai\n  model: gpt-5.6\n  key:\n    subpath: openai/hobi\n    field: api_key\n  context_tokens: 128000\n  output_tokens: 16000\npersona: self\n";
+    const CLIENT: &str = "agent_id: hobi\nvault:\n  url: https://vault.example:8200\n  auth:\n    type: approle\n    mount: maknae-agent-approle\n    role_id: role-uuid-1\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ndeployment_id: maknae.example\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 262144\nprovider:\n  provider: openai\n  model: gpt-5.6\n  key:\n    subpath: openai/hobi\n    field: api_key\n  context_tokens: 128000\n  output_tokens: 16000\npersona: self\n";
 
     fn client() -> AgentClientConfig {
         AgentClientConfig {
@@ -2151,6 +2162,12 @@ mod tests {
                 "plane_key",
             ),
             (
+                "    role_id: role-uuid-1\n",
+                "    secret_id: x\n",
+                "agent.vault.auth",
+                "secret_id",
+            ),
+            (
                 "  output_tokens: 16000\n",
                 "  default: true\n",
                 "agent.provider",
@@ -2173,6 +2190,72 @@ mod tests {
                 "{unknown:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_old_spelling_is_refused_as_an_unknown_key() {
+        for (after, line, section, old) in [
+            (
+                "  kv_mount: maknae-kv\n",
+                "  approle_mount: maknae-agent-approle\n",
+                "agent.vault",
+                "approle_mount",
+            ),
+            (
+                "  kv_mount: maknae-kv\n",
+                "  role_id: role-uuid-1\n",
+                "agent.vault",
+                "role_id",
+            ),
+            (
+                "deployment_id: maknae.example\n",
+                "trust_domain: maknae.example\n",
+                "agent",
+                "trust_domain",
+            ),
+        ] {
+            let text = CLIENT.replace(after, &format!("{after}{line}"));
+            assert_ne!(text, CLIENT);
+            assert_eq!(
+                parse_agent_client(&hobi(), &text),
+                Err(ConfigError::UnknownKey {
+                    section: section.into(),
+                    key: old.into()
+                })
+            );
+        }
+    }
+
+    fn refusal(text: &str) -> String {
+        assert_ne!(text, CLIENT);
+        parse_agent_client(&hobi(), text).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn an_auth_type_other_than_approle_is_refused_by_name() {
+        for other in ["userpass", "AppRole", "kubernetes"] {
+            let e = refusal(&CLIENT.replace("type: approle", &format!("type: {other}")));
+            assert!(
+                e.contains(&format!("`vault.auth.type` {other:?} is not `approle`")),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_auth_key_is_required() {
+        const AUTH: &str = "  auth:\n    type: approle\n    mount: maknae-agent-approle\n    role_id: role-uuid-1\n";
+        for (line, key) in [
+            ("    type: approle\n", "vault.auth.type"),
+            ("    mount: maknae-agent-approle\n", "vault.auth.mount"),
+            ("    role_id: role-uuid-1\n", "vault.auth.role_id"),
+            (AUTH, "vault.auth"),
+        ] {
+            let e = refusal(&CLIENT.replace(line, ""));
+            assert!(e.contains(&format!("`{key}` is missing")), "{e}");
+        }
+        let e = refusal(&CLIENT.replace(AUTH, "  auth: approle\n"));
+        assert!(e.contains("`vault.auth` must be a mapping"), "{e}");
     }
 
     #[test]
@@ -2203,14 +2286,8 @@ mod tests {
                 "url: \"https://v :8200\"".into(),
             ),
             ("  url: https://vault.example:8200\n", String::new()),
-            (
-                "approle_mount: maknae-agent-approle",
-                "approle_mount: auth/agents".into(),
-            ),
-            (
-                "approle_mount: maknae-agent-approle",
-                "approle_mount: \"a%2fb\"".into(),
-            ),
+            ("mount: maknae-agent-approle", "mount: auth/agents".into()),
+            ("mount: maknae-agent-approle", "mount: \"a%2fb\"".into()),
             ("role_id: role-uuid-1", "role_id: \"\"".into()),
             ("role_id: role-uuid-1", "role_id: \"a b\"".into()),
             ("role_id: role-uuid-1", "role_id: \"a\\x01b\"".into()),
@@ -2229,8 +2306,11 @@ mod tests {
             ),
             ("agent_prefix: maknae/agents", long),
             ("  agent_prefix: maknae/agents\n", String::new()),
-            ("trust_domain: maknae.example", "trust_domain: \"\"".into()),
-            ("trust_domain: maknae.example\n", String::new()),
+            (
+                "deployment_id: maknae.example",
+                "deployment_id: \"\"".into(),
+            ),
+            ("deployment_id: maknae.example\n", String::new()),
             (
                 "agent_socket_path: /run/maknae-agent/maknaed.sock",
                 "agent_socket_path: run/maknaed.sock".into(),

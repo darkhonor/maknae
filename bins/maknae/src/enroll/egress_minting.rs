@@ -111,7 +111,7 @@ pub(crate) fn plan(
 
 /// The Egress Daemon logs in on a mount of its own, not an agent's.
 pub(crate) fn check_mount(mount: &str, agent_mounts: &[String]) -> Result<(), EnrollError> {
-    let what = "minting.yaml vault.approle_mount";
+    let what = "minting.yaml vault.auth.mount";
     let same = |other: &str| mount.trim_matches('/') == other.trim_matches('/');
     if agent_mounts.iter().any(|m| same(m)) {
         return Err(EnrollError::InvalidVaultMount(format!(
@@ -452,7 +452,7 @@ impl<O: MintingOps> SecretSlot for Slot<'_, O> {
 /// Refuses a mount other than the one the state file records, before anything is minted or
 /// written.
 pub(crate) fn check_recorded_mount(files: &MintingFiles, mount: &str) -> Result<(), EnrollError> {
-    let source = "minting.yaml vault.approle_mount";
+    let source = "minting.yaml vault.auth.mount";
     let recorded = files.read_state()?.approle_mount;
     if !recorded.is_empty() && recorded != mount {
         return Err(EnrollError::State(format!(
@@ -1116,7 +1116,7 @@ mod tests {
         ] {
             let e = check_mount(MOUNT, &agents).unwrap_err();
             assert!(
-                matches!(&e, EnrollError::InvalidVaultMount(m) if m.contains("minting.yaml vault.approle_mount maknae-egress-approle is also an agent's AppRole mount")),
+                matches!(&e, EnrollError::InvalidVaultMount(m) if m.contains("minting.yaml vault.auth.mount maknae-egress-approle is also an agent's AppRole mount")),
                 "{e:?}"
             );
         }
@@ -1166,7 +1166,7 @@ mod tests {
         std::fs::set_permissions(h.yaml(), std::fs::Permissions::from_mode(0o640)).unwrap();
     }
 
-    const MINTS: &str = "vault:\n  approle_mount: m\ngithub_apps:\n  acme:\n    app_id: 1\n    installation_id: 2\n    host: github.com\n    api: https://api.github.com\n    transit_mount: t\n    transit_key: k\napis:\n  github.com:\n    provider: github\n    api: https://api.github.com\n";
+    const MINTS: &str = "vault:\n  auth:\n    type: approle\n    mount: m\ngithub_apps:\n  acme:\n    app_id: 1\n    installation_id: 2\n    host: github.com\n    api: https://api.github.com\n    transit_mount: t\n    transit_key: k\napis:\n  github.com:\n    provider: github\n    api: https://api.github.com\n";
 
     const VAULT_AT: &str = "https://vault.example:8200";
 
@@ -1236,7 +1236,11 @@ mod tests {
         let h = host("plan-nothing");
         let apis_only =
             "apis:\n  github.com:\n    provider: github\n    api: https://api.github.com\n";
-        for text in [None, Some(apis_only), Some("vault:\n  approle_mount: m\n")] {
+        for text in [
+            None,
+            Some(apis_only),
+            Some("vault:\n  auth:\n    type: approle\n    mount: m\n"),
+        ] {
             let c = text.and_then(config);
             assert!(c.is_none(), "{text:?}");
             for macos in [false, true] {
@@ -1328,7 +1332,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            e.contains(MOUNT) && e.contains("minting.yaml vault.approle_mount is m"),
+            e.contains(MOUNT) && e.contains("minting.yaml vault.auth.mount is m"),
             "{e}"
         );
         assert_eq!(asked.counts(), (1, 1, 1));
@@ -1393,7 +1397,7 @@ mod tests {
             parsed(&h).map(|c| c.vault.approle_mount),
             Some("m".to_string())
         );
-        yaml_perms(&h, "vault:\n  approle_mount: m\n");
+        yaml_perms(&h, "vault:\n  auth:\n    type: approle\n    mount: m\n");
         assert!(parsed(&h).is_none());
     }
 
@@ -1403,7 +1407,7 @@ mod tests {
         let path = d.join("minting.yaml");
         assert_eq!(load(&path).unwrap(), None);
         for (mode, text) in [
-            (0o644, "vault:\n  approle_mount: m\n"),
+            (0o644, "vault:\n  auth:\n    type: approle\n    mount: m\n"),
             (0o640, "vault: [\n"),
         ] {
             std::fs::write(&path, text).unwrap();
@@ -1945,8 +1949,8 @@ mod tests {
         };
         for part in [
             h.files.state_path().display().to_string(),
-            "on AppRole mount custom, but minting.yaml vault.approle_mount is ".to_string(),
-            "set minting.yaml vault.approle_mount to custom".to_string(),
+            "on AppRole mount custom, but minting.yaml vault.auth.mount is ".to_string(),
+            "set minting.yaml vault.auth.mount to custom".to_string(),
         ] {
             assert!(m.contains(&part), "{part} not in {m}");
         }
