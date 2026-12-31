@@ -426,7 +426,13 @@ impl Desk {
             any = true;
             row.book.act(Action::Status { task: None }, now, conv);
         }
-        if !any {
+        let unread = self
+            .rows
+            .iter()
+            .any(|row| row.listed && !row.book.list_read());
+        if unread {
+            self.say(conv, None, Notice::TasksNotRead);
+        } else if !any {
             self.say(conv, None, Notice::NoOpenTasks);
         }
     }
@@ -1129,8 +1135,48 @@ mod tests {
     }
 
     #[test]
+    fn status_without_a_number_says_when_some_listed_agents_tasks_were_not_read() {
+        let mut run = Run::open(&["hobi", "jin", "jimin"], None);
+        run.enter("/status");
+        assert_eq!(run.notices(), [(None, Notice::TasksNotRead)]);
+        run.listed(HOBI, vec![view(1, TaskState::Working)]);
+        run.listed(JIN, vec![]);
+        let said = |run: &mut Run| {
+            let before = run.notices().len();
+            run.enter("/status");
+            assert_eq!(run.next(), None);
+            run.notices()[before..]
+                .iter()
+                .map(|(who, notice)| match notice {
+                    Notice::Status { task, .. } => (*who, Some(task.number)),
+                    _ => (*who, None),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(said(&mut run), [(Some(HOBI), Some(1)), (None, None)]);
+        assert_eq!(run.notices().last(), Some(&(None, Notice::TasksNotRead)));
+        run.desk.rows[2].listed = false;
+        assert_eq!(
+            said(&mut run),
+            [(Some(HOBI), Some(1))],
+            "only listed agents count"
+        );
+
+        let mut run = Run::open(&["hobi", "jin"], None);
+        run.listed(HOBI, vec![]);
+        run.enter("/status");
+        assert_eq!(run.notices(), [(None, Notice::TasksNotRead)]);
+        run.listed(JIN, vec![]);
+        run.enter("/status");
+        assert_eq!(run.notices().last(), Some(&(None, Notice::NoOpenTasks)));
+    }
+
+    #[test]
     fn status_without_a_number_lists_every_agents_open_tasks() {
         let mut run = Run::open(&["hobi", "jin", "jimin"], Some("jimin"));
+        for who in [HOBI, JIN, JIMIN] {
+            run.listed(who, vec![]);
+        }
         run.enter("/status");
         assert_eq!(run.notices(), [(None, Notice::NoOpenTasks)]);
         run.task("@hobi one", 1);

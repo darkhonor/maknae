@@ -99,6 +99,8 @@ pub enum Notice {
     },
     NoTasks,
     NoOpenTasks,
+    /// Some listed agent's tasks have not been read, so not every open task is known.
+    TasksNotRead,
     /// A task's state changed, for a front end with no standing task list.
     State {
         task: u32,
@@ -185,6 +187,7 @@ impl Notice {
             | Notice::NoSuchTask(_)
             | Notice::NoOpenTask(_)
             | Notice::NoNumberYet
+            | Notice::TasksNotRead
             | Notice::Withdrawn
             | Notice::AgentRemoved
             | Notice::AgentContained

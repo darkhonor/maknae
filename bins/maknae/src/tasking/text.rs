@@ -119,6 +119,7 @@ pub(crate) fn warns(notice: &Notice) -> bool {
         | Notice::NoLongerListed
         | Notice::InboxIncomplete
         | Notice::NoNumberYet
+        | Notice::TasksNotRead
         | Notice::Unanswered(_)
         | Notice::UnexpectedAnswer
         | Notice::SignedOut => true,
@@ -619,6 +620,9 @@ impl Words {
             Notice::NoNumberYet => out.put(
                 "not done: your last request has no task number yet; try again, or give a number",
             ),
+            Notice::TasksNotRead => {
+                out.put("not every agent's tasks have been read yet; try again");
+            }
             Notice::InboxIncomplete => {
                 out.put("could not check every agent for reports; enter /inbox again");
             }
@@ -1499,6 +1503,10 @@ mod tests {
                 "not done: your last request has no task number yet; try again, or give a number",
             ),
             (
+                Notice::TasksNotRead,
+                "not every agent's tasks have been read yet; try again",
+            ),
+            (
                 Notice::InboxIncomplete,
                 "could not check every agent for reports; enter /inbox again",
             ),
@@ -1920,6 +1928,7 @@ mod tests {
             (Notice::NoLongerListed, true),
             (Notice::NoReports, false),
             (Notice::NoNumberYet, true),
+            (Notice::TasksNotRead, true),
             (Notice::InboxIncomplete, true),
             (Notice::Unanswered(1), true),
             (Notice::UnexpectedAnswer, true),
