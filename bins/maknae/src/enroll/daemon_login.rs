@@ -309,7 +309,9 @@ impl DaemonFiles {
             Mode(r.mode),
             self.root,
         ))
-        .map_err(|e| io_error(&self.state_path(), e))
+        .map_err(|e| io_error(&self.state_path(), e))?;
+        artifact_write::RELABEL.restorecon(&self.state_path());
+        Ok(())
     }
 
     /// Publishes the custody by rename, so the earlier one stays whole until the new one is.
@@ -453,10 +455,12 @@ fn approle(config: &VaultCaConfig) -> (&str, &str) {
     }
 }
 
-/// A placement when `tls.internal.ca` is `vault`; when it is not, the withdrawal of a recorded
-/// login, or the removal of a drop-in or custody no record names. Refuses before anything is
-/// written.
+/// A placement when `tls.internal.ca` is `vault`; when it is `maknae`, the withdrawal of a
+/// recorded login, or the removal of a drop-in or custody no record names. Refuses
+/// `cert_manager` on either side, and everything else it refuses, before anything is written.
 pub(crate) fn plan(tls: &TlsConfig, files: DaemonFiles) -> Result<Option<DaemonStep>, EnrollError> {
+    maknae_vault::unsupported_ca(tls)
+        .map_err(|e| EnrollError::State(format!("{e}; nothing was changed")))?;
     let record = files.read_record()?;
     let vault = match tls.internal.ca {
         CaChoice::Vault => tls.internal.vault.as_ref(),
@@ -1773,10 +1777,12 @@ mod tests {
         let h = host("withdraw");
         place(&h, &Fake::default()).await.unwrap();
         assert!(h.drop_in().exists() && h.files.custody_path().exists());
-        for ca in [CaChoice::Maknae, CaChoice::CertManager] {
-            let step = plan(&tls_with(ca, Some(config(URL, None))), h.again()).unwrap();
-            assert!(matches!(step, Some(DaemonStep::Withdraw(..))), "{ca:?}");
-        }
+        let step = plan(
+            &tls_with(CaChoice::Maknae, Some(config(URL, None))),
+            h.again(),
+        )
+        .unwrap();
+        assert!(matches!(step, Some(DaemonStep::Withdraw(..))));
         let fake = Fake {
             listed: strings(&["acc-new", "acc-stray"]),
             ..h.probing()
@@ -2095,6 +2101,23 @@ mod tests {
                 "{vault}"
             );
         }
+    }
+
+    #[test]
+    fn cert_manager_on_either_side_is_refused_before_anything_changes() {
+        let h = host("cert-manager");
+        h.write_record(&["acc-old"], LoginVault::of(&config(URL, None)));
+        let internal = tls_with(CaChoice::CertManager, Some(config(URL, None)));
+        let mut external = tls_with(CaChoice::Vault, Some(config(URL, None)));
+        external.external.ca = CaChoice::CertManager;
+        for (side, tls) in [("internal", internal), ("external", external)] {
+            let e = plan(&tls, h.again()).unwrap_err().to_string();
+            assert_eq!(
+                e,
+                format!("tls.{side}.ca: cert_manager is not supported yet; nothing was changed")
+            );
+        }
+        assert_eq!(h.record().unwrap().state.live, strings(&["acc-old"]));
     }
 
     #[test]

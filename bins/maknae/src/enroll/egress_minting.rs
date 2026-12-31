@@ -267,7 +267,9 @@ impl MintingFiles {
             Mode(r.mode),
             self.root,
         ))
-        .map_err(|e| io_error(&self.state_path(), e))
+        .map_err(|e| io_error(&self.state_path(), e))?;
+        artifact_write::RELABEL.restorecon(&self.state_path());
+        Ok(())
     }
 
     fn write_role_id(&self, role_id: &str) -> Result<(), EnrollError> {

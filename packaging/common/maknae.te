@@ -62,7 +62,7 @@ type maknae_private_t;
 files_config_file(maknae_private_t)
 # Root/systemd-ONLY secrets under /etc/maknae/private: the sealed *.cred (read by
 # systemd/init_t for LoadCredentialEncrypted=, never by the daemon) and
-# enroll-state.yaml (accessor record, read by enroll/root only). maknaed_t is
+# *enroll-state.yaml (accessor records, read by enroll/root only). maknaed_t is
 # deliberately granted NO access to this type — SELinux defense-in-depth beyond
 # the DAC 0400 root:root modes, so a compromised daemon still cannot read the
 # crown-jewel credential or the accessor record.

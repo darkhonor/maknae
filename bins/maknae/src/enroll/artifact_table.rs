@@ -56,8 +56,11 @@ pub enum ContentKind {
     CliYaml,
     /// `egress-bounds.yaml`, read by both `maknaed` and the Egress Daemon.
     EgressBounds,
-    /// The operator-supplied Vault TLS CA (`--vault-ca`), copied verbatim.
+    /// The operator-supplied Vault TLS CA (`--vault-ca`), copied verbatim to `/etc/maknae/tls`,
+    /// where each agent reads it through an access entry of its own on the file.
     VaultCaCopy,
+    /// The person's own copy of `--vault-ca`, in their CLI directory.
+    CliVaultCaCopy,
     /// An Agent Daemon's sealed SecretID (`agent-<id>-secret-id.cred`).
     #[cfg(not(target_os = "macos"))]
     SealedAgentSecret,
@@ -225,7 +228,7 @@ pub fn artifact_table(cli_dir: &Path, macos: bool) -> Vec<Artifact> {
         cli_dir.join("tls/vault-ca.crt"),
         Owner::Operator,
         0o600,
-        ContentKind::VaultCaCopy,
+        ContentKind::CliVaultCaCopy,
     ));
 
     rows

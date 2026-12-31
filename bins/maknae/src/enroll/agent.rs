@@ -1964,7 +1964,9 @@ pub(crate) fn write_state_file(
         Mode(0o600),
         FileOwner { uid: 0, gid: 0 },
     ))
-    .map_err(|e| io_error(&state_path(agent), e))
+    .map_err(|e| io_error(&state_path(agent), e))?;
+    artifact_write::RELABEL.restorecon(&state_path(agent));
+    Ok(())
 }
 
 pub(crate) fn read_state(

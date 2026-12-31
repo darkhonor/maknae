@@ -373,6 +373,7 @@ pub(crate) fn revoke(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::super::artifact_table;
     use super::*;
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
@@ -382,6 +383,54 @@ pub(crate) mod tests {
     }
 
     const ROOT: &str = "/etc/maknae";
+
+    fn every_row(agent: &AgentId) -> Vec<artifact_table::Artifact> {
+        let mut rows = Vec::new();
+        for macos in [false, true] {
+            rows.extend(artifact_table::artifact_table(
+                Path::new("/home/op/.maknae"),
+                macos,
+            ));
+            rows.extend(artifact_table::daemon_login_rows(macos));
+            rows.extend(artifact_table::agent_identity_rows(agent, macos));
+            for home in [
+                maknae_vault::SealPubHome::RedHat,
+                maknae_vault::SealPubHome::Debian,
+                maknae_vault::SealPubHome::MacOs,
+            ] {
+                rows.extend(artifact_table::first_start_rows(home, macos));
+                rows.extend(artifact_table::ca_copy_rows(home));
+                rows.extend(artifact_table::seal_pub_rows(home));
+            }
+        }
+        rows.extend(artifact_table::minting_rows());
+        rows.extend(artifact_table::proxy_rows());
+        rows.extend(artifact_table::agent_seal_rows(agent));
+        rows
+    }
+
+    #[test]
+    fn no_file_an_agent_is_granted_is_replaced_by_rename_since_a_rename_drops_the_grant() {
+        let rows = every_row(&hobi());
+        let own = Path::new(ROOT)
+            .join(maknae_config::AGENTS_DIR)
+            .join(hobi().as_str());
+        for e in grant_entries(Path::new(ROOT), &hobi(), true) {
+            let writers: Vec<_> = rows.iter().filter(|r| r.path == e.path).collect();
+            if e.dir || e.path.starts_with(&own) {
+                continue;
+            }
+            assert!(!writers.is_empty(), "no row writes {}", e.path.display());
+            for r in writers {
+                assert!(
+                    !super::super::artifact_write::replaced_by_rename(&r.content),
+                    "{} ({:?}) is granted per file and must be written in place",
+                    r.path.display(),
+                    r.content
+                );
+            }
+        }
+    }
 
     fn acct() -> Account {
         Account {

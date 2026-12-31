@@ -296,14 +296,15 @@ pub fn write_artifacts(
 
 /// Whether the file is published whole: its old content holds settings the new content is
 /// merged from, it is in the person's own directory, or a program may read it while it is
-/// replaced and nothing is granted on the file itself.
+/// replaced. A file an agent is granted on by an access entry of its own is written in place,
+/// since a rename drops the entry.
 pub(crate) fn replaced_by_rename(kind: &ContentKind) -> bool {
     match kind {
         ContentKind::DaemonYaml
         | ContentKind::DaemonYamlWithTransport
         | ContentKind::EgressBounds
         | ContentKind::CliYaml
-        | ContentKind::VaultCaCopy
+        | ContentKind::CliVaultCaCopy
         | ContentKind::PublicCaCertificate(_)
         | ContentKind::EgressIntCaCopy
         | ContentKind::ProxyIntCaCopy
@@ -311,6 +312,7 @@ pub(crate) fn replaced_by_rename(kind: &ContentKind) -> bool {
         ContentKind::Dir
         | ContentKind::SealedKey(_)
         | ContentKind::CaCertificate(_)
+        | ContentKind::VaultCaCopy
         | ContentKind::IntCaCopy
         | ContentKind::IdentityPublic(_)
         | ContentKind::SealedGraphKey
@@ -541,6 +543,79 @@ mod tests {
             assert_eq!(std::fs::read(dir.join("seal.pub")).unwrap(), b"pem\n");
         }
         assert_eq!(std::fs::read(present.join("other")).unwrap(), b"kept");
+    }
+
+    fn acl_entry(path: &Path) -> Option<String> {
+        let me = nix::unistd::geteuid().as_raw();
+        if cfg!(target_os = "macos") {
+            let name = nix::unistd::User::from_uid(nix::unistd::geteuid())
+                .ok()??
+                .name;
+            let set = std::process::Command::new("/bin/chmod")
+                .args(["+a", &format!("user:{name} allow read")])
+                .arg(path)
+                .status()
+                .ok()?;
+            set.success().then(|| format!("user:{name} allow read"))
+        } else {
+            let set = std::process::Command::new("/usr/bin/setfacl")
+                .args(["-m", &format!("u:{me}:r")])
+                .arg(path)
+                .status()
+                .ok()?;
+            set.success().then(|| format!("user:{me}:r--"))
+        }
+    }
+
+    fn acl_of(path: &Path) -> String {
+        let out = if cfg!(target_os = "macos") {
+            std::process::Command::new("/bin/ls")
+                .arg("-le")
+                .arg(path)
+                .output()
+        } else {
+            std::process::Command::new("/usr/bin/getfacl")
+                .args(["-n", "-p"])
+                .arg(path)
+                .output()
+        };
+        out.map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_hosts_vault_ca_keeps_its_access_entries_when_written_again_and_the_persons_copy_is_replaced(
+    ) {
+        let td = TempDir::new("vault-ca-acl");
+        let cli = td.0.join("cli");
+        let table = artifact_table(&cli, false);
+        let host = table
+            .iter()
+            .find(|a| a.path == Path::new("/etc/maknae/tls/vault-ca.crt"))
+            .unwrap();
+        let person = table
+            .iter()
+            .find(|a| a.path == cli.join("tls/vault-ca.crt"))
+            .unwrap();
+        for (row, kept) in [(host, true), (person, false)] {
+            let path = td.0.join(if kept { "host.crt" } else { "person.crt" });
+            std::fs::write(&path, b"old\n").unwrap();
+            let entry = acl_entry(&path);
+            let before = std::fs::metadata(&path).unwrap().ino();
+            let row = Artifact {
+                path: path.clone(),
+                ..row.clone()
+            };
+            let contents = BTreeMap::from([(path.clone(), b"new\n".to_vec())]);
+            write_artifacts(&[row], &contents, &NoopOwnerResolver).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"new\n");
+            let after = std::fs::metadata(&path).unwrap().ino();
+            assert_eq!(before == after, kept, "{}", path.display());
+            if let (true, Some(entry)) = (kept, entry) {
+                let acl = acl_of(&path);
+                assert!(acl.contains(&entry), "{entry}: {acl}");
+            }
+        }
     }
 
     #[test]
