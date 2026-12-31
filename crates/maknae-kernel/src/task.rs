@@ -1165,8 +1165,9 @@ impl TaskStore {
         Some(entry.1.subscribe())
     }
 
-    pub(crate) fn ring(&self, agent: &AgentId) {
-        if let Some((_, rings)) = self.rings().get(agent) {
+    /// Rings the subscribers of `agent` at `uid`, and none at another uid.
+    pub(crate) fn ring(&self, agent: &AgentId, uid: u32) {
+        if let Some((_, rings)) = self.rings().get(agent).filter(|(at, _)| *at == uid) {
             rings.send_modify(|n| *n = n.wrapping_add(1));
         }
     }
@@ -13676,7 +13677,7 @@ mod tests {
         assert_eq!(rung(&old), Err(()), "the old uid's ring closes");
         store.mark_unenrolled(&moved);
         assert_eq!(rung(&new), Ok(false));
-        store.ring(&id("hobi"));
+        store.ring(&id("hobi"), HOBI_AGAIN);
         assert_eq!(rung(&new), Ok(true));
     }
 

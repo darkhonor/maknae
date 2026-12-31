@@ -1658,8 +1658,8 @@ impl Desired {
 
 pub(crate) fn ring(tasks: &TaskStore, changes: &[Change]) {
     for change in changes {
-        if let Component::Agent { agent: a, .. } = &change.component {
-            tasks.ring(a);
+        if let Component::Agent { agent, uid } = &change.component {
+            tasks.ring(agent, *uid);
         }
     }
 }
