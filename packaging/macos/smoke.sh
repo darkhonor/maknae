@@ -853,7 +853,7 @@ PROBE
         fi
     done
     [ -d /etc/maknae ] && ok "config RETAINED (correct)" || fail "uninstall removed /etc/maknae"
-    [ -f /etc/maknae-external/external.yaml ] && ok "outgoing-connection setting RETAINED (correct)" \
+    [ -f /etc/maknae-external/external.yaml ] && ok "TLS settings RETAINED (correct)" \
         || fail "uninstall removed /etc/maknae-external/external.yaml"
     local led lrc=0
     led="$(ls -led /etc/maknae 2>/dev/null)" || lrc=$?

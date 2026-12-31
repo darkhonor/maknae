@@ -289,7 +289,7 @@ files = [
   "crates/maknae-vault/src/password_line.rs",
   "crates/maknae-vault/src/seal_pub_store.rs",
   "crates/maknae-vault/src/refusal.rs",
-  # The outgoing-connection setting; a wrong arm installs a profile the admin did not choose,
+  # The TLS settings every program reads; a wrong arm installs a profile the admin did not choose,
   # or takes an unreadable file for the default.
   "crates/maknae-vault/src/external.rs",
   # The `tls` section; a wrong arm takes a CA, a profile or a login the admin did not write.

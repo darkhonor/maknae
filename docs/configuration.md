@@ -820,7 +820,7 @@ registries:
 `/etc/maknae-external/external.yaml` holds what every program needs of the [`tls` section](#610-the-tls-section), in a file every account can read. It has two sides:
 
 - `tls.external` sets the TLS profile of every connection Maknae's own programs make to a service outside it: Vault, the model providers, the forges and the web. One setting covers them all, Vault included; there is no setting per destination. It does not reach the TLS of other programs: Podman and cosign, which pull and check container images, and the tools an agent or a person runs.
-- `tls.internal` names the internal CA, profile and curve refusal. Each program that reads the file checks them; connections between Maknae's own components are on `cnsa2` with the 256-bit curves refused.
+- `tls.internal` names the internal CA, profile and curve refusal. Each program that reads the file checks them, and builds every connection to another of Maknae's components under them ([6.10](#610-the-tls-section)): `cnsa2` with the 256-bit curves refused unless the file says otherwise.
 
 ```yaml
 tls:
@@ -838,7 +838,7 @@ tls:
 
 The file must be a regular file owned by root and not writable by group or other. An absent file, an empty one and an absent key take the defaults; a file that cannot be read, any other key at either level, and a value of the wrong type refuse it. It holds no secret.
 
-Each process that opens an outgoing connection reads it once, at its own start: the CLI wherever it reaches the kernel or Vault (`maknae login`, `maknae enroll` and `maknae first-start` included), each Agent Daemon and the Egress Daemon. A refused file stops that process from starting and names the file. A change takes a restart of each process. `maknaed` opens no outgoing connection: it reads the file at its start, refuses to start on a file it refuses, and reports what it read. `maknae status` prints it as `external_at_start     profile=<name> refuse_256_bit_curves=<true|false>`, the setting as it stood when `maknaed` started, or `external_at_start     not reported` from a kernel that does not report it.
+Each process reads it once, at its own start: the CLI wherever it reaches the kernel or Vault (`maknae login`, `maknae enroll` and `maknae first-start` included), each Agent Daemon, the Egress Daemon, the forward proxy, both tool runners and every launch helper, a person's and an agent's. Each installs `tls.external` for its connections to services outside Maknae and builds its connections to other components under `tls.internal`. A refused file stops that process from starting and names the file. A change takes a restart of each process. `maknaed` opens no outgoing connection: it reads the file at its start, refuses to start on a file it refuses, and reports what it read. `maknae status` prints it as `external_at_start     profile=<name> refuse_256_bit_curves=<true|false>`, the setting as it stood when `maknaed` started, or `external_at_start     not reported` from a kernel that does not report it.
 
 ## 3. Sections and precedence
 
