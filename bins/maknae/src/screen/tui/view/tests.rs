@@ -3096,3 +3096,68 @@ fn a_request_head_with_a_long_name_ends_before_the_last_column_of_the_conversati
     assert_ne!(buf[(79, y)].symbol(), "j", "{:?}", row(&buf, y));
     assert_ne!(buf[(79, y)].symbol(), "…", "{:?}", row(&buf, y));
 }
+
+#[test]
+fn the_bottom_rows_message_takes_exactly_the_columns_the_pill_leaves() {
+    let said = " 2 reports waiting ";
+    let cut = |cols: usize| format!("{}…", &said[..cols - 1]);
+    for (name, message) in [
+        (4, Some((20, said.to_string()))),
+        (10, Some((20, said.to_string()))),
+        (11, Some((21, cut(18)))),
+        (21, Some((31, cut(8)))),
+        (22, None),
+        (30, None),
+    ] {
+        let mut f = Fixture::said(TRUE);
+        f.summary.reports_waiting = 2;
+        f.aim = Aimed::Agent {
+            name: "j".repeat(name),
+            standing: None,
+            sends: true,
+        };
+        let (buf, _) = f.draw(40, 10);
+        let pill = format!(" TASK → {} ", "j".repeat(name));
+        let pill_cols = u16::try_from(pill.chars().count()).unwrap();
+        let bottom = row(&buf, 9);
+        assert_eq!(
+            cells(&buf, 0, 9, pill_cols),
+            pill.trim_end(),
+            "{name} {bottom:?}"
+        );
+        assert_eq!(buf[(pill_cols, 9)].symbol(), " ", "{name} {bottom:?}");
+        assert_eq!(buf[(39, 9)].symbol(), " ", "{name} {bottom:?}");
+        match &message {
+            Some((start, text)) => {
+                let blank = usize::from(*start - pill_cols);
+                assert_eq!(
+                    bottom,
+                    format!("{pill}{}{}", " ".repeat(blank), text.trim_end()),
+                    "{name}"
+                );
+                let warn = TRUE.style(Role::WarnPill).bg.unwrap();
+                assert_ne!(buf[(start - 1, 9)].bg, warn, "{name} {bottom:?}");
+                assert_eq!(buf[(*start, 9)].bg, warn, "{name} {bottom:?}");
+                assert_eq!(buf[(38, 9)].bg, warn, "{name} {bottom:?}");
+                assert_ne!(buf[(39, 9)].bg, warn, "{name} {bottom:?}");
+                assert_eq!(
+                    cells(&buf, *start, 9, 39 - start),
+                    text.trim_end(),
+                    "{name}"
+                );
+                let last = if text.ends_with('…') { "…" } else { " " };
+                assert_eq!(buf[(38, 9)].symbol(), last, "{name} {bottom:?}");
+            }
+            None => assert_eq!(bottom, pill.trim_end(), "{name}"),
+        }
+    }
+    let mut f = Fixture::said(TRUE);
+    f.aim = Aimed::Agent {
+        name: "j".repeat(31),
+        standing: None,
+        sends: true,
+    };
+    f.summary.reports_waiting = 2;
+    let (buf, _) = f.draw(40, 10);
+    assert_eq!(row(&buf, 9), format!(" TASK → {}…", "j".repeat(30)));
+}
