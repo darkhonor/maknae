@@ -12856,7 +12856,7 @@ type OutsideOpener = fn(
     maknae_io::MaknaeSecret,
 ) -> maknae_vault::standing::BoxFuture<
     'static,
-    Result<Arc<dyn crate::issuer::OutsideCa>, maknae_vault::VaultError>,
+    Result<Arc<dyn crate::issuer::OutsideCa>, String>,
 >;
 
 /// Where `maknaed`'s Vault SecretID comes from, and the login that opens the internal side's
@@ -12877,13 +12877,19 @@ fn production_secret_id(
 fn production_vault(
     config: maknae_vault::VaultCaConfig,
     secret_id: maknae_io::MaknaeSecret,
-) -> maknae_vault::standing::BoxFuture<
-    'static,
-    Result<Arc<dyn crate::issuer::OutsideCa>, maknae_vault::VaultError>,
-> {
+) -> maknae_vault::standing::BoxFuture<'static, Result<Arc<dyn crate::issuer::OutsideCa>, String>> {
     Box::pin(async move {
-        let ca = maknae_vault::VaultCa::new(&config, secret_id, Box::new(std::time::Instant::now))?;
-        ca.log_in().await?;
+        let ca = maknae_vault::VaultCa::new(&config, secret_id, Box::new(std::time::Instant::now))
+            .map_err(|e| {
+                format!(
+                    "maknaed cannot reach the internal side's CA, Vault at {}, from its settings: \
+                     {e}; correct tls.internal.vault, then start maknaed",
+                    config.url
+                )
+            })?;
+        ca.log_in()
+            .await
+            .map_err(|e| vault_unreached(&config, &e))?;
         Ok(Arc::new(ca) as Arc<dyn crate::issuer::OutsideCa>)
     })
 }
@@ -14815,7 +14821,7 @@ async fn boot_after_sink(
                 .map_err(|e| RunError::Other(e.to_string()))?;
             let outside = (seams.vault.open)(vault.clone(), secret_id)
                 .await
-                .map_err(|e| RunError::Other(vault_unreached(vault, &e)))?;
+                .map_err(RunError::Other)?;
             crate::issuer::KernelIssuer::outside(
                 outside,
                 Arc::clone(&trust),
@@ -21948,10 +21954,8 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     pub(super) fn no_vault(
         _: maknae_vault::VaultCaConfig,
         _: maknae_io::MaknaeSecret,
-    ) -> maknae_vault::standing::BoxFuture<
-        'static,
-        Result<Arc<dyn crate::issuer::OutsideCa>, maknae_vault::VaultError>,
-    > {
+    ) -> maknae_vault::standing::BoxFuture<'static, Result<Arc<dyn crate::issuer::OutsideCa>, String>>
+    {
         panic!("this test reaches no Vault")
     }
 
@@ -22359,20 +22363,16 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn site_vault(
         _: maknae_vault::VaultCaConfig,
         _: maknae_io::MaknaeSecret,
-    ) -> maknae_vault::standing::BoxFuture<
-        'static,
-        Result<Arc<dyn crate::issuer::OutsideCa>, maknae_vault::VaultError>,
-    > {
+    ) -> maknae_vault::standing::BoxFuture<'static, Result<Arc<dyn crate::issuer::OutsideCa>, String>>
+    {
         Box::pin(async { Ok(Arc::new(SiteVault { misnamed: false }) as Arc<_>) })
     }
 
     fn misnaming_vault(
         _: maknae_vault::VaultCaConfig,
         _: maknae_io::MaknaeSecret,
-    ) -> maknae_vault::standing::BoxFuture<
-        'static,
-        Result<Arc<dyn crate::issuer::OutsideCa>, maknae_vault::VaultError>,
-    > {
+    ) -> maknae_vault::standing::BoxFuture<'static, Result<Arc<dyn crate::issuer::OutsideCa>, String>>
+    {
         Box::pin(async { Ok(Arc::new(SiteVault { misnamed: true }) as Arc<_>) })
     }
 
@@ -22489,6 +22489,27 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         assert!(posture_of(&recs)
             .1
             .starts_with("Vault SecretID custody recorded: "));
+    }
+
+    #[test]
+    fn a_vault_ca_file_that_cannot_be_used_is_named_and_not_a_failed_login() {
+        let _g = env_lock();
+        let stub = maknae_vault::stub_vault::StubVault::start(|_, _| (200, "{}".into()));
+        let d = vault_fixture("vault-ca-unusable", &stub.url, "SENTINEL not a certificate");
+        let r = block_on_run_inner_with(&d.0, vault_seams(production_vault));
+        let said = format!(
+            "maknaed cannot reach the internal side's CA, Vault at {}, from its settings: ",
+            stub.url
+        );
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with(&said)
+                && m.ends_with("; correct tls.internal.vault, then start maknaed")
+                && !m.contains("log maknaed in")
+                && !m.contains("SENTINEL")),
+            "{r:?}"
+        );
+        assert!(stub.seen().is_empty(), "{:?}", stub.seen());
+        assert!(denied_start(&d).starts_with(&said));
     }
 
     #[test]
