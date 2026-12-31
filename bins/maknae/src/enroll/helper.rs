@@ -25,10 +25,9 @@ pub async fn dispatch(args: HelperArgs) -> Result<(), EnrollError> {
             source: e.to_string(),
         })?;
     let job = ProvisionJob::from_yaml(&payload)?;
-    let owner = nix::unistd::geteuid().as_raw();
     match args.verb {
-        HelperVerb::Check(_) => cli_file(&job, owner).map(drop),
-        HelperVerb::Provision(id) => provision(job, owner, id.verbose),
+        HelperVerb::Check(_) => cli_file(&job).map(drop),
+        HelperVerb::Provision(id) => provision(job, id.verbose),
     }
 }
 
@@ -101,9 +100,9 @@ fn parse_id_dash_g(text: &str) -> Result<Vec<u32>, EnrollError> {
         .collect()
 }
 
-fn cli_file(job: &ProvisionJob, owner: u32) -> Result<String, EnrollError> {
+fn cli_file(job: &ProvisionJob) -> Result<String, EnrollError> {
     let path = job.cli_dir.join("maknae.yaml");
-    let existing = super::read_config_file(&path, owner)?;
+    let existing = super::read_config_file(&path, maknae_config::CONFIG_ARTIFACT)?;
     super::build_cli_yaml(
         existing.as_ref(),
         &job.deployment_id,
@@ -113,13 +112,13 @@ fn cli_file(job: &ProvisionJob, owner: u32) -> Result<String, EnrollError> {
         &job.user_prefix,
         job.socket_path.as_deref(),
     )
-    .map(|doc| super::emit(&doc))
     .map_err(|why| super::unusable(&path, &why))
+    .and_then(|doc| super::checked_emit(&path, &doc))
 }
 
-fn provision(job: ProvisionJob, owner: u32, verbose: bool) -> Result<(), EnrollError> {
+fn provision(job: ProvisionJob, verbose: bool) -> Result<(), EnrollError> {
     let table = artifact_table::artifact_table(&job.cli_dir, job.macos);
-    let cli_yaml = cli_file(&job, owner)?;
+    let cli_yaml = cli_file(&job)?;
 
     let mut contents = std::collections::BTreeMap::new();
     contents.insert(job.cli_dir.join("maknae.yaml"), cli_yaml.into_bytes());
@@ -164,7 +163,7 @@ mod tests {
     }
 
     fn written(job: &ProvisionJob) -> Value {
-        maknae_config::load_str(&cli_file(job, nix::unistd::geteuid().as_raw()).unwrap()).unwrap()
+        maknae_config::load_str(&cli_file(job).unwrap()).unwrap()
     }
 
     fn get<'a>(doc: &'a Value, path: &[&str]) -> Option<&'a Value> {
@@ -219,27 +218,65 @@ mod tests {
         let after = written(&job(&d, None));
         assert_eq!(get(&after, &["transport"]), get(&before, &["transport"]));
 
-        std::fs::write(&file, "vault: [unclosed\n").unwrap();
-        for e in [
-            cli_file(&job(&d, None), nix::unistd::geteuid().as_raw()),
-            cli_file(
-                &job(&d, None),
-                nix::unistd::geteuid().as_raw().wrapping_add(1),
-            ),
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert_eq!(written(&job(&d, None)), after);
+        for (text, mode) in [
+            ("vault: [unclosed\n", 0o600),
+            ("session:\n  theme: \"++9\"\n", 0o600),
+            ("session:\n  theme: dark\n", 0o604),
         ] {
-            let e = e.unwrap_err().to_string();
-            assert!(e.contains(&file.display().to_string()), "{e}");
+            std::fs::write(&file, text).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            let e = cli_file(&job(&d, None)).unwrap_err().to_string();
+            assert!(e.contains(&file.display().to_string()), "{text}: {e}");
         }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::write(&file, "transport: /run/old.sock\n").unwrap();
-        let e = cli_file(
-            &job(&d, Some("/run/x.sock")),
-            nix::unistd::geteuid().as_raw(),
-        )
-        .unwrap_err()
-        .to_string();
+        let e = cli_file(&job(&d, Some("/run/x.sock")))
+            .unwrap_err()
+            .to_string();
         assert!(
             e.contains(&file.display().to_string()) && e.contains("`transport` is not a mapping"),
             "{e}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn provision_writes_the_hosts_values_over_the_persons_file_and_keeps_theirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let d =
+            std::env::temp_dir().join(format!("maknae-helper-provision-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("maknae.yaml");
+        std::fs::write(
+            &file,
+            "core:\n  deployment_id: old-site\n  locale: ko-KR\nvault:\n  kv_mount: old-kv\nsession:\n  theme: dark\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let job = ProvisionJob {
+            vault_ca_pem: "pem\n".into(),
+            ..job(&d, Some("/run/site/maknaed.sock"))
+        };
+        provision(job, false).unwrap();
+        let after = maknae_config::load_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let s = |v: &str| Value::Str(v.to_string());
+        assert_eq!(get(&after, &["core", "deployment_id"]), Some(&s("dev-01")));
+        assert_eq!(get(&after, &["vault", "kv_mount"]), Some(&s("host-kv")));
+        assert_eq!(
+            get(&after, &["transport", "socket_path"]),
+            Some(&s("/run/site/maknaed.sock"))
+        );
+        assert_eq!(get(&after, &["core", "locale"]), Some(&s("ko-KR")));
+        assert_eq!(get(&after, &["session", "theme"]), Some(&s("dark")));
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(&d), 0o700);
+        assert_eq!(
+            std::fs::read_to_string(d.join("tls/vault-ca.crt")).unwrap(),
+            "pem\n"
         );
         let _ = std::fs::remove_dir_all(&d);
     }

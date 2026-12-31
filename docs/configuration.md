@@ -210,7 +210,7 @@ The user side, `~/.maknae` (or `$MAKNAE_CONFIG_DIR`):
 
 ```
 ~/.maknae/
-├── maknae.yaml                 # written by `maknae enroll`, which keeps your other keys: core.deployment_id, the user `vault` block (§6.1.2), and transport.socket_path when the host's maknae.yaml has one
+├── maknae.yaml                 # written by `maknae enroll`, which keeps your other keys: core.deployment_id, the user `vault` block (§6.1.2), and transport.socket_path when the transport section maknaed reads (config.d's, else maknae.yaml's) has one
 ├── tls/vault-ca.crt            # written by `maknae enroll`: the Vault TLS anchor `maknae login` and the CLI trust
 ├── providers.yaml              # written by the user: the providers they use (§6.1.1)
 ├── sensitive.yaml              # optional, written by the user: paths of their own to protect (§2.5)
