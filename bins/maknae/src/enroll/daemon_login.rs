@@ -82,35 +82,19 @@ impl LoginVault {
     fn is(&self, other: &LoginVault) -> bool {
         same_url(&self.url, &other.url) && self.namespace == other.namespace
     }
-
-    /// The CA file enroll trusts this Vault with, and the rule it is read under: `--vault-ca`
-    /// when the file is the copy this enroll writes from it, otherwise the file itself.
-    pub(crate) fn trusted_with(&self, vault_ca_flag: &Path) -> (PathBuf, CaRule) {
-        if self.ca_file == Path::new(VAULT_CA_COPY) {
-            (vault_ca_flag.to_path_buf(), CaRule::Flag)
-        } else {
-            (self.ca_file.clone(), CaRule::Owned)
-        }
-    }
 }
 
-/// How enroll reads the CA file it trusts a Vault with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CaRule {
-    /// The file `maknaed` reads, under the owner rule `maknaed` holds it to.
-    Owned,
-    /// `--vault-ca`, which this enroll copies to the file `maknaed` reads.
-    Flag,
+/// `--vault-ca` as enroll read it once: the bytes it checks, installs and connects with.
+#[derive(Clone, Copy)]
+pub(crate) struct VaultCaFlag<'a> {
+    pub path: &'a Path,
+    pub pem: &'a [u8],
 }
 
-/// The bytes of the CA file at `path`: under [`CaRule::Owned`], once it and every directory
-/// above it are root's and writable by no one else, as `maknaed` checks it.
-pub(crate) fn read_ca(path: &Path, rule: CaRule) -> Result<Vec<u8>, String> {
-    match rule {
-        CaRule::Owned => maknae_vault::load_owned_bundle(path, 0, Path::new("/")),
-        CaRule::Flag => maknae_vault::read_vault_ca(path),
-    }
-    .map_err(|e| e.to_string())
+/// The bytes of the CA file at `path`, once it and every directory above it are root's and
+/// writable by no one else, as `maknaed` checks it.
+pub(crate) fn read_ca(path: &Path) -> Result<Vec<u8>, String> {
+    maknae_vault::load_owned_bundle(path, 0, Path::new("/")).map_err(|e| e.to_string())
 }
 
 fn named(url: &str, namespace: Option<&str>) -> String {
@@ -544,15 +528,20 @@ pub(crate) struct VaultAt {
     pub pem: Vec<u8>,
 }
 
-/// The Vault `vault` names and the CA file enroll trusts it with, read through `read`; the error
-/// says why that file cannot be used.
+/// The Vault `vault` names and the CA enroll trusts it with: `--vault-ca` when its CA file is the
+/// copy this enroll writes from it, otherwise that file read through `read`; the error says why
+/// it cannot be used.
 pub(crate) fn vault_at(
     vault: LoginVault,
-    vault_ca_flag: &Path,
-    read: impl Fn(&Path, CaRule) -> Result<Vec<u8>, String>,
+    flag: VaultCaFlag<'_>,
+    read: impl Fn(&Path) -> Result<Vec<u8>, String>,
 ) -> Result<VaultAt, String> {
-    let (ca, rule) = vault.trusted_with(vault_ca_flag);
-    let pem = read(&ca, rule).map_err(|e| format!("{}: {e}", ca.display()))?;
+    let (ca, pem) = if vault.ca_file == Path::new(VAULT_CA_COPY) {
+        (flag.path.to_path_buf(), flag.pem.to_vec())
+    } else {
+        let pem = read(&vault.ca_file).map_err(|e| format!("{}: {e}", vault.ca_file.display()))?;
+        (vault.ca_file, pem)
+    };
     Ok(VaultAt {
         url: vault.url,
         namespace: vault.namespace,
@@ -564,7 +553,7 @@ pub(crate) fn vault_at(
 /// What [`prepare`] decides from.
 pub(crate) struct Reach<'a> {
     pub enroll_url: &'a str,
-    pub vault_ca_flag: &'a Path,
+    pub vault_ca: VaultCaFlag<'a>,
     pub terminal: bool,
     pub token_file: Option<&'a Path>,
     /// Maknae's SELinux policy is enforced, so the CA Vault's port must be one enroll can label.
@@ -586,7 +575,7 @@ pub(crate) enum Target {
 pub(crate) fn prepare(
     step: &DaemonStep,
     r: &Reach<'_>,
-    read: impl Fn(&Path, CaRule) -> Result<Vec<u8>, String>,
+    read: impl Fn(&Path) -> Result<Vec<u8>, String>,
 ) -> Result<Target, EnrollError> {
     match step {
         DaemonStep::Clean(_) => Ok(Target::Nothing),
@@ -597,7 +586,7 @@ pub(crate) fn prepare(
                     config.url
                 )));
             }
-            let at = vault_at(LoginVault::of(config), r.vault_ca_flag, &read).map_err(|why| {
+            let at = vault_at(LoginVault::of(config), r.vault_ca, &read).map_err(|why| {
                 EnrollError::State(format!(
                     "tls.internal.vault.ca_file {why}; nothing was changed"
                 ))
@@ -621,7 +610,7 @@ pub(crate) fn prepare(
                 state.display(),
                 record.vault.named()
             );
-            let at = match vault_at(record.vault.clone(), r.vault_ca_flag, &read) {
+            let at = match vault_at(record.vault.clone(), r.vault_ca, &read) {
                 Ok(at) => at,
                 Err(why) => return Ok(Target::HostOnly(format!("{names}, whose CA file {why}"))),
             };
@@ -2152,28 +2141,19 @@ mod tests {
     #[test]
     fn the_ca_vault_is_reached_with_its_own_ca_file_which_must_exist_before_anything_changes() {
         let h = host("vault-at");
-        let flag = Path::new(FLAG_CA);
         let mut copy = config(URL, Some("team-a"));
         copy.ca_file = PathBuf::from("/etc/maknae/tls/vault-ca.crt");
-        let checked = RefCell::new(Vec::new());
-        let read = |p: &Path, rule: CaRule| {
-            checked.borrow_mut().push((p.to_path_buf(), rule));
-            read_pem(p, rule)
-        };
         assert_eq!(
-            vault_at(LoginVault::of(&copy), flag, read).unwrap(),
-            at(URL, Some("team-a"), FLAG_CA)
+            vault_at(LoginVault::of(&copy), flag(), absent).unwrap(),
+            VaultAt {
+                pem: FLAG_PEM.to_vec(),
+                ..at(URL, Some("team-a"), FLAG_CA)
+            },
+            "--vault-ca is not read a second time"
         );
         assert_eq!(
-            vault_at(LoginVault::of(&config(URL, None)), flag, read).unwrap(),
+            vault_at(LoginVault::of(&config(URL, None)), flag(), read_pem).unwrap(),
             at(URL, None, CA_CA)
-        );
-        assert_eq!(
-            *checked.borrow(),
-            [
-                (PathBuf::from(FLAG_CA), CaRule::Flag),
-                (PathBuf::from(CA_CA), CaRule::Owned)
-            ]
         );
         let step = DaemonStep::Place(h.again(), config(URL, None));
         let e = prepare(&step, &reach(true, None), absent)
@@ -2185,19 +2165,10 @@ mod tests {
                 && e.contains("nothing was changed"),
             "{e}"
         );
-        let e = prepare(&step, &reach(true, None), |_, _| Err("denied".to_string()))
+        let e = prepare(&step, &reach(true, None), |_| Err("denied".to_string()))
             .unwrap_err()
             .to_string();
         assert!(e.contains(CA_CA) && e.contains("denied"), "{e}");
-    }
-
-    #[test]
-    fn a_ca_file_that_is_the_vault_ca_copy_is_trusted_through_the_flag() {
-        let flag = Path::new(FLAG_CA);
-        let mut v = LoginVault::of(&config(URL, None));
-        assert_eq!(v.trusted_with(flag), (PathBuf::from(CA_CA), CaRule::Owned));
-        v.ca_file = PathBuf::from("/etc/maknae/tls/vault-ca.crt");
-        assert_eq!(v.trusted_with(flag), (flag.to_path_buf(), CaRule::Flag));
     }
 
     #[test]
@@ -2205,23 +2176,31 @@ mod tests {
         let (dir, _) = scratch_anchor("daemon-login-read-ca");
         let file = dir.join("vault-ca.crt");
         std::fs::write(&file, "SENTINEL-BUNDLE").unwrap();
-        let refused = read_ca(&file, CaRule::Owned).unwrap_err();
+        let refused = read_ca(&file).unwrap_err();
         assert!(
             refused.contains(&format!("the CA pin {} cannot be trusted", file.display())),
             "{refused}"
         );
-        assert_eq!(read_ca(&file, CaRule::Flag).unwrap(), b"SENTINEL-BUNDLE");
+    }
+
+    const FLAG_PEM: &[u8] = b"SENTINEL-FLAG-PEM";
+
+    fn flag() -> VaultCaFlag<'static> {
+        VaultCaFlag {
+            path: Path::new(FLAG_CA),
+            pem: FLAG_PEM,
+        }
     }
 
     fn pem_of(p: &Path) -> Vec<u8> {
         format!("pem of {}", p.display()).into_bytes()
     }
 
-    fn read_pem(p: &Path, _: CaRule) -> Result<Vec<u8>, String> {
+    fn read_pem(p: &Path) -> Result<Vec<u8>, String> {
         Ok(pem_of(p))
     }
 
-    fn absent(p: &Path, _: CaRule) -> Result<Vec<u8>, String> {
+    fn absent(p: &Path) -> Result<Vec<u8>, String> {
         Err(format!("{} does not exist", p.display()))
     }
 
@@ -2245,7 +2224,7 @@ mod tests {
     ) -> Reach<'a> {
         Reach {
             enroll_url,
-            vault_ca_flag: Path::new(FLAG_CA),
+            vault_ca: flag(),
             terminal,
             token_file,
             selinux: false,
@@ -2429,7 +2408,7 @@ mod tests {
                 selinux: true,
                 ..reach_at(url, true, None)
             };
-            let e = prepare(&step, &selinux, |_, _| panic!("refused first"))
+            let e = prepare(&step, &selinux, |_| panic!("refused first"))
                 .unwrap_err()
                 .to_string();
             assert!(

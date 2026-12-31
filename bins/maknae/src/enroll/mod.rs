@@ -2993,7 +2993,10 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
             step,
             &daemon_login::Reach {
                 enroll_url: vault_url,
-                vault_ca_flag: vault_ca_path,
+                vault_ca: daemon_login::VaultCaFlag {
+                    path: vault_ca_path,
+                    pem: &vault_ca_bytes,
+                },
                 terminal: crate::tty::stdin_is_terminal(),
                 token_file: args.token_file.as_deref(),
                 selinux,
@@ -3072,7 +3075,7 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
                 url: vault_url.to_string(),
                 namespace: None,
                 ca: vault_ca_path.to_path_buf(),
-                pem: maknae_vault::read_vault_ca(vault_ca_path)?,
+                pem: vault_ca_bytes.clone(),
             },
             daemon: daemon_vault,
         },

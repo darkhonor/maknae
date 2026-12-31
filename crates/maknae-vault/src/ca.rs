@@ -86,11 +86,6 @@ pub fn load_owned_bundle(path: &Path, owner: u32, from: &Path) -> Result<Vec<u8>
     Ok(crate::read_storage(path)?.to_vec())
 }
 
-/// The bytes of the Vault CA file at `path`, read as the Vault clients read it.
-pub fn read_vault_ca(path: &Path) -> Result<Vec<u8>, VaultError> {
-    Ok(crate::read_storage(path)?.to_vec())
-}
-
 /// The raw subject public key a DER certificate holds.
 pub fn certificate_public_key(der: &[u8]) -> Result<Vec<u8>, VaultError> {
     crate::verify::whole_certificate(der)
