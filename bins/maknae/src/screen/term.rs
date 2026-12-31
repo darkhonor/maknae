@@ -1,4 +1,3 @@
-use crate::screen::frame::{FrameError, TerminalSize};
 use crate::tty;
 use nix::errno::Errno;
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
@@ -19,6 +18,12 @@ const HOOK_TRIES: usize = 1000;
 /// How long the modes' reset waits for the terminal to take output.
 pub(crate) const LEAVE_WAIT: Duration = Duration::from_millis(100);
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TerminalSize {
+    pub rows: u16,
+    pub cols: u16,
+}
+
 #[derive(Debug)]
 pub(crate) enum TermError {
     Terminal(Errno),
@@ -28,7 +33,6 @@ pub(crate) enum TermError {
     Write(Errno),
     Signals(std::io::Error),
     Stop(Errno),
-    Frame(FrameError),
     Waiter,
     Ended,
 }
@@ -47,7 +51,6 @@ impl std::fmt::Display for TermError {
                 write!(f, "the session's signals could not be registered: {e}")
             }
             TermError::Stop(e) => write!(f, "the session could not be suspended: {e}"),
-            TermError::Frame(e) => write!(f, "{e}"),
             TermError::Waiter => f.write_str("the wait for input stopped unexpectedly"),
             TermError::Ended => f.write_str("a panic put the terminal back, so the session ended"),
         }
@@ -596,7 +599,6 @@ mod tests {
             TermError::Write(Errno::EIO),
             TermError::Signals(std::io::Error::other("x")),
             TermError::Stop(Errno::EPERM),
-            TermError::Frame(FrameError::Overflow),
             TermError::Waiter,
             TermError::Ended,
         ] {

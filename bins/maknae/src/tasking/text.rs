@@ -2,7 +2,7 @@ use super::session::SPIN_MS;
 use crate::screen::escape::display_piece;
 use crate::screen::escape::Safe;
 use crate::screen::escape::DISPLAY_PIECE_MAX;
-use crate::screen::MenuItem;
+use crate::screen::{HeaderState, MenuItem};
 use maknae_client::{
     Body, Cause, Command, Escaper, Failure, Notice, Reason, Repo, Sent, Steer, Subject, TaskLine,
     Unbound, Untrusted,
@@ -31,11 +31,8 @@ pub const CONVERSATION_FULL: &str =
     "unread reports fill the conversation: scroll down to read them, then send this again";
 
 const COMMANDS: [(&str, &str); 7] = [
-    ("/add", "[n] <text>: add to task n, or the newest open task"),
-    (
-        "/stop",
-        "[n | all]: stop task n, or the newest open task; all: all of your work",
-    ),
+    ("/add", "[n] <text>: add to task n, or the newest one"),
+    ("/stop", "[n | all]: stop task n, the newest one, or all"),
     ("/drop", "[n]: drop task n, or the newest open task"),
     ("/status", "[n]: one task in full, or every open task"),
     ("/list", "every task you have with this agent"),
@@ -64,6 +61,85 @@ pub fn close_line(close: TaskClose) -> &'static str {
     }
 }
 
+/// The runbook's words for the header.
+pub(crate) fn header_state(state: HeaderState) -> &'static str {
+    match state {
+        HeaderState::LoginEnded => LOGIN_ENDED,
+        HeaderState::Unreachable => UNREACHABLE,
+        HeaderState::Unreadable => UNREADABLE,
+        HeaderState::NoIdentity => NO_IDENTITY,
+        HeaderState::Clock => CLOCK,
+        HeaderState::Removed => "removed",
+        HeaderState::Contained => "on hold (contained)",
+        HeaderState::Withdrawn => "you can no longer task this agent",
+        HeaderState::Connecting => CONNECTING,
+        HeaderState::Connected => CONNECTED,
+    }
+}
+
+/// The spinner's frame at `at_ms`.
+pub(crate) fn spin(at_ms: u64) -> char {
+    let frame = SPINNER[usize::try_from(at_ms / SPIN_MS).unwrap_or(0) % SPINNER.len()];
+    frame.chars().next().unwrap_or('·')
+}
+
+/// A task's number, state and elapsed time: its status row without the indicator.
+pub(crate) fn task_words(task: &TaskLine) -> String {
+    collect(|out| {
+        out.task(task.number);
+        out.put(" ");
+        out.put(task.state.map_or("", state_word));
+        out.put(" ");
+        out.elapsed(task.elapsed_secs);
+    })
+}
+
+/// A notice that needs the person: one the screen marks as a warning.
+pub(crate) fn warns(notice: &Notice) -> bool {
+    match notice {
+        Notice::Held(_)
+        | Notice::State {
+            state: TaskState::Held,
+            ..
+        }
+        | Notice::StopAllApplied(false)
+        | Notice::NotBound(_)
+        | Notice::Withdrawn
+        | Notice::AgentRemoved
+        | Notice::AgentContained
+        | Notice::ConversationFull
+        | Notice::SignedOutNotSent
+        | Notice::OutcomeUnknown(_)
+        | Notice::NotSent { .. }
+        | Notice::Refused
+        | Notice::ReadFailed(_)
+        | Notice::Unanswered(_)
+        | Notice::UnexpectedAnswer
+        | Notice::SignedOut => true,
+        Notice::Submitted(_)
+        | Notice::StartedBeside(_)
+        | Notice::Added(_)
+        | Notice::Stopped(_)
+        | Notice::Dropped(_)
+        | Notice::StoppedAll { .. }
+        | Notice::StopAllApplied(true)
+        | Notice::Bound { .. }
+        | Notice::Status { .. }
+        | Notice::Detail(..)
+        | Notice::Listed { .. }
+        | Notice::NoTasks
+        | Notice::NoOpenTasks
+        | Notice::State { .. }
+        | Notice::NoSuchTask(_)
+        | Notice::NoOpenTask(_)
+        | Notice::BoardUnseen(_)
+        | Notice::MoreNotShown
+        | Notice::Help
+        | Notice::UnknownCommand
+        | Notice::Usage(_) => false,
+    }
+}
+
 pub fn held_line() -> &'static str {
     HELD
 }
@@ -78,7 +154,7 @@ pub fn state_word(state: TaskState) -> &'static str {
     }
 }
 
-const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+pub(crate) const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub const ADD_USAGE: &str = "usage: /add [n] <text>";
 pub const STOP_USAGE: &str = "usage: /stop [n | all]";
@@ -272,18 +348,10 @@ impl Out<'_> {
     }
 
     fn status(&mut self, task: &TaskLine, at_ms: u64) {
-        let glyph = if task.running {
-            SPINNER[usize::try_from(at_ms / SPIN_MS).unwrap_or(0) % SPINNER.len()]
-        } else {
-            '·'
-        };
+        let glyph = if task.running { spin(at_ms) } else { '·' };
         self.put(glyph.encode_utf8(&mut [0; 4]));
         self.put(" ");
-        self.task(task.number);
-        self.put(" ");
-        self.put(task.state.map_or("", state_word));
-        self.put(" ");
-        self.elapsed(task.elapsed_secs);
+        self.put(&task_words(task));
     }
 
     fn state(&mut self, task: u32, state: TaskState, close: Option<TaskClose>) {
@@ -389,11 +457,6 @@ impl Words {
             }
             Body::Notice(notice) => self.notice(&mut out, notice),
         }
-    }
-
-    /// A shown task's status row, its indicator as at `at_ms`.
-    pub(crate) fn status(&self, task: &TaskLine, at_ms: u64) -> String {
-        collect(|out| out.status(task, at_ms))
     }
 
     fn head(&self, out: &mut Out<'_>, task: u32, away: bool) {
@@ -1617,6 +1680,107 @@ mod tests {
     }
 
     #[test]
+    fn a_notice_that_needs_the_person_warns() {
+        use maknae_client::TaskDetail;
+        let repo = Repo {
+            server: untrusted("github.com"),
+            base: untrusted("o/r"),
+            change: None,
+        };
+        let line = TaskLine {
+            number: 1,
+            state: Some(TaskState::Working),
+            elapsed_secs: 0,
+            running: true,
+        };
+        let detail = TaskDetail {
+            state: TaskState::Working,
+            close: None,
+            elapsed_secs: 0,
+            actions: 0,
+            bound: vec![],
+        };
+        let state = |state| Notice::State { task: 1, state };
+        for (notice, want) in [
+            (Notice::Submitted(1), false),
+            (Notice::StartedBeside(1), false),
+            (Notice::Added(1), false),
+            (Notice::Stopped(1), false),
+            (Notice::Dropped(1), false),
+            (
+                Notice::StoppedAll {
+                    stopped: 1,
+                    dropped: 0,
+                    aborted: 0,
+                },
+                false,
+            ),
+            (Notice::StopAllApplied(true), false),
+            (Notice::StopAllApplied(false), true),
+            (Notice::Bound { repo, reach: None }, false),
+            (
+                Notice::NotBound(Unbound {
+                    subject: Subject::More(1),
+                    reason: Reason::NotListed,
+                }),
+                true,
+            ),
+            (
+                Notice::Status {
+                    task: line,
+                    at_ms: 0,
+                },
+                false,
+            ),
+            (Notice::Detail(1, None), false),
+            (Notice::Detail(1, Some(detail)), false),
+            (
+                Notice::Listed {
+                    task: 1,
+                    state: TaskState::Held,
+                    close: None,
+                },
+                false,
+            ),
+            (Notice::NoTasks, false),
+            (Notice::NoOpenTasks, false),
+            (state(TaskState::Queued), false),
+            (state(TaskState::Working), false),
+            (state(TaskState::Held), true),
+            (state(TaskState::Reported), false),
+            (state(TaskState::Closed), false),
+            (Notice::Held(1), true),
+            (Notice::NoSuchTask(1), false),
+            (Notice::NoOpenTask(Steer::Stop), false),
+            (Notice::Withdrawn, true),
+            (Notice::AgentRemoved, true),
+            (Notice::AgentContained, true),
+            (Notice::ConversationFull, true),
+            (Notice::SignedOutNotSent, true),
+            (Notice::OutcomeUnknown(Sent::Submit), true),
+            (
+                Notice::NotSent {
+                    sent: Sent::Submit,
+                    cause: Cause::Unreachable,
+                },
+                true,
+            ),
+            (Notice::Refused, true),
+            (Notice::ReadFailed(Failure::Unreadable), true),
+            (Notice::Unanswered(1), true),
+            (Notice::UnexpectedAnswer, true),
+            (Notice::BoardUnseen(BoardUnseen::Exact(1)), false),
+            (Notice::SignedOut, true),
+            (Notice::MoreNotShown, false),
+            (Notice::Help, false),
+            (Notice::UnknownCommand, false),
+            (Notice::Usage(Command::Help), false),
+        ] {
+            assert_eq!(warns(&notice), want, "{notice:?}");
+        }
+    }
+
+    #[test]
     fn every_notice_has_the_sentence_it_had() {
         use maknae_client::TaskDetail;
         let words = Words::new("h\u{1b}obi");
@@ -1975,8 +2139,8 @@ mod tests {
             (
                 Notice::Help,
                 [
-                    "/add [n] <text>: add to task n, or the newest open task",
-                    "/stop [n | all]: stop task n, or the newest open task; all: all of your work",
+                    "/add [n] <text>: add to task n, or the newest one",
+                    "/stop [n | all]: stop task n, the newest one, or all",
                     "/drop [n]: drop task n, or the newest open task",
                     "/status [n]: one task in full, or every open task",
                     "/list every task you have with this agent",
@@ -2045,5 +2209,32 @@ mod tests {
         );
         assert_eq!(line(Body::Request { add_to: Some(4) }), "");
         assert_eq!(line(Body::Note), "");
+    }
+
+    #[test]
+    fn every_header_state_has_its_runbook_words() {
+        for (state, words) in [
+            (HeaderState::LoginEnded, "login expired"),
+            (HeaderState::Unreachable, "kernel unreachable, retrying"),
+            (
+                HeaderState::Unreadable,
+                "kernel answer unreadable, retrying",
+            ),
+            (
+                HeaderState::NoIdentity,
+                "cannot get a plane identity, retrying",
+            ),
+            (
+                HeaderState::Clock,
+                "the system clock reads before 1970; set the clock",
+            ),
+            (HeaderState::Removed, "removed"),
+            (HeaderState::Contained, "on hold (contained)"),
+            (HeaderState::Withdrawn, "you can no longer task this agent"),
+            (HeaderState::Connecting, "connecting"),
+            (HeaderState::Connected, "connected"),
+        ] {
+            assert_eq!(header_state(state), words, "{state:?}");
+        }
     }
 }

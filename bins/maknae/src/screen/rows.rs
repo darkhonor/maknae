@@ -1,13 +1,13 @@
 use super::wrap::{cell_width, RowSpan, Wrapper};
 use crate::screen::escape::{display_piece, DISPLAY_PIECE_MAX};
 use crate::tasking::text::Words;
-use maknae_client::{Conversation, EntryId, Escaper, Flow};
+use maknae_client::{Body, Conversation, EntryId, Escaper, Flow};
 use std::collections::VecDeque;
 use std::ops::Range;
 use zeroize::Zeroizing;
 
 pub(crate) const EARLIER_OUTPUT_DROPPED: &str = "earlier output dropped";
-const CHECKPOINT_ROWS: u32 = 256;
+const CHECKPOINT_ROWS: u32 = 64;
 const TAB_STOP: usize = 8;
 const TAB_SPACES: &str = "        ";
 
@@ -29,20 +29,6 @@ impl Mark {
             shown: self.shown + bytes,
             skip: self.skip + bytes as u8,
             ..self
-        }
-    }
-
-    /// Where the row after the one `c` here closed begins.
-    fn next_row(self, c: char) -> Mark {
-        if c == '\n' {
-            Mark {
-                shown: self.shown + 1,
-                source: self.source + 1,
-                col: 0,
-                skip: 0,
-            }
-        } else {
-            self
         }
     }
 }
@@ -104,13 +90,31 @@ fn read_from(store: &Conversation, words: &Words, id: EntryId, from: usize, to: 
     }
 }
 
+/// Hands `each` the characters entry `id` shows from `from`; the mark where they end.
 fn chars_from(
     store: &Conversation,
     words: &Words,
     id: EntryId,
     from: Mark,
     each: &mut dyn FnMut(Mark, char) -> Flow,
-) {
+) -> Mark {
+    each_char(from, each, |to| {
+        read_from(store, words, id, from.source, to)
+    })
+}
+
+/// The characters of `text`'s shown text from `from`, as an entry's are read.
+fn text_chars(text: &str, from: Mark, each: &mut dyn FnMut(Mark, char) -> Flow) -> Mark {
+    each_char(from, each, |to| {
+        to.raw(text.get(from.source..).unwrap_or_default());
+    })
+}
+
+fn each_char(
+    from: Mark,
+    each: &mut dyn FnMut(Mark, char) -> Flow,
+    read: impl FnOnce(&mut Shown<'_>),
+) -> Mark {
     let mut pieces = |at: Mark, piece: &str| {
         for (i, c) in piece.char_indices() {
             if each(at.within(i), c) == Flow::Stop {
@@ -119,11 +123,118 @@ fn chars_from(
         }
         Flow::More
     };
-    let mut to = Shown {
+    let mut shown = Shown {
         at: from,
         each: &mut pieces,
     };
-    read_from(store, words, id, from.source, &mut to);
+    read(&mut shown);
+    shown.at
+}
+
+/// Hands `each` the rows, from row `row` on, of the shown text `chars` reads
+/// from `from`, wrapped at `width`, until it says stop. With `room`, a last row
+/// with no room for one more column is followed by an empty row.
+fn wrap_rows(
+    width: u16,
+    from: Mark,
+    mut row: u32,
+    room: bool,
+    chars: impl FnOnce(Mark, &mut dyn FnMut(Mark, char) -> Flow) -> Mark,
+    each: &mut dyn FnMut(u32, Row) -> Flow,
+) {
+    let mut wrapper = Wrapper::new(width, from.shown);
+    let mut start = Some(from);
+    let mut flow = Flow::More;
+    let end = chars(from, &mut |at, c| {
+        start.get_or_insert(at);
+        for closed in wrapper.feed(at, at.shown, c) {
+            flow = each(
+                row,
+                Row {
+                    span: closed.span,
+                    from: start.unwrap_or(at),
+                },
+            );
+            if flow == Flow::Stop {
+                return flow;
+            }
+            row += 1;
+            start = closed.next;
+        }
+        Flow::More
+    });
+    if flow == Flow::Stop {
+        return;
+    }
+    let (dropped, last) = wrapper.finish(end.shown);
+    let after = (room && !wrapper.room()).then_some(RowSpan {
+        start: end.shown,
+        end: end.shown,
+    });
+    for span in dropped.into_iter().chain([last]).chain(after) {
+        if each(
+            row,
+            Row {
+                span,
+                from: start.unwrap_or(end),
+            },
+        ) == Flow::Stop
+        {
+            return;
+        }
+        row += 1;
+        start = None;
+    }
+}
+
+/// Rows `rows` of what `chars` reads from a checkpoint `from` at row `row`, into the empty `out`.
+fn rows_in(
+    width: u16,
+    from: Mark,
+    row: u32,
+    rows: Range<u32>,
+    chars: impl FnOnce(Mark, &mut dyn FnMut(Mark, char) -> Flow) -> Mark,
+    out: &mut Vec<Row>,
+) {
+    wrap_rows(width, from, row, false, chars, &mut |k, r| {
+        if rows.contains(&k) {
+            out.push(r);
+        }
+        if out.len() == rows.len() {
+            Flow::Stop
+        } else {
+            Flow::More
+        }
+    });
+}
+
+/// The rows `text` shows at `width`, made as an entry's are, into `out` (cleared
+/// first); when the last has no room for one more column, an empty row after it.
+pub(crate) fn text_rows(text: &str, width: u16, out: &mut Vec<Row>) {
+    out.clear();
+    wrap_rows(
+        width,
+        Mark::default(),
+        0,
+        true,
+        |from, each| text_chars(text, from, each),
+        &mut |_, row| {
+            out.push(row);
+            Flow::More
+        },
+    );
+}
+
+/// Hands each character `row` of `text` shows to `put`, with the offset in
+/// `text` of the character it is shown for, until `put` says stop.
+pub(crate) fn draw_text(text: &str, row: &Row, put: &mut dyn FnMut(usize, char) -> Flow) {
+    let end = row.span.end;
+    text_chars(text, row.from, &mut |at, c| {
+        if at.shown >= end {
+            return Flow::Stop;
+        }
+        put(at.source, c)
+    });
 }
 
 /// Hands on the text entry `id` shows, in pieces, until `to` says stop.
@@ -146,6 +257,39 @@ pub(crate) fn shown(
 pub(crate) struct Row {
     pub span: RowSpan,
     from: Mark,
+}
+
+impl Row {
+    /// The offset in the source text of the character the row starts in.
+    pub(crate) fn source(&self) -> usize {
+        self.from.source
+    }
+
+    /// Whether the row starts inside the piece of that character.
+    pub(crate) fn mid_piece(&self) -> bool {
+        self.from.skip > 0
+    }
+}
+
+/// Maknae's rows before an item: a blank row, then a head row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Lead {
+    pub blank: bool,
+    pub head: bool,
+}
+
+impl Lead {
+    pub(crate) fn rows(self) -> u32 {
+        u32::from(self.blank) + u32::from(self.head)
+    }
+}
+
+/// An entry that stands a blank row apart from the items beside it.
+fn apart(body: Option<&Body>) -> bool {
+    match body {
+        Some(Body::Request { .. } | Body::Report { .. } | Body::Closed { .. }) => true,
+        Some(Body::Notice(_) | Body::Note) | None => false,
+    }
 }
 
 struct WrapIndex {
@@ -251,6 +395,16 @@ impl Page {
         }
     }
 
+    /// The rows of Maknae's own shown before `id`.
+    pub(crate) fn lead(&self, id: EntryId) -> Lead {
+        let body = self.store.body(id);
+        let head = matches!(body, Some(Body::Request { .. }));
+        let blank = self
+            .prev_item(id)
+            .is_some_and(|prev| apart(body.as_ref()) || apart(self.store.body(prev).as_ref()));
+        Lead { blank, head }
+    }
+
     /// Entries after `id` not yet seen.
     pub(crate) fn unseen_after(&self, id: EntryId) -> u32 {
         self.store.unseen_after(id)
@@ -292,30 +446,15 @@ impl Page {
         else {
             return;
         };
-        let mut row = checkpoint as u32 * CHECKPOINT_ROWS;
-        let mut wrapper = Wrapper::new(width, from.shown);
-        let mut start = from;
-        let mut end = from.shown;
-        chars_from(&self.store, &self.words, id, from, &mut |at, c| {
-            if row >= rows.end {
-                return Flow::Stop;
-            }
-            end = at.shown + c.len_utf8();
-            if let Some(span) = wrapper.feed(at.shown, c) {
-                if rows.contains(&row) {
-                    out.push(Row { span, from: start });
-                }
-                row += 1;
-                start = at.next_row(c);
-            }
-            Flow::More
-        });
-        if rows.contains(&row) {
-            out.push(Row {
-                span: wrapper.finish(end),
-                from: start,
-            });
-        }
+        let (store, words) = (&self.store, &self.words);
+        rows_in(
+            width,
+            from,
+            checkpoint as u32 * CHECKPOINT_ROWS,
+            rows,
+            |from, each| chars_from(store, words, id, from, each),
+            out,
+        );
     }
 
     /// Hands the characters of `row` of `id` to `put`, until it says stop.
@@ -352,7 +491,8 @@ impl Page {
     }
 
     /// Rows `rows` of `id` were drawn at `width`. The entry is seen once the rows
-    /// drawn, joined while each new run overlaps or touches them, cover all of it.
+    /// drawn, joined while each new run overlaps or touches them and replaced by
+    /// one that does not, cover all of it.
     pub(crate) fn mark_rows(&mut self, id: EntryId, width: u16, rows: Range<u32>) {
         self.drawn_at(width);
         if rows.is_empty() || self.store.is_seen(id) != Some(false) {
@@ -367,19 +507,13 @@ impl Page {
             Some(d) if rows.start <= d.end && d.start <= rows.end => {
                 d.start.min(rows.start)..d.end.max(rows.end)
             }
-            Some(d) => d,
-            None => rows,
+            Some(_) | None => rows,
         };
         if drawn.start == 0 && drawn.end >= total {
             self.store.seen(id, id);
         } else {
             record.drawn = Some(drawn);
         }
-    }
-
-    /// The entries from `first` to `last` were drawn whole.
-    pub(crate) fn mark_seen(&mut self, first: EntryId, last: EntryId) {
-        self.store.seen(first, last);
     }
 
     fn index(&mut self, id: EntryId, width: u16) -> Option<&WrapIndex> {
@@ -389,27 +523,26 @@ impl Page {
             .as_ref()
             .is_some_and(|i| i.width == width);
         if !fresh {
-            let mut wrapper = Wrapper::new(width, 0);
+            let (store, words) = (&self.store, &self.words);
             let mut rows = 0u32;
-            let mut checkpoints = vec![Mark::default()];
-            chars_from(
-                &self.store,
-                &self.words,
-                id,
+            let mut checkpoints = Vec::new();
+            wrap_rows(
+                width,
                 Mark::default(),
-                &mut |at, c| {
-                    if wrapper.feed(at.shown, c).is_some() {
-                        rows += 1;
-                        if rows.is_multiple_of(CHECKPOINT_ROWS) {
-                            checkpoints.push(at.next_row(c));
-                        }
+                0,
+                false,
+                |from, each| chars_from(store, words, id, from, each),
+                &mut |k, row| {
+                    if k.is_multiple_of(CHECKPOINT_ROWS) {
+                        checkpoints.push(row.from);
                     }
+                    rows = k + 1;
                     Flow::More
                 },
             );
             self.records[at].index = Some(WrapIndex {
                 width,
-                rows: rows + 1,
+                rows,
                 checkpoints,
             });
         }
@@ -417,11 +550,53 @@ impl Page {
     }
 }
 
+/// Pushes a request for `text`, entered through a session of its own.
+#[cfg(test)]
+pub(crate) fn push_request(store: &mut Conversation, text: &str) -> EntryId {
+    use crate::tasking::session::Session;
+    use maknae_client::Standing;
+    let mut session = Session::new("hobi", Standing::Enrolled, false);
+    session.enter(Zeroizing::new(text.into()), 0, store);
+    let id = store.last().unwrap();
+    assert!(matches!(store.body(id), Some(Body::Request { .. })));
+    id
+}
+
+/// Pushes a report of `text` on task #1, collected by a session of its own as it opens.
+#[cfg(test)]
+pub(crate) fn push_report(store: &mut Conversation, text: &str) -> EntryId {
+    use crate::tasking::session::Session;
+    use maknae_client::{Answer, Op, Standing};
+    use maknae_proto::{SecretText, TaskCursor, TaskId, TaskRef, TaskReportPage, TaskReportView};
+    let mut session = Session::new("hobi", Standing::Enrolled, false);
+    assert!(matches!(
+        session.next_op(0, store),
+        Some(Op::Collect { after: None })
+    ));
+    let report = TaskReportView {
+        task: TaskRef::from_id(&TaskId([1; 16])),
+        agent: "hobi".into(),
+        close: None,
+        text: SecretText::from(Zeroizing::new(text.into())),
+        at_secs: 0,
+        cursor: TaskCursor::from_seq(1),
+    };
+    let page = TaskReportPage {
+        entries: vec![report],
+        next: None,
+    };
+    session.done(Ok(Answer::Reports(page)), 0, store);
+    let id = store.last().unwrap();
+    assert!(matches!(store.body(id), Some(Body::Report { .. })));
+    id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::screen::escape::{display_safe_len, DISPLAY_EXPANSION};
-    use crate::screen::wrap::rows_for;
+    use crate::screen::tui::place::placed_whole;
+    use crate::screen::wrap::{random_text, rows_for};
     use maknae_client::BLOCK_BYTES;
 
     fn words() -> Words {
@@ -491,6 +666,60 @@ mod tests {
     }
 
     #[test]
+    fn a_request_has_a_head_row_and_entries_but_not_notes_stand_a_blank_row_apart() {
+        let lead = |blank, head| Lead { blank, head };
+        let mut page = Page::new(Conversation::new(64 * 4, 64), words());
+        let request = push_request(&mut page.store, "first");
+        let report = push_report(&mut page.store, "done");
+        let after_report = page.store.push_note("one").unwrap();
+        let after_note = page.store.push_note("two").unwrap();
+        let after_note_request = push_request(&mut page.store, "again");
+        for (id, want) in [
+            (request, lead(false, true)),
+            (report, lead(true, false)),
+            (after_report, lead(true, false)),
+            (after_note, lead(false, false)),
+            (after_note_request, lead(true, true)),
+        ] {
+            assert_eq!(page.lead(id), want, "{id:?}");
+        }
+        assert_eq!(lead(true, true).rows(), 2);
+        assert_eq!(lead(true, false).rows(), 1);
+        assert_eq!(lead(false, true).rows(), 1);
+        assert_eq!(lead(false, false).rows(), 0);
+
+        for (request, want) in [(false, lead(false, false)), (true, lead(true, true))] {
+            let mut page = Page::new(Conversation::new(64, 64), words());
+            let gone = push_request(&mut page.store, &"a".repeat(64));
+            let after = if request {
+                push_request(&mut page.store, &"b".repeat(64))
+            } else {
+                page.store.push_note(&"b".repeat(64)).unwrap()
+            };
+            assert!(!page.has_item(gone), "{request}");
+            assert_eq!(page.prev_item(after), Some(EntryId::DROPPED_NOTICE));
+            assert_eq!(page.lead(EntryId::DROPPED_NOTICE), lead(false, false));
+            assert_eq!(page.lead(after), want, "{request}");
+        }
+    }
+
+    #[test]
+    fn an_entry_read_through_after_a_glimpse_of_its_end_is_seen() {
+        let mut page = Page::new(Conversation::new(64 * 4, 64), words());
+        let text: Vec<String> = (0..10).map(|i| format!("r{i}")).collect();
+        let id = page.store.push_note(&text.join("\n")).unwrap();
+        page.mark_rows(id, 10, 7..10);
+        for rows in [0..3, 3..6] {
+            page.mark_rows(id, 10, rows);
+        }
+        assert_eq!(page.store.is_seen(id), Some(false));
+        page.mark_rows(id, 10, 6..9);
+        assert_eq!(page.store.is_seen(id), Some(false));
+        page.mark_rows(id, 10, 7..10);
+        assert_eq!(page.store.is_seen(id), Some(true));
+    }
+
+    #[test]
     fn rows_drawn_with_an_empty_run_still_join() {
         let mut page = Page::new(Conversation::new(64 * 4, 64), words());
         let id = page.store.push_note("ab\ncd").unwrap();
@@ -553,8 +782,8 @@ mod tests {
 
     #[test]
     fn a_row_that_starts_inside_an_escape_or_a_tab_resumes_there() {
-        let escapes = "a\u{1b}".repeat(400);
-        let tabs = vec!["abc\tde\t"; 200].join("\n");
+        let escapes = "\u{1b}a".repeat(CHECKPOINT_ROWS as usize * 3 / 2);
+        let tabs = vec!["abc\tde\t"; CHECKPOINT_ROWS as usize].join("\n");
         for (text, width) in [(escapes, 5), (tabs, 6)] {
             let mut page = Page::new(Conversation::new(1 << 20, 4096), words());
             let id = page.store.push_note(&text).unwrap();
@@ -577,7 +806,182 @@ mod tests {
                 );
             }
             let index = page.records[0].index.as_ref().unwrap();
+            assert_eq!(index.checkpoints.len(), 3);
             assert!(index.checkpoints[1..].iter().all(|m| m.skip > 0));
+        }
+    }
+
+    #[test]
+    fn a_lookup_past_a_checkpoint_inside_marked_text_matches_a_full_wrap() {
+        let mut page = Page::new(Conversation::new(1 << 20, 4096), words());
+        let id = page
+            .store
+            .push_note(&"e\u{301}\u{302}\u{303}".repeat(7 * 650))
+            .unwrap();
+        let full = shown_text(&page.store, id);
+        let width = 10;
+        let mut want = Vec::new();
+        rows_for(&full, width, &mut want);
+        assert!(want.len() > 600, "{}", want.len());
+        assert_eq!(page.item_rows(id, width) as usize, want.len());
+        let mut out = Vec::new();
+        let last = (want.len() as u32 - 2) / CHECKPOINT_ROWS;
+        assert!(last >= 2, "{last}");
+        let edges = (1..=last).flat_map(|k| {
+            let at = k * CHECKPOINT_ROWS;
+            [at - 1..at + 1, at..at + 2, at + 1..at + 2]
+        });
+        for range in [250..270, 500..520].into_iter().chain(edges) {
+            page.rows_of(id, width, range.clone(), &mut out);
+            assert_eq!(out.len(), range.len(), "{range:?}");
+            let spans: Vec<RowSpan> = out.iter().map(|r| r.span).collect();
+            assert_eq!(spans, want[range.start as usize..range.end as usize]);
+            for row in &out {
+                let text = &full[row.span.start..row.span.end];
+                assert!(text.starts_with('e'), "{text:?}");
+                assert_eq!(drawn(&page, id, row), text);
+            }
+        }
+    }
+
+    #[test]
+    fn a_base_under_five_thousand_marks_wraps_into_rows_that_all_place_whole() {
+        let heavy = format!("a{}", "\u{301}".repeat(30)).repeat(60);
+        let zalgo = format!("xyz a{}", "\u{301}".repeat(5000));
+        for (text, width) in [
+            (zalgo.as_str(), 40),
+            (zalgo.as_str(), 12),
+            (heavy.as_str(), 20),
+        ] {
+            let mut page = Page::new(Conversation::new(1 << 20, 4096), words());
+            let id = page.store.push_note(text).unwrap();
+            let full = shown_text(&page.store, id);
+            let total = page.item_rows(id, width);
+            assert!(total > 1, "{total}");
+            let mut out = Vec::new();
+            page.rows_of(id, width, 0..total, &mut out);
+            assert_eq!(out.len(), total as usize);
+            assert_eq!(out[0].span.start, 0);
+            assert_eq!(out[out.len() - 1].span.end, full.len());
+            for pair in out.windows(2) {
+                assert_eq!(pair[0].span.end, pair[1].span.start);
+            }
+            for row in &out {
+                let drawn = drawn(&page, id, row);
+                assert_eq!(drawn, full[row.span.start..row.span.end]);
+                assert!(placed_whole(&drawn, width), "{width} {drawn:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rows_found_through_a_checkpoint_are_the_rows_of_a_full_wrap() {
+        let mut seed = 0x2545_f491_4f6c_dd1d;
+        for case in 0..4 {
+            let text = random_text(&mut seed, 4000 + 500 * case);
+            let mut page = Page::new(Conversation::new(1 << 20, 4096), words());
+            let id = page.store.push_note(&text).unwrap();
+            let full = shown_text(&page.store, id);
+            let mut out = Vec::new();
+            for width in (1..=40).chain([110]) {
+                let mut want = Vec::new();
+                rows_for(&full, width, &mut want);
+                let total = page.item_rows(id, width);
+                assert_eq!(total as usize, want.len(), "{width}");
+                assert!(total > 2 * CHECKPOINT_ROWS, "{width} {total}");
+                let edges = (1..=total / CHECKPOINT_ROWS).map(|k| {
+                    let at = k * CHECKPOINT_ROWS;
+                    at - 1..(at + 1).min(total)
+                });
+                let windows = (0..total.div_ceil(CHECKPOINT_ROWS)).map(|k| {
+                    let at = k * CHECKPOINT_ROWS;
+                    at..(at + CHECKPOINT_ROWS).min(total)
+                });
+                for range in windows.chain(edges) {
+                    page.rows_of(id, width, range.clone(), &mut out);
+                    let spans: Vec<RowSpan> = out.iter().map(|r| r.span).collect();
+                    assert_eq!(
+                        spans,
+                        want[range.start as usize..range.end as usize],
+                        "{width} {range:?}"
+                    );
+                    for row in &out {
+                        let span = row.span;
+                        assert_eq!(drawn(&page, id, row), full[span.start..span.end]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tab_counts_from_its_line_start_also_after_a_word_breaks() {
+        let mut page = Page::new(Conversation::new(1 << 16, 4096), words());
+        let id = page
+            .store
+            .push_note("a\tbbbbbbbbbbbb\tc\nxyz abcdefg\tw")
+            .unwrap();
+        assert_eq!(
+            rows(&mut page, id, 10, 0..6),
+            [
+                "a       ",
+                "bbbbbbbbbb",
+                "bb    c",
+                "xyz ",
+                "abcdefg   ",
+                " w"
+            ]
+        );
+    }
+
+    #[test]
+    fn every_character_of_a_text_is_on_its_rows_but_line_breaks_and_dropped_spaces() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
+        let mut out = Vec::new();
+        for case in 0..300 {
+            let text = random_text(&mut seed, 1 + case % 120);
+            let full = {
+                let mut full = String::new();
+                text_chars(&text, Mark::default(), &mut |_, c| {
+                    full.push(c);
+                    Flow::More
+                });
+                full
+            };
+            for width in [1, 2, 7, 34, 74] {
+                text_rows(&text, width, &mut out);
+                let mut want = Vec::new();
+                rows_for(&full, width, &mut want);
+                let spans: Vec<RowSpan> = out.iter().map(|r| r.span).collect();
+                assert_eq!(spans[..want.len()], want, "{width} {text:?}");
+                let last = want[want.len() - 1];
+                let full_row = !placed_whole(&format!("{} ", &full[last.start..last.end]), width);
+                assert_eq!(
+                    spans.len() - want.len(),
+                    usize::from(full_row),
+                    "{width} {text:?}"
+                );
+                if full_row {
+                    let end = RowSpan {
+                        start: full.len(),
+                        end: full.len(),
+                    };
+                    assert_eq!(spans[want.len()], end);
+                    assert_eq!(out[want.len()].source(), text.len());
+                }
+                for row in &out {
+                    let mut drawn = String::new();
+                    draw_text(&text, row, &mut |_, c| {
+                        drawn.push(c);
+                        Flow::More
+                    });
+                    assert_eq!(
+                        drawn,
+                        full[row.span.start..row.span.end],
+                        "{width} {text:?}"
+                    );
+                }
+            }
         }
     }
 
