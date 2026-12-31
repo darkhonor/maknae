@@ -848,7 +848,8 @@ mod tests {
         let hobi = PlaneSubject::Agent(AgentId::parse("hobi").unwrap());
         let first = issuer.sign(&hobi, &identity_key(), now).unwrap();
         let unsent = issuer.sign(&hobi, &identity_key(), now).unwrap();
-        issuer.discard("maknae-agent-hobi", &unsent.serial);
+        assert!(issuer.discard("maknae-agent-hobi", &unsent.serial));
+        assert!(!issuer.discard("maknae-agent-hobi", &unsent.serial));
         issuer.discard("maknae-agent-jin", &first.serial);
         assert_eq!(
             issuer
