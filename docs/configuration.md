@@ -817,7 +817,7 @@ registries:
 
 ### 2.12 `external.yaml`
 
-`/etc/maknae-external/external.yaml` sets the TLS profile of every connection Maknae makes to a service outside it: Vault, the model providers, the forges and the web. One setting covers them all, Vault included; there is no setting per destination. Connections between Maknae's own components are always on `cnsa2` and have no setting.
+`/etc/maknae-external/external.yaml` sets the TLS profile of every connection Maknae's own programs make to a service outside it: Vault, the model providers, the forges and the web. One setting covers them all, Vault included; there is no setting per destination. It does not reach the TLS of other programs: Podman and cosign, which pull and check container images, and the tools an agent or a person runs. Connections between Maknae's own components are always on `cnsa2` and have no setting.
 
 ```yaml
 external:
@@ -828,7 +828,7 @@ external:
 | Key | Type | Required | Meaning |
 |---|---|---|---|
 | `external.profile` | string | no, default `preferred` | `preferred` or `fips1403`, the crypto-profile profiles of those names. `fips1403` also offers TLS 1.2, its four ECDHE suites and the RSA PKCS#1 v1.5 handshake signatures. Any other name, `cnsa2` included, refuses the file: ``unknown profile `cnsa2` in external.profile: it is preferred or fips1403``. |
-| `external.refuse_256_bit_curves` | boolean | no, default `false` | With `true`, a connection offers no P-256 or X25519 key exchange and accepts no P-256 or Ed25519 signature or certificate key, so a service whose certificate chain uses one is refused before anything is sent. The hybrid post-quantum groups stay. OpenAI, Anthropic, OpenRouter, Mistral, GitHub, npm and Docker's login server refuse a client that offers no P-256, so with `true` they cannot be reached. A value that is not `true` or `false` refuses the file. |
+| `external.refuse_256_bit_curves` | boolean | no, default `false` | With `true`, a connection offers no P-256 or X25519 key exchange and accepts no P-256 or Ed25519 signature or certificate key, so a service whose certificate chain uses one is refused before anything is sent. On macOS the refusal covers the handshake and the server's own key on every connection, and the whole chain for Vault only: for the model providers, the forges and the web, macOS itself checks the certificates above the server's, and it accepts one signed with P-256 or Ed25519. On Linux it covers the whole chain everywhere. The hybrid post-quantum groups stay. OpenAI, Anthropic, OpenRouter, Mistral, GitHub, npm and Docker's login server refuse a client that offers no P-256, so with `true` they cannot be reached. A value that is not `true` or `false` refuses the file. |
 
 The file must be a regular file owned by root and not writable by group or other. An absent file, an empty one and an absent key take the defaults; a file that cannot be read, any other key at either level, and a value of the wrong type refuse it. It holds no secret.
 

@@ -14,6 +14,12 @@ pub struct StubVault {
     tokens: Arc<Mutex<Vec<Seen>>>,
 }
 
+fn preferred() -> maknae_crypto::tls::Policy {
+    maknae_crypto::resolve_external(maknae_crypto::External::default())
+        .unwrap()
+        .tls
+}
+
 impl StubVault {
     /// Starts the server on its own thread. `route` maps a request to `(status, json body)`.
     pub fn start(route: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Self {
@@ -27,7 +33,28 @@ impl StubVault {
     pub fn start_bytes(
         route: impl Fn(&str, &str) -> (u16, Vec<u8>) + Send + Sync + 'static,
     ) -> Self {
-        Self::serve(&rcgen::PKCS_ECDSA_P384_SHA384, route)
+        Self::serve(&rcgen::PKCS_ECDSA_P384_SHA384, preferred(), route)
+    }
+
+    /// As [`Self::start`], speaking TLS 1.2 and nothing later.
+    pub fn start_tls12(
+        route: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
+    ) -> Self {
+        let mut tls12 = maknae_crypto::resolve_external(maknae_crypto::External {
+            profile: maknae_crypto::ExternalProfile::Fips1403,
+            refuse_256_bit_curves: false,
+        })
+        .unwrap()
+        .tls;
+        tls12.versions = vec![maknae_crypto::TlsVersion::Tls12];
+        Self::serve(
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            tls12,
+            move |method, path| {
+                let (status, body) = route(method, path);
+                (status, body.into_bytes())
+            },
+        )
     }
 
     /// As [`Self::start`], presenting a leaf whose key is `alg`'s.
@@ -35,7 +62,7 @@ impl StubVault {
         alg: &'static rcgen::SignatureAlgorithm,
         route: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
     ) -> Self {
-        Self::serve(alg, move |method, path| {
+        Self::serve(alg, preferred(), move |method, path| {
             let (status, body) = route(method, path);
             (status, body.into_bytes())
         })
@@ -43,6 +70,7 @@ impl StubVault {
 
     fn serve(
         leaf_alg: &'static rcgen::SignatureAlgorithm,
+        server: maknae_crypto::tls::Policy,
         route: impl Fn(&str, &str) -> (u16, Vec<u8>) + Send + Sync + 'static,
     ) -> Self {
         maknae_crypto::init().expect("the FIPS provider installs");
@@ -58,8 +86,7 @@ impl StubVault {
         let leaf = leaf_params
             .signed_by(&leaf_key, &rcgen::Issuer::from_params(&ca_params, &ca_key))
             .unwrap();
-        let server = maknae_crypto::resolve_external(maknae_crypto::External::default()).unwrap();
-        let cfg = maknae_crypto::tls::server_builder(&server.tls)
+        let cfg = maknae_crypto::tls::server_builder(&server)
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(

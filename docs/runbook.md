@@ -155,7 +155,7 @@ refuses (fail-closed) if it is group/other-writable — so this step is checked,
 
 Every socket between Maknae's own processes uses the `Cnsa2` profile of `crypto-profile`, on both ends: TLS 1.3, `TLS_AES_256_GCM_SHA384` only, key exchange ML-KEM-1024 only, ML-DSA-87 signatures, and every certificate in the peer's chain ML-DSA-87 up to the internal issuer it trusts. Each end trusts the internal issuer (`maknae-int-ca.crt`) alone, never the root above it, and resumes no session. A peer that offers anything else fails the handshake. That covers the command socket, the agent socket, the agents' control socket, the issue socket and every component's control and order socket.
 
-The connections to services outside Maknae (Vault, model providers, GitHub and the web) use the `preferred` profile instead. They offer `MLKEM1024`,
+The connections to services outside Maknae (Vault, model providers, GitHub and the web) use the profile an administrator sets in `external.yaml` ([configuration, 2.12](configuration.md#212-externalyaml)), `preferred` unless it says otherwise. Under `preferred` with the 256-bit curves allowed, they offer `MLKEM1024`,
 `SECP384R1MLKEM1024`, `X25519MLKEM768`, `SECP256R1MLKEM768`, `SECP384R1` and `SECP256R1`,
 in that order, TLS 1.3 only; a server that speaks only TLS 1.2 is refused. They offer AES-256-GCM then AES-128-GCM. ML-KEM-1024
 (CNSSP 15) is offered first, not enforced. These clients send a key share for
@@ -168,7 +168,7 @@ October 2026 against an earlier offer that still allowed TLS 1.2 and did not inc
 `SECP384R1MLKEM1024`: Vault Community and Vault Enterprise negotiated post-quantum
 groups, and Vault Enterprise FIPS builds stayed on classical groups.
 
-Maknae's own side refuses the 256-bit elliptic curves (P-256, X25519 and Ed25519): every socket between its processes, the issuers of the certificate behind a kernel signature, and its sealing and signing. The connections to outside services keep them, because many public certificates are P-256: in December 2026 OpenAI, Anthropic, OpenRouter, Mistral, GitHub, npm and Docker's login server each refused a client that offered none of these signatures. AES-256 is unaffected.
+Maknae's own side refuses the 256-bit elliptic curves (P-256, X25519 and Ed25519): every socket between its processes, the issuers of the certificate behind a kernel signature, and its sealing and signing. The connections to outside services keep them unless `external.yaml` refuses them, because many public certificates are P-256: in December 2026 OpenAI, Anthropic, OpenRouter, Mistral, GitHub, npm and Docker's login server each refused a client that offered none of these signatures. AES-256 is unaffected.
 
 On these outside connections CNSA 2.0 is not met: key exchange is not restricted to ML-KEM-1024,
 the cipher suites include AES-128, and a peer certificate of another algorithm is not

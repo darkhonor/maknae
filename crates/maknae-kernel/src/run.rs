@@ -26654,7 +26654,7 @@ mod reload_fixture {
             web: None,
             revocation: Arc::clone(&revocation),
             liveness: Default::default(),
-            external: Default::default(),
+            external: Arc::new(vec!["profile=sentinel-574".into()]),
         });
         boot_control(
             &reloader.links,
@@ -29253,6 +29253,22 @@ mod reload_tests {
                 )
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn what_the_kernel_read_of_the_external_setting_reaches_every_admission() {
+        let fx = fixture("external_reaches", AUTHZ, Some(ROOT_ADMIN)).await;
+        let agents = fx.reloader.agent_admission(
+            Arc::new(crate::task::UnverifiedSigner),
+            crate::egress_socket::no_reach("no egress socket in this test"),
+            &maknae_config::ProxyConfig {
+                socket_path: maknae_config::default_proxy_socket_path(),
+                address: None,
+                max_identities: 64,
+                max_identities_per_subject: 64,
+            },
+        );
+        assert_eq!(*agents.external, ["profile=sentinel-574"]);
     }
 
     #[tokio::test]
