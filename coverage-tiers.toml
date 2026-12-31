@@ -295,6 +295,9 @@ files = [
   "crates/maknae-vault/src/external.rs",
   # The `tls` section; a wrong arm takes a CA, a profile or a login the admin did not write.
   "crates/maknae-vault/src/tls_config.rs",
+  # A leaf Vault signed; a wrong arm accepts one for another key or name, a CA, a usage beyond the
+  # leaf's, or one that outlives what was asked.
+  "crates/maknae-vault/src/pki_sign.rs",
   "crates/maknae-seal/src/aad.rs",
   "crates/maknae-seal/src/seal.rs",
   "crates/maknae-seal/src/error.rs",

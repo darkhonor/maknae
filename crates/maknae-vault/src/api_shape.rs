@@ -43,6 +43,7 @@ pub(crate) enum VaultOp {
     TransitSign,
     WrappedWrite,
     DeleteMetadata,
+    PkiSign,
 }
 
 impl VaultOp {
@@ -57,6 +58,7 @@ impl VaultOp {
             VaultOp::TransitSign => "Transit sign",
             VaultOp::WrappedWrite => "wrapped KV write",
             VaultOp::DeleteMetadata => "KV metadata delete",
+            VaultOp::PkiSign => "PKI sign",
         }
     }
 }
@@ -119,6 +121,12 @@ pub(crate) fn refuse_status(op: VaultOp, status: u16) -> VaultError {
         (VaultOp::AppRoleLogin, 400) => "the role_id or SecretID was refused",
         (VaultOp::TransitSign, 403) => {
             "the service token is expired or its policy does not grant Transit sign on this key"
+        }
+        (VaultOp::PkiSign, 403) => {
+            "the token is expired or its policy does not grant sign on this role"
+        }
+        (VaultOp::PkiSign, 400) => {
+            "the role refused the request; its allowed_uri_sans must admit the name"
         }
         _ => "",
     };
@@ -267,6 +275,23 @@ mod tests {
                 "{op:?} {status}"
             );
         }
+    }
+
+    #[test]
+    fn the_pki_sign_names_its_refusals() {
+        assert_eq!(VaultOp::PkiSign.as_str(), "PKI sign");
+        assert!(matches!(
+            refuse_status(VaultOp::PkiSign, 403),
+            VaultError::VaultStatus { op: "PKI sign", status: 403, hint } if hint.contains("sign on this role")
+        ));
+        assert!(matches!(
+            refuse_status(VaultOp::PkiSign, 400),
+            VaultError::VaultStatus { op: "PKI sign", status: 400, hint } if hint.contains("allowed_uri_sans")
+        ));
+        assert!(matches!(
+            refuse_status(VaultOp::PkiSign, 500),
+            VaultError::VaultStatus { hint: "", .. }
+        ));
     }
 
     #[test]

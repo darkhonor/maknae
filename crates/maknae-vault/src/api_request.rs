@@ -1,4 +1,5 @@
 use crate::api_shape::{url_refusal, VaultOp};
+use crate::pki_sign::pki_sign_path;
 use crate::transit::{
     approle_credential, approle_login_path, transit_sign_path, TRANSIT_SIGN_INPUT_MAX_BYTES,
 };
@@ -20,6 +21,7 @@ use zeroize::Zeroizing;
 
 pub(crate) const X_VAULT_TOKEN: &str = "X-Vault-Token";
 pub(crate) const X_VAULT_WRAP_TTL: &str = "X-Vault-Wrap-TTL";
+pub(crate) const X_VAULT_NAMESPACE: &str = "X-Vault-Namespace";
 const X_VAULT_REQUEST: &str = "X-Vault-Request";
 const JSON: &str = "application/json";
 const LOGIN_BODY_OVERHEAD: usize = r#"{"password":""}"#.len();
@@ -27,6 +29,7 @@ const LOOKUP_BODY_OVERHEAD: usize = r#"{"token":""}"#.len();
 const APPROLE_BODY_OVERHEAD: usize = r#"{"role_id":"","secret_id":""}"#.len();
 const SIGN_BODY_OVERHEAD: usize = r#"{"input":"","signature_algorithm":"pkcs1v15"}"#.len();
 const KV_WRITE_BODY_OVERHEAD: usize = r#"{"data":{"":""}}"#.len();
+const PKI_SIGN_BODY_OVERHEAD: usize = r#"{"csr":"","uri_sans":"","ttl":"","format":"pem"}"#.len();
 const PKCS1V15: &str = "pkcs1v15";
 
 fn checked_url(url: &str) -> Result<url::Url, VaultError> {
@@ -102,6 +105,14 @@ struct AppRoleBody<'a> {
 struct SignBody<'a> {
     input: &'a str,
     signature_algorithm: &'a str,
+}
+
+#[derive(Serialize)]
+struct PkiSignBody<'a> {
+    csr: &'a str,
+    uri_sans: &'a str,
+    ttl: &'a str,
+    format: &'a str,
 }
 
 #[derive(Serialize)]
@@ -222,6 +233,23 @@ pub(crate) fn transit_sign_body(input: &[u8]) -> Result<Zeroizing<Vec<u8>>, Vaul
         &SignBody {
             input: &input,
             signature_algorithm: PKCS1V15,
+        },
+    )
+}
+
+pub(crate) fn pki_sign_body(
+    csr_pem: &str,
+    uri_san: &str,
+    ttl: Duration,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let ttl = format!("{}s", ttl.as_secs());
+    json_body(
+        PKI_SIGN_BODY_OVERHEAD + escaped_room(csr_pem) + escaped_room(uri_san) + ttl.len(),
+        &PkiSignBody {
+            csr: csr_pem,
+            uri_sans: uri_san,
+            ttl: &ttl,
+            format: "pem",
         },
     )
 }
@@ -371,6 +399,20 @@ pub(crate) fn transit_sign_request(
 ) -> Result<Request, VaultError> {
     let path = transit_sign_path(mount, key)?;
     let token = client_token(VaultOp::TransitSign, None, None, Some(token))?;
+    let builder = authed(start(http, Method::POST, base.url(&path)), token)?;
+    finish(body_request(builder, body))
+}
+
+pub(crate) fn pki_sign_request(
+    http: &Client,
+    base: &ApiBase,
+    token: &MaknaeSecret,
+    mount: &str,
+    role: &str,
+    body: Zeroizing<Vec<u8>>,
+) -> Result<Request, VaultError> {
+    let path = pki_sign_path(mount, role)?;
+    let token = client_token(VaultOp::PkiSign, None, None, Some(token))?;
     let builder = authed(start(http, Method::POST, base.url(&path)), token)?;
     finish(body_request(builder, body))
 }
@@ -811,6 +853,62 @@ mod tests {
         let body = transit_sign_body(&[0xfb, 0xff]).unwrap();
         let req = transit_sign_request(&http(), &base(), &service, "t", "k", body).unwrap();
         assert!(body_json(&req)["input"] == "+/8=");
+    }
+
+    const CSR_PEM: &str =
+        "-----BEGIN CERTIFICATE REQUEST-----\nAQID\n-----END CERTIFICATE REQUEST-----\n";
+
+    #[test]
+    fn the_pki_sign_request_carries_the_csr_name_and_lifetime_and_no_usage() {
+        let service = MaknaeSecret::vault_token(Zeroizing::new("hvs.service".into())).unwrap();
+        let body = pki_sign_body(
+            CSR_PEM,
+            "spiffe://d/plane/kernel",
+            Duration::from_secs(259_200),
+        )
+        .unwrap();
+        let passed = (body.as_ptr(), body.len());
+        let req =
+            pki_sign_request(&http(), &base(), &service, "maknae-pki-int", "maknae", body).unwrap();
+        assert_eq!(sent(&req), passed);
+        assert_eq!(*req.method(), Method::POST);
+        assert_eq!(header(&req, "content-type"), JSON);
+        assert_eq!(header(&req, X_VAULT_REQUEST), "true");
+        assert_eq!(
+            req.url().as_str(),
+            "https://vault.example:8200/v1/maknae-pki-int/sign/maknae"
+        );
+        let t = req.headers().get(X_VAULT_TOKEN).unwrap();
+        assert!(t.to_str().unwrap() == "hvs.service" && t.is_sensitive());
+        assert!(
+            body_json(&req)
+                == serde_json::json!({
+                    "csr": CSR_PEM,
+                    "uri_sans": "spiffe://d/plane/kernel",
+                    "ttl": "259200s",
+                    "format": "pem"
+                })
+        );
+        let body = pki_sign_body(CSR_PEM, "s", Duration::from_secs(3600)).unwrap();
+        assert!(matches!(
+            pki_sign_request(&http(), &base(), &service, "pki", "a/b", body),
+            Err(VaultError::InvalidMount(_))
+        ));
+    }
+
+    #[test]
+    fn the_pki_sign_body_is_sized_once_and_never_grows() {
+        let worst = "\u{1}".repeat(300);
+        for (csr, san) in [
+            (CSR_PEM, "spiffe://d/plane/kernel"),
+            (worst.as_str(), worst.as_str()),
+        ] {
+            let body = pki_sign_body(csr, san, Duration::from_secs(u64::MAX)).unwrap();
+            assert!(body.len() <= body.capacity(), "{csr:?}");
+            let ttl = format!("{}s", u64::MAX);
+            let room = PKI_SIGN_BODY_OVERHEAD + 6 * csr.len() + 6 * san.len() + ttl.len();
+            assert!(body.capacity() <= room, "{csr:?}");
+        }
     }
 
     #[test]

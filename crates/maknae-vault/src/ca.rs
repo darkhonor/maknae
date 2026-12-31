@@ -36,17 +36,21 @@ pub fn certificate_der_from_pem(bytes: &[u8]) -> Result<Vec<u8>, VaultError> {
 
 /// A certificate as PEM: 64-character base64 lines, a final newline.
 pub fn certificate_pem(der: &[u8]) -> String {
+    pem_block("CERTIFICATE", der)
+}
+
+pub(crate) fn pem_block(label: &str, der: &[u8]) -> String {
     use base64::Engine;
     let body = base64::engine::general_purpose::STANDARD.encode(der);
-    let mut pem = String::with_capacity(body.len() + body.len() / 64 + 64);
-    pem.push_str("-----BEGIN CERTIFICATE-----");
+    let mut pem = String::with_capacity(body.len() + body.len() / 64 + 2 * label.len() + 40);
+    pem.push_str(&format!("-----BEGIN {label}-----"));
     for (i, c) in body.chars().enumerate() {
         if i % 64 == 0 {
             pem.push('\n');
         }
         pem.push(c);
     }
-    pem.push_str("\n-----END CERTIFICATE-----\n");
+    pem.push_str(&format!("\n-----END {label}-----\n"));
     pem
 }
 
