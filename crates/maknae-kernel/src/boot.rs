@@ -10,7 +10,7 @@ use maknae_config::{
     web_from_section, BoardSite, Ceiling, ClassificationPolicy, ConfigError, Deployment, Document,
     ForgeSet, IngestPosture, ProviderSet, SectionSpec, Value, WebConfig, AUDIT_SECTION,
     BOARD_SECTION, DEPLOYMENT_SECTION, EGRESS_SECTION, FORGES_SECTION, PRINCIPAL_SECTION,
-    PROVIDERS_SECTION, PROXY_SECTION, TRANSPORT_SECTION, WEB_SECTION,
+    PROVIDERS_SECTION, PROXY_SECTION, TLS_SECTION, TRANSPORT_SECTION, WEB_SECTION,
 };
 use std::path::Path;
 
@@ -157,7 +157,7 @@ pub fn read_files_as_owner(config_dir: &Path) -> Result<Document, ConfigError> {
     )
 }
 
-pub fn boot_specs() -> [SectionSpec; 11] {
+pub fn boot_specs() -> [SectionSpec; 12] {
     [
         SectionSpec {
             name: LAKE_SECTION.to_string(),
@@ -201,6 +201,10 @@ pub fn boot_specs() -> [SectionSpec; 11] {
         },
         SectionSpec {
             name: WEB_SECTION.to_string(),
+            required: false,
+        },
+        SectionSpec {
+            name: TLS_SECTION.to_string(),
             required: false,
         },
     ]
@@ -714,6 +718,19 @@ mod tests {
     // A config WITH a `principal` block loads under the boot registry (not rejected
     // as UnknownSection) — PR-J1 Task 5.
     #[cfg(unix)]
+    #[test]
+    fn a_tls_section_is_carried() {
+        let d = new_dir("tls");
+        put(
+            &d.0,
+            "maknae.yaml",
+            "tls:\n  internal:\n    profile: preferred\ndeployment:\n  mode: linux-host\n",
+            0o640,
+        );
+        let boot = owned(&d.0).expect("a maknae.yaml with a tls section boots");
+        assert!(boot.section("tls").is_some());
+    }
+
     #[test]
     fn principal_section_is_carried() {
         let d = new_dir("principal");

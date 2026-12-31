@@ -292,6 +292,8 @@ files = [
   # The outgoing-connection setting; a wrong arm installs a profile the admin did not choose,
   # or takes an unreadable file for the default.
   "crates/maknae-vault/src/external.rs",
+  # The `tls` section; a wrong arm takes a CA, a profile or a login the admin did not write.
+  "crates/maknae-vault/src/tls_config.rs",
   "crates/maknae-seal/src/aad.rs",
   "crates/maknae-seal/src/seal.rs",
   "crates/maknae-seal/src/error.rs",

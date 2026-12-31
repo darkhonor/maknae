@@ -855,6 +855,13 @@ Each process that opens an outgoing connection reads it once, at its own start: 
 > | `proxy` | `socket_path`, `address`, `max_identities`, `max_identities_per_subject` (§6.8) |
 > | `web` | `proxy`, `sites`, `max_bytes`, `timeout_ms`, `search` (§6.9) |
 > | `web.search` | `engine`, `url` (§6.9) |
+> | `tls` | `internal`, `external` (§6.10) |
+> | `tls.internal`, `tls.external` | `profile`, `refuse_256_bit_curves`, `ca`, `issuing_ca_file`, `vault`, `cert_manager` |
+> | `tls.<side>.vault` | `url`, `ca_file`, `namespace`, `auth`, `pki_mount`, `pki_role` |
+> | `tls.<side>.vault.auth` | `type`, `mount`, `role_id` |
+> | `tls.<side>.cert_manager` | `url`, `ca_file`, `namespace`, `auth`, `issuer` |
+> | `tls.<side>.cert_manager.auth` | `type`, `token_file` |
+> | `tls.<side>.cert_manager.issuer` | `name`, `kind`, `group` |
 >
 > The CLI's own `maknae.yaml` registers `vault`, `transport` and `agent` only (`bins/maknae/src/cli.rs`), so any other section there — a `provider:` block included — refuses every CLI verb with `UnknownSection`. Standalone documents close their keys the same way: `egress-bounds.yaml` (§6.1.3), `providers.yaml` (§6.1.1) and `authz.yaml`.
 >
@@ -1111,7 +1118,7 @@ an `UnknownSection` error.
 
 ## 6. Extension sections
 
-A section the daemon does not register is `ConfigError::UnknownSection`, which **refuses boot** and names the file it came from: `unknown config section '<section>' in '<path>' (no registered spec)`. The registered set is `crates/maknae-kernel/src/boot.rs`'s `boot_specs()` — `lake`, `transport`, `audit`, `principal`, `providers`, `forges`, `egress`, `deployment`, `board`, `proxy`, `web`, plus `core` — so every row below marked Forthcoming or Withdrawn stops the daemon if written, rather than being ignored, and so does a `vault` section: `maknaed` holds no Vault login. Of the extension sections, `providers` (§6.1), `egress` (§6.2), `audit` (§6.3), `deployment` (§6.5), `forges` (§6.6), `board` (§6.7), `proxy` (§6.8) and `web` (§6.9) can be configured today.
+A section the daemon does not register is `ConfigError::UnknownSection`, which **refuses boot** and names the file it came from: `unknown config section '<section>' in '<path>' (no registered spec)`. The registered set is `crates/maknae-kernel/src/boot.rs`'s `boot_specs()` — `lake`, `transport`, `audit`, `principal`, `providers`, `forges`, `egress`, `deployment`, `board`, `proxy`, `web`, `tls`, plus `core` — so every row below marked Forthcoming or Withdrawn stops the daemon if written, rather than being ignored, and so does a `vault` section: `maknaed` holds no Vault login. Of the extension sections, `providers` (§6.1), `egress` (§6.2), `audit` (§6.3), `deployment` (§6.5), `forges` (§6.6), `board` (§6.7), `proxy` (§6.8), `web` (§6.9) and `tls` (§6.10) can be configured today.
 
 | Section | Owner | Status |
 |---|---|---|
@@ -1123,6 +1130,7 @@ A section the daemon does not register is `ConfigError::UnknownSection`, which *
 | `board` | the site switch for the agent message board (#698) — **see §6.7** | **Shipped** |
 | `proxy` | where `maknaed` answers `maknae-proxy` (#566) — **see §6.8** | **Shipped** |
 | `web` | the `web_fetch` and `web_search` tools: their sites, proxy and bounds (#566) — **see §6.9** | **Shipped** |
+| `tls` | the certificate authority and crypto profile of the control plane and of clients — **see §6.10** | **Shipped** |
 | `provider` | the single registered provider, replaced by `providers` (#153) | Withdrawn — **writing it refuses boot** |
 | `llm` | LLM-provider authentication, replaced by `provider` and then `providers` | Withdrawn — **writing it refuses boot** |
 | `channels` | channel/comms adapters (Discord, Matrix, …) | Forthcoming |
@@ -1722,6 +1730,65 @@ web:
 **What the model sees.** Text only: a `text/plain`, `text/markdown`, `text/html`, `application/xhtml+xml` or `application/json` body, HTML reduced to its text; any other type is refused. A redirect is not followed: the model is told its target and may fetch it in a new call. A search shows at most 10 results. The text is wrapped in `<untrusted-web-content host="...">`, and the call's own identity is masked wherever it appears. Fetched content informs and never authorizes.
 
 **Applies by restart.** `web` is a baseline section (§3.2): an edit applies by `maknae baseline-accept` and a restart, never by `SIGHUP`. `maknae config-show` discloses `proxy`, `sites`, `max_bytes` and `timeout_ms`; `search` is withheld, since a SearXNG URL can itself be a deployment secret.
+
+### 6.10 The `tls` section
+
+`tls` chooses, for each of two sides, the certificate authority, the crypto profile and whether 256-bit curves are refused. `internal` is `maknaed` and its components. `external` is clients: its settings are checked and its issuing CA must differ from the internal one, but no certificate is asked of it, so Maknae does not contact it. The two sides never share an issuing CA, and `maknaed` refuses to start when they do; they may chain to the same site root.
+
+```yaml
+tls:
+  internal:
+    profile: cnsa2                  # default; also preferred, fips1403
+    refuse_256_bit_curves: true     # default for this side
+    ca: vault                       # maknae (default), vault or cert_manager
+    issuing_ca_file: /etc/maknae/tls/internal-issuing-ca.crt
+    vault:
+      url: https://vault.example:8200
+      ca_file: /etc/maknae/tls/vault-ca.crt
+      namespace: maknae             # optional, Vault Enterprise only
+      auth:
+        type: approle
+        mount: maknae-approle
+        role_id: <role id>
+      pki_mount: maknae-pki-int
+      pki_role: maknae-plane
+  external:
+    profile: preferred              # default; also fips1403
+    refuse_256_bit_curves: false    # default for this side
+    ca: maknae
+```
+
+An absent section, an absent side and an absent key take the defaults: Maknae's own CA on both sides, `cnsa2` with 256-bit curves refused inside, `preferred` with them allowed outside. No secret goes in the file.
+
+| Key, under `tls.internal` or `tls.external` | Required | Meaning |
+|---|---|---|
+| `profile` | no | `internal`: `cnsa2` (default), `preferred` or `fips1403`. `external`: `preferred` (default) or `fips1403`, and never `cnsa2`. |
+| `refuse_256_bit_curves` | no, default `true` inside and `false` outside | `true` or `false`. `true` refuses P-256, X25519 and Ed25519. |
+| `ca` | no, default `maknae` | `maknae`, `vault` or `cert_manager`. `cert_manager` is checked like the others and stops `maknaed` at start as not supported yet. |
+| `issuing_ca_file` | with `vault` or `cert_manager` | The certificate of the CA that signs this side's certificates. On the internal side it is the only anchor the control plane trusts; nothing trusts a root above it. |
+| `vault.url` | yes, in a `vault` block | An `https` URL without userinfo. |
+| `vault.ca_file` | yes, in a `vault` block | The CA certificate that checks the Vault server at `url`. |
+| `vault.namespace` | no | A Vault Enterprise namespace. |
+| `vault.auth.type` | yes, in a `vault` block | `approle`. |
+| `vault.auth.mount`, `vault.auth.role_id` | yes, in a `vault` block | The AppRole mount, and `maknaed`'s RoleID, which is not secret: 1 to 1024 characters of `[A-Za-z0-9._-]`. |
+| `vault.pki_mount`, `vault.pki_role` | yes, in a `vault` block | `maknaed` signs at `<pki_mount>/sign/<pki_role>`. **The role must set `key_usage = ["DigitalSignature"]`.** Vault's default role allows more key usages, and `maknaed` refuses a certificate that carries them. [`deploy/vault-ca`](../deploy/vault-ca/README.md) is a Terraform example. |
+| `cert_manager.url` | yes, in a `cert_manager` block | An `https` URL without userinfo. |
+| `cert_manager.ca_file` | yes, in a `cert_manager` block | The CA certificate that checks the server at `url`. |
+| `cert_manager.namespace` | yes, in a `cert_manager` block | A DNS name. |
+| `cert_manager.auth.type`, `cert_manager.auth.token_file` | yes, in a `cert_manager` block | `service_account`, and the file holding its token. |
+| `cert_manager.issuer.name`, `.kind`, `.group` | yes, in a `cert_manager` block | `name` and `group` are DNS names; `kind` is not empty. |
+
+**What is checked.** Every key that is present is checked, whether or not the side's `ca` uses it, so an unused `vault` or `cert_manager` block must still be complete. A refusal names the key by its dotted path, for example `tls.internal.vault.url: missing` or `tls.external.extra: unknown key`. Every `*_file` is an absolute path. `issuing_ca_file` and `vault.ca_file` must also be under the configuration directory (`/etc/maknae`), with no `..`, because `maknaed`'s confinement reaches nothing else. `vault.auth.mount`, `vault.pki_mount`, `vault.pki_role` and `vault.namespace` are at most 256 bytes of `[A-Za-z0-9._/-]`, with no leading or trailing `/`, no `.` or `..` segment, and no leading `auth` segment. A DNS name is lowercase letters, digits and `-`, in labels of at most 63 characters joined by `.`, at most 253 in all; no label starts or ends with `-`.
+
+**`ca_file` and `maknae enroll`.** `maknae enroll` writes `/etc/maknae/tls/vault-ca.crt` from `--vault-ca` on every run. `vault.ca_file` may name that file only when the CA's Vault is the Vault enroll is given. Use another file name otherwise, or enroll overwrites it.
+
+**Disclosure.** `maknae config-show` shows `ca`, `profile`, `refuse_256_bit_curves`, `url`, `namespace`, `pki_mount`, `pki_role`, `auth.type`, `auth.mount` and the `issuer` keys. It withholds `role_id` and every file path.
+
+**What a site gives up.** The recommended arrangement is Maknae's own CA with `cnsa2`, or an outside CA whose issuing CA is ML-DSA-87. Component keys and certificates are ML-DSA-87 under every internal profile.
+
+- **An outside CA.** Whoever can sign with its issuing CA can make a certificate for any component, so its operator is part of the trusted base, and it has to be available when the components that depend on it start. Revocation stays with Maknae's own list; the CA may show a revoked certificate as valid until it expires.
+- **A classical issuing CA.** Maknae accepts an RSA or ECDSA issuing CA from an outside CA, and who a component is then rests on a classical signature: whoever breaks that algorithm can forge a component's certificate. An RSA or ECDSA site root above an ML-DSA-87 issuing CA gives nothing up, because only the issuing CA is trusted. A P-256 issuing CA is refused while `refuse_256_bit_curves` is `true`.
+- **A weaker internal profile.** `preferred` and `fips1403` allow between components what `cnsa2` does not: AES-128-GCM, the hybrid key-exchange groups (ML-KEM-768 ones among them), classical P-384 key exchange and, with `refuse_256_bit_curves: false`, classical P-256. `maknaed` starts, and warns in its journal and in `maknae status`. `fips1403` also offers TLS 1.2, but its TLS 1.2 suites cannot authenticate an ML-DSA-87 certificate, so between components only TLS 1.3 completes.
 
 ---
 

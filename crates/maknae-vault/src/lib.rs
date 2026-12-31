@@ -59,6 +59,7 @@ pub mod task_sig;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_pki;
 mod tls;
+mod tls_config;
 #[cfg(unix)]
 mod token_record;
 #[cfg(unix)]
@@ -156,6 +157,10 @@ pub use socket::SocketAccess;
 pub use stream::{
     AcceptRejection, AuthenticatedStream, PlaneConnector, PlaneListener, RawAcceptError,
     RawPlaneConn, RejectReason, ServerIdentity,
+};
+pub use tls_config::{
+    tls_from_section, CaChoice, CertManagerAuth, CertManagerConfig, IssuerRef, TlsConfig, TlsSide,
+    VaultCaAuth, VaultCaConfig,
 };
 #[cfg(unix)]
 pub use token_record::{

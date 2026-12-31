@@ -246,8 +246,10 @@ pub use value::{canonical_json, Value};
 
 use builder::Builder;
 
+pub const TLS_SECTION: &str = "tls";
+
 /// The sections `maknaed` reads from `maknae.yaml` and `config.d`.
-pub const DAEMON_SECTIONS: [&str; 11] = [
+pub const DAEMON_SECTIONS: [&str; 12] = [
     "lake",
     "transport",
     "audit",
@@ -259,6 +261,7 @@ pub const DAEMON_SECTIONS: [&str; 11] = [
     "board",
     "proxy",
     "web",
+    TLS_SECTION,
 ];
 
 /// Refuse a key the section's parser does not read (#210).
@@ -412,7 +415,13 @@ mod tests {
     fn daemon_sections_name_web() {
         assert!(DAEMON_SECTIONS.contains(&"web"));
         assert_eq!(WEB_SECTION, "web");
-        assert_eq!(DAEMON_SECTIONS.len(), 11);
+    }
+
+    #[test]
+    fn daemon_sections_name_tls() {
+        assert!(DAEMON_SECTIONS.contains(&"tls"));
+        assert_eq!(TLS_SECTION, "tls");
+        assert_eq!(DAEMON_SECTIONS.len(), 12);
     }
 
     #[cfg(unix)]
