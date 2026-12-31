@@ -189,10 +189,9 @@ impl Rows {
 
     fn hold(self, conv: &Page, pos: Pos) -> Hold {
         let lead = self.lead(conv, pos.item);
-        let at = if pos.row < lead {
-            At::Lead(lead - pos.row)
-        } else {
-            At::Text(pos.row - lead)
+        let at = match pos.row.checked_sub(lead) {
+            Some(row) => At::Text(row),
+            None => At::Lead(lead - pos.row),
         };
         Hold { item: pos.item, at }
     }

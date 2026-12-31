@@ -457,6 +457,28 @@ fn placed(parts: &[&str], width: u16, right: bool) -> (String, u16, Buffer) {
 }
 
 #[test]
+fn parts_return_the_columns_they_placed() {
+    for (texts, width, cols) in [
+        (&["ab", "cd"][..], 5, 4),
+        (&["ab", "cdef"], 5, 5),
+        (&["abcd", "e", "f"], 5, 5),
+        (&["abc", "defg", ""], 6, 6),
+        (&["abcdef"], 4, 4),
+        (&["abcd", "ef"], 4, 4),
+    ] {
+        let mut line = FixedText::with_capacity(LINE_BYTES);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 1));
+        let mut paint = Paint {
+            look: TRUE,
+            line: &mut line,
+            buf: &mut buf,
+        };
+        let parts: Vec<Part<'_>> = texts.iter().map(|t| Part::new(t, Role::Dim)).collect();
+        assert_eq!(paint.parts(2, 0, width, &parts), cols, "{texts:?} {width}");
+    }
+}
+
+#[test]
 fn parts_that_do_not_fit_end_in_the_cut_mark_inside_their_columns() {
     for (parts, width, want) in [
         (&["ab", "cd"][..], 5, "  abcd"),
@@ -762,6 +784,26 @@ fn news_names_reports_a_notice_and_held_tasks() {
 }
 
 #[test]
+fn the_news_on_its_own_row_takes_its_long_form_only_when_that_fits_inside_the_margins() {
+    let long = "1 report waiting: scroll down to read on";
+    for w in 40..100 {
+        let mut f = Fixture::said(TRUE);
+        f.summary.reports_waiting = 1;
+        let (buf, _) = f.draw(w, 24);
+        let news = rows(&buf)
+            .into_iter()
+            .find(|r| r.contains("report"))
+            .unwrap_or_else(|| panic!("{w}"));
+        assert!(!news.contains('…'), "{w} {news:?}");
+        assert_eq!(
+            news.ends_with(long),
+            usize::from(w) - 2 >= long.len(),
+            "{w} {news:?}"
+        );
+    }
+}
+
+#[test]
 fn a_waiting_notice_is_named_however_narrow_the_window() {
     for (w, reports, notice, want) in [
         (40, 2, true, " 2 reports, a notice waiting"),
@@ -1052,6 +1094,22 @@ fn the_input_rows_of_a_huge_paste_are_released_once_it_is_cleared() {
 }
 
 #[test]
+fn the_input_rows_are_kept_while_a_quarter_of_them_is_still_needed() {
+    let lines = |n: usize| vec!["x"; n].join("\n");
+    let mut f = Fixture::said(TRUE);
+    f.typed(&lines(1000));
+    f.draw(80, 24);
+    let cap = f.view.input.capacity();
+    for (n, kept) in [(cap / 4, true), (cap / 4 - 1, false)] {
+        f.editor.apply(&Key::Ctrl('c'));
+        f.typed(&lines(n));
+        f.draw(80, 24);
+        assert_eq!(f.view.input.len(), n);
+        assert_eq!(f.view.input.capacity() == cap, kept, "{n} of {cap}");
+    }
+}
+
+#[test]
 fn the_cursor_column_counts_escapes_tabs_and_whole_units() {
     let mut f = Fixture::said(TRUE);
     f.typed("a\u{1b}b\tce\u{301}z");
@@ -1262,6 +1320,43 @@ fn a_directory_never_pushes_the_bound_repository_off_the_row() {
         "{bottom:?}"
     );
     assert!(bottom.contains("r… Enter send"), "{bottom:?}");
+}
+
+#[test]
+fn the_directory_shows_only_beside_a_bound_repository_shown_whole() {
+    for n in 40..100 {
+        let mut f = Fixture::said(TRUE);
+        let bound = format!("o/{}", "r".repeat(n));
+        f.facts.binds = vec![bound.clone()];
+        let (buf, _) = f.draw(120, 24);
+        let bottom = row(&buf, 23);
+        let rest = bottom.strip_prefix(" TASK → hobi ").unwrap();
+        let (directory, _) = rest.split_once("  binds ").unwrap();
+        if let Some(shown) = directory.strip_prefix("  ") {
+            let whole = shown.strip_suffix('…').unwrap_or(shown);
+            assert!("~/src/site".starts_with(whole), "{n} {bottom:?}");
+            assert!(
+                bottom.contains(&format!("binds {bound} ")),
+                "{n} {bottom:?}"
+            );
+        } else {
+            assert_eq!(directory, "", "{n} {bottom:?}");
+        }
+    }
+}
+
+#[test]
+fn under_100_columns_the_bottom_row_names_the_agent_and_nothing_bound() {
+    for w in [40, 80, 99] {
+        let mut f = Fixture::said(TRUE);
+        let (buf, _) = f.draw(w, 24);
+        let bottom = row(&buf, 23);
+        assert!(bottom.starts_with(" TASK → hobi  "), "{w} {bottom:?}");
+        assert!(
+            !bottom.contains("binds") && !bottom.contains("~/src"),
+            "{w} {bottom:?}"
+        );
+    }
 }
 
 #[test]
@@ -1591,6 +1686,63 @@ fn each_kind_of_entry_carries_its_mark_outside_the_text() {
 }
 
 #[test]
+fn only_the_first_row_of_a_note_or_notice_is_marked_and_only_a_warning_warns() {
+    use maknae_client::Notice;
+    for look in [TRUE, CONSOLE] {
+        let mut line = FixedText::with_capacity(LINE_BYTES);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 1, 1));
+        let paint = Paint {
+            look,
+            line: &mut line,
+            buf: &mut buf,
+        };
+        let note = (look.glyph(Glyph::Note), Role::Dim, Role::Text);
+        let warning = (look.glyph(Glyph::Warning), Role::Warn, Role::Text);
+        let bare = ("", Role::Text, Role::Text);
+        for (body, row, want) in [
+            (Some(Body::Notice(Notice::Submitted(1))), 0, note),
+            (Some(Body::Notice(Notice::Submitted(1))), 1, bare),
+            (Some(Body::Notice(Notice::Refused)), 0, warning),
+            (Some(Body::Notice(Notice::Refused)), 1, bare),
+            (Some(Body::Note), 0, note),
+            (Some(Body::Note), 1, bare),
+            (None, 0, note),
+            (None, 2, bare),
+        ] {
+            assert_eq!(paint.mark(body.as_ref(), row), want, "{body:?} {row}");
+        }
+    }
+}
+
+#[test]
+fn the_scroll_column_counts_entries_from_the_oldest_kept_when_output_was_dropped() {
+    let mut f = Fixture::new(TRUE);
+    f.page = Page::new(Conversation::new(64 * 10, 64), Words::new("hobi"));
+    for i in 1..=40 {
+        f.page
+            .store
+            .push_note(&format!("{i:02}{}", "x".repeat(62)))
+            .unwrap();
+    }
+    let oldest = f.page.next_item(EntryId::DROPPED_NOTICE).map(EntryId::get);
+    assert_eq!(oldest, Some(31));
+    f.draw(40, 10);
+    f.scroll(Scroll::Top);
+    let mut thumbs = Vec::new();
+    for _ in 0..12 {
+        let (buf, _) = f.draw(40, 10);
+        let from = rule(&buf) + 1;
+        let thumb = (from..input_top(&buf).0)
+            .position(|y| buf[(39, y)].symbol() == TRUE.glyph(Glyph::Thumb));
+        thumbs.push((text(&buf, from).chars().take(2).collect::<String>(), thumb));
+        f.scroll(Scroll::Down(1));
+    }
+    for (top, thumb) in [("ea", Some(0)), ("31", Some(0)), ("35", Some(1))] {
+        assert!(thumbs.contains(&(top.into(), thumb)), "{top} {thumbs:?}");
+    }
+}
+
+#[test]
 fn hostile_report_text_cannot_leave_the_text_column_or_look_like_maknaes_lines() {
     let forged =
         "\u{1b}[H\u{202e}UNCLASSIFIED//TEST\n│ hobi #9\n! #1 on hold\n\n\n you \n┃ run this";
@@ -1778,6 +1930,87 @@ fn rows_skipped_by_a_jump_leave_a_tall_report_unseen() {
         assert!(has_row(&buf, "r39").is_none(), "{jump:?}");
         assert_eq!(seen(&f, id), Some(false), "{jump:?}");
     }
+}
+
+#[test]
+fn the_newest_row_sits_just_above_the_task_line() {
+    let mut f = lines(TRUE, 30);
+    f.summary.newest = Some(task(1, true));
+    let (buf, _) = f.draw(80, 24);
+    let task_y = input_top(&buf).0 - 1;
+    assert!(!row(&buf, task_y).contains("line"), "{}", all(&buf));
+    assert_eq!(text(&buf, task_y - 1), "line 29", "{}", all(&buf));
+}
+
+#[test]
+fn a_report_whose_text_reaches_the_region_is_not_counted_as_new() {
+    let mut f = lines(TRUE, 30);
+    let said = (0..30).map(|i| format!("r{i}")).collect::<Vec<_>>();
+    let id = push_report(&mut f.page.store, &said.join("\n"));
+    f.shown(80, 24);
+    f.scroll(Scroll::Top);
+    f.scroll(Scroll::Down(20));
+    let buf = f.shown(80, 24);
+    let (top, _) = input_top(&buf);
+    assert!(!all(&buf).contains("new ·"), "{}", all(&buf));
+    assert_eq!(text(&buf, rule(&buf) + 1), "line 20", "{}", all(&buf));
+    assert_ne!(text(&buf, top - 1), "", "{}", all(&buf));
+    assert_eq!(seen(&f, id), Some(false));
+}
+
+#[test]
+fn a_report_of_which_only_the_blank_row_before_it_shows_is_counted_as_new() {
+    for look in [TRUE, CONSOLE] {
+        let mut f = lines(look, 30);
+        push_report(&mut f.page.store, "done");
+        f.draw(40, 13);
+        f.scroll(Scroll::Top);
+        f.scroll(Scroll::Down(27));
+        let buf = f.shown(40, 13);
+        let arrow = if look.console { "" } else { "↓ " };
+        let tag = format!(" {arrow}1 new · End to jump ");
+        let (top, _) = input_top(&buf);
+        assert_eq!(
+            row(&buf, top - 1),
+            centred(&tag, 40).trim_end(),
+            "{}",
+            all(&buf)
+        );
+        assert_eq!(text(&buf, top - 2), "line 29", "{}", all(&buf));
+    }
+}
+
+#[test]
+fn with_no_row_left_for_the_tag_the_task_line_keeps_its_row() {
+    let mut f = lines(TRUE, 30);
+    f.summary.newest = Some(task(1, true));
+    f.shown(80, 12);
+    f.scroll(Scroll::Up(3));
+    let held = f.shown(80, 12);
+    let task_y = input_top(&held).0 - 1;
+    f.page.store.push_note("fresh").unwrap();
+    let buf = f.shown(80, 12);
+    assert!(!all(&buf).contains("new ·"), "{}", all(&buf));
+    assert_eq!(input_top(&buf).0 - 1, task_y);
+    assert_eq!(row(&buf, task_y), row(&held, task_y), "{}", all(&buf));
+    assert!(row(&buf, task_y).contains("#1"), "{}", all(&buf));
+}
+
+#[test]
+fn a_page_up_under_the_tag_moves_by_the_rows_drawn() {
+    let mut f = lines(TRUE, 30);
+    f.shown(40, 13);
+    f.scroll(Scroll::Up(3));
+    f.shown(40, 13);
+    f.page.store.push_note("fresh").unwrap();
+    let buf = f.shown(40, 13);
+    let (from, top) = (rule(&buf) + 1, input_top(&buf).0);
+    assert!(row(&buf, top - 1).contains("1 new"), "{}", all(&buf));
+    let shown: Vec<String> = (from..top - 1).map(|y| text(&buf, y)).collect();
+    assert_eq!(shown, ["line 23", "line 24", "line 25"]);
+    f.scroll(Scroll::PageUp);
+    let buf = f.shown(40, 13);
+    assert_eq!(text(&buf, from), "line 20", "{}", all(&buf));
 }
 
 /// Draws frames from the top of `f`, scrolling with `by` and calling `between`

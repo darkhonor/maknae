@@ -619,7 +619,7 @@ impl Paint<'_, '_> {
     }
 
     /// Places `parts` one after another from `x`; when they do not all fit, the
-    /// row ends in [`CUT`] after the last that does.
+    /// row ends in [`CUT`] after the last that does. Returns the columns placed.
     fn parts(&mut self, x: u16, y: u16, width: u16, parts: &[Part<'_>]) -> u16 {
         let last = parts.iter().rposition(|p| !p.text.is_empty());
         let mut used = 0;
@@ -948,7 +948,7 @@ impl Paint<'_, '_> {
                     return false;
                 }
                 if lead.head && row + 1 == lead_rows {
-                    self.put(mark_x, y, area.width - 1, " you ".chars(), Role::AccentPill);
+                    self.put(mark_x, y, 5, " you ".chars(), Role::AccentPill);
                 }
                 y += 1;
             }
@@ -1011,10 +1011,14 @@ impl Paint<'_, '_> {
     /// The count of entries not yet seen below a held view, centred in `x..x + width`.
     fn new_below(&mut self, x: u16, y: u16, width: u16, new: u32) {
         let text = format!(" {}{new} new · End to jump ", self.look.glyph(Glyph::Down));
-        let at = self
-            .cols(text.chars(), width)
-            .map_or(x, |cols| x + (width - cols) / 2);
-        self.put(at, y, x + width - at, text.chars(), Role::WarnPill);
+        let cols = self.cols(text.chars(), width).unwrap_or(width);
+        self.put(
+            x + (width - cols) / 2,
+            y,
+            cols,
+            text.chars(),
+            Role::WarnPill,
+        );
     }
 
     /// The track down the right of `area`, with a thumb where the top entry is in the page.
