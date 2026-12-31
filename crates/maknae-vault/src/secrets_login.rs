@@ -814,6 +814,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_p256_vault_certificate_is_accepted_by_default() {
+        let vault = crate::stub_vault::StubVault::start_with_leaf(
+            &maknae_crypto::rcgen::PKCS_ECDSA_P256_SHA256,
+            |_, path| match path.ends_with("/login") {
+                true => (200, auth_reply(3600)),
+                false => (500, String::new()),
+            },
+        );
+        let (vault, _dir, login) = stub_login(vault);
+        current_thread(false).block_on(login.log_in()).unwrap();
+        assert_eq!(vault.seen().len(), 1);
+    }
+
     fn auth_reply(lease: u64) -> String {
         format!(
             r#"{{"request_id":"r","lease_id":"","renewable":false,"lease_duration":0,"data":null,"wrap_info":null,"warnings":null,"auth":{{"client_token":"hvs.sentinel-874","accessor":"a","policies":[],"token_policies":[],"metadata":null,"lease_duration":{lease},"renewable":true,"entity_id":"","token_type":"service","orphan":true}}}}"#

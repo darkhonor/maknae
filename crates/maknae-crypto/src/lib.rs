@@ -18,5 +18,6 @@ pub mod plane_key;
 mod policy;
 
 pub use policy::{
-    admitted, assert_fips_provider, control_policy, init, policy, sha384, sha384_hasher,
+    admitted, assert_fips_provider, control_policy, init, init_with, policy, resolve_external,
+    sha384, sha384_hasher, External, ExternalProfile,
 };

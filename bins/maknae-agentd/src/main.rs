@@ -60,7 +60,7 @@ async fn run(id: maknae_config::AgentId) -> Result<(), String> {
         let _ = stop_tx.send(true);
     });
 
-    maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
+    maknae_vault::init_crypto(std::path::Path::new(maknae_vault::HOST_EXTERNAL_PATH))?;
     let config_dir = PathBuf::from(CONFIG_DIR);
     let cfg = maknae_config::load_agent_client(&config_dir, &id).map_err(|e| e.to_string())?;
     let enrollment =

@@ -1099,7 +1099,8 @@ async fn host_command(which: Command) -> Result<String, Error> {
             Command::CaRenew => CA_RENEW,
         },
     )?;
-    maknae_crypto::init().map_err(|e| Error::Refused(maknae_vault::crypto_refusal_message(&e)))?;
+    maknae_vault::init_crypto(Path::new(maknae_vault::HOST_EXTERNAL_PATH))
+        .map_err(Error::Refused)?;
     let now = maknae_io::now_unix().map_err(|e| EnrollError::Clock(e.to_string()))?;
     let macos = cfg!(target_os = "macos");
     let home = crate::enroll::seal_pub_home(macos, crate::enroll::read_os_release)?;

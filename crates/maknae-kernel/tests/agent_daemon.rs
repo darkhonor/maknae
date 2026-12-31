@@ -552,6 +552,7 @@ fn admission(
         desired,
         crl: maknae_vault::Crl::none(),
         liveness: Default::default(),
+        external: Default::default(),
     };
     (agents, refresher)
 }

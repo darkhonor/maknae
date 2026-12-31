@@ -2911,6 +2911,7 @@ async fn serve_connection<S, E, P>(
                     liveness: agents.liveness.view(),
                     incidents: agents.desired.open_incidents(),
                     notices: agents.desired.open_notices(),
+                    external: (*agents.external).clone(),
                 }),
                 // The current snapshot, via the seam. `None` means the backend cannot
                 // enumerate, and that is reported as unavailable below --
@@ -7960,6 +7961,8 @@ pub struct AgentAdmission {
     /// The CA's revocation list every leaf this listener admits is checked against.
     pub crl: Arc<maknae_vault::Crl>,
     pub liveness: Arc<crate::liveness::Liveness>,
+    /// `admin.status`'s outgoing-connection lines, as read at start.
+    pub external: Arc<Vec<String>>,
 }
 
 /// The operator's banner: loaded at start, replaced by each applied reload.
@@ -8038,6 +8041,7 @@ impl AgentAdmission {
             desired,
             crl: maknae_vault::Crl::none(),
             liveness: Default::default(),
+            external: Default::default(),
         }
     }
 }
@@ -8848,6 +8852,10 @@ pub fn run(config_dir: &Path) -> ExitCode {
                 old_file: PathBuf::from(maknae_config::OLD_LAUNCH_FILE),
             },
             load: maknae_config::load_launch_file,
+        },
+        external: ExternalSeam {
+            path: |_| PathBuf::from(maknae_vault::HOST_EXTERNAL_PATH),
+            load: maknae_vault::load_external,
         },
     };
     let code = runtime.block_on(async move {
@@ -9914,6 +9922,7 @@ struct Reloader<B: maknae_authz_basic::Baseline, E> {
     web: Option<Arc<maknae_config::WebConfig>>,
     revocation: Arc<Revocation>,
     liveness: Arc<crate::liveness::Liveness>,
+    external: Arc<Vec<String>>,
 }
 
 /// The kernel's revocation list, which every trust it builds checks leaves against: signed by
@@ -10503,6 +10512,7 @@ where
             desired: Arc::clone(&self.desired),
             crl: Arc::clone(&self.revocation.crl),
             liveness: Arc::clone(&self.liveness),
+            external: Arc::clone(&self.external),
         }
     }
 
@@ -12740,6 +12750,7 @@ struct BootSeams {
     board_open: BoardOpener,
     banner_load: BannerLoader,
     launch: LaunchSeam,
+    external: ExternalSeam,
 }
 
 type BannerLoader =
@@ -12766,6 +12777,28 @@ impl LaunchSeam {
     ) -> Result<maknae_config::LaunchFile, crate::boot_gate::LaunchFileRefused> {
         let at = (self.paths)(config_dir);
         crate::boot_gate::launch_boot_gate(&at.dir, &at.old_file, self.load)
+    }
+}
+
+/// `path` maps the config dir to the outgoing-connection settings file.
+#[derive(Clone, Copy)]
+struct ExternalSeam {
+    path: fn(&Path) -> PathBuf,
+    load: fn(&Path) -> Result<maknae_crypto::External, maknae_vault::ExternalError>,
+}
+
+impl ExternalSeam {
+    /// The setting's `admin.status` lines, or the refusal that names the file.
+    fn read_at_start(&self, config_dir: &Path) -> Result<Vec<String>, String> {
+        let path = (self.path)(config_dir);
+        (self.load)(&path)
+            .map(maknae_vault::external_status)
+            .map_err(|e| {
+                format!(
+                    "the outgoing-connection settings file {} was refused: {e}",
+                    path.display()
+                )
+            })
     }
 }
 
@@ -14246,6 +14279,12 @@ async fn boot_after_sink(
         .launch
         .gate(config_dir)
         .map_err(|e| RunError::Other(e.to_string()))?;
+    let external = Arc::new(
+        seams
+            .external
+            .read_at_start(config_dir)
+            .map_err(RunError::Other)?,
+    );
 
     // --- AUTHZ GATE (#77, spec D1): the daemon constructs its PDP at boot or
     // refuses to start, after the validator passed the principal. Any PDP
@@ -14681,6 +14720,7 @@ async fn boot_after_sink(
         web: boot.web().cloned().map(Arc::new),
         revocation: Arc::clone(&revocation),
         liveness: Default::default(),
+        external,
     };
     let outcome = serve_after_mint(
         &client,
@@ -21650,6 +21690,29 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 paths: test_launch_paths,
                 load: owned_launch,
             },
+            external: ExternalSeam {
+                path: test_external_path,
+                load: owned_external,
+            },
+        }
+    }
+
+    pub(super) fn test_external_path(config_dir: &Path) -> PathBuf {
+        config_dir.join("external.yaml")
+    }
+
+    /// Reads `external.yaml` from a directory the test owns.
+    pub(super) fn owned_external(
+        path: &Path,
+    ) -> Result<maknae_crypto::External, maknae_vault::ExternalError> {
+        match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) => Err(maknae_vault::ExternalError::Read(
+                maknae_config::ConfigError::Io(e.to_string()),
+            )),
+            Ok(text) => maknae_vault::external_from_document(
+                &maknae_config::load_str(&text).map_err(maknae_vault::ExternalError::Read)?,
+            ),
         }
     }
 
@@ -23937,6 +24000,35 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         assert!(
             m.contains(&d.0.join(maknae_config::BANNER_FILE).display().to_string())
                 && m.contains("empty"),
+            "{m}"
+        );
+        assert_eq!(refusal_exit_code(e), 1);
+        let recs = trail_of(&d, "audit.jsonl");
+        let last = recs.last().expect("the refusal is recorded");
+        assert_eq!(
+            (last.action.as_str(), last.outcome.result.as_str()),
+            ("start", "deny")
+        );
+        assert_eq!(&last.outcome.reason, m);
+    }
+
+    #[test]
+    fn an_external_file_the_kernel_cannot_accept_refuses_the_start() {
+        let _g = env_lock();
+        let d = fixture("external-refused");
+        let path = test_external_path(&d.0);
+        put(
+            &d.0,
+            "external.yaml",
+            "external:\n  profile: cnsa2\n",
+            0o644,
+        );
+        let r = boot(&d);
+        let Err(e @ RunError::Other(m)) = &r else {
+            panic!("expected the start refusal, got {r:?}");
+        };
+        assert!(
+            m.contains(&path.display().to_string()) && m.contains("unknown profile `cnsa2`"),
             "{m}"
         );
         assert_eq!(refusal_exit_code(e), 1);
@@ -26562,6 +26654,7 @@ mod reload_fixture {
             web: None,
             revocation: Arc::clone(&revocation),
             liveness: Default::default(),
+            external: Default::default(),
         });
         boot_control(
             &reloader.links,
@@ -43121,6 +43214,40 @@ mod notice_verb_tests {
 
     fn refused(result: &RespResult) -> bool {
         matches!(result, RespResult::Err(e) if e.code == maknae_proto::ProtoErrCode::Unauthorized)
+    }
+
+    async fn external_at_start(tag: &str, file: Option<&str>) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(text) = file {
+            std::fs::write(dir.path().join("external.yaml"), text).unwrap();
+        }
+        let seam = ExternalSeam {
+            path: super::boot_gate_tests::test_external_path,
+            load: super::boot_gate_tests::owned_external,
+        };
+        let mut k = kernel(tag, &["admin.status"]);
+        k.agents.external = Arc::new(seam.read_at_start(dir.path()).unwrap());
+        match k.ask(ROOT, Verb::AdminStatus).await.0 {
+            RespResult::Ok(Payload::Status(s)) => s.external,
+            other => panic!("not a status: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn status_reports_the_external_setting_as_read_at_start() {
+        assert_eq!(
+            external_at_start("external-none", None).await,
+            ["profile=preferred", "refuse_256_bit_curves=false"]
+        );
+    }
+
+    #[tokio::test]
+    async fn status_reports_the_file_the_kernel_read() {
+        let file = "external:\n  profile: fips1403\n  refuse_256_bit_curves: true\n";
+        assert_eq!(
+            external_at_start("external-file", Some(file)).await,
+            ["profile=fips1403", "refuse_256_bit_curves=true"]
+        );
     }
 
     #[tokio::test]

@@ -83,8 +83,8 @@ fn main() {
     // `maknae-llm` and `maknae-vault` both assert `.fips()` at the moment a
     // credential rides TLS; without this install every call would refuse.
     // The same ordering as `maknae_kernel::run`.
-    if let Err(e) = maknae_crypto::init() {
-        fail(maknae_vault::crypto_refusal_message(&e));
+    if let Err(e) = maknae_vault::init_crypto(Path::new(maknae_vault::HOST_EXTERNAL_PATH)) {
+        fail(e);
     }
 
     // The error names the file (or the path that failed) itself.
@@ -355,7 +355,7 @@ mod tests {
             "maknae_vault::scrub_with(|k| ",
             "std::env::remove_var(k))"
         ));
-        let fips = at(concat!("maknae_crypto::init", "()"));
+        let fips = at(concat!("maknae_vault::init_crypto", "(Path::new("));
         let seal = at(concat!(
             "maknae_vault::read_egress_seal_key",
             "(credentials_dir.as_deref(), &egress_dir)"

@@ -1568,6 +1568,10 @@ pub struct StatusView {
     pub incidents: u64,
     #[serde(default)]
     pub notices: u64,
+    /// The outgoing-connection setting as `maknaed` read it at its start:
+    /// `profile=<name>` and `refuse_256_bit_curves=<bool>`.
+    #[serde(default)]
+    pub external: Vec<String>,
 }
 
 impl Whole for StatusView {
@@ -1589,6 +1593,7 @@ impl Whole for StatusView {
             liveness,
             incidents,
             notices,
+            external,
         }) = None::<&Self>
         {
             // The daemon's own version; an operator debugging needs it and any peer that
@@ -1631,6 +1636,9 @@ impl Whole for StatusView {
             // How many are open, never an id, agent or task (#775).
             let _: &&u64 = &incidents;
             let _: &&u64 = &notices;
+            // The admin's outgoing TLS profile and curve refusal, from a file every account
+            // can read.
+            let _: &&Vec<String> = &external;
         }
     };
 }
@@ -2414,6 +2422,7 @@ mod tests {
                 liveness: vec![],
                 incidents: 0,
                 notices: 0,
+                external: vec![],
             })),
             None,
         )
@@ -4590,6 +4599,41 @@ mod tests {
         assert_eq!(old.listener, "l");
         let again: StatusView = ciborium::from_reader(new.as_slice()).unwrap();
         assert_eq!((again.incidents, again.notices), (2, 3));
+    }
+
+    #[test]
+    fn an_old_kernels_status_decodes_with_no_external_lines() {
+        let mut old = Vec::new();
+        ciborium::into_writer(
+            &OldStatusView {
+                version: "v".into(),
+                protocol_version: 1,
+                listener: "l".into(),
+                authz_backend: "b".into(),
+                classification_policy: "US".into(),
+            },
+            &mut old,
+        )
+        .unwrap();
+        let back: StatusView = ciborium::from_reader(old.as_slice()).unwrap();
+        assert!(back.external.is_empty());
+        let external = vec![
+            "profile=fips1403".to_string(),
+            "refuse_256_bit_curves=true".into(),
+        ];
+        let mut new = Vec::new();
+        ciborium::into_writer(
+            &StatusView {
+                external: external.clone(),
+                ..back
+            },
+            &mut new,
+        )
+        .unwrap();
+        let old: OldStatusView = ciborium::from_reader(new.as_slice()).unwrap();
+        assert_eq!(old.listener, "l");
+        let again: StatusView = ciborium::from_reader(new.as_slice()).unwrap();
+        assert_eq!(again.external, external);
     }
 
     mod class_tests {

@@ -73,6 +73,8 @@ security-framework = "3"
 [dev-dependencies]
 anyhow = "1"
 maknae-crypto = { path = "../maknae-crypto", features = ["test-support"] }
+# The stub Vault, for tests/: test-support is off in the pull request's test job.
+maknae-vault = { path = ".", features = ["test-support"] }
 # Fixtures CREATE the objects they delegate rather than borrowing a system file:
 # `/etc/hostname` does not exist on macOS, which the darwin-native job caught.
 tempfile = "3"

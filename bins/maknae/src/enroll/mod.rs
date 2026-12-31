@@ -2072,14 +2072,14 @@ async fn seal_with(encrypt: std::process::Command, plaintext: &[u8]) -> Result<(
 // ============================================================================
 
 pub async fn run_enroll(args: EnrollArgs) -> ExitCode {
+    run_enroll_with(args, Path::new(maknae_vault::HOST_EXTERNAL_PATH)).await
+}
+
+async fn run_enroll_with(args: EnrollArgs, external: &Path) -> ExitCode {
     let locale = detect_locale();
     // FIPS install FIRST, before any OperatorClient build (round-1 Q3).
-    if let Err(e) = maknae_crypto::init() {
-        errln!(
-            "{}: {}",
-            msg(locale, MsgId::EnrollFailed),
-            maknae_vault::crypto_refusal_message(&e)
-        );
+    if let Err(e) = maknae_vault::init_crypto(external) {
+        errln!("{}: {e}", msg(locale, MsgId::EnrollFailed));
         return ExitCode::FAILURE;
     }
     match &args.sub {
@@ -5329,7 +5329,8 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
             "128000",
         ])
         .unwrap();
-        assert_eq!(run_enroll(cli.args).await, ExitCode::FAILURE);
+        let none = std::env::temp_dir().join(format!("maknae-no-external-{}", std::process::id()));
+        assert_eq!(run_enroll_with(cli.args, &none).await, ExitCode::FAILURE);
     }
 
     #[test]

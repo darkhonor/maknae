@@ -208,6 +208,7 @@ mod tests {
             liveness: view,
             incidents: u64::MAX,
             notices: u64::MAX,
+            external: maknae_vault::external_status(maknae_crypto::External::default()),
         };
         let framed = maknae_proto::encode_response(&maknae_proto::Response {
             protocol_version: maknae_proto::PROTOCOL_VERSION,

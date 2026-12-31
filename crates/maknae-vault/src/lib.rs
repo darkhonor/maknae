@@ -22,6 +22,7 @@ mod csr;
 mod csr_gen;
 mod env;
 mod error;
+mod external;
 pub mod framed;
 mod graph_key_io;
 mod http;
@@ -89,6 +90,10 @@ pub use crl::{Crl, CrlParts, CRL_MAX_BYTES};
 pub use csr_gen::generate_plane_csr;
 pub use env::{scrub_with, NEVER_SCRUB_ENV, SCRUBBED_ENV};
 pub use error::VaultError;
+pub use external::{
+    external_from_document, external_status, init_crypto, load_external, ExternalError,
+    HOST_EXTERNAL_PATH,
+};
 pub use graph_key_io::read_graph_key;
 #[cfg(unix)]
 pub use issue::{

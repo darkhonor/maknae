@@ -925,7 +925,7 @@ fn absolute_path(path: PathBuf) -> Result<String, String> {
 
 /// The FIPS provider installed, then the CLI's document and its transport section.
 pub(crate) fn cli_config() -> Result<(PathBuf, Document, TransportConfig), String> {
-    maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
+    maknae_vault::init_crypto(Path::new(maknae_vault::HOST_EXTERNAL_PATH))?;
 
     let dir = resolve_config_dir();
 
@@ -1232,6 +1232,13 @@ fn status_lines(s: &maknae_proto::StatusView) -> Vec<String> {
             s.plane_key
                 .as_deref()
                 .map_or_else(|| "not reported".to_string(), terminal_safe)
+        ),
+        format!(
+            "external_at_start     {}",
+            match s.external.is_empty() {
+                true => "not reported".to_string(),
+                false => terminal_safe(&s.external.join(" ")),
+            }
         ),
     ];
     lines.extend(kernel_graph_line(
@@ -4001,6 +4008,7 @@ mod tests {
             liveness: vec![],
             incidents: 0,
             notices: 0,
+            external: vec![],
         };
         let base = status_lines(&s);
         assert_eq!(
@@ -4011,6 +4019,20 @@ mod tests {
         let mut reported = s.clone();
         reported.plane_key = Some("ml-dsa-87".into());
         assert!(status_lines(&reported).contains(&"plane_key             ml-dsa-87".to_string()));
+        assert!(base.contains(&"external_at_start     not reported".to_string()));
+        reported.external = vec![
+            "profile=fips1403".into(),
+            "refuse_256_bit_curves=true".into(),
+        ];
+        let lines = status_lines(&reported);
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("plane_key "))
+            .unwrap();
+        assert_eq!(
+            lines[at + 1],
+            "external_at_start     profile=fips1403 refuse_256_bit_curves=true"
+        );
         assert!(!base.iter().any(|l| l.starts_with("identity problem")));
         s.identity_problem_counts = vec!["unbound_conflict=0".into(), "released=0".into()];
         assert_eq!(status_lines(&s), base, "all-zero counts print nothing");
@@ -4850,6 +4872,7 @@ mod tests {
             liveness: vec![],
             incidents: 0,
             notices: 0,
+            external: vec![],
         };
         let lines = status_lines(&s);
         assert_eq!(
@@ -5129,6 +5152,7 @@ mod tests {
             liveness: vec![],
             incidents: 0,
             notices: 0,
+            external: vec![],
         };
         let base = status_lines(&s);
         s.control = control;
@@ -5172,6 +5196,7 @@ mod tests {
             liveness: vec![],
             incidents: 0,
             notices: 0,
+            external: vec![],
         };
         let base = status_lines(&s);
         s.liveness = liveness;
@@ -5719,6 +5744,7 @@ mod tests {
             liveness: vec![],
             incidents,
             notices,
+            external: vec![],
         }
     }
 
