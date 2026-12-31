@@ -25434,6 +25434,7 @@ mod reload_fixture {
         pub(super) fail_identity: std::sync::atomic::AtomicBool,
         pub(super) fail_baseline: std::sync::atomic::AtomicBool,
         pub(super) stall: std::sync::Mutex<fn(&AuditRecord) -> bool>,
+        pub(super) fail: std::sync::Mutex<fn(&AuditRecord) -> bool>,
         pub(super) stalled: std::sync::atomic::AtomicUsize,
         store: PathBuf,
         seen: std::sync::Mutex<Vec<Seen>>,
@@ -25515,7 +25516,8 @@ mod reload_fixture {
                 && self.fail_identity.load(std::sync::atomic::Ordering::SeqCst))
                 || (rec.action == GRAPH_BASELINE_ACTION
                     && self.fail_baseline.load(std::sync::atomic::Ordering::SeqCst))
-                || *self.refuse.lock().unwrap() == Some(rec.action.as_str());
+                || *self.refuse.lock().unwrap() == Some(rec.action.as_str())
+                || (*self.fail.lock().unwrap())(rec);
             let stall = (*self.stall.lock().unwrap())(rec);
             if stall {
                 self.stalled
@@ -26551,6 +26553,7 @@ mod reload_fixture {
             fail_identity: std::sync::atomic::AtomicBool::new(false),
             fail_baseline: std::sync::atomic::AtomicBool::new(false),
             stall: std::sync::Mutex::new(never),
+            fail: std::sync::Mutex::new(never),
             stalled: std::sync::atomic::AtomicUsize::new(0),
             store: dir.join("state").join(STORE_FILE),
             seen: std::sync::Mutex::default(),
@@ -32279,7 +32282,6 @@ mod reload_tests {
             "held-post-later",
             Opts {
                 authz: CONTAIN_AND_RELEASE_TO_ADMIN,
-                bound: STALL_BOUND,
                 ..Opts::default()
             },
         )
@@ -32292,7 +32294,7 @@ mod reload_tests {
             answer_code(&fx.release(ContainTarget::Uid(HOBI_UID), 0).await),
             ContainmentOutcome::Released
         );
-        *fx.reloader.sink.stall.lock().unwrap() =
+        *fx.reloader.sink.fail.lock().unwrap() =
             |r| r.action == "admin.release" && r.board.as_ref().and_then(|b| b.seq) == Some(2);
         let target = HeldTarget::Agent("hobi".into());
         let first = release_page(
@@ -32307,7 +32309,7 @@ mod reload_tests {
         );
         assert_eq!(counts(&first), (1, 1, Some(TaskCursor::from_seq(0))));
         assert!(live(&fx, &posts[0]) && !live(&fx, &posts[1]));
-        *fx.reloader.sink.stall.lock().unwrap() = never;
+        *fx.reloader.sink.fail.lock().unwrap() = never;
         let second = release_page(
             fx.held(
                 HeldOp::Release {
@@ -32329,7 +32331,6 @@ mod reload_tests {
             "held-post-both",
             Opts {
                 authz: CONTAIN_AND_RELEASE_TO_ADMIN,
-                bound: STALL_BOUND,
                 ..Opts::default()
             },
         )
@@ -32342,7 +32343,7 @@ mod reload_tests {
             answer_code(&fx.release(ContainTarget::Uid(HOBI_UID), 0).await),
             ContainmentOutcome::Released
         );
-        *fx.reloader.sink.stall.lock().unwrap() =
+        *fx.reloader.sink.fail.lock().unwrap() =
             |r| r.outcome.reason.starts_with("post released (person)");
         let target = HeldTarget::User(ContainTarget::Uid(HOBI_UID));
         let first = release_page(
@@ -32357,7 +32358,7 @@ mod reload_tests {
         );
         assert_eq!(counts(&first), (1, 1, Some(TaskCursor::from_seq(0))));
         assert!(!live(&fx, &post), "the second hold still withholds it");
-        *fx.reloader.sink.stall.lock().unwrap() = never;
+        *fx.reloader.sink.fail.lock().unwrap() = never;
         let second = release_page(
             fx.held(
                 HeldOp::Release {
