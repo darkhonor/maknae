@@ -12,7 +12,7 @@
 //! strategy without this module caring which caller it is.
 use super::EnrollError;
 use crate::enroll::artifact_table::{Artifact, ContentKind, Owner};
-use nix::unistd::{Gid, Uid};
+use nix::unistd::{AccessFlags, Gid, Uid};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -204,11 +204,16 @@ pub fn publish_file(
 }
 
 /// Refuses an existing directory at `path` that applying a [`ContentKind::Dir`] row and
-/// [`publish_file`] under it would refuse: one `owner` does not own, or not a directory.
+/// [`publish_file`] under it would refuse: one `owner` does not own, or not a directory. For
+/// an absent one, the nearest existing directory above it must be one this process can write.
 pub fn check_dir(path: &Path, owner: u32) -> Result<(), EnrollError> {
     let abs = std::path::absolute(path).map_err(|e| io_err(path, e))?;
     if !maknae_io::presence(&abs).map_err(|e| io_err(path, e))? {
-        return Ok(());
+        return match abs.ancestors().skip(1).find(|dir| dir.is_dir()) {
+            Some(dir) => nix::unistd::access(dir, AccessFlags::W_OK | AccessFlags::X_OK)
+                .map_err(|e| io_err(dir, e.into())),
+            None => Ok(()),
+        };
     }
     resolved_dir(path, owner, None).map(drop)
 }
@@ -278,7 +283,7 @@ pub fn write_artifacts(
                         artifact.path.display()
                     ))
                 })?;
-                if keeps_old_content(&artifact.content) {
+                if replaced_by_rename(&artifact.content) {
                     publish_file(artifact, bytes, resolver)?;
                 } else {
                     write_file(artifact, bytes, resolver)?;
@@ -289,15 +294,16 @@ pub fn write_artifacts(
     Ok(())
 }
 
-/// Whether the file's old content holds settings the new content is merged from.
-fn keeps_old_content(kind: &ContentKind) -> bool {
+/// Whether the file is published whole: its old content holds settings the new content is
+/// merged from, or it is in the person's own directory.
+fn replaced_by_rename(kind: &ContentKind) -> bool {
     match kind {
         ContentKind::DaemonYaml
         | ContentKind::DaemonYamlWithTransport
         | ContentKind::EgressBounds
-        | ContentKind::CliYaml => true,
+        | ContentKind::CliYaml
+        | ContentKind::VaultCaCopy => true,
         ContentKind::Dir
-        | ContentKind::VaultCaCopy
         | ContentKind::SealedKey(_)
         | ContentKind::CaCertificate(_)
         | ContentKind::PublicCaCertificate(_)

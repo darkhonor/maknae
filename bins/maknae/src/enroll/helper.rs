@@ -369,6 +369,61 @@ mod tests {
     }
 
     #[test]
+    fn check_refuses_an_absent_cli_dir_that_provision_could_not_create() {
+        use std::os::unix::fs::PermissionsExt;
+        if maknae_io::effective_uid() == 0 {
+            return;
+        }
+        let d = scratch("check-parent");
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let job = job(&d.join("absent/maknae"), None);
+        let checked = check(&job);
+        let provisioned = provision(job, false);
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = checked.unwrap_err().to_string();
+        assert!(e.contains(&d.display().to_string()), "{e}");
+        assert!(provisioned.is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn provision_replaces_a_vault_ca_copy_it_could_not_write_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("vault-ca-copy");
+        let site = d.join("site-ca.pem");
+        std::fs::write(&site, "sentinel-site-ca").unwrap();
+        let place_read_only = |at: &std::path::Path| {
+            std::fs::write(at, "old").unwrap();
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o400)).unwrap();
+        };
+        let place_link = |at: &std::path::Path| std::os::unix::fs::symlink(&site, at).unwrap();
+        let place_dangling =
+            |at: &std::path::Path| std::os::unix::fs::symlink(d.join("gone"), at).unwrap();
+        let places: [(&str, &dyn Fn(&std::path::Path)); 3] = [
+            ("read-only", &place_read_only),
+            ("link", &place_link),
+            ("dangling", &place_dangling),
+        ];
+        for (name, place) in places {
+            let cli_dir = d.join(name);
+            std::fs::create_dir_all(cli_dir.join("tls")).unwrap();
+            let copy = cli_dir.join("tls/vault-ca.crt");
+            place(&copy);
+            let job = job(&cli_dir, None);
+            let pem = job.vault_ca_pem.clone();
+            check(&job).unwrap();
+            provision(job, false).unwrap();
+            assert!(
+                std::fs::symlink_metadata(&copy).unwrap().is_file(),
+                "{name}"
+            );
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), pem, "{name}");
+        }
+        assert_eq!(std::fs::read_to_string(&site).unwrap(), "sentinel-site-ca");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     #[cfg(not(target_os = "linux"))]
     fn parse_id_dash_g_parses_whitespace_separated_gids() {
         assert_eq!(
