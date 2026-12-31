@@ -168,6 +168,8 @@ October 2026 against an earlier offer that still allowed TLS 1.2 and did not inc
 `SECP384R1MLKEM1024`: Vault Community and Vault Enterprise negotiated post-quantum
 groups, and Vault Enterprise FIPS builds stayed on classical groups.
 
+Maknae's own side refuses the 256-bit elliptic curves (P-256, X25519 and Ed25519): every socket between its processes, the issuers of the certificate behind a kernel signature, and its sealing and signing. The connections to outside services keep them, because many public certificates are P-256: in December 2026 OpenAI, Anthropic, OpenRouter, Mistral, GitHub, npm and Docker's login server each refused a client that offered none of these signatures. AES-256 is unaffected.
+
 On these outside connections CNSA 2.0 is not met: key exchange is not restricted to ML-KEM-1024,
 the cipher suites include AES-128, and a peer certificate of another algorithm is not
 refused (#574).

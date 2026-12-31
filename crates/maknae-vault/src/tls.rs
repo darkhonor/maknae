@@ -148,12 +148,13 @@ pub(crate) fn control_server_verifier(
 }
 
 /// The check of a kernel-signed task or launch's leaf: anchored on `trust`'s issuer under
-/// `maknae_crypto::policy()`.
+/// `maknae_crypto::signature_policy()`.
 pub(crate) fn signature_verifier(
     trust: &ControlTrust,
     accept: SanRule,
 ) -> Result<Arc<ServerVerifierHandle>, VaultError> {
-    let builder = server_cert_verifier_builder(trust.roots(), &maknae_crypto::policy()?.tls)?;
+    let builder =
+        server_cert_verifier_builder(trust.roots(), &maknae_crypto::signature_policy()?.tls)?;
     server_verifier_over(builder, &trust.crl(), accept)
 }
 

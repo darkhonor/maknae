@@ -575,6 +575,21 @@ mod tests {
     }
 
     #[test]
+    fn a_leaf_issued_by_a_key_on_a_256_bit_curve_is_no_kernels() {
+        use maknae_crypto::rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384};
+        let k = PlaneKey::MlDsa87;
+        for (alg, want) in [
+            (&PKCS_ECDSA_P384_SHA384, Ok(())),
+            (&PKCS_ECDSA_P256_SHA256, Err(TaskSignatureError::NotKernel)),
+        ] {
+            let pinned = TestCa::new(k);
+            let below = pinned.intermediate("below", alg);
+            let signed = sign_task(&below.kernel(k, None), task("suga")).unwrap();
+            assert_eq!(verify(&pinned, "suga", &signed), want, "{alg:?}");
+        }
+    }
+
+    #[test]
     fn a_signature_carries_the_leaf_and_its_chain() {
         for k in PlaneKey::ALL {
             let ca = TestCa::new(k);
