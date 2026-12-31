@@ -36,6 +36,16 @@ impl From<EncodeError> for ScreenError {
     }
 }
 
+/// How a written frame stands against the window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Shown {
+    Whole,
+    /// The window changed size, or was returned to, since the frame was drawn.
+    Changed,
+    /// The window's size could not be read.
+    Unknown,
+}
+
 /// The session's screen, drawn by Ratatui and written by the session's
 /// [`Writer`] one frame at a time.
 pub(crate) struct Screen {
@@ -120,16 +130,23 @@ impl Screen {
         self.terminal.backend().busy()
     }
 
-    /// Waits for the writer to be done with its frame: `false` when the window
-    /// has changed size, or the terminal was returned to, since it was drawn.
-    pub(crate) async fn written(&mut self, session: &Session) -> Result<bool, ScreenError> {
+    /// Waits for the writer to be done with its frame, and says whether the
+    /// window shows it as drawn.
+    pub(crate) async fn written(&mut self, session: &Session) -> Result<Shown, ScreenError> {
         let written = self
             .writer
             .written()
             .await
             .ok_or(TermError::Write(Errno::EIO))?;
         self.returned(written)?;
-        Ok(!self.redraw_owed && session.size()? == self.size)
+        if self.redraw_owed {
+            return Ok(Shown::Changed);
+        }
+        Ok(match session.size() {
+            Err(_) => Shown::Unknown,
+            Ok(size) if size == self.size => Shown::Whole,
+            Ok(_) => Shown::Changed,
+        })
     }
 
     fn returned(&mut self, Written { frame, result }: Written) -> Result<(), ScreenError> {
@@ -227,7 +244,7 @@ mod tests {
             .unwrap()
     }
 
-    fn shown(rt: &tokio::runtime::Runtime, session: &Session, screen: &mut Screen) -> bool {
+    fn shown(rt: &tokio::runtime::Runtime, session: &Session, screen: &mut Screen) -> Shown {
         rt.block_on(async { tokio::time::timeout(WAIT, screen.written(session)).await })
             .expect("the writer finished within 10 s")
             .unwrap()
@@ -280,7 +297,7 @@ mod tests {
         let mut model = Model::new(24, 80);
         assert!(screen.draw(painter("row")).unwrap());
         assert!(screen.busy(), "the frame was not handed to the writer");
-        assert!(shown(&rt, &session, &mut screen));
+        assert_eq!(shown(&rt, &session, &mut screen), Shown::Whole);
         model.frame(&mut pty);
         assert_eq!(model.term.rows(), expected(24, "row"));
         Open {
@@ -298,7 +315,10 @@ mod tests {
         fn draw_shown(&mut self, word: &str) {
             assert!(self.screen.draw(painter(word)).unwrap());
             assert!(self.screen.busy(), "the frame was not handed to the writer");
-            assert!(shown(&self.rt, &self.session, &mut self.screen));
+            assert_eq!(
+                shown(&self.rt, &self.session, &mut self.screen),
+                Shown::Whole
+            );
             self.model.frame(&mut self.pty);
         }
 
@@ -344,7 +364,10 @@ mod tests {
         let mut open = opened();
         assert!(open.screen.draw(painter("one")).unwrap());
         open.screen.resize(&open.session).unwrap();
-        assert!(!shown(&open.rt, &open.session, &mut open.screen));
+        assert_eq!(
+            shown(&open.rt, &open.session, &mut open.screen),
+            Shown::Changed
+        );
         open.model.frame(&mut open.pty);
         open.model.term.feed(SCRIBBLE);
         open.draw_shown("two");
@@ -363,7 +386,10 @@ mod tests {
         open.session.reenter().unwrap();
         open.screen.reentered(&open.session).unwrap();
         assert!(open.screen.draw(painter("row")).unwrap());
-        assert!(shown(&open.rt, &open.session, &mut open.screen));
+        assert_eq!(
+            shown(&open.rt, &open.session, &mut open.screen),
+            Shown::Whole
+        );
         assert!(open.pty.out.wait_for(FRAME_END));
         assert!(
             open.pty.out.upto()[open.model.fed..].starts_with(ENTER),
@@ -396,7 +422,7 @@ mod tests {
             }
             match key[0] {
                 0x1a => {
-                    assert!(shown(&rt, &session, &mut screen));
+                    assert_eq!(shown(&rt, &session, &mut screen), Shown::Whole);
                     assert!(session.suspend().unwrap());
                     screen.reentered(&session).unwrap();
                     assert!(screen.draw(painter("row")).unwrap());
@@ -442,7 +468,10 @@ mod tests {
         assert!(first, "the first frame was not handed over");
         assert!(!second, "a frame was drawn while the writer held one");
         assert!(first_took < PROMPTLY && second_took < PROMPTLY);
-        assert!(shown(&open.rt, &open.session, &mut open.screen));
+        assert_eq!(
+            shown(&open.rt, &open.session, &mut open.screen),
+            Shown::Whole
+        );
         assert!(open.pty.out.wait_for(FRAME_END));
         let since = &open.pty.out.upto()[open.model.fed..];
         let begin = since
@@ -578,7 +607,32 @@ mod tests {
         let mut open = opened();
         assert!(open.screen.draw(painter("one")).unwrap());
         open.pty.set_size(10, 20);
-        assert!(!shown(&open.rt, &open.session, &mut open.screen));
+        assert_eq!(
+            shown(&open.rt, &open.session, &mut open.screen),
+            Shown::Changed
+        );
+        open.close();
+    }
+
+    #[test]
+    fn a_window_that_reports_no_size_is_unknown_unless_a_redraw_is_owed() {
+        let _one = one_session();
+        let mut open = opened();
+        assert!(open.screen.draw(painter("one")).unwrap());
+        open.pty.set_size(0, 0);
+        assert_eq!(
+            shown(&open.rt, &open.session, &mut open.screen),
+            Shown::Unknown
+        );
+        open.model.frame(&mut open.pty);
+        assert!(open.screen.draw(painter("two")).unwrap());
+        assert!(open.screen.resize(&open.session).is_err());
+        assert_eq!(
+            shown(&open.rt, &open.session, &mut open.screen),
+            Shown::Changed
+        );
+        open.model.frame(&mut open.pty);
+        open.pty.set_size(24, 80);
         open.close();
     }
 
@@ -645,7 +699,10 @@ mod tests {
                 None
             });
             assert!(sent.unwrap());
-            assert!(shown(&open.rt, &open.session, &mut open.screen));
+            assert_eq!(
+                shown(&open.rt, &open.session, &mut open.screen),
+                Shown::Whole
+            );
             open.model.frame(&mut open.pty);
             rows.push(open.model.term.row(0));
         }
@@ -714,7 +771,10 @@ mod tests {
         assert!(!open.model.term.cursor_shown);
         for at in [Some(Position { x: 7, y: 3 }), None] {
             assert!(open.screen.draw(|_| at).unwrap());
-            assert!(shown(&open.rt, &open.session, &mut open.screen));
+            assert_eq!(
+                shown(&open.rt, &open.session, &mut open.screen),
+                Shown::Whole
+            );
             open.model.frame(&mut open.pty);
             assert_eq!(open.model.term.cursor_shown, at.is_some());
             if at.is_some() {
