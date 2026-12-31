@@ -1357,10 +1357,14 @@ fn the_first_screen_is_centred_in_the_space_between_the_rule_and_the_input() {
 #[test]
 fn an_empty_window_draws_nothing() {
     for (w, h) in [(0, 10), (10, 0), (0, 0)] {
-        let mut f = Fixture::said(TRUE).with_banner("UNCLASSIFIED", None);
+        let mut f = Fixture::new(TRUE).with_banner("UNCLASSIFIED", None);
+        let id = push_report(&mut f.page.store, "done");
+        f.draw(80, 24);
         let (buf, cursor) = f.draw(w, h);
         assert_eq!(cursor, None);
         assert_eq!(buf, Buffer::empty(Rect::new(0, 0, w, h)));
+        f.view.mark(&mut f.page);
+        assert_eq!(seen(&f, id), Some(false));
     }
 }
 

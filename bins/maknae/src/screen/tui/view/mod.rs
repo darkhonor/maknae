@@ -137,10 +137,10 @@ impl View {
             height: h,
             ..
         } = buf.area;
+        self.runs.0.clear();
         if w == 0 || h == 0 {
             return None;
         }
-        self.runs.0.clear();
         buf.set_style(buf.area, self.look.style(Role::Text));
         let mut paint = Paint {
             look: self.look,
