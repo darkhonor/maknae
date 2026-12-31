@@ -68,8 +68,8 @@ impl maknae_kernel::TaskSigner for FixedSigner {
     ) -> Result<maknae_proto::SignedAddendum, TaskRefusal> {
         Err(TaskRefusal::Unsigned)
     }
-    fn current_leaf(&self) -> Option<[u8; 32]> {
-        Some(maknae_crypto::sha256(&[1]))
+    fn current_leaf(&self) -> Option<[u8; 48]> {
+        Some(maknae_crypto::sha384(&[1]))
     }
 }
 

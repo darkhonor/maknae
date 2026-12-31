@@ -1,5 +1,5 @@
 use crate::graph::{Graph, GraphBuilder};
-use crate::identity::{hex, unhex_bytes, unhex_n, Alloc, IdentityError};
+use crate::identity::{hex, unhex, unhex_bytes, unhex_n, Alloc, IdentityError};
 use crate::kernel::{
     ACKED, ATTR_NAME, ATTR_SHA384, BACKLOG, COMPONENT, CONTROL, CUT, INCIDENT, ISSUED, NOTICE,
     OWES, PERSON_STOP, PUBLISHES, REVOKED, STOP,
@@ -198,12 +198,12 @@ pub struct Revoked {
 }
 
 /// The identity name a leaf was issued to, when it ends in unix seconds, and the
-/// SHA-256 of the registered identity key that asked for it.
+/// SHA-384 of the registered identity key that asked for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issued {
     pub name: String,
     pub until: u64,
-    pub identity: [u8; 32],
+    pub identity: [u8; 48],
 }
 
 /// Components are keyed by name; every name a cut, a backlog entry or a person stop is
@@ -657,7 +657,7 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
         let issued = Issued {
             name: str_attr(n, ATTR_NAME)?.to_string(),
             until: u64_attr(n, ATTR_UNTIL)?,
-            identity: unhex_n::<32>(str_attr(n, ATTR_SHA384)?)
+            identity: unhex(str_attr(n, ATTR_SHA384)?)
                 .ok_or(ambiguous(n, "an issued serial naming no identity key"))?,
         };
         layer.issued.insert(serial, issued);
@@ -860,7 +860,7 @@ mod tests {
         Issued {
             name: "maknae-agent-hobi".into(),
             until: 1_760_003_600,
-            identity: [0x5c; 32],
+            identity: [0x5c; 48],
         }
     }
 

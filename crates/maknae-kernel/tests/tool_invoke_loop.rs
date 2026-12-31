@@ -655,7 +655,7 @@ impl TaskSigner for CaSigner {
     ) -> Result<maknae_proto::SignedAddendum, TaskRefusal> {
         Err(TaskRefusal::Unsigned)
     }
-    fn current_leaf(&self) -> Option<[u8; 32]> {
+    fn current_leaf(&self) -> Option<[u8; 48]> {
         None
     }
     fn sign_launch(&self, ob: WireObligation) -> Result<WireObligation, TaskRefusal> {
@@ -679,7 +679,7 @@ impl TaskSigner for NoLaunchSigner {
     ) -> Result<maknae_proto::SignedAddendum, TaskRefusal> {
         Err(TaskRefusal::Unsigned)
     }
-    fn current_leaf(&self) -> Option<[u8; 32]> {
+    fn current_leaf(&self) -> Option<[u8; 48]> {
         None
     }
 }

@@ -399,7 +399,7 @@ mod tests {
 
     fn create_then_get_round_trips(fx: &mut dyn Fixture) {
         let mut r = rec(1000, 50);
-        r.last_reply = Some([9; 32]);
+        r.last_reply = crate::conversation::chain::ReplyDigest::from_hex(&"09".repeat(48));
         r.full = true;
         let scan = fx.store().create(r.clone(), 32).unwrap();
         assert!(scan.unreadable.is_empty());

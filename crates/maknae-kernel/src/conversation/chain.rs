@@ -40,13 +40,13 @@ const REPLY_TAG: &[u8] = b"maknae-conversation-reply-v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct ChainHead([u8; 32]);
+pub struct ChainHead([u8; 48]);
 
 impl TryFrom<String> for ChainHead {
     type Error = &'static str;
 
     fn try_from(s: String) -> Result<Self, Self::Error> {
-        Self::from_hex(&s).ok_or("chain head must be 64 lowercase hex characters")
+        Self::from_hex(&s).ok_or("chain head must be 96 lowercase hex characters")
     }
 }
 
@@ -58,7 +58,7 @@ impl From<ChainHead> for String {
 
 impl ChainHead {
     pub fn genesis(id: &ConversationId) -> Self {
-        let mut h = maknae_crypto::sha256_hasher();
+        let mut h = maknae_crypto::sha384_hasher();
         h.update(CHAIN_TAG);
         h.update(id.as_str().as_bytes());
         Self(finish(h))
@@ -69,18 +69,50 @@ impl ChainHead {
     }
 
     pub fn from_hex(s: &str) -> Option<Self> {
-        if s.len() != 64 {
-            return None;
-        }
-        let mut out = [0u8; 32];
-        let mut digits = s.bytes();
-        for byte in &mut out {
-            let hi = nibble(digits.next()?)?;
-            let lo = nibble(digits.next()?)?;
-            *byte = hi * 16 + lo;
-        }
-        Some(Self(out))
+        unhex(s).map(Self)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ReplyDigest([u8; 48]);
+
+impl TryFrom<String> for ReplyDigest {
+    type Error = &'static str;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        Self::from_hex(&s).ok_or("reply digest must be 96 lowercase hex characters")
+    }
+}
+
+impl From<ReplyDigest> for String {
+    fn from(d: ReplyDigest) -> String {
+        d.to_hex()
+    }
+}
+
+impl ReplyDigest {
+    pub fn to_hex(self) -> String {
+        hex(&self.0)
+    }
+
+    pub fn from_hex(s: &str) -> Option<Self> {
+        unhex(s).map(Self)
+    }
+}
+
+fn unhex(s: &str) -> Option<[u8; 48]> {
+    if s.len() != 96 {
+        return None;
+    }
+    let mut out = [0u8; 48];
+    let mut digits = s.bytes();
+    for byte in &mut out {
+        let hi = nibble(digits.next()?)?;
+        let lo = nibble(digits.next()?)?;
+        *byte = hi * 16 + lo;
+    }
+    Some(out)
 }
 
 fn nibble(c: u8) -> Option<u8> {
@@ -95,9 +127,9 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn finish(h: maknae_crypto::digest::Hasher) -> [u8; 32] {
+fn finish(h: maknae_crypto::digest::Hasher) -> [u8; 48] {
     let d = h.finish();
-    let mut out = [0u8; 32];
+    let mut out = [0u8; 48];
     out.copy_from_slice(&d);
     out
 }
@@ -155,7 +187,7 @@ pub fn advance(head: &ChainHead, turns: &[Turn]) -> Result<ChainHead, ChainError
     for turn in turns {
         let turn = TurnRef::from(turn);
         let len = encoded_len(&turn)?;
-        let mut h = maknae_crypto::sha256_hasher();
+        let mut h = maknae_crypto::sha384_hasher();
         h.update(CHAIN_TAG);
         h.update(&head.0);
         h.update(&len.to_be_bytes());
@@ -174,22 +206,22 @@ pub fn turn_bytes(turns: &[Turn]) -> Result<u64, ChainError> {
 fn digest_of(
     content: &[ContentBlock],
     tool_calls: &[ProposedToolCall],
-) -> Result<[u8; 32], ChainError> {
-    let mut h = maknae_crypto::sha256_hasher();
+) -> Result<ReplyDigest, ChainError> {
+    let mut h = maknae_crypto::sha384_hasher();
     h.update(REPLY_TAG);
     feed(&mut h, &(content, tool_calls))?;
-    Ok(finish(h))
+    Ok(ReplyDigest(finish(h)))
 }
 
 pub fn reply_bytes(reply: &PromptReply) -> Result<u64, ChainError> {
     encoded_len(&(&reply.blocks, &reply.tool_calls))
 }
 
-pub fn reply_digest(reply: &PromptReply) -> Result<[u8; 32], ChainError> {
+pub fn reply_digest(reply: &PromptReply) -> Result<ReplyDigest, ChainError> {
     digest_of(&reply.blocks, &reply.tool_calls)
 }
 
-pub fn assistant_digest(turn: &Turn) -> Result<Option<[u8; 32]>, ChainError> {
+pub fn assistant_digest(turn: &Turn) -> Result<Option<ReplyDigest>, ChainError> {
     match turn {
         Turn::Assistant {
             content,
@@ -204,7 +236,7 @@ pub fn extends(
     rec_head: &ChainHead,
     rec_turns: u64,
     id: &ConversationId,
-    last_reply: Option<&[u8; 32]>,
+    last_reply: Option<&ReplyDigest>,
     request: &[Turn],
 ) -> Result<Extends, ChainError> {
     let held = match usize::try_from(rec_turns) {
@@ -465,7 +497,7 @@ mod tests {
     #[test]
     fn an_unencodable_value_is_an_encode_error_on_both_paths() {
         assert_eq!(encoded_len(&Unencodable), Err(ChainError::Encode));
-        let mut h = maknae_crypto::sha256_hasher();
+        let mut h = maknae_crypto::sha384_hasher();
         assert_eq!(feed(&mut h, &Unencodable), Err(ChainError::Encode));
     }
 
@@ -473,7 +505,7 @@ mod tests {
     fn the_writers_flush_without_effect() {
         use std::io::Write;
         assert!(Counter(0).flush().is_ok());
-        let mut h = maknae_crypto::sha256_hasher();
+        let mut h = maknae_crypto::sha384_hasher();
         assert!(HashWriter(&mut h).flush().is_ok());
     }
 
@@ -486,12 +518,21 @@ mod tests {
     fn hex_round_trips_and_refuses_malformed() {
         let h = head_of(&[user("a")]);
         assert_eq!(ChainHead::from_hex(&h.to_hex()), Some(h));
-        assert_eq!(h.to_hex().len(), 64);
-        assert_eq!(ChainHead::from_hex(&"0".repeat(63)), None);
-        assert_eq!(ChainHead::from_hex(&"0".repeat(65)), None);
-        assert_eq!(ChainHead::from_hex(&"g".repeat(64)), None);
-        assert_eq!(ChainHead::from_hex(&"A".repeat(64)), None);
-        assert_eq!(ChainHead::from_hex(&"é".repeat(32)), None);
+        assert_eq!(h.to_hex().len(), 96);
+        let d = reply_digest(&reply("a")).unwrap();
+        assert_eq!(ReplyDigest::from_hex(&d.to_hex()), Some(d));
+        assert_eq!(d.to_hex().len(), 96);
+        for bad in [
+            "0".repeat(64),
+            "0".repeat(95),
+            "0".repeat(97),
+            "g".repeat(96),
+            "A".repeat(96),
+            "é".repeat(48),
+        ] {
+            assert_eq!(ChainHead::from_hex(&bad), None, "{bad}");
+            assert_eq!(ReplyDigest::from_hex(&bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -605,11 +646,11 @@ mod tests {
         let zero = ConversationId::parse(&"0".repeat(32)).unwrap();
         assert_eq!(
             ChainHead::genesis(&zero).to_hex(),
-            "15e1176889a2ffc69c210b3a06c94a9953da62e64cad764ac60b697487a9b16f"
+            "3602460327f75fe8e7f6fe1c76afb8409fd9ee586d7554cae9ca9a81344e9e8ef64c2ccf82529baafa967072759c7cd3"
         );
         assert_eq!(
             head_of(&[user("a")]).to_hex(),
-            "e267a98a75dda40cc0e3f6629ae073cdfefa8afdcacfd1991c8f907a18e5ebe3"
+            "6196a4deeb5493d854583911c1f3938928881de81eefc6c7fcb9013bb26b1f8e718a8994ab1c8414cf6959645100e659"
         );
         let empty = PromptReply {
             menu_bytes: 0,
@@ -618,14 +659,9 @@ mod tests {
             usage: None,
             reasoning: None,
         };
-        let hex: String = reply_digest(&empty)
-            .unwrap()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
         assert_eq!(
-            hex,
-            "52270ad3cf46b725815a0008a249763adb1956755f118eedb67e8099b6209679"
+            reply_digest(&empty).unwrap().to_hex(),
+            "cb3afc09c8e12c3d8376d31dfd57cca5af57b8eaad59356249a9cc4f178c336eea69370f97445a91ac4d4d822af6a92e"
         );
     }
 }

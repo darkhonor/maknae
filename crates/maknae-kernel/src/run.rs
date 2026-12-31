@@ -10050,7 +10050,7 @@ impl Revocation {
         use crate::issue_socket::Registered;
         match self.registry.registered(name) {
             Registered::Key(key) => {
-                let registered = maknae_crypto::sha256(&key);
+                let registered = maknae_crypto::sha384(&key);
                 self.withdraw(name, "its identity key was replaced", |leaf| {
                     leaf.identity.is_some_and(|asked| asked != registered)
                 })
@@ -16551,7 +16551,7 @@ mod record_widths {
             use crate::board_verbs as bv;
             let draft = widest_post();
             let digest = bv::post_digest(&draft).expect("the widest post encodes");
-            assert_eq!(digest.len(), 64);
+            assert_eq!(digest.len(), 96);
             let posted = bv::posted_audit(
                 bv::post_audit(&draft, &digest),
                 &crate::board_store::Stored {
@@ -22032,7 +22032,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             .unwrap();
             let jin =
                 maknae_vault::PlaneSubject::Agent(maknae_config::AgentId::parse("jin").unwrap());
-            let leaf = issuer.sign_for(&jin, Some([7; 32]), &public, unix_now());
+            let leaf = issuer.sign_for(&jin, Some([7; 48]), &public, unix_now());
             let revocation = &fx.reloader.revocation;
             revocation
                 .save_leaves(Duration::from_secs(30))
@@ -35030,7 +35030,7 @@ mod revocation_tests {
             &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
         )
         .unwrap();
-        let identity = Some(maknae_crypto::sha256(registered));
+        let identity = Some(maknae_crypto::sha384(registered));
         let leaf = r.issuer.sign_for(&subject, identity, &key, unix_now());
         desired.leaves_changed();
         desired.save().unwrap();

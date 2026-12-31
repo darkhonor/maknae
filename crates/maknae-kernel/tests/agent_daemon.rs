@@ -79,7 +79,7 @@ impl maknae_kernel::TaskSigner for CaSigner {
         maknae_vault::task_sig::sign_addendum(&self.identity, addendum)
             .map_err(|e| TaskRefusal::Unavailable(e.to_string()))
     }
-    fn current_leaf(&self) -> Option<[u8; 32]> {
+    fn current_leaf(&self) -> Option<[u8; 48]> {
         let skip = self
             .unsigned
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))

@@ -174,9 +174,9 @@ pub enum EgressStatus {
 /// macOS unified-log mirror drops lines over `MACOS_SYSLOG_MAX`, and every
 /// field here was measured against that cap. The destination is the record's
 /// `object`; the ceiling is the boot record's; the phase is `status`.
-/// `content_digest` is the first 32 hex characters (128 bits) of a SHA-256: an
+/// `content_digest` is the first 32 hex characters (128 bits) of a SHA-384: an
 /// identifier for matching, not an integrity control (the cap is why it is not
-/// the full 64).
+/// the full 96).
 ///
 /// *Corrected 2026-09-22, #241: this said "of the concatenated text blocks".
 /// The digest covers what `content_measure` feeds it, across every turn in
@@ -270,7 +270,7 @@ pub struct BoardAudit {
     pub body_bytes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment_bytes: Option<u32>,
-    /// SHA-256, 64 hex.
+    /// SHA-384, 96 hex.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -859,7 +859,7 @@ mod tests {
             attachments: Some(2),
             body_bytes: Some(100),
             attachment_bytes: Some(200),
-            digest: Some("ef".repeat(32)),
+            digest: Some("ef".repeat(48)),
             first_seq: Some(1),
             last_seq: Some(9),
             returned: Some(5),

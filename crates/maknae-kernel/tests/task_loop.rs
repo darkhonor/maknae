@@ -91,8 +91,8 @@ impl maknae_kernel::TaskSigner for FixedSigner {
     ) -> Result<maknae_proto::SignedAddendum, TaskRefusal> {
         Err(TaskRefusal::Unsigned)
     }
-    fn current_leaf(&self) -> Option<[u8; 32]> {
-        Some(maknae_crypto::sha256(&[LEAF]))
+    fn current_leaf(&self) -> Option<[u8; 48]> {
+        Some(maknae_crypto::sha384(&[LEAF]))
     }
 }
 
@@ -1019,7 +1019,7 @@ impl maknae_kernel::TaskSigner for CaSigner {
     ) -> Result<maknae_proto::SignedAddendum, TaskRefusal> {
         maknae_vault::task_sig::sign_addendum(&self.0, addendum).map_err(|_| TaskRefusal::Unsigned)
     }
-    fn current_leaf(&self) -> Option<[u8; 32]> {
+    fn current_leaf(&self) -> Option<[u8; 48]> {
         maknae_vault::task_sig::identity_fingerprint(&self.0).ok()
     }
     fn sign_launch(
@@ -6522,7 +6522,7 @@ mod board {
                 Some("sentinel-695-attachment".len() as u32)
             );
             let digest = b.digest.as_deref().expect("a digest");
-            assert_eq!(digest.len(), 64);
+            assert_eq!(digest.len(), 96);
             assert!(digest
                 .bytes()
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));

@@ -90,12 +90,12 @@ fn certificates(identity: &PlaneIdentity) -> Result<(Vec<u8>, Vec<Vec<u8>>), Vau
     Ok((leaf, certs.collect()))
 }
 
-pub fn leaf_fingerprint(leaf_der: &[u8]) -> [u8; 32] {
-    maknae_crypto::sha256(leaf_der)
+pub fn leaf_fingerprint(leaf_der: &[u8]) -> [u8; 48] {
+    maknae_crypto::sha384(leaf_der)
 }
 
 /// The fingerprint of the leaf `sign_task` would put in a signature made with `identity`.
-pub fn identity_fingerprint(identity: &PlaneIdentity) -> Result<[u8; 32], VaultError> {
+pub fn identity_fingerprint(identity: &PlaneIdentity) -> Result<[u8; 48], VaultError> {
     let (leaf, _) = certificates(identity)?;
     Ok(leaf_fingerprint(&leaf))
 }
@@ -618,7 +618,7 @@ mod tests {
         let signed = sign_task(&a, task("suga")).unwrap();
         let fa = identity_fingerprint(&a).unwrap();
         assert_eq!(fa, leaf_fingerprint(&signed.signature.leaf.0));
-        assert_eq!(fa, maknae_crypto::sha256(&signed.signature.leaf.0));
+        assert_eq!(fa, maknae_crypto::sha384(&signed.signature.leaf.0));
         assert_ne!(fa, identity_fingerprint(&b).unwrap());
     }
 

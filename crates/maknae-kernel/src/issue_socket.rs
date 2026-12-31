@@ -194,12 +194,12 @@ impl Registry for NoKeys {
     }
 }
 
-/// Who a proved request is for, the SHA-256 of the registered key that proved it, and the key
+/// Who a proved request is for, the SHA-384 of the registered key that proved it, and the key
 /// the leaf is for.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Proved {
     pub subject: PlaneSubject,
-    pub identity: [u8; 32],
+    pub identity: [u8; 48],
     pub public: Vec<u8>,
 }
 
@@ -233,7 +233,7 @@ pub(crate) fn decide(
     let public = maknae_crypto::ca::csr_public_key(&csr.0).map_err(|_| Refusal::Request)?;
     Ok(Proved {
         subject,
-        identity: maknae_crypto::sha256(&key),
+        identity: maknae_crypto::sha384(&key),
         public,
     })
 }
@@ -544,7 +544,7 @@ async fn issue<E: AuditEmit + Send + Sync>(
                 let registered = revocation.registry.public_key(&name);
                 let enrolled = expected(subject, &*issuing.view, &issuing.accounts)
                     .is_ok_and(|expected| os_names(&expected, peer))
-                    && registered.is_some_and(|key| maknae_crypto::sha256(&key) == *identity);
+                    && registered.is_some_and(|key| maknae_crypto::sha384(&key) == *identity);
                 if enrolled && stored.is_some() {
                     let saved = revocation.save_leaves(trail.append_bound).await;
                     saved.map_err(Withheld::Unsaved)?;
@@ -757,7 +757,7 @@ mod tests {
             decide(&up, &BINDING, &at, &keys, &enrolled(), &host()),
             Ok(Proved {
                 subject: egress(),
-                identity: maknae_crypto::sha256(&keys.public_key("maknae-egress").unwrap()),
+                identity: maknae_crypto::sha384(&keys.public_key("maknae-egress").unwrap()),
                 public: maknae_crypto::ca::csr_public_key(&csr.0).unwrap(),
             })
         );
