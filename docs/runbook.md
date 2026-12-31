@@ -9,7 +9,7 @@ What a host needs first, platforms, operating systems, hardware, kernel settings
 
 ## Chapter 1 — The host's certificate authority (`maknae first-start`)
 
-Every Maknae component proves who it is with a certificate from the host's own certificate authority. Vault issues none. `maknae first-start` makes that authority, and the keys each component asks for its certificate with, before anything else runs.
+Every Maknae component proves who it is with a certificate from the host's own certificate authority. By default Vault issues none. With `tls.internal.ca: vault`, `maknaed` has Vault sign each component's certificate, its own included, with the AppRole login enroll gives it ([Vault as the internal CA](#vault-as-the-internal-ca)). `maknae first-start` makes that authority, and the keys each component asks for its certificate with, before anything else runs.
 
 A component's certificate lives 72 hours; an agent's and its helper's, 1 hour. Each component asks for a new one at two thirds of that, and checks its certificate's age at least once a minute, so a host that was suspended renews shortly after it wakes.
 
@@ -132,7 +132,14 @@ Every component reads the copy of `tls`, `/etc/maknae-external/external.yaml`, a
 1. Stop every Maknae unit (`maknaed`, `maknae-egress`, `maknae-proxy`, the tool runners, the agents and their helpers).
 2. Edit `tls` in `/etc/maknae/maknae.yaml`. For another CA, put its issuing CA certificate where `issuing_ca_file` names, under `/etc/maknae`.
 3. Run `sudo maknae first-start`. It writes the copy and the anchor; on a refusal it names the key and changes nothing.
-4. When `tls.internal.ca` is `vault`, or was before the edit, run `sudo maknae enroll`, which places or takes back `maknaed`'s Vault login ([Vault as the internal CA](#vault-as-the-internal-ca)).
+4. When `tls.internal.ca` is `vault`, or was before the edit, run enroll again with the flags of [Chapter 4 §3](#3-enroll), which places or takes back `maknaed`'s Vault login ([Vault as the internal CA](#vault-as-the-internal-ca)):
+
+   ```bash
+   sudo maknae enroll \
+     --deployment-id <id> \
+     --vault-url https://<vault-host>:8200 \
+     --vault-ca /path/to/vault-ca.pem
+   ```
 5. Start the units: `maknaed` first, since every component asks it for its certificate, then the others.
 
 On Linux each unit requires `maknae-first-start.service`, so a reboot also runs first start before any of them. On macOS nothing orders `io.maknae.first-start` before the daemons, so a boot alone does not apply an edit: take the steps above.
@@ -762,6 +769,8 @@ These stop the start before Vault is reached, so no restart has Vault sign a cer
 - A missing SecretID: `<path> does not exist: maknaed has no Vault login; run sudo maknae enroll`. On macOS a missing pointer, or a keychain item the pointer names that is not there, says the same, naming the pointer.
 - A missing `maknae` or `maknae-agents` group (``resolving `maknae` group for the socket: …``), or a listener's directory that cannot take a socket (`<socket path>: refusing UDS dir …`).
 - Settings that cannot reach Vault, such as a `tls.internal.vault.ca_file` that cannot be read: `maknaed cannot reach the internal side's CA, Vault at <url>, from its settings: <cause>; correct tls.internal.vault, then start maknaed`.
+
+**Before you remove the package.** A Debian purge removes `/etc/maknae`, and with it `/etc/maknae/private/maknaed-enroll-state.yaml`, the record of `maknaed`'s SecretIDs. They stay valid in Vault. Take the login back first (set `tls.internal.ca` to `maknae` and enroll), or destroy each SecretID the record lists by its accessor, as above.
 
 **A drop-in with no login.** A package purge (deb) or erase (rpm) removes the drop-in, but a drop-in or credential can still outlive its record, as when the record was removed by hand. `maknaed` does not start while its drop-in names a credential that is gone. When `tls.internal.ca` is not `vault`, enroll removes a drop-in or credential that no record names, and says so.
 
