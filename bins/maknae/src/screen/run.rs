@@ -1,8 +1,11 @@
-use super::term::{Readable, Session, TermError, Writer, Written, LEAVE_WAIT};
+use super::term::{Readable, Session, TermError, LEAVE_WAIT};
 use crate::screen::editor::{EditOutcome, Editor};
-use crate::screen::frame::{compose, frame_capacity, ScreenState, TerminalSize, Viewport};
 use crate::screen::keys::{Decoder, Key};
 use crate::screen::rows::Page;
+use crate::screen::tui::screen::{Screen, ScreenError, Shown};
+use crate::screen::tui::theme::Look;
+use crate::screen::tui::view::{Facts, Scene, View};
+use crate::screen::viewport::Viewport;
 use crate::screen::Commands;
 use maknae_client::Conversation;
 use maknae_proto::BannerSpec;
@@ -22,7 +25,7 @@ const CLOCK_TICK: Duration = Duration::from_secs(1);
 const NO_SUSPEND: &str = "Ctrl-Z is not available here: nothing could resume a stopped session";
 
 /// How often the caller's [`Caller::tick`] runs: never, each second while
-/// something is open, or at the spinner's rate while a status line animates.
+/// something is open, or at the spinner's rate while the task line animates.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Pace {
     Idle,
@@ -52,8 +55,6 @@ pub(crate) enum Step {
 /// one task; the caller's network work runs elsewhere and arrives as events.
 pub(crate) trait Caller: Commands {
     type Event: Send + 'static;
-    /// One line per open task.
-    fn status(&self) -> &[String];
     fn pace(&self) -> Pace;
     fn tick(&mut self, conversation: &mut Conversation) -> Step;
     fn event(&mut self, event: Self::Event, conversation: &mut Conversation) -> Step;
@@ -83,16 +84,12 @@ pub(crate) struct Driver<C: Caller> {
     caller: C,
     events: Option<mpsc::Receiver<C::Event>>,
     banner: Option<BannerSpec>,
+    facts: Facts,
     conversation: Page,
     viewport: Viewport,
     editor: Editor,
-    size: TerminalSize,
-    writer: Writer,
-    /// The frame buffer, or `None` while the writer holds it.
-    frame: Option<Zeroizing<Vec<u8>>>,
-    /// What the frame the writer holds shows.
-    showing: Option<crate::screen::frame::Drawn>,
-    enter_owed: bool,
+    screen: Screen,
+    view: View,
     suspend_owed: bool,
     dirty: bool,
     full_shown: bool,
@@ -103,7 +100,7 @@ pub(crate) struct Driver<C: Caller> {
 enum Wake<E> {
     Input(Result<(), TermError>),
     Event(Option<E>),
-    Written(Option<Written>),
+    Written(Result<Shown, ScreenError>),
     Tick,
     Escape,
     LeaveWindow,
@@ -119,6 +116,7 @@ impl<C: Caller> Driver<C> {
     /// [`Session::enter`]). `input_cap` is the request bound in bytes (the
     /// host's `prompt_max_bytes`). The signal handlers stay installed for the
     /// rest of the process, so the caller owns exit after `run` returns.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         enter: impl FnOnce() -> Result<Session, TermError>,
         caller: C,
@@ -126,26 +124,25 @@ impl<C: Caller> Driver<C> {
         banner: Option<BannerSpec>,
         conversation: Page,
         input_cap: usize,
-    ) -> Result<Self, TermError> {
+        facts: Facts,
+        look: Look,
+    ) -> Result<Self, ScreenError> {
         let signals = Signals::register()?;
         let session = enter()?;
-        let size = session.size()?;
         Ok(Self {
             signals,
             readable: Readable::new(session.input())?,
-            writer: session.writer()?,
+            screen: Screen::open(&session)?,
             session,
             input: Input::new(),
             caller,
             events: Some(events),
             banner,
+            facts,
             conversation,
             viewport: Viewport::new(),
             editor: Editor::new(input_cap),
-            size,
-            frame: Some(Zeroizing::new(Vec::with_capacity(frame_capacity(size)))),
-            showing: None,
-            enter_owed: false,
+            view: View::new(look),
             suspend_owed: false,
             dirty: true,
             full_shown: false,
@@ -156,35 +153,33 @@ impl<C: Caller> Driver<C> {
 
     /// Runs until the person leaves or a signal ends it; the terminal is
     /// restored before this returns, and the caller handed back.
-    pub(crate) async fn run(mut self) -> (C, Result<Exit, TermError>) {
+    pub(crate) async fn run(mut self) -> (C, Result<Exit, ScreenError>) {
         let result = self.drive().await;
-        if self.frame.is_none()
-            && !matches!(
-                tokio::time::timeout(LEAVE_WAIT, self.writer.written()).await,
-                Ok(Some(_))
-            )
-        {
+        if self.screen.busy() {
+            let _ = tokio::time::timeout(LEAVE_WAIT, self.screen.written(&self.session)).await;
+        }
+        if self.screen.busy() {
             self.session.restore_termios_only();
         }
         let Driver {
             session,
             readable,
-            writer,
+            screen,
             caller,
             signals,
             ..
         } = self;
-        drop(writer);
+        drop(screen);
         drop(readable);
         drop(session);
         drop(signals);
         (caller, result)
     }
 
-    async fn drive(&mut self) -> Result<Exit, TermError> {
+    async fn drive(&mut self) -> Result<Exit, ScreenError> {
         loop {
             if self.session.is_ended() {
-                return Err(TermError::Ended);
+                return Err(TermError::Ended.into());
             }
             if self.dirty {
                 self.draw()?;
@@ -193,7 +188,9 @@ impl<C: Caller> Driver<C> {
             let escape_at = self.input.pending_since().map(|at| at + ESCAPE_WAIT);
             let wake = tokio::select! {
                 waited = self.readable.wait() => Wake::Input(waited),
-                written = self.writer.written() => Wake::Written(written),
+                shown = self.screen.written(&self.session), if self.screen.busy() => {
+                    Wake::Written(shown)
+                }
                 event = recv(&mut self.events) => Wake::Event(event),
                 () = at(self.tick.map(|(at, _)| at)) => Wake::Tick,
                 () = at(escape_at) => Wake::Escape,
@@ -207,7 +204,7 @@ impl<C: Caller> Driver<C> {
         }
     }
 
-    fn wake(&mut self, wake: Wake<C::Event>) -> Result<Option<Exit>, TermError> {
+    fn wake(&mut self, wake: Wake<C::Event>) -> Result<Option<Exit>, ScreenError> {
         match wake {
             Wake::Input(waited) => {
                 waited?;
@@ -217,8 +214,8 @@ impl<C: Caller> Driver<C> {
                 }
             }
             Wake::Escape => self.keys(true),
-            Wake::Written(written) => {
-                self.written(written)?;
+            Wake::Written(shown) => {
+                self.shown(shown?)?;
                 Ok(None)
             }
             Wake::Event(Some(event)) => {
@@ -240,7 +237,8 @@ impl<C: Caller> Driver<C> {
                 Ok(None)
             }
             Wake::Resize => {
-                self.resize(false)?;
+                let _ = self.screen.resize(&self.session);
+                self.dirty = true;
                 Ok(None)
             }
             Wake::Suspend => {
@@ -249,37 +247,44 @@ impl<C: Caller> Driver<C> {
             }
             Wake::Continued => {
                 self.session.reenter()?;
-                self.enter_owed = true;
-                self.resize(true)?;
+                self.screen.reentered(&self.session)?;
+                self.dirty = true;
                 Ok(None)
             }
-            Wake::Ended => Err(TermError::Ended),
+            Wake::Ended => Err(TermError::Ended.into()),
             Wake::Leave(signal) => Ok(Some(Exit::Signal(signal))),
         }
     }
 
     /// Waits for the frame being written, so the modes' reset follows it whole.
-    fn suspend(&mut self) -> Result<(), TermError> {
-        if self.frame.is_none() {
+    fn suspend(&mut self) -> Result<(), ScreenError> {
+        if self.screen.busy() {
             self.suspend_owed = true;
             return Ok(());
         }
         self.suspend_owed = false;
         if self.session.suspend()? {
-            self.enter_owed = true;
+            self.screen.reentered(&self.session)?;
         } else {
             let _ = self.conversation.store.push_note(NO_SUSPEND);
         }
-        self.resize(true)
+        self.dirty = true;
+        Ok(())
     }
 
-    fn written(&mut self, written: Option<Written>) -> Result<(), TermError> {
-        let Written { frame, result } = written.ok_or(TermError::Write(Errno::EIO))?;
-        self.frame = Some(frame);
-        let showing = self.showing.take();
-        result.map_err(TermError::Write)?;
-        if let Some(showing) = showing {
-            showing.mark(&mut self.conversation);
+    /// The frame the writer held is done with: what it drew is marked only when
+    /// the window shows it as drawn.
+    fn shown(&mut self, shown: Shown) -> Result<(), ScreenError> {
+        match shown {
+            Shown::Whole => {
+                self.view.mark(&mut self.conversation);
+                self.viewport.shown();
+            }
+            Shown::Changed => {
+                self.viewport.not_shown();
+                self.dirty = true;
+            }
+            Shown::Unknown => self.viewport.not_shown(),
         }
         if self.suspend_owed {
             self.suspend()?;
@@ -306,7 +311,7 @@ impl<C: Caller> Driver<C> {
         };
     }
 
-    fn keys(&mut self, flush: bool) -> Result<Option<Exit>, TermError> {
+    fn keys(&mut self, flush: bool) -> Result<Option<Exit>, ScreenError> {
         let mut exit = None;
         while let Some(key) = self.input.next_key(flush) {
             exit = self.key(key)?;
@@ -318,7 +323,7 @@ impl<C: Caller> Driver<C> {
         Ok(exit)
     }
 
-    fn key(&mut self, key: Key) -> Result<Option<Exit>, TermError> {
+    fn key(&mut self, key: Key) -> Result<Option<Exit>, ScreenError> {
         if key == Key::Ctrl('z') {
             self.suspend()?;
             return Ok(None);
@@ -363,52 +368,28 @@ impl<C: Caller> Driver<C> {
         Ok(exit)
     }
 
-    fn resize(&mut self, required: bool) -> Result<(), TermError> {
-        match self.session.size() {
-            Ok(size) => self.size = size,
-            Err(e) if required => return Err(e),
-            Err(_) => {}
-        }
-        self.dirty = true;
-        Ok(())
-    }
-
-    /// Hands a frame to the writer; while it holds one, the frame is drawn once
-    /// that one is written.
-    fn draw(&mut self) -> Result<(), TermError> {
-        let Some(mut frame) = self.frame.take() else {
-            return Ok(());
-        };
-        let capacity = frame_capacity(self.size);
-        if frame.capacity() < capacity {
-            frame = Zeroizing::new(Vec::with_capacity(capacity));
-        }
-        let header = self.caller.header();
+    /// Draws a frame and hands it to the writer; while it holds one, the frame
+    /// is drawn once that one is written.
+    fn draw(&mut self) -> Result<(), ScreenError> {
+        let summary = self.caller.summary();
         let menu = self
             .editor
             .slash_prefix()
             .map(|prefix| self.caller.menu(prefix))
             .unwrap_or_default();
-        let mut state = ScreenState {
+        let scene = Scene {
             banner: self.banner.as_ref(),
-            header: &header,
-            conversation: &mut self.conversation,
+            facts: &self.facts,
+            summary: &summary,
+            page: &mut self.conversation,
             viewport: &mut self.viewport,
-            status: self.caller.status(),
             editor: &self.editor,
             menu: &menu,
         };
-        let drawn = match compose(&mut state, self.size, &mut frame) {
-            Ok(drawn) => drawn,
-            Err(e) => {
-                self.frame = Some(frame);
-                return Err(TermError::Frame(e));
-            }
-        };
-        self.writer
-            .send(std::mem::take(&mut self.enter_owed), frame)?;
-        self.showing = Some(drawn);
-        self.dirty = false;
+        let view = &mut self.view;
+        if self.screen.draw(|buf| view.draw(scene, buf))? {
+            self.dirty = false;
+        }
         Ok(())
     }
 }
@@ -568,19 +549,29 @@ impl Input {
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
+    use crate::screen::rows::push_report;
     use crate::screen::term::{ENTER, LEAVE};
     use crate::screen::testing::{
-        modes, one_session, pty, resumed, stopped, stopped_restored_then_continued, Child, Pty,
-        CHILD, FRAME_END, JOB, ORPHAN, PROMPTLY, WAIT,
+        modes, one_session, pty, resumed, showing, stopped, stopped_restored_then_continued, Child,
+        Model, Pty, Term, CHILD, FRAME_END, JOB, ORPHAN, PROMPTLY, WAIT,
     };
-    use crate::screen::{HeaderLine, MenuItem};
+    use crate::screen::tui::theme::Depth;
+    use crate::screen::{HeaderState, MenuItem, Summary};
+    use crate::tasking::session::SPIN_MS;
     use crate::tasking::text::Words;
+    use maknae_client::{EntryId, TaskLine};
+    use maknae_proto::{BannerColor, TaskState};
     use nix::sys::signal::{kill, Signal};
     use nix::sys::termios::{tcgetattr, tcsetattr, SetArg};
     use nix::sys::wait::WaitStatus;
     use nix::unistd::Pid;
     use std::sync::{mpsc as std_mpsc, Arc, Mutex};
     use std::time::Duration;
+
+    const LOOK: Look = Look {
+        depth: Depth::True,
+        console: false,
+    };
 
     #[derive(Default)]
     struct Seen {
@@ -593,7 +584,6 @@ mod tests {
         pace: Pace,
         on_tick: Step,
         seen: Arc<Mutex<Seen>>,
-        status: Vec<String>,
         refused_leaves: u32,
     }
 
@@ -605,7 +595,6 @@ mod tests {
                     pace,
                     on_tick,
                     seen: Arc::clone(&seen),
-                    status: Vec::new(),
                     refused_leaves: 0,
                 },
                 seen,
@@ -614,10 +603,21 @@ mod tests {
     }
 
     impl Commands for Fake {
-        fn header(&self) -> HeaderLine {
-            HeaderLine {
-                left: "fake".into(),
-                right: String::new(),
+        /// While animating, task #1 runs and its spinner turns once a tick.
+        fn summary(&self) -> Summary {
+            let ticks = self.seen.lock().unwrap().ticks;
+            Summary {
+                state: HeaderState::Connected,
+                counts: None,
+                reports_waiting: 0,
+                notice_waiting: false,
+                newest: (self.pace == Pace::Animating).then_some(TaskLine {
+                    number: 1,
+                    state: Some(TaskState::Working),
+                    elapsed_secs: 0,
+                    running: true,
+                }),
+                at_ms: u64::from(ticks) * SPIN_MS,
             }
         }
 
@@ -627,11 +627,8 @@ mod tests {
     }
 
     impl Caller for Fake {
-        type Event = ();
-
-        fn status(&self) -> &[String] {
-            &self.status
-        }
+        /// A note to push.
+        type Event = &'static str;
 
         fn pace(&self) -> Pace {
             self.pace
@@ -642,8 +639,9 @@ mod tests {
             self.on_tick
         }
 
-        fn event(&mut self, _event: (), _conversation: &mut Conversation) -> Step {
-            Step::Unchanged
+        fn event(&mut self, note: &'static str, conversation: &mut Conversation) -> Step {
+            conversation.push_note(note).unwrap();
+            Step::Changed
         }
 
         fn submit(&mut self, text: Zeroizing<String>, _conversation: &mut Conversation) -> Step {
@@ -664,33 +662,75 @@ mod tests {
 
     type Ran = Result<Exit, String>;
 
-    fn run_on(enter: impl FnOnce() -> Result<Session, TermError>, caller: Fake) -> Ran {
-        let rt = tokio::runtime::Builder::new_current_thread()
+    fn facts() -> Facts {
+        Facts {
+            agent: "hobi".into(),
+            agents: Some(1),
+            directory: String::new(),
+            binds: Vec::new(),
+        }
+    }
+
+    fn empty() -> Page {
+        Page::new(Conversation::new(1 << 20, 64 * 1024), Words::new("hobi"))
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .unwrap();
-        rt.block_on(async {
-            let (_tx, rx) = mpsc::channel(1);
-            let driver = Driver::new(
-                enter,
-                caller,
-                rx,
-                None,
-                Page::new(Conversation::new(1 << 20, 64 * 1024), Words::new("hobi")),
-                4096,
-            )
-            .map_err(|e| e.to_string())?;
+            .unwrap()
+    }
+
+    fn driver(
+        enter: impl FnOnce() -> Result<Session, TermError>,
+        caller: Fake,
+        events: mpsc::Receiver<&'static str>,
+        banner: Option<BannerSpec>,
+        page: Page,
+    ) -> Result<Driver<Fake>, ScreenError> {
+        Driver::new(enter, caller, events, banner, page, 4096, facts(), LOOK)
+    }
+
+    fn run_on(
+        enter: impl FnOnce() -> Result<Session, TermError>,
+        caller: Fake,
+        events: mpsc::Receiver<&'static str>,
+        banner: Option<BannerSpec>,
+        page: Page,
+    ) -> Ran {
+        runtime().block_on(async {
+            let driver = driver(enter, caller, events, banner, page).map_err(|e| e.to_string())?;
             driver.run().await.1.map_err(|e| e.to_string())
         })
     }
 
-    fn drive(pty: &Pty, caller: Fake) -> std_mpsc::Receiver<Ran> {
+    /// A session on `pty` with `banner` and `page`, and the sender of its events.
+    fn drive_with(
+        pty: &Pty,
+        caller: Fake,
+        banner: Option<BannerSpec>,
+        page: Page,
+    ) -> (mpsc::Sender<&'static str>, std_mpsc::Receiver<Ran>) {
         let (input, output) = (pty.slave(), pty.slave());
-        let (tx, rx) = std_mpsc::channel();
+        let (events, rx) = mpsc::channel(1);
+        let (tx, done) = std_mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(run_on(move || Session::enter_on(input, output), caller));
+            let enter = move || Session::enter_on(input, output);
+            let _ = tx.send(run_on(enter, caller, rx, banner, page));
         });
-        rx
+        (events, done)
+    }
+
+    fn drive(pty: &Pty, caller: Fake) -> (mpsc::Sender<&'static str>, std_mpsc::Receiver<Ran>) {
+        drive_with(pty, caller, None, empty())
+    }
+
+    /// The modelled terminal once the first frame is in.
+    fn first(pty: &mut Pty) -> Model {
+        let mut model = Model::new(24, 80);
+        model.frame(pty);
+        model
     }
 
     fn ended(done: &std_mpsc::Receiver<Ran>) -> Ran {
@@ -698,17 +738,278 @@ mod tests {
             .unwrap_or_else(|_| Err("the session did not end within 10 s".into()))
     }
 
+    /// Waits for the writer to be done with the frame `driver` handed it.
+    async fn written(driver: &mut Driver<Fake>) -> Shown {
+        tokio::time::timeout(WAIT, driver.screen.written(&driver.session))
+            .await
+            .expect("the writer finished within 10 s")
+            .unwrap()
+    }
+
+    fn opened(pty: &Pty, page: Page) -> Driver<Fake> {
+        let (input, output) = (pty.slave(), pty.slave());
+        let (caller, _seen) = Fake::new(Pace::Idle, Step::Unchanged);
+        let (_events, rx) = mpsc::channel(1);
+        let enter = move || Session::enter_on(input, output);
+        driver(enter, caller, rx, None, page).unwrap()
+    }
+
+    #[test]
+    fn a_report_is_seen_only_when_its_frame_was_written_as_drawn() {
+        let _one = one_session();
+        let pty = pty(24, 80);
+        let mut page = empty();
+        let report = push_report(&mut page.store, "the report");
+        runtime().block_on(async {
+            let mut driver = opened(&pty, page);
+            for (shown, seen, owed) in [
+                (Shown::Changed, false, true),
+                (Shown::Unknown, false, false),
+                (Shown::Whole, true, false),
+            ] {
+                driver.draw().unwrap();
+                assert!(!driver.dirty && driver.screen.busy(), "{shown:?}");
+                assert_eq!(written(&mut driver).await, Shown::Whole);
+                driver.shown(shown).unwrap();
+                assert_eq!(
+                    driver.conversation.store.is_seen(report),
+                    Some(seen),
+                    "{shown:?}"
+                );
+                assert_eq!(driver.dirty, owed, "{shown:?}");
+            }
+        });
+    }
+
+    /// The row under the header's rule.
+    fn region_top(term: &Term) -> String {
+        let rows = term.rows();
+        let rule = rows
+            .iter()
+            .position(|r| r.starts_with('─'))
+            .expect("a rule");
+        rows[rule + 1].clone()
+    }
+
+    #[test]
+    fn a_hold_let_go_of_by_a_frame_not_shown_is_taken_again() {
+        use crate::screen::viewport::Scroll;
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let mut page = empty();
+        let text: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
+        let report = push_report(&mut page.store, &text.join("\n"));
+        runtime().block_on(async {
+            let mut driver = opened(&pty, page);
+            let mut model = Model::new(24, 80);
+            driver
+                .viewport
+                .scroll(&mut driver.conversation, Scroll::Top);
+            for _ in 0..10 {
+                driver.draw().unwrap();
+                if driver.viewport.following() {
+                    break;
+                }
+                assert_eq!(written(&mut driver).await, Shown::Whole);
+                driver.shown(Shown::Whole).unwrap();
+                model.frame(&mut pty);
+                driver
+                    .viewport
+                    .scroll(&mut driver.conversation, Scroll::PageDown);
+            }
+            assert!(driver.viewport.following(), "the last page let go");
+            pty.set_size(12, 80);
+            let shown = written(&mut driver).await;
+            assert_eq!(shown, Shown::Changed);
+            driver.shown(shown).unwrap();
+            model.frame(&mut pty);
+            let began = region_top(&model.term);
+            assert!(!driver.viewport.following(), "the hold was not taken again");
+            driver.screen.resize(&driver.session).unwrap();
+            model.term.resize(12, 80);
+            driver.draw().unwrap();
+            assert_eq!(written(&mut driver).await, Shown::Whole);
+            driver.shown(Shown::Whole).unwrap();
+            model.frame(&mut pty);
+            assert_eq!(region_top(&model.term), began, "held where the page began");
+            for _ in 0..10 {
+                if driver.viewport.following() {
+                    break;
+                }
+                driver
+                    .viewport
+                    .scroll(&mut driver.conversation, Scroll::PageDown);
+                driver.draw().unwrap();
+                assert_eq!(written(&mut driver).await, Shown::Whole);
+                driver.shown(Shown::Whole).unwrap();
+            }
+            assert_eq!(driver.conversation.store.is_seen(report), Some(true));
+        });
+    }
+
+    #[test]
+    fn a_window_that_reports_no_size_for_a_moment_does_not_end_the_session() {
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let (caller, _seen) = Fake::new(Pace::Idle, Step::Unchanged);
+        let (events, done) = drive(&pty, caller);
+        let mut model = first(&mut pty);
+        pty.set_size(0, 0);
+        kill(Pid::this(), Signal::SIGWINCH).unwrap();
+        assert!(pty.out.wait_for(FRAME_END), "no frame after the resize");
+        let quiet = pty.out.arriving_within(Duration::from_millis(500));
+        events.blocking_send("sentinel-887-no-size").unwrap();
+        assert!(pty.out.wait_for(FRAME_END), "the event drew nothing");
+        let still = pty.out.arriving_within(Duration::from_millis(500));
+        pty.set_size(24, 80);
+        kill(Pid::this(), Signal::SIGWINCH).unwrap();
+        assert!(pty.out.wait_for(FRAME_END), "no frame at the size back");
+        model.catch_up(&pty);
+        assert!(showing("sentinel-887-no-size")(&model.term));
+        assert_eq!((quiet, still), (0, 0), "frames were drawn in a loop");
+        pty.type_keys(b"\x04");
+        assert_eq!(ended(&done), Ok(Exit::Bye));
+    }
+
+    #[test]
+    fn a_size_changed_with_no_signal_is_taken_at_the_next_write_and_the_session_settles() {
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let (caller, _seen) = Fake::new(Pace::Idle, Step::Unchanged);
+        let (events, done) = drive(&pty, caller);
+        let mut model = first(&mut pty);
+        pty.set_size(30, 100);
+        model.term.resize(30, 100);
+        events.blocking_send("sentinel-887-unsignalled").unwrap();
+        assert!(
+            model.until(&mut pty, |t| {
+                t.row(29).contains("Enter send") && showing("sentinel-887-unsignalled")(t)
+            }),
+            "the screen never fit the new size"
+        );
+        let quiet = pty.out.arriving_within(Duration::from_millis(500));
+        assert_eq!(quiet, 0, "frames were drawn in a loop");
+        pty.type_keys(b"\x04");
+        assert_eq!(ended(&done), Ok(Exit::Bye));
+    }
+
+    /// Notes enough to put the report below row 12 of a 24-row window.
+    fn below_the_fold() -> (Page, EntryId) {
+        let mut page = empty();
+        for i in 0..30 {
+            page.store.push_note(&format!("note {i}")).unwrap();
+        }
+        let report = push_report(&mut page.store, "sentinel-887-regrown");
+        (page, report)
+    }
+
+    #[test]
+    fn a_window_shrunk_and_grown_back_unsignalled_marks_nothing_until_a_whole_frame_wrote_it() {
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let (page, report) = below_the_fold();
+        runtime().block_on(async {
+            let mut driver = opened(&pty, page);
+            let mut model = Model::new(24, 80);
+            for rows in [12, 24] {
+                driver.draw().unwrap();
+                pty.set_size(rows, 80);
+                let shown = written(&mut driver).await;
+                assert_eq!(shown, Shown::Changed, "{rows}");
+                driver.shown(shown).unwrap();
+                assert_eq!(driver.conversation.store.is_seen(report), Some(false));
+                model.frame(&mut pty);
+                model.term.resize(usize::from(rows), 80);
+            }
+            driver.draw().unwrap();
+            assert_eq!(written(&mut driver).await, Shown::Whole);
+            driver.shown(Shown::Whole).unwrap();
+            model.frame(&mut pty);
+            assert!(showing("sentinel-887-regrown")(&model.term));
+            assert!(model.term.row(23).contains("Enter send"));
+            assert_eq!(driver.conversation.store.is_seen(report), Some(true));
+        });
+    }
+
+    #[test]
+    fn a_window_whose_size_could_not_be_read_marks_nothing_until_a_whole_frame_wrote_it() {
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let (page, report) = below_the_fold();
+        runtime().block_on(async {
+            let mut driver = opened(&pty, page);
+            let mut model = Model::new(24, 80);
+            driver.draw().unwrap();
+            pty.set_size(0, 0);
+            let shown = written(&mut driver).await;
+            assert_eq!(shown, Shown::Unknown);
+            driver.shown(shown).unwrap();
+            assert!(!driver.dirty, "an unknown size draws again");
+            assert_eq!(driver.conversation.store.is_seen(report), Some(false));
+            model.frame(&mut pty);
+            model.term = Term::new(24, 80);
+            pty.set_size(24, 80);
+            driver.draw().unwrap();
+            assert_eq!(written(&mut driver).await, Shown::Whole);
+            driver.shown(Shown::Whole).unwrap();
+            model.frame(&mut pty);
+            assert!(showing("sentinel-887-regrown")(&model.term));
+            assert_eq!(driver.conversation.store.is_seen(report), Some(true));
+        });
+    }
+
+    #[test]
+    fn hostile_report_text_reaches_the_terminal_escaped() {
+        let _one = one_session();
+        let forged =
+            "\u{1b}[1;1H\u{1b}[2J\u{202e}UNCLASSIFIED//TEST\u{1b}[0m\u{9b}31m\n\u{2028}x\u{1b}[?25l";
+        let drawn = |text: &str| {
+            let mut pty = pty(24, 80);
+            let mut page = empty();
+            push_report(&mut page.store, text);
+            let banner = BannerSpec {
+                text: "UNCLASSIFIED//TEST".into(),
+                color: Some(BannerColor::Green),
+            };
+            let (caller, _seen) = Fake::new(Pace::Idle, Step::Unchanged);
+            let (_events, done) = drive_with(&pty, caller, Some(banner), page);
+            let model = first(&mut pty);
+            pty.type_keys(b"\x04");
+            assert_eq!(ended(&done), Ok(Exit::Bye));
+            model.term
+        };
+        let clean = drawn("a report");
+        let hostile = drawn(forged);
+        for r in [0, 23] {
+            assert_eq!(hostile.cells[r], clean.cells[r], "row {r}");
+            assert_eq!(hostile.styles[r], clean.styles[r], "row {r}");
+        }
+        assert_eq!(hostile.row(0).trim(), "UNCLASSIFIED//TEST");
+        let prompt = hostile.rows().iter().position(|r| r.contains('❯'));
+        assert!(hostile.cursor_shown);
+        assert_eq!(
+            Some(hostile.cursor.0),
+            prompt,
+            "the cursor left the input box"
+        );
+        assert_eq!(hostile.cursor, clean.cursor);
+        assert!(showing(
+            "\\u{001b}[1;1H\\u{001b}[2J\\u{202e}UNCLASSIFIED//TEST"
+        )(&hostile));
+        assert!(showing("\\u{2028}x\\u{001b}[?25l")(&hostile));
+    }
+
     #[test]
     fn cr_is_enter_and_lf_is_ctrl_j_through_the_real_line_discipline() {
         let _one = one_session();
         let mut pty = pty(24, 80);
         let (caller, seen) = Fake::new(Pace::Idle, Step::Unchanged);
-        let done = drive(&pty, caller);
-        assert!(pty.out.wait_for(FRAME_END), "no first frame");
+        let (_events, done) = drive(&pty, caller);
+        let mut model = first(&mut pty);
         pty.type_keys(b"a\r");
         pty.type_keys(b"b\nc\r");
         pty.type_keys(b"\x13d");
-        let shown = pty.out.wait_for(b"> d");
+        let shown = model.until(&mut pty, showing("❯ d"));
         if !shown {
             pty.type_keys(b"\x11");
         }
@@ -724,7 +1025,7 @@ mod tests {
         let mut pty = pty(24, 80);
         let (mut caller, seen) = Fake::new(Pace::Idle, Step::Unchanged);
         caller.refused_leaves = 1;
-        let done = drive(&pty, caller);
+        let (_events, done) = drive(&pty, caller);
         assert!(pty.out.wait_for(FRAME_END), "no first frame");
         pty.type_keys(b"\x04");
         assert!(
@@ -742,16 +1043,17 @@ mod tests {
         let _one = one_session();
         let mut pty = pty(24, 80);
         let (caller, _seen) = Fake::new(Pace::Idle, Step::Unchanged);
-        let done = drive(&pty, caller);
-        assert!(pty.out.wait_for(FRAME_END), "no first frame");
-        assert!(!pty.out.seen.windows(7).any(|w| w == b"\x1b[30;1H"));
+        let (_events, done) = drive(&pty, caller);
+        let mut model = first(&mut pty);
+        assert!(model.term.row(23).contains("Enter send"));
         pty.set_size(30, 100);
+        model.term.resize(30, 100);
         kill(Pid::this(), Signal::SIGWINCH).unwrap();
         assert!(
-            pty.out.wait_for(b"\x1b[30;1H"),
-            "no row 30 after the resize"
+            model.until(&mut pty, |t| t.row(29).contains("Enter send")),
+            "no bottom row on row 30 after the resize"
         );
-        assert!(pty.out.wait_for(FRAME_END));
+        assert!(!model.term.row(23).contains("Enter send"));
         pty.type_keys(b"\x04");
         assert_eq!(ended(&done), Ok(Exit::Bye));
     }
@@ -761,7 +1063,7 @@ mod tests {
         let _one = one_session();
         let mut pty = pty(24, 80);
         let (caller, _seen) = Fake::new(Pace::Idle, Step::Unchanged);
-        let done = drive(&pty, caller);
+        let (_events, done) = drive(&pty, caller);
         assert!(pty.out.wait_for(FRAME_END), "no first frame");
         assert_eq!(pty.out.arriving_within(Duration::from_secs(2)), 0);
         pty.type_keys(b"\x04");
@@ -773,7 +1075,7 @@ mod tests {
         let _one = one_session();
         let mut pty = pty(24, 80);
         let (caller, seen) = Fake::new(Pace::Open, Step::Unchanged);
-        let done = drive(&pty, caller);
+        let (_events, done) = drive(&pty, caller);
         assert!(pty.out.wait_for(FRAME_END), "no first frame");
         assert_eq!(pty.out.arriving_within(Duration::from_millis(2500)), 0);
         assert!(seen.lock().unwrap().ticks >= 1, "the clock never ticked");
@@ -786,9 +1088,17 @@ mod tests {
         let _one = one_session();
         let mut pty = pty(24, 80);
         let (caller, seen) = Fake::new(Pace::Animating, Step::Changed);
-        let done = drive(&pty, caller);
-        for frame in 0..5 {
-            assert!(pty.out.wait_for(FRAME_END), "frame {frame} never came");
+        let (_events, done) = drive(&pty, caller);
+        let mut model = first(&mut pty);
+        let task_line = |t: &Term| t.rows().into_iter().find(|r| r.contains("#1 working"));
+        let mut was = task_line(&model.term);
+        assert!(was.is_some(), "no task line");
+        for turn in 0..4 {
+            assert!(
+                model.until(&mut pty, |t| task_line(t) != was),
+                "the spinner did not turn ({turn})"
+            );
+            was = task_line(&model.term);
         }
         assert!(seen.lock().unwrap().ticks >= 4);
         pty.type_keys(b"\x04");
@@ -801,7 +1111,7 @@ mod tests {
         let mut pty = pty(24, 80);
         let before = modes(&pty.slave);
         let (caller, _seen) = Fake::new(Pace::Idle, Step::Unchanged);
-        let done = drive(&pty, caller);
+        let (_events, done) = drive(&pty, caller);
         assert!(pty.out.wait_for(FRAME_END), "no first frame");
         kill(Pid::this(), Signal::SIGHUP).unwrap();
         assert_eq!(ended(&done), Ok(Exit::Signal(Signal::SIGHUP as i32)));
@@ -816,7 +1126,7 @@ mod tests {
             let mut pty = pty(24, 80);
             let before = modes(&pty.slave);
             let (caller, _seen) = Fake::new(Pace::Idle, Step::Unchanged);
-            let done = drive(&pty, caller);
+            let (_events, done) = drive(&pty, caller);
             assert!(pty.out.wait_for(FRAME_END), "no first frame before {sig:?}");
             kill(Pid::this(), sig).unwrap();
             assert_eq!(ended(&done), Ok(Exit::Signal(sig as i32)), "{sig:?}");
@@ -831,7 +1141,7 @@ mod tests {
         let mut pty = pty(24, 80);
         let before = modes(&pty.slave);
         let (caller, _seen) = Fake::new(Pace::Animating, Step::Changed);
-        let done = drive(&pty, caller);
+        let (_events, done) = drive(&pty, caller);
         assert!(pty.out.wait_for(FRAME_END), "no first frame");
         stopped(&pty);
         kill(Pid::this(), Signal::SIGTERM).unwrap();
@@ -851,7 +1161,7 @@ mod tests {
         let _one = one_session();
         let mut pty = pty(24, 80);
         let (caller, _seen) = Fake::new(Pace::Idle, Step::Unchanged);
-        let done = drive(&pty, caller);
+        let (_events, done) = drive(&pty, caller);
         assert!(pty.out.wait_for(FRAME_END), "no first frame");
         drop(pty.hang_up());
         assert_eq!(ended(&done), Ok(Exit::InputClosed));
@@ -865,7 +1175,7 @@ mod tests {
         let original = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
         let (caller, _seen) = Fake::new(Pace::Idle, Step::Unchanged);
-        let done = drive(&pty, caller);
+        let (_events, done) = drive(&pty, caller);
         let first = pty.out.wait_for(FRAME_END);
         let _ = std::thread::spawn(|| panic!("a network task")).join();
         let result = ended(&done);
@@ -920,7 +1230,11 @@ mod tests {
             nix::unistd::setsid().unwrap();
         }
         let (caller, _seen) = Fake::new(Pace::Idle, Step::Unchanged);
-        assert_eq!(run_on(Session::enter, caller), Ok(Exit::Bye));
+        let (_events, rx) = mpsc::channel(1);
+        assert_eq!(
+            run_on(Session::enter, caller, rx, None, empty()),
+            Ok(Exit::Bye)
+        );
     }
 
     #[test]
@@ -977,9 +1291,16 @@ mod tests {
         let mut pty = pty(24, 80);
         let before = modes(&pty.slave);
         let child = Child::spawn(&mut pty, SCREEN_CHILD, ORPHAN);
+        let mut model = Model::new(24, 80);
+        model.fed = pty
+            .out
+            .seen
+            .windows(ENTER.len())
+            .position(|w| w == ENTER)
+            .unwrap();
         pty.type_keys(b"\x1a");
         assert!(
-            pty.out.wait_for(b"Ctrl-Z is not available"),
+            model.until(&mut pty, showing("Ctrl-Z is not available")),
             "no notice that Ctrl-Z cannot stop the session"
         );
         assert_eq!(

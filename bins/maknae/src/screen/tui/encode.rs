@@ -1,5 +1,6 @@
 use super::REPLACEMENT;
-use crate::screen::frame::{TerminalSize, CELL_BYTES, MAX_COLS, MAX_ROWS};
+use super::{CELL_BYTES, MAX_COLS, MAX_ROWS};
+use crate::screen::term::TerminalSize;
 use ratatui::backend::{Backend, ClearType, WindowSize};
 use ratatui::buffer::{Cell, CellWidth};
 use ratatui::layout::{Position, Size};

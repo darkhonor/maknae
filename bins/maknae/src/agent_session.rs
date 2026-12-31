@@ -6,7 +6,10 @@ use crate::screen::plain::{Line, Lines};
 use crate::screen::rows::{shown, Page};
 use crate::screen::run::{Caller, Driver, Ending, Exit, Pace, Step};
 use crate::screen::term::{both_terminals, Session, TermError};
-use crate::screen::{Commands, HeaderLine, MenuItem};
+use crate::screen::tui::screen::ScreenError;
+use crate::screen::tui::theme::Look;
+use crate::screen::tui::view::Facts;
+use crate::screen::{Commands, MenuItem, Summary};
 use crate::stderr::errln;
 use crate::tasking::session;
 use crate::tasking::text::{self, Words};
@@ -19,8 +22,8 @@ use maknae_config::{AgentId, Document, TransportConfig};
 use maknae_loop::tasker::{AgentRoster, TaskerClient, TaskerError};
 use maknae_loop::workdir::Unreadable;
 use maknae_proto::{
-    Binding, BindingRequest, BoardUnseen, ForgeTokens, SecretText, StoppedAllView, TaskCursor,
-    TaskPage, TaskRef, TaskReportPage, TaskView,
+    AgentStanding, Binding, BindingRequest, BoardUnseen, ForgeTokens, SecretText, StoppedAllView,
+    TaskCursor, TaskPage, TaskRef, TaskReportPage, TaskView,
 };
 use maknae_vault::{ControlTrust, SanRule};
 use std::path::{Path, PathBuf};
@@ -178,6 +181,7 @@ pub(crate) struct Opening {
 pub(crate) struct Workdir {
     remotes: Vec<RemoteUrl>,
     note: Option<&'static str>,
+    cwd: Option<PathBuf>,
 }
 
 pub(crate) const CHECKOUT_UNREADABLE: &str = "this directory's git checkout could not be read (not owned by you, unreadable or malformed): its repository is not bound";
@@ -188,16 +192,21 @@ impl Workdir {
             Ok(remotes) => Workdir {
                 remotes: remotes.unwrap_or_default(),
                 note: None,
+                cwd: None,
             },
             Err(_) => Workdir {
                 remotes: Vec::new(),
                 note: Some(CHECKOUT_UNREADABLE),
+                cwd: None,
             },
         }
     }
 
     pub(crate) fn read(cwd: &Path, uid: u32) -> Workdir {
-        Workdir::of(maknae_loop::workdir::remotes(cwd, uid))
+        Workdir {
+            cwd: Some(cwd.to_path_buf()),
+            ..Workdir::of(maknae_loop::workdir::remotes(cwd, uid))
+        }
     }
 }
 
@@ -636,7 +645,16 @@ pub(crate) async fn open<T: Tasker, S: TokenSupply>(
         },
     };
     match io {
-        Io::Screen(enter) => full_screen(&kernel, standing, roster.banner, input_cap, enter).await,
+        Io::Screen(enter) => {
+            let facts = facts(
+                &roster,
+                kernel.agent.as_str(),
+                workdir.cwd.as_deref(),
+                maknae_io::session_home().as_deref(),
+                &kernel.hints,
+            );
+            full_screen(&kernel, standing, roster.banner, input_cap, facts, enter).await
+        }
         Io::Plain(mut lines) => plain(&kernel, standing, wait, &mut lines).await,
     }
 }
@@ -678,8 +696,8 @@ struct Screen {
 }
 
 impl Commands for Screen {
-    fn header(&self) -> HeaderLine {
-        self.book.header()
+    fn summary(&self) -> Summary {
+        self.book.summary()
     }
     fn menu(&self, prefix: &str) -> Vec<MenuItem> {
         text::menu(prefix)
@@ -688,10 +706,6 @@ impl Commands for Screen {
 
 impl Caller for Screen {
     type Event = Event;
-
-    fn status(&self) -> &[String] {
-        self.book.status()
-    }
 
     fn pace(&self) -> Pace {
         if self.book.stopped() {
@@ -745,6 +759,7 @@ async fn full_screen<T: Tasker, S: TokenSupply>(
     standing: Standing,
     banner: Option<maknae_proto::BannerSpec>,
     input_cap: usize,
+    facts: Facts,
     enter: Enter,
 ) -> (End, Left) {
     let (op_tx, op_rx) = mpsc::unbounded_channel();
@@ -759,7 +774,13 @@ async fn full_screen<T: Tasker, S: TokenSupply>(
         start,
     };
     let page = Page::new(conversation, screen.book.words().clone());
-    let driver = match Driver::new(enter, screen, event_rx, banner, page, input_cap) {
+    let look = Look::from_env(
+        std::env::var_os("COLORTERM").as_deref(),
+        std::env::var_os("TERM").as_deref(),
+    );
+    let driver = match Driver::new(
+        enter, screen, event_rx, banner, page, input_cap, facts, look,
+    ) {
         Ok(driver) => driver,
         Err(e) => {
             errln!("maknae: {e}");
@@ -778,7 +799,7 @@ async fn full_screen<T: Tasker, S: TokenSupply>(
     (left.end(end), left)
 }
 
-fn screen_end(result: Result<Exit, TermError>, stopped: bool) -> End {
+fn screen_end(result: Result<Exit, ScreenError>, stopped: bool) -> End {
     match result {
         Ok(Exit::Signal(signal)) => End::Signal(signal),
         Ok(Exit::Bye | Exit::InputClosed) if stopped => {
@@ -790,6 +811,54 @@ fn screen_end(result: Result<Exit, TermError>, stopped: bool) -> End {
             errln!("maknae: {e}");
             End::Failed
         }
+    }
+}
+
+/// What the screen says of where the session runs: the agents the person may
+/// task, the working directory with the home as `~`, and the repositories a
+/// request sent now would ask to bind.
+fn facts(
+    roster: &AgentRoster,
+    agent: &str,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    hints: &Hints,
+) -> Facts {
+    let decided = roster.undecided == 0
+        && roster
+            .entries
+            .iter()
+            .all(|e| e.standing != AgentStanding::Undecided);
+    let agents = decided.then(|| {
+        roster
+            .entries
+            .iter()
+            .filter(|e| e.standing == AgentStanding::Enrolled)
+            .count()
+    });
+    let directory = cwd.map_or_else(String::new, |cwd| {
+        match home.and_then(|home| cwd.strip_prefix(home).ok()) {
+            Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+            Some(rest) => format!("~/{}", rest.display()),
+            None => cwd.display().to_string(),
+        }
+    });
+    let chosen = choose(
+        &[&hints.remotes],
+        "",
+        hints.forges.as_deref(),
+        None,
+        Some(ChooseBound::TASK),
+    );
+    Facts {
+        agent: agent.to_owned(),
+        agents,
+        directory,
+        binds: chosen
+            .bindings
+            .into_iter()
+            .map(|BindingRequest::Git(git)| git.base)
+            .collect(),
     }
 }
 
@@ -1696,6 +1765,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&checkout, std::fs::Permissions::from_mode(0o777)).unwrap();
         let workdir = Workdir::read(&checkout, nix::unistd::geteuid().as_raw());
+        assert_eq!(workdir.cwd.as_deref(), Some(checkout.as_path()));
         assert!(workdir.remotes.is_empty());
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         let mut io = pipes("see o/r\n");
@@ -2046,59 +2116,75 @@ mod tests {
         assert!(!out.contains(text::UNREACHABLE), "{out}");
     }
 
+    /// A pseudo-terminal and the screen its output draws.
+    struct OnPty {
+        pty: crate::screen::testing::Pty,
+        model: crate::screen::testing::Model,
+    }
+
+    impl OnPty {
+        fn new() -> OnPty {
+            OnPty {
+                pty: crate::screen::testing::pty(24, 80),
+                model: crate::screen::testing::Model::new(24, 80),
+            }
+        }
+
+        fn type_keys(&self, keys: &[u8]) {
+            self.pty.type_keys(keys);
+        }
+
+        /// Whether the screen comes to show `text` within the wait.
+        fn shows(&mut self, text: &str) -> bool {
+            self.model
+                .until(&mut self.pty, crate::screen::testing::showing(text))
+        }
+
+        fn hang_up(&mut self) {
+            self.pty.hang_up();
+        }
+    }
+
     /// Opens a full-screen session on a pty with `fake`.
     fn full_screen(
         fake: &Fake,
         logins: NoLogins,
-    ) -> (
-        crate::screen::testing::Pty,
-        std::sync::mpsc::Receiver<(End, Left)>,
-    ) {
-        use crate::screen::testing::pty;
-        let pty = pty(24, 80);
-        let (input, output) = (pty.slave(), pty.slave());
+    ) -> (OnPty, std::sync::mpsc::Receiver<(End, Left)>) {
+        let pty = OnPty::new();
+        let (input, output) = (pty.pty.slave(), pty.pty.slave());
         let done = spawn_session(fake, logins, false, move || {
             Io::Screen(Box::new(move || Session::enter_on(input, output)))
         });
         (pty, done)
     }
 
-    fn submit_one_behind_a_collect(pty: &mut crate::screen::testing::Pty, fake: &Fake) {
-        assert!(pty.out.wait_for(b"connected"), "never connected");
+    fn submit_one_behind_a_collect(pty: &mut OnPty, fake: &Fake) {
+        assert!(pty.shows("connected"), "never connected");
         pty.type_keys(b"one\r");
-        assert!(pty.out.wait_for(b"#1 submitted"), "no echo");
+        assert!(pty.shows("#1 submitted"), "no echo");
         fake.hold_collects();
         fake.held_collect();
     }
 
-    fn type_one_then_two(pty: &mut crate::screen::testing::Pty, fake: &Fake) {
+    fn type_one_then_two(pty: &mut OnPty, fake: &Fake) {
         submit_one_behind_a_collect(pty, fake);
         pty.type_keys(b"two\r/x\r");
         assert!(
-            pty.out.wait_for(b"unknown command"),
+            pty.shows("unknown command"),
             "the lines after the request were not read"
         );
     }
 
-    fn leave_with_one_unsent(
-        pty: &mut crate::screen::testing::Pty,
-        done: &std::sync::mpsc::Receiver<(End, Left)>,
-    ) {
+    fn leave_with_one_unsent(pty: &mut OnPty, done: &std::sync::mpsc::Receiver<(End, Left)>) {
         pty.type_keys(b"/status 1\r/x\r");
-        assert!(
-            pty.out.wait_for(b"unknown command"),
-            "the lines were not read"
-        );
+        assert!(pty.shows("unknown command"), "the lines were not read");
         pty.type_keys(b"/bye\r");
-        assert!(pty.out.wait_for(b"1 request is not yet sent or answered"));
+        assert!(pty.shows("1 request is not yet sent or answered"));
         pty.type_keys(b"/bye\r");
         assert_eq!(ended(pty, done), (End::Left, Left::default()));
     }
 
-    fn ended(
-        pty: &mut crate::screen::testing::Pty,
-        done: &std::sync::mpsc::Receiver<(End, Left)>,
-    ) -> (End, Left) {
+    fn ended(pty: &mut OnPty, done: &std::sync::mpsc::Receiver<(End, Left)>) -> (End, Left) {
         let ended = done.recv_timeout(crate::screen::testing::WAIT);
         if ended.is_err() {
             pty.hang_up();
@@ -2114,7 +2200,7 @@ mod tests {
         type_one_then_two(&mut pty, &fake);
         pty.type_keys(b"/bye\r");
         assert!(
-            pty.out.wait_for(b"1 request is not yet sent or answered"),
+            pty.shows("1 request is not yet sent or answered"),
             "the first /bye was not held"
         );
         pty.type_keys(b"/bye\r");
@@ -2167,7 +2253,7 @@ mod tests {
         type_one_then_two(&mut pty, &fake);
         logins.expire();
         fake.set(|s| s.hold = false);
-        assert!(pty.out.wait_for(b"login expired"), "the login never ended");
+        assert!(pty.shows("login expired"), "the login never ended");
         pty.type_keys(b"/bye\r");
         assert_eq!(
             ended(&mut pty, &done),
@@ -2294,25 +2380,22 @@ mod tests {
 
     #[test]
     fn the_full_screen_session_tasks_the_agent_and_leaves_on_bye() {
-        use crate::screen::testing::{one_session, pty, WAIT};
+        use crate::screen::testing::{one_session, WAIT};
         let _one = one_session();
-        let mut pty = pty(24, 80);
+        let mut pty = OnPty::new();
         let mut fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         fake.roster.banner = Some(BannerSpec {
             text: "TEST BANNER 630".into(),
             color: None,
         });
-        let (input, output) = (pty.slave(), pty.slave());
+        let (input, output) = (pty.pty.slave(), pty.pty.slave());
         let done = spawn_session(&fake, NoLogins::lasting(), false, move || {
             Io::Screen(Box::new(move || Session::enter_on(input, output)))
         });
-        assert!(pty.out.wait_for(b"TEST BANNER 630"), "no banner");
-        assert!(
-            pty.out.wait_for(b"connected"),
-            "the header never said connected"
-        );
+        assert!(pty.shows("TEST BANNER 630"), "no banner");
+        assert!(pty.shows("connected"), "the header never said connected");
         pty.type_keys(b"tidy my downloads\r");
-        assert!(pty.out.wait_for(b"#1 submitted"), "no echo");
+        assert!(pty.shows("#1 submitted"), "no echo");
         pty.type_keys(b"/bye\r");
         let end = done.recv_timeout(WAIT);
         if end.is_err() {
@@ -2320,6 +2403,72 @@ mod tests {
         }
         assert_eq!(end, Ok((End::Left, Left::default())));
         assert_eq!(fake.calls().iter().filter(|c| **c == "submit").count(), 1);
+    }
+
+    #[test]
+    fn facts_count_the_agents_a_person_may_task_and_name_what_a_request_would_bind() {
+        let roster = Fake::new(
+            &[
+                ("hobi", AgentStanding::Enrolled),
+                ("jin", AgentStanding::Withdrawn),
+                ("suga", AgentStanding::Enrolled),
+            ],
+            0,
+        )
+        .roster;
+        let hints = Hints {
+            forges: Some(vec![github()]),
+            remotes: remote_of("https://github.com/example/site.git"),
+        };
+        let home = Path::new("/home/alex");
+        let at = |cwd: Option<&str>| facts(&roster, "hobi", cwd.map(Path::new), Some(home), &hints);
+        let got = at(Some("/home/alex/src/site"));
+        assert_eq!(got.agent, "hobi");
+        assert_eq!(got.agents, Some(2));
+        assert_eq!(got.directory, "~/src/site");
+        assert_eq!(got.binds, ["example/site"]);
+        for (cwd, shown) in [
+            (Some("/home/alex"), "~"),
+            (Some("/home/alexandra/src"), "/home/alexandra/src"),
+            (Some("/srv/site"), "/srv/site"),
+            (None, ""),
+        ] {
+            assert_eq!(at(cwd).directory, shown, "{cwd:?}");
+        }
+        let unbound = Hints {
+            forges: Some(vec![github()]),
+            remotes: Remotes(Vec::new()),
+        };
+        assert!(facts(&roster, "hobi", None, None, &unbound)
+            .binds
+            .is_empty());
+        let homeless = facts(&roster, "hobi", Some(Path::new("/srv")), None, &hints);
+        assert_eq!(homeless.directory, "/srv");
+    }
+
+    #[test]
+    fn facts_count_no_agents_while_any_agent_is_undecided() {
+        let hints = Hints {
+            forges: None,
+            remotes: Remotes(Vec::new()),
+        };
+        let decided = [
+            ("hobi", AgentStanding::Enrolled),
+            ("jin", AgentStanding::Contained),
+        ];
+        let undecided = [
+            ("hobi", AgentStanding::Enrolled),
+            ("jin", AgentStanding::Undecided),
+        ];
+        for (entries, unnamed, want) in [
+            (&decided[..], 0, Some(1)),
+            (&decided[..], 1, None),
+            (&undecided[..], 0, None),
+        ] {
+            let roster = Fake::new(entries, unnamed).roster;
+            let got = facts(&roster, "hobi", None, None, &hints);
+            assert_eq!(got.agents, want, "{entries:?} {unnamed}");
+        }
     }
 
     #[test]
@@ -2424,7 +2573,7 @@ mod tests {
         assert_eq!(screen_end(Ok(Exit::Bye), false), End::Left);
         assert_eq!(screen_end(Ok(Exit::InputClosed), false), End::Left);
         assert_eq!(screen_end(Ok(Exit::Bye), true), End::Failed);
-        assert_eq!(screen_end(Err(TermError::Ended), false), End::Failed);
+        assert_eq!(screen_end(Err(TermError::Ended.into()), false), End::Failed);
     }
 
     #[test]
@@ -2571,10 +2720,10 @@ mod tests {
         let _one = crate::screen::testing::one_session();
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         let (mut pty, done) = full_screen(&fake, NoLogins::lasting());
-        assert!(pty.out.wait_for(b"connected"), "never connected");
+        assert!(pty.shows("connected"), "never connected");
         std::thread::sleep(Duration::from_millis(COLLECT_IDLE_MS + COLLECT_OPEN_MS));
         pty.type_keys(b"one\r");
-        assert!(pty.out.wait_for(b"#1 submitted"), "no echo");
+        assert!(pty.shows("#1 submitted"), "no echo");
         fake.hold_collects();
         fake.held_collect();
         leave_with_one_unsent(&mut pty, &done);

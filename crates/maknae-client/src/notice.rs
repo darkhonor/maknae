@@ -37,7 +37,6 @@ pub enum Command {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Cause {
     Unreachable,
-    Unauthenticated,
     Clock,
     /// The connection's own reason.
     Other(Untrusted),

@@ -7,6 +7,7 @@ pub const DISPLAY_PIECE_MAX: usize = 10;
 
 /// The most bytes [`display_safe`] writes per input byte: a one-byte control
 /// character becomes the eight bytes of `\u{001b}`.
+#[cfg(test)]
 pub const DISPLAY_EXPANSION: usize = 8;
 
 /// What `c` is on screen: itself, or for a character

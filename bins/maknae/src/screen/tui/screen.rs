@@ -1,12 +1,12 @@
 use super::encode::{EncodeError, Encoder};
 use super::place::unsure;
-use crate::screen::frame::TerminalSize;
-use crate::screen::term::{Session, TermError, Writer, Written};
+use crate::screen::term::{Session, TermError, TerminalSize, Writer, Written};
 use nix::errno::Errno;
 use ratatui::backend::Backend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Position;
 use ratatui::Terminal;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[derive(Debug)]
 pub(crate) enum ScreenError {
@@ -37,6 +37,16 @@ impl From<EncodeError> for ScreenError {
     }
 }
 
+/// How a written frame stands against the window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Shown {
+    Whole,
+    /// The window changed size, or was returned to, since the frame was drawn.
+    Changed,
+    /// The window's size could not be read.
+    Unknown,
+}
+
 /// The session's screen, drawn by Ratatui and written by the session's
 /// [`Writer`] one frame at a time.
 pub(crate) struct Screen {
@@ -48,8 +58,8 @@ pub(crate) struct Screen {
     /// The frame with the writer follows the modes.
     entering: bool,
     redraw_owed: bool,
-    /// The last frame holds a symbol terminals may draw differently.
-    unsure: bool,
+    /// A hash of the last frame's rows that hold a symbol terminals may draw differently.
+    unsure: u64,
 }
 
 impl Screen {
@@ -63,7 +73,7 @@ impl Screen {
             enter_owed: false,
             entering: false,
             redraw_owed: true,
-            unsure: false,
+            unsure: 0,
         })
     }
 
@@ -97,8 +107,8 @@ impl Screen {
         self.terminal.autoresize()?;
         let buf = self.terminal.current_buffer_mut();
         let cursor = render(buf);
-        let unsure = buf.content.iter().any(|cell| unsure(cell.symbol()));
-        if self.redraw_owed || self.unsure || unsure {
+        let unsure = unsure_rows(buf);
+        if self.redraw_owed || self.unsure != unsure {
             self.terminal.clear()?;
         }
         self.unsure = unsure;
@@ -121,16 +131,29 @@ impl Screen {
         self.terminal.backend().busy()
     }
 
-    /// Waits for the writer to be done with its frame: `false` when the window
-    /// has changed size, or the terminal was returned to, since it was drawn.
-    pub(crate) async fn written(&mut self, session: &Session) -> Result<bool, ScreenError> {
+    /// Waits for the writer to be done with its frame, and says whether the
+    /// window shows it as drawn. A size that changed is taken, signalled or
+    /// not; after any answer but [`Shown::Whole`] the next frame draws every cell.
+    pub(crate) async fn written(&mut self, session: &Session) -> Result<Shown, ScreenError> {
         let written = self
             .writer
             .written()
             .await
             .ok_or(TermError::Write(Errno::EIO))?;
         self.returned(written)?;
-        Ok(!self.redraw_owed && session.size()? == self.size)
+        let size = session.size();
+        match size {
+            Ok(size) if size != self.size => self.take(size),
+            Ok(_) | Err(_) => {}
+        }
+        Ok(match (self.redraw_owed, size) {
+            (true, _) => Shown::Changed,
+            (false, Ok(_)) => Shown::Whole,
+            (false, Err(_)) => {
+                self.redraw_owed = true;
+                Shown::Unknown
+            }
+        })
     }
 
     fn returned(&mut self, Written { frame, result }: Written) -> Result<(), ScreenError> {
@@ -146,10 +169,23 @@ impl Screen {
     /// Takes the window's size again; the next frame clears and draws every
     /// cell. A size that cannot be read is returned and the old one kept.
     pub(crate) fn resize(&mut self, session: &Session) -> Result<(), ScreenError> {
+        match session.size() {
+            Ok(size) => {
+                self.take(size);
+                Ok(())
+            }
+            Err(e) => {
+                self.blank();
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Draws the next frame for `size`, clearing and sending every cell.
+    fn take(&mut self, size: TerminalSize) {
         self.blank();
-        self.size = session.size()?;
-        self.terminal.backend_mut().resize(self.size);
-        Ok(())
+        self.size = size;
+        self.terminal.backend_mut().resize(size);
     }
 
     /// After [`Session::suspend`] or [`Session::reenter`]: the next frame
@@ -168,6 +204,19 @@ impl Screen {
     }
 }
 
+/// A hash of the rows of `buf` that hold a symbol terminals may draw differently.
+/// With autowrap off such a symbol can only cover cells of its own row.
+fn unsure_rows(buf: &Buffer) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    let width = usize::from(buf.area.width).max(1);
+    for (y, row) in buf.content.chunks(width).enumerate() {
+        if row.iter().any(|cell| unsure(cell.symbol())) {
+            (y, row).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 impl Drop for Screen {
     fn drop(&mut self) {
         self.blank();
@@ -179,8 +228,8 @@ mod tests {
     use super::*;
     use crate::screen::term::{ENTER, LEAVE, LEAVE_WAIT};
     use crate::screen::testing::{
-        modes, one_session, pty, resumed, stopped, stopped_restored_then_continued, Child, Pty,
-        Term, CHILD, FRAME_END, JOB, PROMPTLY, WAIT,
+        modes, one_session, pty, resumed, stopped, stopped_restored_then_continued, Child, Model,
+        Pty, Term, CHILD, FRAME_END, JOB, PROMPTLY, WAIT,
     };
     use crate::screen::tui::encode::frame_capacity;
     use crate::screen::tui::place::place_row;
@@ -228,36 +277,10 @@ mod tests {
             .unwrap()
     }
 
-    fn shown(rt: &tokio::runtime::Runtime, session: &Session, screen: &mut Screen) -> bool {
+    fn shown(rt: &tokio::runtime::Runtime, session: &Session, screen: &mut Screen) -> Shown {
         rt.block_on(async { tokio::time::timeout(WAIT, screen.written(session)).await })
             .expect("the writer finished within 10 s")
             .unwrap()
-    }
-
-    /// The terminal as the bytes the pty has given so far draw it.
-    struct Model {
-        term: Term,
-        fed: usize,
-    }
-
-    impl Model {
-        fn new(rows: usize, cols: usize) -> Model {
-            Model {
-                term: Term::new(rows, cols),
-                fed: 0,
-            }
-        }
-
-        fn frame(&mut self, pty: &mut Pty) {
-            assert!(pty.out.wait_for(FRAME_END), "no frame within 10 s");
-            self.catch_up(pty);
-        }
-
-        fn catch_up(&mut self, pty: &Pty) {
-            let upto = pty.out.upto();
-            self.term.feed(&upto[self.fed..]);
-            self.fed = upto.len();
-        }
     }
 
     struct Open {
@@ -281,7 +304,7 @@ mod tests {
         let mut model = Model::new(24, 80);
         assert!(screen.draw(painter("row")).unwrap());
         assert!(screen.busy(), "the frame was not handed to the writer");
-        assert!(shown(&rt, &session, &mut screen));
+        assert_eq!(shown(&rt, &session, &mut screen), Shown::Whole);
         model.frame(&mut pty);
         assert_eq!(model.term.rows(), expected(24, "row"));
         Open {
@@ -299,7 +322,10 @@ mod tests {
         fn draw_shown(&mut self, word: &str) {
             assert!(self.screen.draw(painter(word)).unwrap());
             assert!(self.screen.busy(), "the frame was not handed to the writer");
-            assert!(shown(&self.rt, &self.session, &mut self.screen));
+            assert_eq!(
+                shown(&self.rt, &self.session, &mut self.screen),
+                Shown::Whole
+            );
             self.model.frame(&mut self.pty);
         }
 
@@ -345,7 +371,10 @@ mod tests {
         let mut open = opened();
         assert!(open.screen.draw(painter("one")).unwrap());
         open.screen.resize(&open.session).unwrap();
-        assert!(!shown(&open.rt, &open.session, &mut open.screen));
+        assert_eq!(
+            shown(&open.rt, &open.session, &mut open.screen),
+            Shown::Changed
+        );
         open.model.frame(&mut open.pty);
         open.model.term.feed(SCRIBBLE);
         open.draw_shown("two");
@@ -364,7 +393,10 @@ mod tests {
         open.session.reenter().unwrap();
         open.screen.reentered(&open.session).unwrap();
         assert!(open.screen.draw(painter("row")).unwrap());
-        assert!(shown(&open.rt, &open.session, &mut open.screen));
+        assert_eq!(
+            shown(&open.rt, &open.session, &mut open.screen),
+            Shown::Whole
+        );
         assert!(open.pty.out.wait_for(FRAME_END));
         assert!(
             open.pty.out.upto()[open.model.fed..].starts_with(ENTER),
@@ -397,7 +429,7 @@ mod tests {
             }
             match key[0] {
                 0x1a => {
-                    assert!(shown(&rt, &session, &mut screen));
+                    assert_eq!(shown(&rt, &session, &mut screen), Shown::Whole);
                     assert!(session.suspend().unwrap());
                     screen.reentered(&session).unwrap();
                     assert!(screen.draw(painter("row")).unwrap());
@@ -443,7 +475,10 @@ mod tests {
         assert!(first, "the first frame was not handed over");
         assert!(!second, "a frame was drawn while the writer held one");
         assert!(first_took < PROMPTLY && second_took < PROMPTLY);
-        assert!(shown(&open.rt, &open.session, &mut open.screen));
+        assert_eq!(
+            shown(&open.rt, &open.session, &mut open.screen),
+            Shown::Whole
+        );
         assert!(open.pty.out.wait_for(FRAME_END));
         let since = &open.pty.out.upto()[open.model.fed..];
         let begin = since
@@ -579,7 +614,32 @@ mod tests {
         let mut open = opened();
         assert!(open.screen.draw(painter("one")).unwrap());
         open.pty.set_size(10, 20);
-        assert!(!shown(&open.rt, &open.session, &mut open.screen));
+        assert_eq!(
+            shown(&open.rt, &open.session, &mut open.screen),
+            Shown::Changed
+        );
+        open.close();
+    }
+
+    #[test]
+    fn a_window_that_reports_no_size_is_unknown_unless_a_redraw_is_owed() {
+        let _one = one_session();
+        let mut open = opened();
+        assert!(open.screen.draw(painter("one")).unwrap());
+        open.pty.set_size(0, 0);
+        assert_eq!(
+            shown(&open.rt, &open.session, &mut open.screen),
+            Shown::Unknown
+        );
+        open.model.frame(&mut open.pty);
+        assert!(open.screen.draw(painter("two")).unwrap());
+        assert!(open.screen.resize(&open.session).is_err());
+        assert_eq!(
+            shown(&open.rt, &open.session, &mut open.screen),
+            Shown::Changed
+        );
+        open.model.frame(&mut open.pty);
+        open.pty.set_size(24, 80);
         open.close();
     }
 
@@ -646,7 +706,10 @@ mod tests {
                 None
             });
             assert!(sent.unwrap());
-            assert!(shown(&open.rt, &open.session, &mut open.screen));
+            assert_eq!(
+                shown(&open.rt, &open.session, &mut open.screen),
+                Shown::Whole
+            );
             open.model.frame(&mut open.pty);
             rows.push(open.model.term.row(0));
         }
@@ -709,13 +772,61 @@ mod tests {
     }
 
     #[test]
+    fn only_a_row_holding_a_symbol_terminals_draw_apart_clears_when_it_changes() {
+        let _one = one_session();
+        let mut open = opened();
+        let mut cleared = |rows: &[(u16, &str)]| {
+            let at = open.pty.out.upto().len();
+            let sent = open.screen.draw(|buf| {
+                for (y, text) in rows {
+                    assert!(place_row(buf, 0, *y, 80, text, Style::new()).whole);
+                }
+                None
+            });
+            assert!(sent.unwrap());
+            assert_eq!(
+                shown(&open.rt, &open.session, &mut open.screen),
+                Shown::Whole
+            );
+            assert!(open.pty.out.wait_for(FRAME_END));
+            open.pty.out.upto()[at..]
+                .windows(4)
+                .any(|w| w == b"\x1b[2J")
+        };
+        let marked = "ae\u{301}b";
+        for (rows, clears, why) in [
+            (&[(5, marked), (10, "one")][..], true, "the symbol arrives"),
+            (&[(5, marked), (10, "two")], false, "another row changes"),
+            (&[(5, marked), (10, "two")], false, "nothing changes"),
+            (
+                &[(5, "ae\u{301}c"), (10, "two")],
+                true,
+                "a cell of its row changes",
+            ),
+            (&[(4, "ae\u{301}c"), (10, "two")], true, "its row scrolls"),
+            (
+                &[(4, "aec"), (10, "two")],
+                true,
+                "the symbol leaves the row",
+            ),
+            (&[(4, "aec"), (10, "three")], false, "no row holds one"),
+        ] {
+            assert_eq!(cleared(rows), clears, "{why}");
+        }
+        open.close();
+    }
+
+    #[test]
     fn the_cursor_shows_where_the_frame_puts_it_and_hides_without_one() {
         let _one = one_session();
         let mut open = opened();
         assert!(!open.model.term.cursor_shown);
         for at in [Some(Position { x: 7, y: 3 }), None] {
             assert!(open.screen.draw(|_| at).unwrap());
-            assert!(shown(&open.rt, &open.session, &mut open.screen));
+            assert_eq!(
+                shown(&open.rt, &open.session, &mut open.screen),
+                Shown::Whole
+            );
             open.model.frame(&mut open.pty);
             assert_eq!(open.model.term.cursor_shown, at.is_some());
             if at.is_some() {
