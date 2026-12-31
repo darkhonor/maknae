@@ -2672,6 +2672,32 @@ fn with_nobody_addressed_the_pill_says_so_and_the_input_is_not_gold() {
 }
 
 #[test]
+fn stop_all_and_a_command_have_pills_of_their_own_and_the_input_is_not_gold() {
+    for (aim, typed, want, role) in [
+        (
+            Aimed::All,
+            "/stop all",
+            " TASK → all agents",
+            Role::WarnPill,
+        ),
+        (Aimed::Command, "/tasks", " command", Role::AccentPill),
+    ] {
+        let mut f = Fixture::said(TRUE);
+        f.aim = aim;
+        f.typed(typed);
+        let (buf, _) = f.draw(120, 24);
+        let (text, style) = pill(&buf, 23);
+        assert_eq!(text, want);
+        assert_eq!(
+            (style.fg, style.bg),
+            (TRUE.style(role).fg, TRUE.style(role).bg),
+            "{want}"
+        );
+        assert_eq!(input_frame(&buf), TRUE.style(Role::Accent).fg, "{want}");
+    }
+}
+
+#[test]
 fn an_at_name_not_on_the_list_shows_a_question_mark() {
     let mut f = Fixture::said(TRUE);
     f.aim = Aimed::Unknown;

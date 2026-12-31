@@ -58,11 +58,9 @@ pub(crate) fn aimed(desk: &Desk, line: &str) -> Aimed {
     let who = match desk.aim(line) {
         Aim::Nobody => return Aimed::Nobody,
         Aim::Unknown => return Aimed::Unknown,
+        Aim::All => return Aimed::All,
+        Aim::Command => return Aimed::Command,
         Aim::To(who) => who,
-        Aim::Command => match desk.addressed() {
-            Some(who) => who,
-            None => return Aimed::Nobody,
-        },
     };
     let Some(row) = desk.agents().into_iter().find(|row| row.who == who) else {
         return Aimed::Unknown;
@@ -667,10 +665,13 @@ mod tests {
         assert_eq!(aimed(&desk, "@hobi tidy"), agent("hobi", None, true));
         desk.enter(Zeroizing::new("@suga".into()), 0, &mut conv);
         assert_eq!(aimed(&desk, ""), agent("suga", Some("on hold"), false));
-        assert_eq!(aimed(&desk, "/sta"), agent("suga", Some("on hold"), false));
+        assert_eq!(aimed(&desk, "/stop"), agent("suga", Some("on hold"), false));
+        assert_eq!(aimed(&desk, "/sta"), Aimed::Command);
+        assert_eq!(aimed(&desk, "/stop all"), Aimed::All);
         desk.enter(Zeroizing::new("@hobi".into()), 0, &mut conv);
         assert_eq!(aimed(&desk, "tidy"), agent("hobi", None, true));
-        assert_eq!(aimed(&desk, "/sta"), agent("hobi", None, true));
+        assert_eq!(aimed(&desk, "/list"), agent("hobi", None, true));
+        assert_eq!(aimed(&desk, "/tasks"), Aimed::Command);
         desk.signed_out(&mut conv);
         assert_eq!(aimed(&desk, "tidy"), agent("hobi", None, false));
     }

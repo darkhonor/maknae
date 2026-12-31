@@ -2992,6 +2992,38 @@ mod tests {
     }
 
     #[test]
+    fn a_numbered_add_names_the_tasks_agent_in_the_bottom_row_before_enter() {
+        let _one = crate::screen::testing::one_session();
+        let fake = enrolled(&["hobi", "jin"]);
+        let (mut pty, done) = full_screen(&fake, NoLogins::lasting());
+        assert!(pty.shows("connected"), "never connected");
+        pty.type_keys(b"@jin x\r");
+        assert!(pty.shows("#1 submitted"), "no echo");
+        pty.type_keys(b"/add 1 more");
+        let bottom = |pty: &mut OnPty, want: &'static str| {
+            pty.model
+                .until(&mut pty.pty, move |term| term.row(23).contains(want))
+        };
+        assert!(
+            bottom(&mut pty, "TASK → jin"),
+            "{:?}",
+            pty.model.term.row(23)
+        );
+        assert!(!pty.model.term.row(23).contains("hobi"));
+        pty.type_keys(b"\r");
+        assert!(pty.shows("→ jin #1"), "the add was not headed to jin");
+        assert!(
+            bottom(&mut pty, "TASK → hobi"),
+            "{:?}",
+            pty.model.term.row(23)
+        );
+        let adds = || fake.calls().iter().filter(|c| **c == "add").count();
+        eventually(|| adds() == 1, "the add was not sent");
+        pty.type_keys(b"/bye\r");
+        assert_eq!(ended(&mut pty, &done).0, End::Left);
+    }
+
+    #[test]
     fn plain_maknae_on_a_terminal_opens_with_nobody_addressed_and_sends_no_plain_text() {
         let _one = crate::screen::testing::one_session();
         let fake = enrolled(&["hobi"]);

@@ -90,10 +90,14 @@ pub enum Went {
 /// Where Enter would send the line as it stands.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Aim {
+    /// It needs an addressed agent and none is.
     Nobody,
     To(Who),
-    /// It begins with `@` and names no listed agent.
+    /// It names no listed agent, or a task number no agent owns.
     Unknown,
+    /// `/stop all`: every agent.
+    All,
+    /// It gives no agent anything.
     Command,
 }
 
@@ -214,16 +218,49 @@ impl Desk {
 
     /// Where [`Desk::enter`] would send `line`.
     pub fn aim(&self, line: &str) -> Aim {
-        match parse_desk(line) {
-            Typed::Line(Parsed::Request | Parsed::Empty) => {
-                self.addressed.map_or(Aim::Nobody, Aim::To)
-            }
-            Typed::At { name, .. } => self.find(&line[name]).map_or(Aim::Unknown, Aim::To),
+        self.target(&parse_desk(line), line)
+    }
+
+    /// Where `typed`, parsed from `line`, goes: what the pill shows and what
+    /// Enter acts on.
+    fn target(&self, typed: &Typed, line: &str) -> Aim {
+        match typed {
+            Typed::Line(Parsed::Request | Parsed::Empty | Parsed::List) => self.address(),
+            Typed::At { name, .. } => self.find(&line[name.clone()]).map_or(Aim::Unknown, Aim::To),
             Typed::Usage(Command::At) => Aim::Unknown,
-            Typed::Line(_) | Typed::Tasks | Typed::Inbox | Typed::Agents | Typed::Usage(_) => {
-                Aim::Command
-            }
+            Typed::Line(
+                Parsed::Add { number, .. } | Parsed::Stop(number) | Parsed::Drop(number),
+            ) => self.task_or_address(*number),
+            Typed::Line(Parsed::Status(Some(n))) => self.task_or_address(Some(*n)),
+            Typed::Line(Parsed::StopAll) => Aim::All,
+            Typed::Line(
+                Parsed::Status(None)
+                | Parsed::Bye
+                | Parsed::Help
+                | Parsed::Unknown
+                | Parsed::Usage(_),
+            )
+            | Typed::Tasks
+            | Typed::Inbox
+            | Typed::Agents
+            | Typed::Usage(_) => Aim::Command,
         }
+    }
+
+    fn address(&self) -> Aim {
+        self.addressed.map_or(Aim::Nobody, Aim::To)
+    }
+
+    /// The owner of task `number`, or with none the addressed agent.
+    fn task_or_address(&self, number: Option<u32>) -> Aim {
+        let Some(n) = number else {
+            return self.address();
+        };
+        self.rows
+            .iter()
+            .zip(0u16..)
+            .find(|(row, _)| row.book.has(n))
+            .map_or(Aim::Unknown, |(_, who)| Aim::To(Who(who)))
     }
 
     /// What Tab adds to `@` and the start of a listed agent's name: the rest
@@ -284,23 +321,24 @@ impl Desk {
             self.say(conv, None, Notice::SignedOutNotSent);
             return Went::Stay;
         }
+        let aim = self.target(&typed, &line);
         match typed {
-            Typed::Line(Parsed::Request) => match self.addressed {
-                Some(who) => self.submit(who, line, now, conv),
-                None => self.refuse(conv, Notice::NobodyAddressed(None)),
+            Typed::Line(Parsed::Request) => match aim {
+                Aim::To(who) => self.submit(who, line, now, conv),
+                _ => self.refuse(conv, Notice::NobodyAddressed(None)),
             },
-            Typed::At { name, text } => match (self.find(&line[name]), text) {
-                (Some(who), None) => {
+            Typed::At { text, .. } => match (aim, text) {
+                (Aim::To(who), None) => {
                     self.addressed = Some(who);
                     self.say(conv, Some(who), Notice::Addressing);
                 }
-                (Some(who), Some(text)) => {
+                (Aim::To(who), Some(text)) => {
                     if self.taskable(who, conv) {
                         let (copy, _) = add_copy(&line[text]);
                         self.act(who, Action::Submit { text: copy }, now, conv);
                     }
                 }
-                (None, text) => {
+                (_, text) => {
                     let why = match self.complete {
                         true => Notice::NotAnAgent,
                         false => Notice::ListIncomplete,
@@ -312,29 +350,29 @@ impl Desk {
                 }
             },
             Typed::Line(Parsed::Add { number, text }) => {
-                if let Some(who) = self.owner(number, Command::Add, conv) {
+                if let Some(who) = self.owner(aim, number, Command::Add, conv) {
                     let text = narrowed(line, text);
                     self.act(who, Action::Add { task: number, text }, now, conv);
                 }
             }
             Typed::Line(Parsed::Stop(task)) => {
-                if let Some(who) = self.owner(task, Command::Stop, conv) {
+                if let Some(who) = self.owner(aim, task, Command::Stop, conv) {
                     self.act(who, Action::Stop { task }, now, conv);
                 }
             }
             Typed::Line(Parsed::Drop(task)) => {
-                if let Some(who) = self.owner(task, Command::Drop, conv) {
+                if let Some(who) = self.owner(aim, task, Command::Drop, conv) {
                     self.act(who, Action::Drop { task }, now, conv);
                 }
             }
             Typed::Line(Parsed::Status(None)) => self.status(now, conv),
             Typed::Line(Parsed::Status(Some(n))) => {
-                if let Some(who) = self.owner(Some(n), Command::Status, conv) {
+                if let Some(who) = self.owner(aim, Some(n), Command::Status, conv) {
                     self.act(who, Action::Status { task: Some(n) }, now, conv);
                 }
             }
             Typed::Line(Parsed::List) => {
-                if let Some(who) = self.owner(None, Command::List, conv) {
+                if let Some(who) = self.owner(aim, None, Command::List, conv) {
                     self.act(who, Action::List, now, conv);
                 }
             }
@@ -819,32 +857,25 @@ impl Desk {
         true
     }
 
-    /// The agent a command acts on: the owner of task `number`, or with none
-    /// the addressed agent.
+    /// The agent `aim` names for a command on task `number`; otherwise the
+    /// command is refused and said.
     fn owner(
         &mut self,
+        aim: Aim,
         number: Option<u32>,
         command: Command,
         conv: &mut Conversation,
     ) -> Option<Who> {
-        let (found, refusal) = match number {
-            Some(n) => (
-                self.rows
-                    .iter()
-                    .zip(0u16..)
-                    .find(|(row, _)| row.book.has(n))
-                    .map(|(_, who)| Who(who)),
-                Notice::NoSuchTask(n),
-            ),
-            None => (self.addressed, Notice::NobodyAddressed(Some(command))),
+        let refusal = match (aim, number) {
+            (Aim::To(who), _) => return Some(who),
+            (_, Some(n)) => Notice::NoSuchTask(n),
+            (_, None) => Notice::NobodyAddressed(Some(command)),
         };
-        if found.is_none() {
-            if matches!(command, Command::Add | Command::Stop | Command::Drop) {
-                self.not_taken += 1;
-            }
-            self.say(conv, None, refusal);
+        if matches!(command, Command::Add | Command::Stop | Command::Drop) {
+            self.not_taken += 1;
         }
-        found
+        self.say(conv, None, refusal);
+        None
     }
 
     /// `action` handed to `who`'s book, and one turn for each op it queued.
@@ -1508,12 +1539,30 @@ mod tests {
             " @jin tidy",
             "@jin\ntidy",
             "/stop",
+            "/drop",
+            "/add tidy",
+            "/list",
+            "/stop 1",
+            "/drop 2",
+            "/add 1 more",
+            "/add 2 more",
+            "/status 1",
+            "/status 2",
+            "/stop 9",
+            "/add 9 more",
+            "/status 9",
             "/stop all",
+            "/status",
             "/tasks",
             "/inbox",
-            "/add tidy",
+            "/agents",
             "/help",
+            "/bye",
+            "/",
             "/frob",
+            "/add",
+            "/stop x",
+            "/list x",
         ];
         let standings = [
             AgentStanding::Enrolled,
@@ -1521,7 +1570,7 @@ mod tests {
             AgentStanding::Withdrawn,
             AgentStanding::Undecided,
         ];
-        let mut sends = 0;
+        let mut queued_any = 0;
         for line in lines {
             for address in [None, Some("hobi"), Some("jin")] {
                 for standing in standings {
@@ -1530,32 +1579,82 @@ mod tests {
                         entry("jin", standing),
                     ];
                     let mut run = Run::new(&entries, 0, address);
+                    run.listed(Who(1), vec![view(1, TaskState::Working)]);
+                    run.listed(Who(0), vec![view(2, TaskState::Working)]);
+                    assert!(run.desk.turns.is_empty());
+                    let books = |run: &Run| -> Vec<usize> {
+                        run.desk.rows.iter().map(|row| row.book.queued()).collect()
+                    };
+                    let before = books(&run);
                     let aim = run.desk.aim(line);
                     run.enter(line);
-                    let case = (line, address, standing, aim);
-                    match run.next() {
-                        Some(Got::Submit(who, _)) => {
-                            sends += 1;
-                            assert_eq!(aim, Aim::To(who), "{case:?}");
-                        }
-                        _ => assert!(run.requests().is_empty(), "{case:?}"),
-                    }
+                    let queued: Vec<Turn> = run.desk.turns.iter().copied().collect();
+                    let grew: Vec<Who> = books(&run)
+                        .iter()
+                        .zip(&before)
+                        .zip(0u16..)
+                        .filter(|((after, before), _)| after > before)
+                        .map(|(_, who)| Who(who))
+                        .collect();
+                    let case = (line, address, standing, aim, &queued, &grew);
+                    let number = line
+                        .strip_prefix('/')
+                        .and_then(|rest| rest.split_whitespace().nth(1))
+                        .and_then(|word| word.parse::<u32>().ok());
                     match aim {
-                        Aim::To(who) if line.starts_with('@') => {
-                            assert_eq!(
-                                run.desk.names()[usize::from(who.0)],
-                                line[1..].split_whitespace().next().unwrap()
-                            );
+                        Aim::To(who) => {
+                            assert!(queued.iter().all(|t| *t == Turn::Agent(who)), "{case:?}");
+                            assert!(grew.iter().all(|w| *w == who), "{case:?}");
+                            match number {
+                                Some(n) => {
+                                    assert_eq!(who, Who(if n == 1 { 1 } else { 0 }), "{case:?}")
+                                }
+                                None if line.starts_with('@') => assert_eq!(
+                                    run.desk.names()[usize::from(who.0)],
+                                    line[1..].split_whitespace().next().unwrap(),
+                                    "{case:?}"
+                                ),
+                                None => {
+                                    let addressed = ["/stop", "/drop", "/add tidy", "/list"];
+                                    assert!(
+                                        !line.starts_with('/') || addressed.contains(&line),
+                                        "{case:?}"
+                                    );
+                                    assert_eq!(
+                                        address.and_then(|a| run.desk.find(a)),
+                                        Some(who),
+                                        "{case:?}"
+                                    );
+                                }
+                            }
                         }
-                        Aim::To(who) => assert_eq!(run.desk.addressed(), Some(who), "{case:?}"),
-                        Aim::Nobody => assert_eq!(run.desk.addressed(), None, "{case:?}"),
-                        Aim::Unknown => assert!(line.starts_with('@'), "{case:?}"),
-                        Aim::Command => assert!(line.starts_with('/'), "{case:?}"),
+                        Aim::All => {
+                            assert_eq!(line, "/stop all");
+                            assert_eq!(queued, [Turn::StopAll], "{case:?}");
+                            assert!(grew.is_empty(), "{case:?}");
+                        }
+                        Aim::Nobody => {
+                            assert_eq!(address, None, "{case:?}");
+                            assert!(queued.is_empty() && grew.is_empty(), "{case:?}");
+                        }
+                        Aim::Unknown => {
+                            assert!(line.starts_with('@') || number == Some(9), "{case:?}");
+                            assert!(queued.is_empty() && grew.is_empty(), "{case:?}");
+                        }
+                        Aim::Command => {
+                            assert!(line.starts_with('/') && number.is_none(), "{case:?}");
+                            let reads = match line {
+                                "/inbox" => queued == [Turn::Inbox] && grew.is_empty(),
+                                _ => queued.is_empty() && grew.is_empty(),
+                            };
+                            assert!(reads, "{case:?}");
+                        }
                     }
+                    queued_any += usize::from(!queued.is_empty() || !grew.is_empty());
                 }
             }
         }
-        assert_eq!(sends, 28, "the table sends");
+        assert!(queued_any > 100, "the table queues: {queued_any}");
     }
 
     #[test]
@@ -2367,9 +2466,48 @@ mod tests {
         fn enter(&mut self, line: &str) -> Went {
             self.epoch += 1;
             self.inboxes.0 += usize::from(line == "/inbox");
+            let aim = self.desk.aim(line);
+            let turns = self.desk.turns.len();
+            let books: Vec<usize> = self.desk.rows.iter().map(|row| row.book.queued()).collect();
             let went = self
                 .desk
                 .enter(Zeroizing::new(line.into()), self.now, &mut self.conv);
+            let queued: Vec<Turn> = self.desk.turns.iter().skip(turns).copied().collect();
+            let grew: Vec<Who> = self
+                .desk
+                .rows
+                .iter()
+                .zip(books)
+                .zip(0u16..)
+                .filter(|((row, before), _)| row.book.queued() > *before)
+                .map(|(_, who)| Who(who))
+                .collect();
+            let case = (line, aim, &queued, &grew);
+            match aim {
+                Aim::To(who) => {
+                    assert!(queued.iter().all(|t| *t == Turn::Agent(who)), "{case:?}");
+                    assert!(grew.iter().all(|w| *w == who), "{case:?}");
+                }
+                Aim::All => {
+                    assert!(
+                        queued.iter().all(|t| *t == Turn::StopAll) && queued.len() <= 1,
+                        "{case:?}"
+                    );
+                    assert!(grew.is_empty(), "{case:?}");
+                }
+                Aim::Nobody | Aim::Unknown => {
+                    assert!(queued.is_empty() && grew.is_empty(), "{case:?}");
+                }
+                Aim::Command => {
+                    let reads: &[Turn] = if line == "/inbox" {
+                        &[Turn::Inbox]
+                    } else {
+                        &[]
+                    };
+                    assert!(queued.is_empty() || queued == reads, "{case:?}");
+                    assert!(grew.is_empty(), "{case:?}");
+                }
+            }
             self.observe();
             went
         }

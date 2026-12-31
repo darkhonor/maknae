@@ -58,8 +58,12 @@ pub(crate) struct Summary {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Aimed {
     Nobody,
-    /// The input begins with `@` and names no listed agent.
+    /// It names no listed agent, or a task number no agent owns.
     Unknown,
+    /// `/stop all`: every agent.
+    All,
+    /// A command that gives no agent anything.
+    Command,
     Agent {
         name: String,
         /// The agent's standing when it is not enrolled.

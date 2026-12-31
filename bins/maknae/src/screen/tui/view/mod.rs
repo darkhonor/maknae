@@ -1000,6 +1000,11 @@ impl Paint<'_, '_> {
                     .collect()
             }
             Aimed::Nobody => vec![Part::new(" nobody addressed ", Role::AccentPill)],
+            Aimed::All => [" TASK ", arrow, " all agents "]
+                .into_iter()
+                .map(|text| Part::new(text, Role::WarnPill))
+                .collect(),
+            Aimed::Command => vec![Part::new(" command ", Role::AccentPill)],
             Aimed::Unknown => [" TASK ", arrow, " ? "]
                 .into_iter()
                 .map(|text| Part::new(text, Role::WarnPill))
@@ -1239,7 +1244,7 @@ impl Paint<'_, '_> {
                 ("@name", ["one task for another agent", "", ""]),
                 ("/", ["commands", "", ""]),
             ],
-            Aimed::Nobody | Aimed::Unknown => [
+            Aimed::Nobody | Aimed::Unknown | Aimed::All | Aimed::Command => [
                 ("@name", ["address an agent", "", ""]),
                 ("/agents", ["the agents you can task", "", ""]),
                 ("/", ["commands", "", ""]),

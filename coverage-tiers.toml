@@ -618,7 +618,7 @@ files = [
   "crates/maknae-client/src/book/unsaid.rs",
   # #887: the report plan of a session over several agents. An acknowledgement that names no task, or goes out before its report was seen, removes reports nobody read; a refused read asked again at once floods the kernel.
   "crates/maknae-client/src/book/named.rs",
-  # #887: the session over every agent. A typed line handed to an agent the person did not name gives that agent a task nobody asked it for; a turn served out of order stops or adds to the wrong work.
+  # #887: the session over every agent. A typed line handed to an agent the person did not name gives that agent a task nobody asked it for; the bottom row and Enter resolve a line by one function, so a second rule would let the row name one agent while Enter sends to another; a turn served out of order stops or adds to the wrong work.
   "crates/maknae-client/src/desk.rs",
   "crates/maknae-client/src/command.rs",
   # #885: what the session tells the person, as typed facts. An untrusted part left out of the count lets a notice store past the conversation's cap.
@@ -626,7 +626,7 @@ files = [
   # #885: the terminal's only way to the task book. A forwarder that drops a call loses what was typed or answered.
   "bins/maknae/src/tasking/session.rs",
   "bins/maknae/src/tasking/text.rs",
-  # #887: the words of the session over every agent. A listed name left unescaped writes an agent's escape sequences; a count taken while an agent is undecided says more than the kernel decided; a pill that names another agent than Enter sends to hands a task to an agent the person did not name.
+  # #887: the words of the session over every agent. A listed name left unescaped writes an agent's escape sequences; a count taken while an agent is undecided says more than the kernel decided; a pill worded from anything but the Desk's own resolution of the line names an agent Enter does not send to.
   "bins/maknae/src/tasking/desk.rs",
   # #168: the tasker's binding candidates. A look-alike host read as a forge binds a task to a repository the tasker never named; a remote's userinfo copied out of .git/config puts a token in the echo.
   "crates/maknae-agent/src/hints.rs",
