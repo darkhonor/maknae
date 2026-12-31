@@ -200,7 +200,12 @@ pub(crate) async fn full_screen<T: Tasker, S: TokenSupply>(
     let start = Instant::now();
     let mut conversation = Conversation::for_prompt_ceiling(maknae_config::PROMPT_MAX_CEILING);
     let (entries, undecided) = desk::roster(roster.entries, roster.undecided);
-    let mut screen = Screen::new(Desk::new(&entries, undecided, address), ask_tx, start);
+    let desk = Desk::new(&entries, undecided, address);
+    if let (Some(name), None) = (address, desk.addressed()) {
+        errln!("{}", text::past_the_list(name));
+        return (End::Failed, Left::default());
+    }
+    let mut screen = Screen::new(desk, ask_tx, start);
     screen.pump(0, &mut conversation);
     let page = Page::new(conversation, Words::desk(screen.desk.names()));
     let look = Look::from_env(

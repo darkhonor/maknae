@@ -1069,6 +1069,14 @@ pub fn undecided_agent(name: &str) -> String {
     )
 }
 
+pub fn past_the_list(name: &str) -> String {
+    let name = safe(name);
+    format!(
+        "maknae: a session lists the first {} agents and {name} is not among them; without a terminal, maknae agent {name} tasks it",
+        maknae_client::AGENTS_MAX
+    )
+}
+
 pub const LIST_INCOMPLETE_REFUSAL: &str =
     "maknae: could not check every agent right now; try again";
 

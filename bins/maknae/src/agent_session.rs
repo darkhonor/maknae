@@ -2032,6 +2032,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_name_past_the_agents_a_session_lists_opens_no_screen() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let names: Vec<String> = (0..=maknae_client::AGENTS_MAX)
+            .map(|n| format!("a{n:04}"))
+            .collect();
+        let entries: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), AgentStanding::Enrolled))
+            .collect();
+        let fake = Fake::new(&entries, 0);
+        for (name, opened) in [
+            (&names[maknae_client::AGENTS_MAX - 1], true),
+            (names.last().unwrap(), false),
+        ] {
+            let entered = std::sync::Arc::new(AtomicBool::new(false));
+            let seen = entered.clone();
+            let enter: Enter = Box::new(move || {
+                seen.store(true, Ordering::SeqCst);
+                Err(TermError::Ended)
+            });
+            let (end, _) = bounded(open(
+                fake.clone(),
+                NoLogins::lasting(),
+                name,
+                quiet(false),
+                Io::Screen(enter),
+            ))
+            .await;
+            assert_eq!(end, End::Failed, "{name}");
+            assert_eq!(entered.load(Ordering::SeqCst), opened, "{name}");
+        }
+        assert_eq!(
+            text::past_the_list("a1024"),
+            "maknae: a session lists the first 1024 agents and a1024 is not among them; \
+             without a terminal, maknae agent a1024 tasks it"
+        );
+    }
+
+    #[tokio::test]
     async fn an_invalid_banner_refuses_to_open_the_session() {
         let mut fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         fake.roster.banner = Some(BannerSpec {
