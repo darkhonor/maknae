@@ -6,12 +6,12 @@ use std::sync::Weak;
 
 use maknae_config::AgentId;
 use maknae_graph::control::{
-    AckedEntry, Cause, ComponentState, ControlLayer, CutEntry, IncidentEntry, NoticeEntry,
+    AckedEntry, Cause, ComponentState, ControlLayer, CutEntry, IncidentEntry, Issued, NoticeEntry,
     PersonStop, Revoked,
 };
 use maknae_proto::desired::{AgentResource, Resource, TaskRun};
 use maknae_proto::{TaskClose, TaskId};
-use maknae_vault::Audience;
+use maknae_vault::{Audience, PlaneSubject};
 
 use super::notice::{Incident, Notice};
 use super::project::Projection;
@@ -81,6 +81,8 @@ pub(crate) struct Loaded {
     pub(crate) notices: BTreeMap<u64, Notice>,
     pub(crate) incidents: BTreeMap<u64, Incident>,
     pub(crate) revoked: BTreeMap<Vec<u8>, Revoked>,
+    /// The unexpired leaves issued to agents and their helpers, by serial.
+    pub(crate) issued: BTreeMap<Vec<u8>, Issued>,
     /// The store's revision at open; not part of the layer.
     pub(crate) revision: u64,
 }
@@ -369,6 +371,7 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
             })
             .collect(),
         revoked: loaded.revoked.clone(),
+        issued: loaded.issued.clone(),
     }
 }
 
@@ -407,8 +410,20 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
     let mut loaded = Loaded {
         ordinal: layer.ordinal,
         revoked: layer.revoked.clone(),
+        issued: layer.issued.clone(),
         ..Loaded::default()
     };
+    for issued in layer.issued.values() {
+        match PlaneSubject::from_identity_name(&issued.name) {
+            Some(PlaneSubject::Agent(_) | PlaneSubject::Helper(_)) => {}
+            Some(PlaneSubject::Fixed(_)) | None => {
+                return Err(refused(format!(
+                    "a leaf is issued to {}, which is no agent's or helper's name",
+                    issued.name
+                )))
+            }
+        }
+    }
     for (name, s) in &layer.components {
         let c = component_named(name).map_err(refused)?;
         let content = projection(&c, &s.published).map_err(refused)?;
@@ -826,6 +841,15 @@ mod tests {
                 },
             )]
             .into(),
+            issued: [(
+                vec![0x5b; 16],
+                Issued {
+                    name: "maknae-helper-hobi".into(),
+                    until: 1_767_000_000,
+                    identity: [0x5c; 32],
+                },
+            )]
+            .into(),
             work: [(
                 1000,
                 PersonEntry {
@@ -936,7 +960,8 @@ mod tests {
                 &a.acked,
                 &a.notices,
                 &a.incidents,
-                &a.revoked
+                &a.revoked,
+                &a.issued
             ),
             (
                 &b.components,
@@ -949,7 +974,8 @@ mod tests {
                 &b.acked,
                 &b.notices,
                 &b.incidents,
-                &b.revoked
+                &b.revoked,
+                &b.issued
             )
         );
     }

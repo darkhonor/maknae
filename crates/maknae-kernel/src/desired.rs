@@ -778,6 +778,7 @@ impl Inner {
 pub struct Desired {
     epoch: u64,
     state: Mutex<Inner>,
+    leaves: Arc<crate::issuer::Leaves>,
     store: Box<dyn ControlStore>,
     refreshing: Mutex<()>,
     kernel: watch::Sender<Arc<Vec<Resource>>>,
@@ -846,6 +847,7 @@ impl Desired {
             ..Inner::default()
         };
         inner.expire_revoked(now_secs);
+        let leaves = Arc::new(crate::issuer::Leaves::stored(loaded.issued));
         for (c, s) in &inner.stored {
             let (Component::Agent { agent, .. }, Some(since)) = (c, s.contained_since) else {
                 continue;
@@ -860,6 +862,7 @@ impl Desired {
         Ok(Desired {
             epoch,
             state: Mutex::new(inner),
+            leaves,
             store,
             refreshing: Mutex::new(()),
             kernel,
@@ -1077,6 +1080,17 @@ impl Desired {
                 Initiator::Kernel => {}
             }
         }
+        self.unsaved.notify_one();
+    }
+
+    /// The leaves the issuer holds, which the control layer stores.
+    pub(crate) fn leaves(&self) -> Arc<crate::issuer::Leaves> {
+        Arc::clone(&self.leaves)
+    }
+
+    /// The leaves held have changed. Nothing is committed here.
+    pub(crate) fn leaves_changed(&self) {
+        self.lock().changed();
         self.unsaved.notify_one();
     }
 
@@ -1753,6 +1767,7 @@ impl ControlSource for Desired {
             notices: inner.notices.clone(),
             incidents: inner.incidents.clone(),
             revoked: inner.revoked.clone(),
+            issued: self.leaves.issued(),
             revision: inner.since,
         };
         Some(Unsaved {

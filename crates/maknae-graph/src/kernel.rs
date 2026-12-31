@@ -27,6 +27,7 @@ pub const NOTICE: NodeKind = NodeKind(21);
 pub const ACKED: NodeKind = NodeKind(22);
 pub const INCIDENT: NodeKind = NodeKind(23);
 pub const REVOKED: NodeKind = NodeKind(24);
+pub const ISSUED: NodeKind = NodeKind(25);
 
 pub const BINDS: EdgeKind = EdgeKind(1);
 pub const CONTAINED: EdgeKind = EdgeKind(2);
@@ -103,6 +104,7 @@ pub static SCHEMA: Schema = Schema {
         (ACKED, "Acked"),
         (INCIDENT, "Incident"),
         (REVOKED, "Revoked"),
+        (ISSUED, "Issued"),
     ],
     edge_kinds: &[
         (BINDS, "binds"),
@@ -226,6 +228,7 @@ mod tests {
                 (NodeKind(22), "Acked"),
                 (NodeKind(23), "Incident"),
                 (NodeKind(24), "Revoked"),
+                (NodeKind(25), "Issued"),
             ]
         );
         assert_eq!(

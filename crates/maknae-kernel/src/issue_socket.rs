@@ -16,7 +16,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 use crate::enrollment::EnrollmentView;
-use crate::issuer::{IssueTrail, KernelIssuer, Withheld, LEAVES_PER_NAME};
+use crate::issuer::{IssueTrail, Withheld, LEAVES_PER_NAME};
 use crate::run::{WhereCtx, ATCAP_AUDIT_QUEUE_DEPTH};
 
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
@@ -158,7 +158,27 @@ impl Registry for FileRegistry {
     }
 }
 
-/// The subject and the request's public key, when the request is within its bounds, names a
+/// Registers no one.
+#[cfg(test)]
+pub(crate) struct NoKeys;
+
+#[cfg(test)]
+impl Registry for NoKeys {
+    fn public_key(&self, _: &str) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+/// Who a proved request is for, the SHA-256 of the registered key that proved it, and the key
+/// the leaf is for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Proved {
+    pub subject: PlaneSubject,
+    pub identity: [u8; 32],
+    pub public: Vec<u8>,
+}
+
+/// What a request proves, when the request is within its bounds, names a
 /// component other than the kernel, an agent named is enrolled, the registered key proves it on
 /// this connection, the operating system names the same component, and the request's own
 /// signature verifies.
@@ -169,7 +189,7 @@ pub(crate) fn decide(
     registry: &dyn Registry,
     view: &dyn EnrollmentView,
     accounts: &Accounts,
-) -> Result<(PlaneSubject, Vec<u8>), Refusal> {
+) -> Result<Proved, Refusal> {
     if up.over_bound().is_some() {
         return Err(Refusal::Request);
     }
@@ -186,7 +206,11 @@ pub(crate) fn decide(
         return Err(Refusal::Peer);
     }
     let public = maknae_crypto::ca::csr_public_key(&csr.0).map_err(|_| Refusal::Request)?;
-    Ok((subject, public))
+    Ok(Proved {
+        subject,
+        identity: maknae_crypto::sha256(&key),
+        public,
+    })
 }
 
 /// Whether `subject` may be issued another leaf while it holds `held` unexpired ones.
@@ -268,9 +292,8 @@ pub(crate) fn os_peer_of(stream: &AuthenticatedStream) -> OsPeer {
 
 /// Everything the issue socket decides and records with.
 pub(crate) struct Issuing<E> {
-    pub(crate) issuer: Arc<KernelIssuer>,
+    pub(crate) revocation: Arc<crate::run::Revocation>,
     pub(crate) trail: Arc<IssueTrail<E>>,
-    pub(crate) registry: Arc<dyn Registry>,
     pub(crate) view: Arc<dyn EnrollmentView>,
     pub(crate) accounts: Accounts,
     pub(crate) in_flight: Arc<InFlight>,
@@ -436,7 +459,7 @@ async fn serve_connection<E: AuditEmit + Send + Sync>(
         &up,
         &binding,
         &peer,
-        &*issuing.registry,
+        &*issuing.revocation.registry,
         &*issuing.view,
         &issuing.accounts,
     ) {
@@ -444,7 +467,7 @@ async fn serve_connection<E: AuditEmit + Send + Sync>(
             refuse(issuing, &peer, claimed, refusal).await;
             IssueReply::Refused
         }
-        Ok((subject, key)) => match issue(issuing, &peer, &subject, &key).await {
+        Ok(proved) => match issue(issuing, &peer, &proved).await {
             Ok(leaf) => IssueReply::Issued {
                 leaf: maknae_proto::Bytes::new(leaf.into()),
             },
@@ -458,22 +481,50 @@ async fn serve_connection<E: AuditEmit + Send + Sync>(
     answer(&mut stream, &reply, issuing.io).await;
 }
 
-/// `subject`'s leaf for `key`, signed, still enrolled once signed, and recorded; `Err(None)`
-/// only when the leaf's own record could not be appended.
+/// The leaf `proved` asks for: signed, its agent still enrolled and its
+/// identity key still registered once signed, stored in the graph
+/// when it is an agent's or a helper's, and recorded; every leaf an earlier identity key of that
+/// name asked for is revoked first. `Err(None)` only when the leaf's own record could not be
+/// appended.
 async fn issue<E: AuditEmit + Send + Sync>(
     issuing: &Issuing<E>,
     peer: &OsPeer,
-    subject: &PlaneSubject,
-    key: &[u8],
+    proved: &Proved,
 ) -> Result<Vec<u8>, Option<Refusal>> {
+    let Proved {
+        subject,
+        identity,
+        public,
+    } = proved;
+    let (trail, revocation) = (&issuing.trail, &issuing.revocation);
     let now = crate::run::unix_now();
     let name = subject.identity_name();
-    let leaf = issuing
-        .trail
-        .issue_unless(&issuing.issuer, subject, key, peer.uid, now, || {
-            expected(subject, &*issuing.view, &issuing.accounts)
-                .is_ok_and(|expected| os_names(&expected, peer))
-        })
+    let stored = match subject {
+        PlaneSubject::Agent(_) | PlaneSubject::Helper(_) => Some(*identity),
+        PlaneSubject::Fixed(_) => None,
+    };
+    if stored.is_some_and(|identity| revocation.revoke_replaced(&name, identity)) {
+        trail.record_revocations(revocation).await;
+    }
+    let leaf = trail
+        .issue_unless(
+            &revocation.issuer,
+            subject,
+            (stored, public),
+            peer.uid,
+            now,
+            async || {
+                let registered = revocation.registry.public_key(&name);
+                let enrolled = expected(subject, &*issuing.view, &issuing.accounts)
+                    .is_ok_and(|expected| os_names(&expected, peer))
+                    && registered.is_some_and(|key| maknae_crypto::sha256(&key) == *identity);
+                if enrolled && stored.is_some() {
+                    let saved = revocation.save_leaves(trail.append_bound).await;
+                    saved.map_err(Withheld::Unsaved)?;
+                }
+                Ok(enrolled)
+            },
+        )
         .await;
     match leaf {
         Ok(Some(leaf)) => Ok(leaf),
@@ -482,6 +533,13 @@ async fn issue<E: AuditEmit + Send + Sync>(
         Err(Withheld::Signing(e)) => {
             eprintln!(
                 "maknaed: issue socket: {name}'s leaf for uid {} could not be signed: {e}",
+                peer.uid
+            );
+            Err(Some(Refusal::Issuer))
+        }
+        Err(Withheld::Unsaved(why)) => {
+            eprintln!(
+                "maknaed: issue socket: {name}'s leaf was not issued to uid {}: the kernel graph did not store it: {why}",
                 peer.uid
             );
             Err(Some(Refusal::Issuer))
@@ -525,6 +583,7 @@ async fn answer(stream: &mut AuthenticatedStream, reply: &IssueReply, io: Durati
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
+    use crate::desired::{Desired, MemControl};
     use crate::enrollment::FixedEnrollment;
     use crate::issuer::{IssueTrail, KernelIssuer, KernelLeaves, ISSUE_ACTION};
     use maknae_audit_append::{AuditError, AuditRecord, SessionIds};
@@ -593,9 +652,14 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Keys(Mutex<BTreeMap<String, Vec<u8>>>);
+    struct Keys(Mutex<BTreeMap<String, Vec<u8>>>, Mutex<Option<usize>>);
 
     impl Keys {
+        /// After `reads` more reads every name answers another key.
+        fn replaced_after(&self, reads: usize) {
+            *self.1.lock().unwrap() = Some(reads);
+        }
+
         fn register(&self, subject: &PlaneSubject) -> IdentityKey {
             let key = IdentityKey::generate().unwrap();
             let public = maknae_vault::identity_public_from_hex(&key.public_hex()).unwrap();
@@ -609,6 +673,11 @@ mod tests {
 
     impl Registry for Keys {
         fn public_key(&self, name: &str) -> Option<Vec<u8>> {
+            let mut left = self.1.lock().unwrap();
+            if *left == Some(0) {
+                return Some(b"another key".to_vec());
+            }
+            *left = left.map(|n| n - 1);
             self.0.lock().unwrap().get(name).cloned()
         }
     }
@@ -646,7 +715,7 @@ mod tests {
     }
 
     fn decided(up: &IssueUp, peer: &OsPeer, keys: &Keys) -> Result<PlaneSubject, Refusal> {
-        decide(up, &BINDING, peer, keys, &enrolled(), &host()).map(|(subject, _)| subject)
+        decide(up, &BINDING, peer, keys, &enrolled(), &host()).map(|p| p.subject)
     }
 
     #[test]
@@ -658,7 +727,11 @@ mod tests {
         let IssueUp::Request { csr, .. } = &up;
         assert_eq!(
             decide(&up, &BINDING, &at, &keys, &enrolled(), &host()),
-            Ok((egress(), maknae_crypto::ca::csr_public_key(&csr.0).unwrap()))
+            Ok(Proved {
+                subject: egress(),
+                identity: maknae_crypto::sha256(&keys.public_key("maknae-egress").unwrap()),
+                public: maknae_crypto::ca::csr_public_key(&csr.0).unwrap(),
+            })
         );
         let stranger = IdentityKey::generate().unwrap();
         assert_eq!(
@@ -708,7 +781,7 @@ mod tests {
                 &enrolled(),
                 &no_account
             )
-            .map(|(s, _)| s),
+            .map(|p| p.subject),
             Err(Refusal::Peer)
         );
     }
@@ -808,7 +881,7 @@ mod tests {
         );
         let with_jin = FixedEnrollment([(hobi(), HOBI_UID), (jin_id, 2002)].into());
         assert_eq!(
-            decide(&up, &BINDING, &peer(2002, None), &keys, &with_jin, &host()).map(|(s, _)| s),
+            decide(&up, &BINDING, &peer(2002, None), &keys, &with_jin, &host()).map(|p| p.subject),
             Ok(jin)
         );
     }
@@ -1111,9 +1184,13 @@ mod tests {
         }
 
         fn issues(&self) -> Vec<AuditRecord> {
+            self.of(ISSUE_ACTION)
+        }
+
+        fn of(&self, action: &str) -> Vec<AuditRecord> {
             self.records()
                 .into_iter()
-                .filter(|r| r.action == ISSUE_ACTION)
+                .filter(|r| r.action == action)
                 .collect()
         }
 
@@ -1176,6 +1253,7 @@ mod tests {
         path: PathBuf,
         trust: Arc<ControlTrust>,
         issuer: Arc<KernelIssuer>,
+        revocation: Arc<crate::run::Revocation>,
         keys: Arc<Keys>,
         in_flight: Arc<InFlight>,
         stop: Arc<tokio::sync::Notify>,
@@ -1195,22 +1273,25 @@ mod tests {
         trail: &Arc<Trail>,
         os_peer: OsPeerOf,
     ) -> Served {
-        serving_signing(accounts, view, trail, os_peer, None).await
+        serving_signing(accounts, view, trail, os_peer, None, &MemControl::default()).await
     }
 
-    /// As [`serving`], the socket signing with `signing` when given; the kernel's own leaf is
-    /// always the test issuer's.
+    /// As [`serving`], over the control layer `control` holds, the socket signing with `signing`
+    /// when given; the kernel's own leaf is always the test issuer's.
     async fn serving_signing(
         accounts: Accounts,
         view: impl EnrollmentView + 'static,
         trail: &Arc<Trail>,
         os_peer: OsPeerOf,
         signing: Option<Arc<KernelIssuer>>,
+        control: &MemControl,
     ) -> Served {
         maknae_crypto::init().unwrap();
         let (cert, key) = crate::test_fixtures::issuer_material();
         let own_issuer = KernelIssuer::from_parts(cert, key, TD).unwrap();
-        let issuer = signing.unwrap_or_else(|| Arc::clone(&own_issuer));
+        let desired = Desired::over(control, 1).unwrap();
+        let issuer =
+            signing.unwrap_or_else(|| KernelIssuer::over(cert, key, TD, desired.leaves()).unwrap());
         let own = KernelLeaves::new(own_issuer, trail_over(&Trail::new(), "own"));
         let kernel =
             PlaneClient::with_source(PlaneSubject::Fixed(Plane::Kernel), TD, Arc::new(own))
@@ -1236,10 +1317,16 @@ mod tests {
         .unwrap();
         let keys = Arc::new(Keys::default());
         let in_flight = Arc::new(InFlight::default());
+        let revocation = crate::run::Revocation::new(
+            maknae_vault::Crl::none(),
+            Arc::clone(&issuer),
+            desired,
+            Arc::new(|| None),
+            Arc::clone(&keys) as Arc<dyn Registry>,
+        );
         let issuing = Arc::new(Issuing {
-            issuer: Arc::clone(&issuer),
+            revocation: Arc::clone(&revocation),
             trail: Arc::new(trail_over(trail, &path.display().to_string())),
-            registry: Arc::clone(&keys) as Arc<dyn Registry>,
             view: Arc::new(view),
             accounts,
             in_flight: Arc::clone(&in_flight),
@@ -1253,6 +1340,7 @@ mod tests {
             path,
             trust,
             issuer,
+            revocation,
             keys,
             in_flight,
             stop,
@@ -1450,6 +1538,7 @@ mod tests {
             &trail,
             uid_only,
             Some(ending),
+            &MemControl::default(),
         )
         .await;
         let unsignable = component(&e, egress(), e.keys.register(&egress()));
@@ -1846,13 +1935,89 @@ mod tests {
         assert!(client.mint().await.is_err());
         assert!(client.current_identity().is_none());
         assert!(s.issuer.held("maknae-agent-hobi", 0).is_empty());
-        assert_eq!(s.issuer.forget("maknae-agent-hobi"), []);
+        assert_eq!(s.issuer.picked("maknae-agent-hobi", |_| true), []);
         let recs = trail.issues();
         assert_eq!(
             recs.iter()
                 .map(|r| r.outcome.reason.as_str())
                 .collect::<Vec<_>>(),
             ["refused: not-enrolled; no peer context"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_enrollments_first_leaf_revokes_every_leaf_its_old_key_was_issued() {
+        let trail = Trail::new();
+        let control = MemControl::default();
+        let view = || FixedEnrollment([(hobi(), me())].into());
+        let agent = PlaneSubject::Agent(hobi());
+        let issued = |c: &PlaneClient| c.leaf_serial().unwrap();
+        let before =
+            serving_signing(at_no_component(), view(), &trail, uid_only, None, &control).await;
+        let first_key = before.keys.register(&agent);
+        let old = component(&before, agent.clone(), first_key);
+        old.mint().await.unwrap();
+        assert!(control.layer().issued.contains_key(&issued(&old)));
+
+        let s = serving_signing(at_no_component(), view(), &trail, uid_only, None, &control).await;
+        let new = component(&s, agent.clone(), s.keys.register(&agent));
+        new.mint().await.unwrap();
+        assert!(s.revocation.crl.lists(&issued(&old)));
+        assert!(!s.revocation.crl.lists(&issued(&new)));
+        new.mint().await.unwrap();
+        let layer = control.layer();
+        assert_eq!(
+            layer.revoked.into_keys().collect::<Vec<_>>(),
+            [issued(&old)],
+            "the same key's earlier leaf is not revoked"
+        );
+        assert_eq!(layer.issued.len(), 2);
+        let revokes = trail.of(crate::issuer::REVOKE_ACTION);
+        assert_eq!(revokes.len(), 1);
+        assert_eq!(revokes[0].object.as_deref(), Some("maknae-agent-hobi"));
+        assert!(revokes[0]
+            .outcome
+            .reason
+            .ends_with("; its identity key was replaced"));
+    }
+
+    #[tokio::test]
+    async fn an_agents_leaf_the_graph_did_not_store_is_not_issued_and_a_members_needs_no_store() {
+        let trail = Trail::new();
+        let control = MemControl::default();
+        control.fail(Some(crate::task_store::StoreError::Io("full".into())));
+        let accounts = Accounts {
+            egress: Some(me()),
+            ..at_no_component()
+        };
+        let view = FixedEnrollment([(hobi(), me())].into());
+        let s = serving_signing(accounts, view, &trail, uid_only, None, &control).await;
+        let agent = PlaneSubject::Agent(hobi());
+        let client = component(&s, agent.clone(), s.keys.register(&agent));
+        assert!(client.mint().await.is_err());
+        assert!(s.issuer.names().is_empty());
+        let member = component(&s, egress(), s.keys.register(&egress()));
+        member.mint().await.unwrap();
+        until("two records", || trail.issues().len() == 2).await;
+        assert_eq!(
+            trail.issues()[0].outcome.reason,
+            "refused: issuer; no peer context"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_whose_key_was_replaced_after_its_request_was_decided_is_refused() {
+        let trail = Trail::new();
+        let view = FixedEnrollment([(hobi(), me())].into());
+        let s = serving(at_no_component(), view, &trail, uid_only).await;
+        let agent = PlaneSubject::Agent(hobi());
+        let client = component(&s, agent.clone(), s.keys.register(&agent));
+        s.keys.replaced_after(1);
+        assert!(client.mint().await.is_err());
+        assert!(s.issuer.names().is_empty());
+        assert_eq!(
+            trail.issues()[0].outcome.reason,
+            "refused: not-enrolled; no peer context"
         );
     }
 

@@ -9920,9 +9920,10 @@ struct Reloader<B: maknae_authz_basic::Baseline, E> {
 /// its issuer over the serials the control layer keeps, at boot and after each revocation.
 pub(crate) struct Revocation {
     pub(crate) crl: Arc<maknae_vault::Crl>,
-    issuer: Arc<crate::issuer::KernelIssuer>,
+    pub(crate) issuer: Arc<crate::issuer::KernelIssuer>,
     desired: Arc<crate::desired::Desired>,
     presented: Arc<dyn Presenting>,
+    pub(crate) registry: Arc<dyn crate::issue_socket::Registry>,
     publishing: std::sync::Mutex<()>,
     /// The `cert.revoke` records not yet written, oldest first.
     unrecorded: std::sync::Mutex<Vec<Unrecorded>>,
@@ -9985,12 +9986,14 @@ impl Revocation {
         issuer: Arc<crate::issuer::KernelIssuer>,
         desired: Arc<crate::desired::Desired>,
         presented: Arc<dyn Presenting>,
+        registry: Arc<dyn crate::issue_socket::Registry>,
     ) -> Arc<Self> {
         Arc::new(Self {
             crl,
             issuer,
             desired,
             presented,
+            registry,
             publishing: std::sync::Mutex::new(()),
             unrecorded: std::sync::Mutex::default(),
             next_record: std::sync::atomic::AtomicU64::new(0),
@@ -10001,41 +10004,77 @@ impl Revocation {
         })
     }
 
-    /// Revokes every held leaf of an agent or helper `view` does not enroll, and publishes the
-    /// list when any was. Run after the snapshot that unenrolls is installed: a leaf signed for
-    /// that agent after its leaves are forgotten is refused by the issue socket's re-check.
-    pub(crate) fn revoke_unenrolled(&self, view: &dyn crate::enrollment::EnrollmentView) {
+    /// Revokes every held leaf of an agent or helper `view` does not enroll, or whose identity
+    /// key was replaced since the leaf was asked for, and publishes the list when any was. Run
+    /// after the snapshot that unenrolls is installed: a leaf signed for that agent after its
+    /// leaves are revoked is refused by the issue socket's re-check.
+    pub(crate) fn revoke_departed(&self, view: &dyn crate::enrollment::EnrollmentView) {
         let mut gone = Vec::new();
         for name in self.issuer.names() {
             let agent = match maknae_vault::PlaneSubject::from_identity_name(&name) {
                 Some(
                     maknae_vault::PlaneSubject::Agent(id) | maknae_vault::PlaneSubject::Helper(id),
-                ) if view.agent_uid(&id).is_none() => id,
-                _ => continue,
+                ) => id,
+                Some(maknae_vault::PlaneSubject::Fixed(_)) | None => continue,
             };
-            for held in self.issuer.forget(&name) {
-                self.desired.revoke(
-                    held.serial.clone(),
-                    held.not_after,
-                    crate::desired::Initiator::Kernel,
-                );
-                gone.push((
-                    name.clone(),
-                    format!(
-                        "revoked: serial {}, until {}; by unenroll of agent {}",
-                        lower_hex(&held.serial),
-                        held.not_after,
-                        agent.as_str()
-                    ),
-                ));
+            if view.agent_uid(&agent).is_none() {
+                let why = format!("by unenroll of agent {}", agent.as_str());
+                gone.extend(self.withdraw(&name, &why, |_| true));
+            } else if let Some(key) = self.registry.public_key(&name) {
+                gone.extend(self.withdraw_replaced(&name, maknae_crypto::sha256(&key)));
             }
         }
+        self.list_withdrawn(gone);
+    }
+
+    /// Revokes every leaf held for `name` that a key other than the one `identity` hashes asked
+    /// for, and publishes the list when any was. True when any was.
+    pub(crate) fn revoke_replaced(&self, name: &str, identity: [u8; 32]) -> bool {
+        let gone = self.withdraw_replaced(name, identity);
+        let any = !gone.is_empty();
+        self.list_withdrawn(gone);
+        any
+    }
+
+    fn withdraw_replaced(&self, name: &str, identity: [u8; 32]) -> Vec<(String, String)> {
+        self.withdraw(name, "its identity key was replaced", |leaf| {
+            leaf.identity.is_some_and(|asked| asked != identity)
+        })
+    }
+
+    /// Stores the leaves of `name` that `which` picks as revoked, then holds them no longer, so
+    /// a commit between the two still names each; and what each one's record says.
+    fn withdraw(
+        &self,
+        name: &str,
+        why: &str,
+        which: impl Fn(&crate::issuer::Held) -> bool,
+    ) -> Vec<(String, String)> {
+        let withdrawn = self.issuer.picked(name, which).into_iter().map(|held| {
+            let reason = format!(
+                "revoked: serial {}, until {}; {why}",
+                lower_hex(&held.serial),
+                held.not_after,
+            );
+            self.desired.revoke(
+                held.serial.clone(),
+                held.not_after,
+                crate::desired::Initiator::Kernel,
+            );
+            self.issuer.discard(name, &held.serial);
+            (name.to_string(), reason)
+        });
+        withdrawn.collect()
+    }
+
+    fn list_withdrawn(&self, gone: Vec<(String, String)>) {
         if gone.is_empty() {
             return;
         }
+        self.desired.leaves_changed();
         if let Err(e) = self.publish(unix_now()) {
             journal(format!(
-                "maknaed: crl: an unenrolled agent's leaves are revoked but the list was not published: {e}"
+                "maknaed: crl: a removed agent's leaves are revoked but the list was not published: {e}"
             ));
         }
         for (name, reason) in gone {
@@ -10043,9 +10082,23 @@ impl Revocation {
         }
     }
 
+    /// Stores the leaves held in the graph, within `bound`.
+    pub(crate) async fn save_leaves(&self, bound: Duration) -> Result<(), String> {
+        self.desired.leaves_changed();
+        let desired = Arc::clone(&self.desired);
+        crate::blocking_guard::within_blocking(bound, move || desired.save())
+            .await?
+            .map_err(|e| e.to_string())
+    }
+
     /// Tries once each `cert.revoke` record queued and not being written when it is called; one
     /// cut short or not appended stays for the next call.
-    async fn record_revocations<E: AuditEmit>(&self, sink: &E, ctx: &BootCtx<'_>, bound: Duration) {
+    pub(crate) async fn record_revocations<E: AuditEmit>(
+        &self,
+        sink: &E,
+        ctx: &BootCtx<'_>,
+        bound: Duration,
+    ) {
         let ids: Vec<u64> = self.unrecorded().iter().map(|u| u.id).collect();
         for id in ids {
             if let Some(claim) = self.claim(id) {
@@ -10445,7 +10498,7 @@ where
                 .collect(),
         );
         self.links.follow();
-        self.revocation.revoke_unenrolled(&view);
+        self.revocation.revoke_departed(&view);
     }
 
     /// Records and performs the closes `install_and_reconcile` marked, in a session of its
@@ -14472,9 +14525,15 @@ async fn boot_after_sink(
     }
 
     let (owner, from) = (seams.issuer_owner)(config_dir);
-    let issuer =
-        crate::issuer::KernelIssuer::open(&issuer_source, config_dir, owner, &from, &trust_domain)
-            .map_err(RunError::Other)?;
+    let issuer = crate::issuer::KernelIssuer::open(
+        &issuer_source,
+        config_dir,
+        owner,
+        &from,
+        &trust_domain,
+        desired.leaves(),
+    )
+    .map_err(RunError::Other)?;
     let ca = maknae_vault::CaBundle {
         int_der: issuer.certificate_der().to_vec(),
     };
@@ -14505,7 +14564,13 @@ async fn boot_after_sink(
         .await
         .map_err(|e| RunError::Other(e.to_string()))?;
     let presenting = Arc::clone(&client);
-    let revocation = Revocation::new(crl, issuer, Arc::clone(&desired), presenting);
+    let registry: Arc<dyn crate::issue_socket::Registry> =
+        Arc::new(crate::issue_socket::FileRegistry::host(config_dir));
+    let revocation = Revocation::new(crl, issuer, Arc::clone(&desired), presenting, registry);
+    revocation.revoke_departed(&*view);
+    revocation
+        .record_revocations(sink.as_ref(), &graph_ctx, AUDIT_APPEND_TIMEOUT)
+        .await;
     revocation
         .publish(unix_now())
         .map_err(|e| RunError::Other(format!("the revocation list: {e}")))?;
@@ -14983,7 +15048,7 @@ fn serve_issue_socket<B: maknae_authz_basic::Baseline, E>(
         }
     };
     let issuing = crate::issue_socket::Issuing {
-        issuer: Arc::clone(&reloader.revocation.issuer),
+        revocation: Arc::clone(&reloader.revocation),
         trail: Arc::new(crate::issuer::IssueTrail {
             emit: Arc::clone(sink),
             host: wctx.host.clone(),
@@ -14993,9 +15058,6 @@ fn serve_issue_socket<B: maknae_authz_basic::Baseline, E>(
             session_ids: Arc::clone(session_ids),
             append_bound: AUDIT_APPEND_TIMEOUT,
         }),
-        registry: Arc::new(crate::issue_socket::FileRegistry::host(
-            &reloader.config_dir,
-        )),
         view: Arc::new(crate::enrollment::SnapshotEnrollment(Arc::clone(
             &reloader.authorizer,
         ))),
@@ -21822,6 +21884,56 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     }
 
     #[test]
+    fn a_boot_revokes_the_stored_leaf_of_an_agent_unenrolled_while_the_kernel_was_down() {
+        let _g = env_lock();
+        let d = issuing_fixture("departed-at-boot");
+        let seams = || BootSeams {
+            issuer_source: issuer_in_credentials,
+            ..seams_with(TestEnv::default())
+        };
+        let _ = block_on_run_inner_with(&d.0, seams());
+        let principal = maknae_config::Principal {
+            name: "op".into(),
+            uid: 1000,
+        };
+        let serial = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let fx = super::reload_fixture::over(&d.0, principal).await;
+            let (cert, key) = crate::test_fixtures::issuer_material();
+            let leaves = fx.reloader.desired.leaves();
+            let issuer = crate::issuer::KernelIssuer::over(cert, key, "dev-01", leaves).unwrap();
+            let public = maknae_vault::identity_public_from_hex(
+                &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
+            )
+            .unwrap();
+            let jin =
+                maknae_vault::PlaneSubject::Agent(maknae_config::AgentId::parse("jin").unwrap());
+            let leaf = issuer.sign_for(&jin, Some([7; 32]), &public, unix_now());
+            let revocation = &fx.reloader.revocation;
+            revocation
+                .save_leaves(Duration::from_secs(30))
+                .await
+                .unwrap();
+            leaf.unwrap().serial
+        });
+        let from = journal_capture::since(0, "").1;
+        let _ = block_on_run_inner_with(&d.0, seams());
+        let installed = "maknaed: crl: a new revocation list is installed: 1 entries";
+        assert!(!journal_capture::on_this_thread(from, installed).is_empty());
+        let revoked: Vec<_> = trail_of(&d, "audit.jsonl")
+            .into_iter()
+            .filter(|r| r.action == crate::issuer::REVOKE_ACTION)
+            .map(|r| (r.object, r.outcome.reason))
+            .collect();
+        assert_eq!(revoked.len(), 1, "{revoked:?}");
+        assert_eq!(revoked[0].0.as_deref(), Some("maknae-agent-jin"));
+        let said = format!("revoked: serial {}, until ", lower_hex(&serial));
+        assert!(
+            revoked[0].1.starts_with(&said) && revoked[0].1.ends_with("; by unenroll of agent jin"),
+            "{revoked:?}"
+        );
+    }
+
+    #[test]
     fn the_boot_posture_record_names_the_issuer_keys_custody() {
         let _g = env_lock();
         let d = issuing_fixture("custody-credential");
@@ -26257,6 +26369,7 @@ mod reload_fixture {
             crate::issuer::KernelIssuer::from_parts(cert, key, "dev-01").unwrap(),
             Arc::clone(&desired),
             Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
         );
         let links = Arc::new(crate::desired::link::Links::new(
             Arc::clone(&desired),
@@ -34599,6 +34712,7 @@ mod revocation_tests {
             issuer(),
             Desired::over(&MemControl::with_layer(mem.layer()), 2).unwrap(),
             Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
         );
         let from = mark();
         let now = unix_now();
@@ -34643,6 +34757,7 @@ mod revocation_tests {
             Arc::clone(&issuer),
             Arc::clone(&desired),
             Arc::new(move || Some(shown.clone())),
+            Arc::new(crate::issue_socket::NoKeys),
         );
         desired.revoke(vec![0x0c; 16], now + 3_600, Initiator::Person);
         let from = mark();
@@ -34672,6 +34787,7 @@ mod revocation_tests {
             issuer,
             desired,
             Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
         );
         let from = mark();
         none.publish(now).unwrap();
@@ -34689,6 +34805,7 @@ mod revocation_tests {
             Arc::clone(&issuer),
             Arc::clone(&desired),
             Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
         );
         let key = maknae_vault::identity_public_from_hex(
             &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
@@ -34708,7 +34825,7 @@ mod revocation_tests {
         ];
         let egress = sign(PlaneSubject::Fixed(Plane::Egress));
         let view = crate::enrollment::FixedEnrollment([(id("hobi"), 2001)].into());
-        r.revoke_unenrolled(&view);
+        r.revoke_departed(&view);
         for serial in &jin {
             assert!(r.crl.lists(serial));
         }
@@ -34742,8 +34859,100 @@ mod revocation_tests {
                 "{reason}"
             );
         }
-        r.revoke_unenrolled(&view);
+        r.revoke_departed(&view);
         assert_eq!(unrecorded(), recorded, "a leaf is revoked once");
+    }
+
+    /// One registered identity key for every name.
+    struct OneKey(Vec<u8>);
+
+    impl crate::issue_socket::Registry for OneKey {
+        fn public_key(&self, _: &str) -> Option<Vec<u8>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// A kernel started over `control`, `registered` the identity key every name has.
+    fn started(
+        control: &crate::desired::MemControl,
+        registered: &[u8],
+    ) -> (Arc<Desired>, Arc<Revocation>) {
+        let desired = Desired::over(control, 1).unwrap();
+        let (cert, key) = crate::test_fixtures::issuer_material();
+        let issuer =
+            crate::issuer::KernelIssuer::over(cert, key, "dev-01", desired.leaves()).unwrap();
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            issuer,
+            Arc::clone(&desired),
+            Arc::new(|| None),
+            Arc::new(OneKey(registered.to_vec())),
+        );
+        (desired, r)
+    }
+
+    /// `subject`'s leaf, asked for by the key `registered` and stored.
+    fn stored_leaf(
+        (desired, r): &(Arc<Desired>, Arc<Revocation>),
+        subject: maknae_vault::PlaneSubject,
+        registered: &[u8],
+    ) -> Vec<u8> {
+        let key = maknae_vault::identity_public_from_hex(
+            &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
+        )
+        .unwrap();
+        let identity = Some(maknae_crypto::sha256(registered));
+        let leaf = r.issuer.sign_for(&subject, identity, &key, unix_now());
+        desired.leaves_changed();
+        desired.save().unwrap();
+        leaf.unwrap().serial
+    }
+
+    #[test]
+    fn a_leaf_issued_before_a_restart_is_refused_after_an_unenroll_and_a_new_enrollment() {
+        use maknae_vault::PlaneSubject;
+        let control = crate::desired::MemControl::default();
+        let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+        let first = started(&control, b"first");
+        let old = [
+            stored_leaf(&first, PlaneSubject::Agent(hobi.clone()), b"first"),
+            stored_leaf(&first, PlaneSubject::Helper(hobi.clone()), b"first"),
+        ];
+        let enrolled = crate::enrollment::FixedEnrollment([(hobi.clone(), 2001)].into());
+
+        let (_, r) = started(&control, b"first");
+        r.revoke_departed(&enrolled);
+        assert!(old.iter().all(|serial| !r.crl.lists(serial)));
+        r.revoke_departed(&crate::enrollment::FixedEnrollment(Default::default()));
+        assert!(old.iter().all(|serial| r.crl.lists(serial)));
+        r.desired.save().unwrap();
+
+        let third = started(&control, b"second");
+        let new = stored_leaf(&third, PlaneSubject::Agent(hobi), b"second");
+        third.1.revoke_departed(&enrolled);
+        third.1.publish(unix_now()).unwrap();
+        assert!(old.iter().all(|serial| third.1.crl.lists(serial)));
+        assert!(!third.1.crl.lists(&new));
+    }
+
+    #[test]
+    fn a_leaf_is_revoked_when_its_agents_identity_key_was_replaced_with_no_unenroll_seen() {
+        use maknae_vault::PlaneSubject;
+        let control = crate::desired::MemControl::default();
+        let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+        let first = started(&control, b"first");
+        let old = stored_leaf(&first, PlaneSubject::Agent(hobi.clone()), b"first");
+        let (_, r) = started(&control, b"second");
+        r.revoke_departed(&crate::enrollment::FixedEnrollment([(hobi, 2001)].into()));
+        assert!(r.crl.lists(&old));
+        let reasons: Vec<String> = r.unrecorded().iter().map(|u| u.reason.clone()).collect();
+        assert_eq!(reasons.len(), 1);
+        assert!(
+            reasons[0].ends_with("; its identity key was replaced"),
+            "{reasons:?}"
+        );
+        r.desired.save().unwrap();
+        assert!(control.layer().issued.is_empty());
     }
 
     /// Keeps every record it is given; with `stalled`, never finishes an append.
@@ -34791,6 +35000,7 @@ mod revocation_tests {
             issuer(),
             Desired::in_memory(1).unwrap(),
             Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
         );
         let key = maknae_vault::identity_public_from_hex(
             &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
@@ -34800,7 +35010,7 @@ mod revocation_tests {
         for subject in [PlaneSubject::Agent(jin.clone()), PlaneSubject::Helper(jin)] {
             r.issuer.sign(&subject, &key, unix_now()).unwrap();
         }
-        r.revoke_unenrolled(&crate::enrollment::FixedEnrollment(Default::default()));
+        r.revoke_departed(&crate::enrollment::FixedEnrollment(Default::default()));
         let (seq, au3) = (Seq::new(), serde_json::json!({}));
         let ctx = BootCtx {
             event: "task",
@@ -34854,6 +35064,7 @@ mod revocation_tests {
             issuer(),
             Desired::in_memory(1).unwrap(),
             Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
         );
         let (seq, au3) = (Seq::new(), serde_json::json!({}));
         let ctx = BootCtx {
@@ -34911,6 +35122,7 @@ mod revocation_tests {
             issuer(),
             Desired::in_memory(1).unwrap(),
             Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
         );
         let (seq, au3) = (Seq::new(), serde_json::json!({}));
         let ctx = BootCtx {
@@ -34977,6 +35189,7 @@ mod revocation_tests {
             issuer(),
             Desired::in_memory(1).unwrap(),
             Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
         );
         let (seq, au3) = (Seq::new(), serde_json::json!({}));
         let ctx = BootCtx {
@@ -35046,6 +35259,7 @@ mod revocation_tests {
             issuer(),
             Desired::in_memory(1).unwrap(),
             Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
         );
         let (seq, au3) = (Seq::new(), serde_json::json!({}));
         let ctx = BootCtx {
@@ -35105,6 +35319,7 @@ mod revocation_tests {
             issuer(),
             Arc::clone(&desired),
             Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
         );
         let (entered_tx, entered) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel();
@@ -42005,6 +42220,7 @@ mod task_sweep_tests {
             super::revocation_tests::issuer(),
             Arc::clone(&b.desired),
             Arc::new(|| None),
+            Arc::new(crate::issue_socket::NoKeys),
         );
         b.boot(&Trail::new(0)).await;
         let mut egress = tokio::time::timeout(Duration::from_secs(10), members.recv())
@@ -43609,6 +43825,7 @@ mod cert_tests {
             Arc::clone(&r.issuer),
             Arc::clone(&r.desired),
             presenting,
+            Arc::new(crate::issue_socket::NoKeys),
         );
         let (seq, au3) = (Seq::new(), serde_json::json!({}));
         let ctx = BootCtx {
@@ -43672,6 +43889,7 @@ mod cert_tests {
             Arc::clone(&r.issuer),
             Arc::clone(&r.desired),
             Arc::new(move || Some(shown.clone())),
+            Arc::new(crate::issue_socket::NoKeys),
         );
         let (seq, au3) = (Seq::new(), serde_json::json!({}));
         let ctx = BootCtx {
