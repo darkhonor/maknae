@@ -2832,8 +2832,8 @@ async fn a_member_given_a_crl_refuses_a_listed_kernel_leaf_at_its_next_handshake
         .await
         .unwrap();
     applied(&mut control, 1).await;
-    let der = h.pki.int.crl(&[&serial]);
-    for part in (0..).map_while(|i| maknae_proto::desired::CrlPart::of(&der, i)) {
+    let list = maknae_vault::encode_list([serial.as_slice()]);
+    for part in (0..).map_while(|i| maknae_proto::desired::CrlPart::of(&list, i)) {
         write_framed(&mut control, &StandingDown::CrlPart(part))
             .await
             .unwrap();

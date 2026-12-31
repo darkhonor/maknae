@@ -287,8 +287,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_persons_helper_is_sent_its_state_then_the_list_in_parts() {
-        maknae_crypto::init().unwrap();
-        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
         let serials: Vec<[u8; 20]> = (0u16..600)
             .map(|n| {
                 let mut s = [0x40; 20];
@@ -296,7 +294,7 @@ mod tests {
                 s
             })
             .collect();
-        let der = ca.crl(&serials.iter().map(|s| s.as_slice()).collect::<Vec<_>>());
+        let der = maknae_vault::encode_list(serials.iter().map(|s| s.as_slice()));
         let crl = maknae_vault::Crl::none();
         crl.install(&der).unwrap();
         let f = Fixture {

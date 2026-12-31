@@ -297,7 +297,10 @@ mod tests {
             verify_launch(&trust, TRUST_DOMAIN, &signed, now())
         };
         assert_eq!(check(&listed), Ok(()));
-        crl.install(&int.crl(&[&crate::test_pki::identity_serial(&listed)]))
+        crl.install(&crate::encode_list([crate::test_pki::identity_serial(
+            &listed,
+        )
+        .as_slice()]))
             .unwrap();
         assert_eq!(check(&listed), Err(LaunchSignatureError::NotKernel));
         assert_eq!(check(&unlisted), Ok(()));

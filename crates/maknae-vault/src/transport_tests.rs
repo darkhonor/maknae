@@ -2086,10 +2086,9 @@ mod members {
 
 mod revocation {
     use super::*;
-    use crate::test_pki::{crl_params, serial};
-    use crate::{AuthenticatedStream, Crl, PlaneConnector, PlaneListener, RejectReason};
-    use crate::{ServerIdentity, VaultError};
-    use maknae_crypto::rcgen::{CrlDistributionPoint, CrlIssuingDistributionPoint};
+    use crate::test_pki::serial;
+    use crate::{encode_list, AuthenticatedStream, Crl, PlaneConnector, PlaneListener};
+    use crate::{RejectReason, ServerIdentity, VaultError};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2102,12 +2101,16 @@ mod revocation {
         serial(chain[0].as_ref())
     }
 
-    fn listing(issuer: &TestCa, leaves: &[&Leaf]) -> Arc<Crl> {
+    fn listing(leaves: &[&Leaf]) -> Arc<Crl> {
         let serials: Vec<Vec<u8>> = leaves.iter().map(|l| serial_of(l)).collect();
-        let refs: Vec<&[u8]> = serials.iter().map(Vec::as_slice).collect();
         let crl = Crl::none();
-        crl.install(&issuer.crl(&refs)).unwrap();
+        crl.install(&encode_list(serials.iter().map(Vec::as_slice)))
+            .unwrap();
         crl
+    }
+
+    fn list_of(serial: &[u8]) -> Vec<u8> {
+        encode_list([serial])
     }
 
     fn control_trust(p: &ControlPki, crl: &Arc<Crl>) -> Arc<ControlTrust> {
@@ -2204,7 +2207,7 @@ mod revocation {
     ) {
         let p = control_pki();
         let (listed, unlisted) = (ml(&p.int, AGENT), ml(&p.int, AGENT));
-        let crl = listing(&p.int, &[&listed]);
+        let crl = listing(&[&listed]);
         let server = Listening::control(ml(&p.int, KERNEL), &control_trust(&p, &crl));
         assert_eq!(
             server.admits(listed, &p.trust).await,
@@ -2218,7 +2221,7 @@ mod revocation {
     async fn a_listed_server_leaf_is_refused_at_a_control_dial_and_an_unlisted_one_is_admitted() {
         let p = control_pki();
         let (listed, unlisted) = (ml(&p.int, KERNEL), ml(&p.int, KERNEL));
-        let crl = listing(&p.int, &[&listed]);
+        let crl = listing(&[&listed]);
         let dialer = control_trust(&p, &crl);
         let refused = Listening::control(listed, &p.trust);
         let (_, client) = refused.dial(ml(&p.int, AGENT), &dialer).await;
@@ -2238,7 +2241,7 @@ mod revocation {
                 serial: unlisted_serial.clone(),
             }
         );
-        crl.install(&p.int.crl(&[&unlisted_serial])).unwrap();
+        crl.install(&list_of(&unlisted_serial)).unwrap();
         let mut buf = [0u8; 1];
         assert_eq!(
             client.read(&mut buf).await.map_err(|e| e.kind()),
@@ -2251,7 +2254,7 @@ mod revocation {
     async fn a_listed_client_leaf_is_refused_on_the_agent_socket() {
         let p = control_pki();
         let (listed, unlisted) = (ml(&p.int, AGENT), ml(&p.int, AGENT));
-        let crl = listing(&p.int, &[&listed]);
+        let crl = listing(&[&listed]);
         let socket = Listening::bound(
             ml(&p.int, KERNEL),
             &control_trust(&p, &crl),
@@ -2316,7 +2319,7 @@ mod revocation {
         assert_eq!(verify(), Ok(()));
         assert!(server.dial(ml(&p.int, AGENT), &dialer).await.1.is_ok());
         let kernel_serial = crate::test_pki::identity_serial(&kernel);
-        crl.install(&p.int.crl(&[&kernel_serial])).unwrap();
+        crl.install(&list_of(&kernel_serial)).unwrap();
         assert_eq!(
             verify(),
             Err(crate::launch_sig::LaunchSignatureError::NotKernel)
@@ -2324,63 +2327,85 @@ mod revocation {
         assert!(server.dial(ml(&p.int, AGENT), &dialer).await.1.is_err());
     }
 
-    #[tokio::test]
-    async fn an_expired_crl_still_refuses_what_it_lists_and_admits_the_rest() {
-        let p = control_pki();
-        let (listed, unlisted) = (ml(&p.int, AGENT), ml(&p.int, AGENT));
-        let expired = p
-            .int
-            .sign_crl(&crl_params(&[&serial_of(&listed)], (2000, 2001)));
-        let crl = Crl::none();
-        crl.install(&expired).unwrap();
-        let server = Listening::control(ml(&p.int, KERNEL), &control_trust(&p, &crl));
-        assert_eq!(
-            server.admits(listed, &p.trust).await,
-            Err(RejectReason::ChainOrCa)
-        );
-        let got = server.admits(unlisted, &p.trust).await;
-        assert!(is_agent(&got), "{got:?}");
+    const HIGH_SERIAL: [u8; 16] = [
+        0xc3, 0x5a, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+        0x0e,
+    ];
+
+    fn admins_list() -> Vec<u8> {
+        let typed = "c35a0102030405060708090a0b0c0d0e";
+        let serial: Vec<u8> = (0..typed.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&typed[at..at + 2], 16).unwrap())
+            .collect();
+        encode_list([maknae_proto::cert_serial(&serial).unwrap()])
     }
 
     #[tokio::test]
-    async fn a_crl_from_another_issuer_refuses_the_handshake() {
+    async fn a_leaf_whose_der_serial_begins_00_is_refused_once_revoked() {
         let p = control_pki();
-        let foreign = listing(&p.root, &[]);
-        let control = Listening::control(ml(&p.int, KERNEL), &control_trust(&p, &foreign));
+        let crl = Crl::none();
+        let server = Listening::control(ml(&p.int, KERNEL), &control_trust(&p, &crl));
+        let leaf = || p.int.leaf_der_with_serial(AGENT, &HIGH_SERIAL);
+        assert_eq!(&leaf().0[0].as_ref()[15..17], &[0x00, 0xc3]);
+        let (to_leaf, leaf_end) = server.dial(leaf(), &p.trust).await;
+        let (mut to_leaf, _leaf_end) = (to_leaf.unwrap(), leaf_end.unwrap());
+
+        crl.install(&admins_list()).unwrap();
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(WITHIN, to_leaf.read(&mut buf)).await;
         assert_eq!(
-            control.admits(ml(&p.int, AGENT), &p.trust).await,
-            Err(RejectReason::ChainOrCa)
+            read.expect("the read is refused").map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::ConnectionAborted),
+            "the open connection ends"
         );
-        let clean = Listening::control(ml(&p.int, KERNEL), &p.trust);
-        let (_, client) = clean
-            .dial(ml(&p.int, AGENT), &control_trust(&p, &foreign))
-            .await;
-        assert!(
-            matches!(&client, Err(VaultError::Handshake(_))),
-            "nor does a dial whose list is another issuer's"
+        assert_eq!(
+            server.admits(leaf(), &p.trust).await,
+            Err(RejectReason::ChainOrCa),
+            "the next handshake is refused"
         );
+        let unlisted = server.admits(ml(&p.int, AGENT), &p.trust).await;
+        assert!(is_agent(&unlisted), "{unlisted:?}");
     }
 
     #[tokio::test]
-    async fn a_crl_with_an_issuing_distribution_point_covers_a_leaf_that_names_none() {
+    async fn a_list_installed_after_the_configuration_was_built_refuses_the_next_handshake() {
         let p = control_pki();
-        let (listed, unlisted) = (ml(&p.int, AGENT), ml(&p.int, AGENT));
-        let mut params = crl_params(&[&serial_of(&listed)], (2020, 2100));
-        params.issuing_distribution_point = Some(CrlIssuingDistributionPoint {
-            distribution_point: CrlDistributionPoint {
-                uris: vec!["https://vault.example:8200/v1/maknae-pki-int/crl".into()],
-            },
-            scope: None,
-        });
+        let ((agent, agent_key), (kernel, kernel_key)) = (ml(&p.int, AGENT), ml(&p.int, KERNEL));
         let crl = Crl::none();
-        crl.install(&p.int.sign_crl(&params)).unwrap();
-        let server = Listening::control(ml(&p.int, KERNEL), &control_trust(&p, &crl));
+        let built = control_trust(&p, &crl);
+        let auth = agent_leaf_auth();
+        let resolver = || resolver_for(kernel.clone(), kernel_key.clone());
+        let client = |trust: &ControlTrust| {
+            crate::tls::control_client_config_with(
+                trust,
+                SanRule::for_plane(Plane::Kernel, "d"),
+                agent.clone(),
+                PrivateKeyDer::Pkcs8(agent_key.clone().into()),
+            )
+            .unwrap()
+        };
+        let listening = crate::tls::server_config(&built, &auth, resolver()).unwrap();
+        let open = crate::tls::server_config(&p.trust, &auth, resolver()).unwrap();
+        let (unlisting, dialing) = (client(&p.trust), client(&built));
         assert_eq!(
-            server.admits(listed, &p.trust).await,
-            Err(RejectReason::ChainOrCa)
+            handshake(Arc::clone(&listening), Arc::clone(&unlisting)).await,
+            Ok(())
         );
-        let got = server.admits(unlisted, &p.trust).await;
-        assert!(is_agent(&got), "{got:?}");
+        assert_eq!(
+            handshake(Arc::clone(&open), Arc::clone(&dialing)).await,
+            Ok(())
+        );
+
+        crl.install(&encode_list([
+            serial(agent[0].as_ref()).as_slice(),
+            &serial(kernel[0].as_ref()),
+        ]))
+        .unwrap();
+        let refused = handshake(listening, unlisting).await.unwrap_err();
+        assert!(refused.contains("Revoked"), "{refused}");
+        let refused = handshake(open, dialing).await.unwrap_err();
+        assert!(refused.contains("Revoked"), "{refused}");
     }
 
     #[tokio::test]
@@ -2415,7 +2440,7 @@ mod revocation {
             (to_listed, got)
         });
         blocked_rx.await.unwrap();
-        crl.install(&p.int.crl(&[&listed_serial])).unwrap();
+        crl.install(&list_of(&listed_serial)).unwrap();
         let (mut to_listed, got) = tokio::time::timeout(WITHIN, reader)
             .await
             .expect("the blocked read is woken once its peer is listed")
@@ -2457,7 +2482,7 @@ mod revocation {
         let (to_listed, _listed_end) = server.dial(listed, &p.trust).await;
         let mut to_listed = to_listed.unwrap();
         let mut buf = [0u8; 1];
-        for list in [p.int.crl(&[&listed_serial]), p.int.crl(&[])] {
+        for list in [list_of(&listed_serial), encode_list([])] {
             crl.install(&list).unwrap();
             let read = tokio::time::timeout(WITHIN, to_listed.read(&mut buf)).await;
             assert_eq!(
@@ -2519,7 +2544,7 @@ mod revocation {
             let (blocked, blocked_rx) = tokio::sync::oneshot::channel();
             let writer = tokio::spawn(stalled(to_listed.unwrap(), flush, blocked));
             blocked_rx.await.unwrap();
-            crl.install(&p.int.crl(&[&listed_serial])).unwrap();
+            crl.install(&list_of(&listed_serial)).unwrap();
             let got = tokio::time::timeout(WITHIN, writer)
                 .await
                 .unwrap_or_else(|_| panic!("flush {flush}: the blocked writer is woken"))

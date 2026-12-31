@@ -1,13 +1,12 @@
-//! Maknae's certificate authority: a root, the issuers it signs, and the leaves and revocation
-//! lists an issuer signs, all ML-DSA-87. Times are unix seconds.
+//! Maknae's certificate authority: a root, the issuers it signs, and the leaves an issuer signs,
+//! all ML-DSA-87. Times are unix seconds.
 
 use crate::rustls::pki_types::CertificateDer;
 use crate::signature::{self, KeyPair, SpkiParams};
 use crate::{admitted, digest, random, CryptoError, HashAlgorithm, SignatureAlgorithm};
 use rcgen::{
-    BasicConstraints, CertificateParams, CertificateRevocationListParams, DistinguishedName,
-    DnType, ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyUsagePurpose, PublicKeyData,
-    RevokedCertParams, SanType, SerialNumber,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    KeyIdMethod, KeyUsagePurpose, PublicKeyData, SanType, SerialNumber,
 };
 use std::fmt;
 use time::OffsetDateTime;
@@ -87,17 +86,6 @@ pub struct Leaf<'a> {
     pub uri: &'a str,
     /// When the leaf starts and ends.
     pub validity: Validity,
-}
-
-/// A certificate revocation list's contents.
-#[derive(Debug, Clone, Copy)]
-pub struct RevocationList<'a> {
-    /// When the list is signed; also its CRL number.
-    pub this_update: u64,
-    /// When the next list is due.
-    pub next_update: u64,
-    /// Each revoked serial and the time it was revoked.
-    pub revoked: &'a [(&'a [u8], u64)],
 }
 
 /// Why the CA refused.
@@ -214,12 +202,11 @@ impl Root {
     }
 }
 
-/// An issuer, ready to sign leaves and revocation lists.
+/// An issuer, ready to sign leaves.
 #[derive(Debug)]
 pub struct Issuer {
     certificate_der: Vec<u8>,
     not_after: u64,
-    key_id: Vec<u8>,
     issuer: rcgen::Issuer<'static, KeyPair>,
 }
 
@@ -231,7 +218,6 @@ impl Issuer {
         Ok(Issuer {
             certificate_der: certificate_der.to_vec(),
             not_after: parsed.not_after,
-            key_id: parsed.key_id,
             issuer,
         })
     }
@@ -266,32 +252,6 @@ impl Issuer {
             certificate_der: certificate.der().to_vec(),
             serial: serial.to_vec(),
         })
-    }
-
-    /// A revocation list for `list`, numbered by its `this_update`.
-    pub fn sign_crl(&self, list: &RevocationList<'_>) -> Result<Vec<u8>, CaError> {
-        let revoked_certs = list
-            .revoked
-            .iter()
-            .map(|(serial, at)| {
-                Ok(RevokedCertParams {
-                    serial_number: SerialNumber::from_slice(serial),
-                    revocation_time: time(*at)?,
-                    reason_code: None,
-                    invalidity_date: None,
-                })
-            })
-            .collect::<Result<Vec<_>, CaError>>()?;
-        let params = CertificateRevocationListParams {
-            this_update: time(list.this_update)?,
-            next_update: time(list.next_update)?,
-            crl_number: SerialNumber::from(list.this_update),
-            issuing_distribution_point: None,
-            revoked_certs,
-            key_identifier_method: KeyIdMethod::PreSpecified(self.key_id.clone()),
-        };
-        let crl = params.signed_by(&self.issuer).map_err(encode)?;
-        Ok(crl.der().to_vec())
     }
 }
 
@@ -332,7 +292,6 @@ impl PublicKeyData for RawKey<'_> {
 
 struct Parsed {
     not_after: u64,
-    key_id: Vec<u8>,
     subject: Vec<u8>,
     public_key: Vec<u8>,
 }
@@ -358,11 +317,10 @@ fn held(
     let key_id = subject_key_id(&parsed).ok_or(CaError::Certificate)?;
     let mut params = CertificateParams::default();
     params.distinguished_name = common_name_only(name);
-    params.key_identifier_method = KeyIdMethod::PreSpecified(key_id.clone());
+    params.key_identifier_method = KeyIdMethod::PreSpecified(key_id);
     params.key_usages = key_usages;
     let parsed = Parsed {
         not_after,
-        key_id,
         subject: parsed.subject().as_raw().to_vec(),
         public_key: spki.subject_public_key.data.to_vec(),
     };
@@ -522,13 +480,12 @@ fn crypto(e: CryptoError) -> CaError {
 mod tests {
     use super::*;
     use crate::rustls::client::danger::ServerCertVerifier;
-    use crate::rustls::pki_types::{CertificateRevocationListDer, ServerName, UnixTime};
+    use crate::rustls::pki_types::{ServerName, UnixTime};
     use crate::rustls::{self, CertificateError, RootCertStore};
     use crate::{control_policy, csr, tls};
     use std::sync::Arc;
     use std::time::Duration;
     use x509_parser::extensions::GeneralName;
-    use x509_parser::revocation_list::CertificateRevocationList;
 
     const NOW: u64 = 1_800_000_000;
     const ROOT_LIFE: u64 = 315_360_000;
@@ -634,23 +591,13 @@ mod tests {
         anchor: &[u8],
         leaf: &[u8],
         intermediates: &[&[u8]],
-        crls: &[&[u8]],
         at: u64,
     ) -> Result<(), rustls::Error> {
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(anchor.to_vec())).unwrap();
-        let mut b =
-            tls::server_cert_verifier_builder(Arc::new(roots), &control_policy().unwrap().tls)
-                .unwrap()
-                .with_peer_identity(Arc::new(Uri(KERNEL)));
-        if !crls.is_empty() {
-            b = b
-                .with_crls(
-                    crls.iter()
-                        .map(|c| CertificateRevocationListDer::from(c.to_vec())),
-                )
-                .only_check_end_entity_revocation();
-        }
+        let b = tls::server_cert_verifier_builder(Arc::new(roots), &control_policy().unwrap().tls)
+            .unwrap()
+            .with_peer_identity(Arc::new(Uri(KERNEL)));
         let intermediates: Vec<CertificateDer<'static>> = intermediates
             .iter()
             .map(|c| CertificateDer::from(c.to_vec()))
@@ -831,7 +778,6 @@ mod tests {
                 h.internal.certificate_der(),
                 &internal.certificate_der,
                 &[],
-                &[],
                 NOW
             ),
             Ok(())
@@ -840,7 +786,6 @@ mod tests {
             verify(
                 h.client.certificate_der(),
                 &client.certificate_der,
-                &[],
                 &[],
                 NOW
             ),
@@ -852,7 +797,6 @@ mod tests {
                     &h.root_der,
                     &l.certificate_der,
                     &[issuer.certificate_der()],
-                    &[],
                     NOW
                 ),
                 Ok(())
@@ -868,7 +812,6 @@ mod tests {
             verify(
                 h.internal.certificate_der(),
                 &client.certificate_der,
-                &[],
                 &[],
                 NOW
             ),
@@ -1199,89 +1142,6 @@ mod tests {
     }
 
     #[test]
-    fn a_listed_serial_is_refused_and_an_unlisted_one_admitted() {
-        let h = hierarchy();
-        let (listed, unlisted) = (leaf(&h.internal), leaf(&h.internal));
-        let crl = h
-            .internal
-            .sign_crl(&RevocationList {
-                this_update: NOW,
-                next_update: NOW + LEAF_LIFE,
-                revoked: &[(&listed.serial, NOW)],
-            })
-            .unwrap();
-        let anchor = h.internal.certificate_der();
-        assert_eq!(
-            verify(anchor, &listed.certificate_der, &[], &[&crl], NOW + 1),
-            Err(rustls::Error::InvalidCertificate(CertificateError::Revoked))
-        );
-        assert_eq!(
-            verify(anchor, &unlisted.certificate_der, &[], &[&crl], NOW + 1),
-            Ok(())
-        );
-        let empty = h
-            .internal
-            .sign_crl(&RevocationList {
-                this_update: NOW,
-                next_update: NOW + LEAF_LIFE,
-                revoked: &[],
-            })
-            .unwrap();
-        assert_eq!(
-            verify(anchor, &listed.certificate_der, &[], &[&empty], NOW + 1),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn a_list_is_numbered_by_its_time_and_names_its_issuer() {
-        let h = hierarchy();
-        let l = leaf(&h.internal);
-        let der = h
-            .internal
-            .sign_crl(&RevocationList {
-                this_update: NOW,
-                next_update: NOW + LEAF_LIFE,
-                revoked: &[(&l.serial, NOW - 5)],
-            })
-            .unwrap();
-        let (rest, crl) = CertificateRevocationList::from_der(&der).unwrap();
-        assert!(rest.is_empty());
-        assert_eq!(crl.crl_number().unwrap().to_u64_digits(), vec![NOW]);
-        assert_eq!(crl.last_update().timestamp(), NOW as i64);
-        assert_eq!(
-            crl.next_update().unwrap().timestamp(),
-            (NOW + LEAF_LIFE) as i64
-        );
-        let issuer = parse(h.internal.certificate_der());
-        assert_eq!(crl.issuer().as_raw(), issuer.subject().as_raw());
-        let aki = crl
-            .extensions()
-            .iter()
-            .find_map(|e| match e.parsed_extension() {
-                ParsedExtension::AuthorityKeyIdentifier(k) => {
-                    k.key_identifier.as_ref().map(|k| k.0)
-                }
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(aki, subject_key_id(&issuer));
-        let revoked: Vec<_> = crl.iter_revoked_certificates().collect();
-        assert_eq!(revoked.len(), 1);
-        assert_eq!(revoked[0].revocation_date.timestamp(), (NOW - 5) as i64);
-        assert!(matches!(
-            h.internal
-                .sign_crl(&RevocationList {
-                    this_update: NOW,
-                    next_update: NOW,
-                    revoked: &[],
-                })
-                .err(),
-            Some(CaError::Encode(_))
-        ));
-    }
-
-    #[test]
     fn a_renewed_issuer_keeps_its_key_and_subject_and_its_leaves_still_verify() {
         let h = hierarchy();
         let before = leaf(&h.internal);
@@ -1296,7 +1156,7 @@ mod tests {
         let renewed = Issuer::load(&renewed_der, &h.internal_key).unwrap();
         let after = leaf(&renewed);
         assert_eq!(
-            verify(&renewed_der, &before.certificate_der, &[], &[], NOW),
+            verify(&renewed_der, &before.certificate_der, &[], NOW),
             Ok(())
         );
         assert_eq!(
@@ -1304,19 +1164,12 @@ mod tests {
                 h.internal.certificate_der(),
                 &after.certificate_der,
                 &[],
-                &[],
                 NOW
             ),
             Ok(())
         );
         assert_eq!(
-            verify(
-                &h.root_der,
-                &after.certificate_der,
-                &[&renewed_der],
-                &[],
-                later
-            ),
+            verify(&h.root_der, &after.certificate_der, &[&renewed_der], later),
             Ok(())
         );
         let (old, new) = (parse(h.internal.certificate_der()), parse(&renewed_der));
@@ -1468,7 +1321,7 @@ mod tests {
         let der = self_signed(issuer_shape(cn("Maknae Internal".into())), &ml);
         let issuer = Issuer::load(&der, &key).unwrap();
         let l = leaf(&issuer);
-        assert_eq!(verify(&der, &l.certificate_der, &[], &[], NOW), Ok(()));
+        assert_eq!(verify(&der, &l.certificate_der, &[], NOW), Ok(()));
         assert!(Root::load(
             &self_signed(root_shape(cn("Maknae Root".into())), &ml),
             &key
@@ -1593,7 +1446,7 @@ mod tests {
     }
 
     #[test]
-    fn the_serial_returned_is_the_sixteen_bytes_the_certificate_and_the_list_carry() {
+    fn the_serial_returned_is_the_sixteen_bytes_the_certificate_carries() {
         let h = hierarchy();
         let key = component_key();
         let mut seen = std::collections::HashSet::new();
@@ -1607,20 +1460,6 @@ mod tests {
             assert_eq!(l.serial.len(), 16);
             assert!((0x01..=0x7f).contains(&l.serial[0]), "{:02x}", l.serial[0]);
             assert_eq!(parse(&l.certificate_der).raw_serial(), l.serial.as_slice());
-            let crl = h
-                .internal
-                .sign_crl(&RevocationList {
-                    this_update: NOW,
-                    next_update: NOW + LEAF_LIFE,
-                    revoked: &[(&l.serial, NOW)],
-                })
-                .unwrap();
-            let (_, parsed) = CertificateRevocationList::from_der(&crl).unwrap();
-            let listed: Vec<&[u8]> = parsed
-                .iter_revoked_certificates()
-                .map(|r| r.raw_serial())
-                .collect();
-            assert_eq!(listed, vec![l.serial.as_slice()]);
             assert!(seen.insert(l.serial));
         }
         for der in [h.root_der.as_slice(), h.internal.certificate_der()] {

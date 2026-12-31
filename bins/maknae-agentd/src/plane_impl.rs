@@ -81,7 +81,7 @@ pub struct Assembly<'a> {
     pub client: Arc<PlaneClient>,
     pub login: Arc<SecretsLogin>,
     pub trust: Arc<ControlTrust>,
-    /// The CA's list the trust checks against, which the kernel's control session fills.
+    /// The kernel's revocation list the trust checks against, which its control session fills.
     pub crl: Arc<maknae_vault::Crl>,
     pub seal_key: maknae_seal::SealPublicKey,
     pub home: PathBuf,

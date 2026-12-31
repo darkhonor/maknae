@@ -87,7 +87,7 @@ pub use config::{
     validate_vault_url, vault_config_from_document, vault_error_text, UserAuth, UserAuthConfig,
     UserAuthMethod, VaultConfig, DEFAULT_USERPASS_MOUNT, EGRESS_VAULT_CA_FILE, VAULT_SECTION,
 };
-pub use crl::{Crl, CrlParts, CRL_MAX_BYTES};
+pub use crl::{encode_list, Crl, CrlParts, CRL_MAX_BYTES};
 pub use csr_gen::generate_plane_csr;
 pub use env::{scrub_with, NEVER_SCRUB_ENV, SCRUBBED_ENV};
 pub use error::VaultError;

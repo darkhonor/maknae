@@ -1003,8 +1003,8 @@ async fn a_kernel_leaf_the_kernel_lists_is_refused_at_the_members_order_socket()
                 let mut session = rig.dial(listed.clone()).await.unwrap();
                 standing(&mut session).await.unwrap();
                 applied(&mut session, 1).await.unwrap();
-                let der = rig.ca.crl(&[&serial]);
-                for part in (0..).map_while(|i| CrlPart::of(&der, i)) {
+                let list = maknae_vault::encode_list([serial.as_slice()]);
+                for part in (0..).map_while(|i| CrlPart::of(&list, i)) {
                     write_framed(&mut session, &StandingDown::CrlPart(part))
                         .await
                         .unwrap();

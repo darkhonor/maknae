@@ -92,12 +92,7 @@ fn classify_handshake_error(e: &std::io::Error) -> RejectReason {
             }
             maknae_crypto::rustls::CertificateError::UnknownIssuer
             | maknae_crypto::rustls::CertificateError::BadSignature
-            | maknae_crypto::rustls::CertificateError::Revoked
-            | maknae_crypto::rustls::CertificateError::UnknownRevocationStatus
-            | maknae_crypto::rustls::CertificateError::ExpiredRevocationList
-            | maknae_crypto::rustls::CertificateError::ExpiredRevocationListContext { .. } => {
-                RejectReason::ChainOrCa
-            }
+            | maknae_crypto::rustls::CertificateError::Revoked => RejectReason::ChainOrCa,
             _ => RejectReason::Handshake,
         },
         _ => RejectReason::Handshake,
@@ -231,12 +226,13 @@ fn leaf_serial(peer: &ChannelPeer) -> Option<&[u8]> {
 fn aborted() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::ConnectionAborted,
-        "the CRL lists the peer's leaf",
+        "the revocation list names the peer's leaf",
     )
 }
 
-/// A connected plane channel, authenticated as its channel class requires. Once the trust's CRL
-/// lists the peer's leaf, every read, write and flush fails with `ConnectionAborted`.
+/// A connected plane channel, authenticated as its channel class requires. Once the trust's
+/// revocation list names the peer's leaf, every read, write and flush fails with
+/// `ConnectionAborted`.
 pub struct AuthenticatedStream {
     inner: TlsStream,
     peer: ChannelPeer,

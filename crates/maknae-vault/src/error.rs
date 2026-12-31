@@ -170,6 +170,7 @@ pub enum VaultError {
     GraphKeyAbsent(String),
     Random,
     Crypto(String),
+    RevocationList(&'static str),
     /// The kernel refused a certificate request, or the leaf it issued is not the one asked for.
     Issue(String),
     /// An identity key, or the public half the registry holds, is malformed.
@@ -356,6 +357,7 @@ impl std::fmt::Display for VaultError {
             VaultError::GraphKey(why) => write!(f, "the kernel graph key is malformed ({why})"),
             VaultError::Random => write!(f, "the FIPS random generator failed"),
             VaultError::Crypto(e) => write!(f, "a cryptographic operation failed: {e}"),
+            VaultError::RevocationList(why) => write!(f, "the revocation list was refused: {why}"),
             VaultError::Issue(why) => write!(f, "the certificate request failed: {why}"),
             VaultError::IdentityKey(why) => write!(f, "the identity key is malformed ({why})"),
             VaultError::IssuerKey(why) => write!(f, "the issuer key is malformed ({why})"),
@@ -556,6 +558,7 @@ mod tests {
             VaultError::GraphKeyAbsent("no credential".into()),
             VaultError::Random,
             VaultError::Crypto("x".into()),
+            VaultError::RevocationList("over its size cap"),
             VaultError::Issue("refused".into()),
             VaultError::IdentityKey("not hex"),
             VaultError::IssuerKey("not hex"),

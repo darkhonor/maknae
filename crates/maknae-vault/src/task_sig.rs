@@ -424,11 +424,40 @@ mod tests {
                 verify_task(&trust, TRUST_DOMAIN, &agent("suga"), &signed, now())
             };
             assert_eq!(check(&listed), Ok(()), "{k:?}");
-            crl.install(&int.crl(&[&crate::test_pki::identity_serial(&listed)]))
+            crl.install(&crate::encode_list([crate::test_pki::identity_serial(
+                &listed,
+            )
+            .as_slice()]))
                 .unwrap();
             assert_eq!(check(&listed), Err(TaskSignatureError::NotKernel), "{k:?}");
             assert_eq!(check(&unlisted), Ok(()), "{k:?}");
         }
+    }
+
+    #[test]
+    fn a_leaf_whose_der_serial_begins_00_is_refused_once_revoked() {
+        let int =
+            TestCa::new(PlaneKey::MlDsa87).intermediate("int", PlaneKey::MlDsa87.rcgen_algorithm());
+        let crl = crate::Crl::none();
+        let trust = ControlTrust::from_pin(
+            &int.pin(),
+            std::sync::Arc::clone(&crl),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap();
+        let kernel = int.leaf_with_serial(
+            &crate::Plane::Kernel.uri_san(TRUST_DOMAIN),
+            &hex("c3 5a 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e"),
+        );
+        let signed = sign_task(&kernel, task("suga")).unwrap();
+        let check = || verify_task(&trust, TRUST_DOMAIN, &agent("suga"), &signed, now());
+        assert_eq!(check(), Ok(()));
+        let typed = hex("c35a0102030405060708090a0b0c0d0e");
+        crl.install(&crate::encode_list([
+            maknae_proto::cert_serial(&typed).unwrap()
+        ]))
+        .unwrap();
+        assert_eq!(check(), Err(TaskSignatureError::NotKernel));
     }
 
     #[test]

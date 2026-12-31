@@ -7958,7 +7958,7 @@ pub struct AgentAdmission {
     pub launches: Arc<crate::launch_ledger::LaunchLedger>,
     pub launching: crate::launch_order::Launching,
     pub desired: Arc<crate::desired::Desired>,
-    /// The CA's revocation list every leaf this listener admits is checked against.
+    /// The kernel's revocation list every leaf this listener admits is checked against.
     pub crl: Arc<maknae_vault::Crl>,
     pub liveness: Arc<crate::liveness::Liveness>,
     /// `admin.status`'s outgoing-connection lines, as read at start.
@@ -9925,8 +9925,8 @@ struct Reloader<B: maknae_authz_basic::Baseline, E> {
     external: Arc<Vec<String>>,
 }
 
-/// The kernel's revocation list, which every trust it builds checks leaves against: signed by
-/// its issuer over the serials the control layer keeps, at boot and after each revocation.
+/// The kernel's revocation list, which every trust it builds checks leaves against: the serials
+/// the control layer keeps, installed at boot and after each revocation.
 pub(crate) struct Revocation {
     pub(crate) crl: Arc<maknae_vault::Crl>,
     pub(crate) issuer: Arc<crate::issuer::KernelIssuer>,
@@ -10105,7 +10105,7 @@ impl Revocation {
             return;
         }
         self.desired.leaves_changed();
-        if let Err(e) = self.publish(unix_now()) {
+        if let Err(e) = self.publish() {
             journal(format!(
                 "maknaed: crl: a removed agent's leaves are revoked but the list was not published: {e}"
             ));
@@ -10196,7 +10196,7 @@ impl Revocation {
             .into_iter()
             .find(|(listed, _)| listed == serial)
             .map_or(ends, |(_, revoked)| revoked.until);
-        let unlisted = self.publish(now).err().map(|e| e.to_string());
+        let unlisted = self.publish().err().map(|e| e.to_string());
         let mut reason = revoked(until);
         if let Some(why) = &unsaved {
             reason.push_str(&format!("; its save is not confirmed: {why}"));
@@ -10314,7 +10314,7 @@ impl Revocation {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The next publish signals `entered` once its list is signed, then waits for `release`.
+    /// The next publish signals `entered` once its list is encoded, then waits for `release`.
     #[cfg(test)]
     pub(crate) fn park_before_install(
         &self,
@@ -10324,21 +10324,21 @@ impl Revocation {
         *self.parked.lock().unwrap() = Some((entered, release));
     }
 
-    /// Signs and installs a list of every stored revocation, at `now`; one publish at a time,
-    /// so a list read earlier is never installed over one read later.
-    pub(crate) fn publish(&self, now: u64) -> Result<(), maknae_crypto::ca::CaError> {
+    /// Installs a list of every stored revocation; one publish at a time, so a list read earlier
+    /// is never installed over one read later.
+    pub(crate) fn publish(&self) -> Result<(), maknae_vault::VaultError> {
         // Guards no data: a panic mid-publish leaves the last installed list in place.
         let _one = self
             .publishing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let revoked: Vec<(Vec<u8>, u64)> = self
+        let revoked: Vec<Vec<u8>> = self
             .desired
             .revoked()
             .into_iter()
-            .map(|(serial, revoked)| (serial, revoked.at))
+            .map(|(serial, _)| serial)
             .collect();
-        let der = self.issuer.list(&revoked, now)?;
+        let list = maknae_vault::encode_list(revoked.iter().map(Vec::as_slice));
         #[cfg(test)]
         if let Some((entered, release)) = self.parked.lock().unwrap().take() {
             let _ = entered.send(());
@@ -10346,16 +10346,14 @@ impl Revocation {
         }
         #[cfg(test)]
         if self.refusing.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(maknae_crypto::ca::CaError::Encode(
-                "the test refuses the list".into(),
+            return Err(maknae_vault::VaultError::RevocationList(
+                "the test refuses the list",
             ));
         }
-        self.crl
-            .install(&der)
-            .map_err(|e| maknae_crypto::ca::CaError::Encode(e.to_string()))?;
+        self.crl.install(&list)?;
         journal(format!(
             "maknaed: crl: a new revocation list is installed: {} entries",
-            revoked.len()
+            self.crl.entries().unwrap_or_default()
         ));
         if self
             .presented
@@ -14658,7 +14656,7 @@ async fn boot_after_sink(
         .record_revocations(sink.as_ref(), &graph_ctx, AUDIT_APPEND_TIMEOUT)
         .await;
     revocation
-        .publish(unix_now())
+        .publish()
         .map_err(|e| RunError::Other(format!("the revocation list: {e}")))?;
     // Retained (not `let _`, codex round-5 P1): the serve loop selects on this handle
     // alongside the accept path and shutdown, so a supervisor exit (rotation retry window
@@ -34922,7 +34920,6 @@ pub(crate) mod journal_capture {
 mod revocation_tests {
     use super::*;
     use crate::desired::{Desired, Initiator, MemControl};
-    use maknae_vault::test_pki::listed;
 
     impl<F: Fn() -> Option<Vec<u8>> + Send + Sync> Presenting for F {
         fn serial(&self) -> Option<Vec<u8>> {
@@ -34951,15 +34948,14 @@ mod revocation_tests {
     const OWN_LEAF: &str = "maknaed: crl: the revocation list names the kernel's own leaf";
 
     #[test]
-    fn a_boot_installs_a_list_of_the_stored_revocations() {
+    fn publish_lists_every_stored_revocation_and_needs_no_issuer() {
         let mem = MemControl::default();
         let until = unix_now() + 3_600;
         let earlier = Desired::over(&mem, 1).unwrap();
-        earlier.revoke(vec![0x0a; 16], until, Initiator::Person);
+        earlier.revoke(vec![0x0b; 16], until, Initiator::Person);
         earlier.save().unwrap();
-        earlier.revoke(vec![0x0b; 16], until, Initiator::Kernel);
+        earlier.revoke(vec![0x0a; 16], until, Initiator::Kernel);
         earlier.save().unwrap();
-        let stored = earlier.revoked();
         let r = Revocation::new(
             maknae_vault::Crl::none(),
             issuer(),
@@ -34968,17 +34964,11 @@ mod revocation_tests {
             Arc::new(crate::issue_socket::NoKeys),
         );
         let from = mark();
-        let now = unix_now();
-        r.publish(now).unwrap();
-        let der = r.crl.der().expect("a list is installed");
-        let got = listed(&der);
-        assert_eq!(got.this_update, now as i64);
+        r.publish().unwrap();
         assert_eq!(
-            got.revoked,
-            stored
-                .iter()
-                .map(|(serial, at)| (serial.clone(), at.at as i64))
-                .collect::<Vec<_>>()
+            r.crl.bytes().as_deref(),
+            Some(&[&[0, 0, 0, 2, 16][..], &[0x0a; 16], &[16], &[0x0b; 16]].concat()[..]),
+            "the stored serials, in order, and nothing signed"
         );
         assert!(r.crl.lists(&[0x0a; 16]) && r.crl.lists(&[0x0b; 16]));
         assert_eq!(
@@ -35014,11 +35004,11 @@ mod revocation_tests {
         );
         desired.revoke(vec![0x0c; 16], now + 3_600, Initiator::Person);
         let from = mark();
-        r.publish(now).unwrap();
+        r.publish().unwrap();
         assert!(journaled(from, OWN_LEAF).is_empty(), "another serial");
         desired.revoke(newer.serial.clone(), now + 3_600, Initiator::Person);
         let from = mark();
-        r.publish(now).unwrap();
+        r.publish().unwrap();
         assert!(r.crl.lists(&newer.serial));
         assert!(
             journaled(from, OWN_LEAF).is_empty(),
@@ -35026,7 +35016,7 @@ mod revocation_tests {
         );
         desired.revoke(presented.serial.clone(), now + 3_600, Initiator::Person);
         let from = mark();
-        r.publish(now).unwrap();
+        r.publish().unwrap();
         assert!(r.crl.lists(&presented.serial));
         assert_eq!(
             journaled(from, OWN_LEAF),
@@ -35043,7 +35033,7 @@ mod revocation_tests {
             Arc::new(crate::issue_socket::NoKeys),
         );
         let from = mark();
-        none.publish(now).unwrap();
+        none.publish().unwrap();
         assert!(journaled(from, OWN_LEAF).is_empty(), "no leaf is presented");
     }
 
@@ -35187,7 +35177,7 @@ mod revocation_tests {
         let third = started(&control, key(b"second"));
         let new = stored_leaf(&third, PlaneSubject::Agent(hobi), b"second");
         third.1.revoke_departed(&enrolled);
-        third.1.publish(unix_now()).unwrap();
+        third.1.publish().unwrap();
         assert!(old.iter().all(|serial| third.1.crl.lists(serial)));
         assert!(!third.1.crl.lists(&new));
     }
@@ -35607,7 +35597,7 @@ mod revocation_tests {
         let now = unix_now();
         let first = {
             let r = Arc::clone(&r);
-            std::thread::spawn(move || r.publish(now).unwrap())
+            std::thread::spawn(move || r.publish().unwrap())
         };
         entered.recv().unwrap();
         assert!(
@@ -35615,14 +35605,14 @@ mod revocation_tests {
                 r.publishing.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             ),
-            "a signed list is installed before another publish reads the serials"
+            "a list is installed before another publish reads the serials"
         );
         let serial = vec![0x5a; 16];
         desired.revoke(serial.clone(), now + 3_600, Initiator::Kernel);
         release.send(()).unwrap();
         first.join().unwrap();
         assert!(!r.crl.lists(&serial), "the first list was read before it");
-        r.publish(now).unwrap();
+        r.publish().unwrap();
         assert!(r.crl.lists(&serial));
     }
 
@@ -38285,9 +38275,14 @@ mod agent_listener_tests {
         *serial = [0x5e; 20].to_vec();
         let mut hobi = knock.with(peer, HOBI_UID, 1 << 16);
         assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
-        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
-        agents.crl.install(&ca.crl(&[&[0x5f; 20]])).unwrap();
-        agents.crl.install(&ca.crl(&[&[0x5e; 20]])).unwrap();
+        agents
+            .crl
+            .install(&maknae_vault::encode_list([&[0x5f; 20][..]]))
+            .unwrap();
+        agents
+            .crl
+            .install(&maknae_vault::encode_list([&[0x5e; 20][..]]))
+            .unwrap();
         loop {
             match next_down(&mut hobi).await {
                 Some(maknae_proto::ControlDown::CrlPart(_)) => {}
@@ -39867,8 +39862,6 @@ mod agent_listener_tests {
             let agents = admission(&fx);
             let state = fx.reloader.desired.agent(&hobi(), HOBI_UID).unwrap();
             let session = crate::session::SessionRecord::for_test(HOBI_UID, None);
-            let ca =
-                maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
             let serials: Vec<[u8; 20]> = (0u16..600)
                 .map(|n| {
                     let mut s = [0x40; 20];
@@ -39876,7 +39869,7 @@ mod agent_listener_tests {
                     s
                 })
                 .collect();
-            let der = ca.crl(&serials.iter().map(|s| s.as_slice()).collect::<Vec<_>>());
+            let der = maknae_vault::encode_list(serials.iter().map(|s| s.as_slice()));
             session.revocation.install(&der).unwrap();
             let gate = agent_gate(Arc::default());
             let cfg = maknae_config::transport_from_section(None).unwrap();
@@ -42528,19 +42521,19 @@ mod task_sweep_tests {
             unix_now() + 3_600,
             crate::desired::Initiator::Person,
         );
-        r.publish(unix_now()).unwrap();
+        r.publish().unwrap();
         let mut parts = maknae_vault::CrlParts::default();
         let sent = loop {
             match down::<StandingDown>(&mut egress).await {
                 StandingDown::CrlPart(p) => {
-                    if let Some(der) = parts.push(p.index, p.last, &p.bytes.0) {
-                        break der;
+                    if let Some(list) = parts.push(p.index, p.last, &p.bytes.0) {
+                        break list;
                     }
                 }
                 StandingDown::State(_) | StandingDown::Beat { .. } => {}
             }
         };
-        assert_eq!(r.crl.der().as_deref(), Some(sent.as_slice()));
+        assert_eq!(r.crl.bytes().as_deref(), Some(sent.as_slice()));
         let held = maknae_vault::Crl::none();
         held.install(&sent).unwrap();
         assert!(held.lists(&serial));
@@ -44097,6 +44090,53 @@ mod cert_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leaf_whose_der_serial_begins_00_is_refused_once_revoked() {
+        use maknae_vault::task_sig::{sign_task, verify_task, TaskSignatureError};
+        let fx = revoking("cert-revoke-high-bit").await;
+        let printed = "c35a0102030405060708090a0b0c0d0e";
+        let serial: Vec<u8> = (0..printed.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&printed[at..at + 2], 16).unwrap())
+            .collect();
+        let key = maknae_crypto::plane_key::PlaneKey::MlDsa87;
+        let int =
+            maknae_vault::test_pki::TestCa::new(key).intermediate("int", key.rcgen_algorithm());
+        let domain = maknae_vault::test_pki::TRUST_DOMAIN;
+        let kernel = int.leaf_with_serial(&maknae_vault::Plane::Kernel.uri_san(domain), &serial);
+        let leaf = maknae_vault::test_pki::identity_leaf_der(&kernel);
+        assert_eq!(&leaf[15..17], &[0x00, 0xc3], "its DER serial begins 00 c3");
+        let trust = maknae_vault::ControlTrust::from_pin(
+            &int.pin(),
+            Arc::clone(&fx.reloader.revocation.crl),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap();
+        let task = |to: &str| maknae_proto::TaskObject {
+            schema: maknae_proto::TASK_SCHEMA.into(),
+            version: maknae_proto::TASK_VERSION,
+            task_id: maknae_proto::TaskId([9; 16]),
+            tasker: maknae_proto::Tasker::Uid(1000),
+            parent: None,
+            agent: to.into(),
+            ask: maknae_proto::Ask::Prompt {
+                prompt: maknae_proto::SecretText::new(String::from("sentinel-913")),
+            },
+            labels: maknae_proto::Labels {},
+            bindings: vec![],
+            reach: vec![],
+        };
+        let signed = sign_task(&kernel, task("hobi")).unwrap();
+        let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+        let now = maknae_io::now_since_epoch().unwrap();
+        let check = || verify_task(&trust, domain, &hobi, &signed, now);
+        assert_eq!(check(), Ok(()));
+
+        let (answer, _) = ask(&fx, ROOT, &serial).await;
+        revoked_until(&answer);
+        assert_eq!(check(), Err(TaskSignatureError::NotKernel));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_serial_of_no_bytes_or_over_twenty_is_refused_and_nothing_is_listed() {
         let fx = revoking("cert-revoke-bounds").await;
         for (serial, len) in [(vec![], 0), (vec![0; 3], 0), (vec![0x11; 21], 21)] {
@@ -44312,7 +44352,7 @@ mod cert_tests {
             )
         );
         let until = stored(&fx, &serial).expect("the revocation is stored");
-        let refused = maknae_crypto::ca::CaError::Encode("the test refuses the list".into());
+        let refused = maknae_vault::VaultError::RevocationList("the test refuses the list");
         let hex = lower_hex(&serial);
         assert_eq!(
             outcomes(&records),

@@ -1001,9 +1001,10 @@ fn a_member_given_a_crl_refuses_a_listed_kernel_leaf_at_its_next_handshake() {
     let pki = Pki::new();
     let (journal, _seen) = lines();
     let kernel = pki.kernel();
-    let listed = pki
-        .int
-        .crl(&[&maknae_vault::test_pki::serial(kernel.0[0].as_ref())]);
+    let listed =
+        maknae_vault::encode_list(
+            [maknae_vault::test_pki::serial(kernel.0[0].as_ref()).as_slice()],
+        );
     let rt = runtime();
     rt.block_on(async {
         let dir = tempfile::tempdir_in("/tmp").unwrap();

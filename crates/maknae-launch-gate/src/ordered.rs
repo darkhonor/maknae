@@ -313,7 +313,7 @@ fn held_reply(outcome: &HeldLaunch) -> RunDown {
 }
 
 impl OrderServer {
-    /// `crl` is the CA's list the kernel's standing session fills, and the order listener's
+    /// `crl` is the revocation list the kernel's standing session fills, and the order listener's
     /// trust checks the kernel's leaf against.
     pub fn new(
         orders: Arc<dyn Orders>,

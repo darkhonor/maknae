@@ -1497,9 +1497,8 @@ mod tests {
             PlaneKey::MlDsa87,
             None,
         );
-        let listed = rig
-            .int
-            .crl(&[&maknae_vault::test_pki::identity_serial(&leaf)]);
+        let listed =
+            maknae_vault::encode_list([maknae_vault::test_pki::identity_serial(&leaf).as_slice()]);
         kernel.install_identity_for_test(leaf);
         let pin = rig.int.pin();
         let dialer = ControlTrust::from_pin(

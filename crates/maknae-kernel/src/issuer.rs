@@ -1,6 +1,6 @@
-//! The kernel's own issuer: it signs every component's leaf and the revocation list.
+//! The kernel's own issuer: it signs every component's leaf.
 use maknae_audit_append::{AuditEmit, AuditRecord, SessionIds};
-use maknae_crypto::ca::{CaError, Issuer, Leaf, RevocationList, Signed, Validity};
+use maknae_crypto::ca::{CaError, Issuer, Leaf, Signed, Validity};
 use maknae_graph::control::Issued;
 use maknae_vault::standing::BoxFuture;
 use maknae_vault::{IssuerKeySource, LeafSource, Plane, PlaneSubject, VaultError};
@@ -13,7 +13,7 @@ pub(crate) const ISSUE_ACTION: &str = "cert.issue";
 pub(crate) const REVOKE_ACTION: &str = "cert.revoke";
 const AGENT_LEAF: Duration = Duration::from_secs(3_600);
 const MEMBER_LEAF: Duration = Duration::from_secs(259_200);
-/// How long a revocation list is good for: the longest a leaf lives.
+/// How long a serial the kernel does not hold stays revoked: the longest a leaf lives.
 pub(crate) const LIST_LIFETIME: u64 = 259_200;
 /// How long a leaf is kept past its end, the margin a stored revocation is kept by.
 const HELD_PAST_END: u64 = crate::desired::REVOKED_KEPT_SECS;
@@ -271,19 +271,6 @@ impl KernelIssuer {
         held.filter(|leaf| which(leaf)).cloned().collect()
     }
 
-    /// A list naming each serial in `revoked` at the time it was revoked, signed at `now`.
-    pub(crate) fn list(&self, revoked: &[(Vec<u8>, u64)], now: u64) -> Result<Vec<u8>, CaError> {
-        let entries: Vec<(&[u8], u64)> = revoked
-            .iter()
-            .map(|(serial, at)| (serial.as_slice(), *at))
-            .collect();
-        self.issuer.sign_crl(&RevocationList {
-            this_update: now,
-            next_update: now.saturating_add(LIST_LIFETIME),
-            revoked: &entries,
-        })
-    }
-
     fn leaves(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Vec<Held>>> {
         self.held.lock()
     }
@@ -485,7 +472,7 @@ mod tests {
     use maknae_crypto::rustls;
     use maknae_crypto::rustls::client::danger::ServerCertVerifier;
     use maknae_crypto::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-    use maknae_vault::test_pki::{listed, uri_sans, validity, Listed};
+    use maknae_vault::test_pki::{uri_sans, validity};
     use maknae_vault::{Audience, Plane, PlaneSubject};
 
     const TD: &str = "dev-01";
@@ -947,27 +934,5 @@ mod tests {
             )),
             "{refused}"
         );
-    }
-
-    #[test]
-    fn the_list_names_every_serial_given_with_its_time_and_is_due_in_seventy_two_hours() {
-        maknae_crypto::init().unwrap();
-        let issuer = issuer();
-        let now = crate::run::unix_now();
-        let der = issuer
-            .list(&[(vec![0x11; 16], 1_000), (vec![0x22; 16], now)], now)
-            .unwrap();
-        assert_eq!(
-            listed(&der),
-            Listed {
-                this_update: now as i64,
-                next_update: Some(now as i64 + 259_200),
-                revoked: vec![(vec![0x11; 16], 1_000), (vec![0x22; 16], now as i64)],
-            }
-        );
-        assert!(listed(&issuer.list(&[], now).unwrap()).revoked.is_empty());
-        let held = maknae_vault::Crl::none();
-        held.install(&der).unwrap();
-        assert!(held.lists(&[0x11; 16]) && held.lists(&[0x22; 16]));
     }
 }

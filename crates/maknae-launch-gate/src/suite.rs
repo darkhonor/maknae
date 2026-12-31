@@ -225,10 +225,11 @@ impl Rig {
         )
     }
 
-    /// The CA's list naming the leaf the rig signs as the kernel with.
+    /// The kernel's list naming the leaf the rig signs as the kernel with.
     pub fn listing_the_kernel(&self) -> Vec<u8> {
-        self.ca
-            .crl(&[&maknae_vault::test_pki::identity_serial(&self.kernel)])
+        maknae_vault::encode_list(
+            [maknae_vault::test_pki::identity_serial(&self.kernel).as_slice()],
+        )
     }
 
     pub fn open_fed_gate(&self) -> Result<(Arc<Gate>, crate::StopFeed), GateError> {

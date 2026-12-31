@@ -86,9 +86,12 @@ pub(crate) fn whole_certificate(der: &[u8]) -> Option<X509Certificate<'_>> {
     }
 }
 
+/// The leaf's serial in [`maknae_proto::cert_serial`]'s form, the one form a revocation lists.
 pub(crate) fn leaf_serial(der: &[u8]) -> Result<Vec<u8>, VerifyError> {
     let cert = whole_certificate(der).ok_or(VerifyError::ParseError)?;
-    Ok(cert.tbs_certificate.raw_serial().to_vec())
+    maknae_proto::cert_serial(cert.tbs_certificate.raw_serial())
+        .map(<[u8]>::to_vec)
+        .ok_or(VerifyError::ParseError)
 }
 
 pub fn leaf_not_after(der: &[u8]) -> Result<SystemTime, VerifyError> {
@@ -142,6 +145,41 @@ mod tests {
             leaf_not_after(&trailing),
             Err(VerifyError::ParseError)
         ));
+    }
+
+    fn leaf_serialled(serial: &[u8]) -> Vec<u8> {
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params.serial_number = Some(rcgen::SerialNumber::from_slice(serial));
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        params.self_signed(&key).unwrap().der().as_ref().to_vec()
+    }
+
+    fn der_serial(der: &[u8]) -> Vec<u8> {
+        whole_certificate(der)
+            .unwrap()
+            .tbs_certificate
+            .raw_serial()
+            .to_vec()
+    }
+
+    #[test]
+    fn a_leafs_serial_is_read_without_its_leading_zero_byte() {
+        let high = [0xc3; 20];
+        let der = leaf_serialled(&high);
+        assert_eq!(der_serial(&der), [&[0x00][..], &high].concat());
+        assert_eq!(leaf_serial(&der), Ok(high.to_vec()));
+        let low = leaf_serialled(&[0x05, 0x00, 0xab]);
+        assert_eq!(der_serial(&low), [0x05, 0x00, 0xab]);
+        assert_eq!(leaf_serial(&low), Ok(vec![0x05, 0x00, 0xab]));
+        for none in [&[0x00][..], &[0x05; 21]] {
+            let der = leaf_serialled(none);
+            assert_eq!(der_serial(&der), none);
+            assert_eq!(
+                leaf_serial(&der),
+                Err(VerifyError::ParseError),
+                "{none:02x?}"
+            );
+        }
     }
 
     #[test]

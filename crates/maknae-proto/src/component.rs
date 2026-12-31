@@ -6,7 +6,7 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 
 pub const REPORT_TEXT_MAX: usize = 512;
 pub const COMPONENT_FRAME_MAX: usize = 1024;
-/// Room for a person's state or one part of the CA's revocation list.
+/// Room for a person's state or one part of the kernel's revocation list.
 pub const COMPONENT_REPLY_MAX: usize = COMPONENT_FRAME_MAX + desired::CRL_PART_MAX;
 pub const COMPONENT_SOCKET: &str = "/run/maknae/component.sock";
 

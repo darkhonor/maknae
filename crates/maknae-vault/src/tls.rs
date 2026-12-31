@@ -3,18 +3,16 @@
 //! leaves the crate: the `CertifiedKey` is built here from the `pub(crate)` key accessor.
 use crate::peer_auth::SanIdentity;
 use crate::resolver::PlaneCertResolver;
-use crate::{ControlTrust, Crl, PeerAuth, PlaneClient, PlaneIdentity, SanRule, VaultError};
+use crate::{ControlTrust, PeerAuth, PlaneClient, PlaneIdentity, SanRule, VaultError};
 use maknae_crypto::assert_fips_provider;
 use maknae_crypto::rustls::client::Resumption;
-use maknae_crypto::rustls::pki_types::{
-    CertificateDer, CertificateRevocationListDer, PrivateKeyDer,
-};
+use maknae_crypto::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use maknae_crypto::rustls::server::NoServerSessionStorage;
 use maknae_crypto::rustls::sign::CertifiedKey;
 use maknae_crypto::rustls::{client, server, ClientConfig, ConfigBuilder, ServerConfig};
 use maknae_crypto::tls::{
     client_cert_verifier_builder, server_cert_verifier_builder, ClientVerifierHandle, Policy,
-    ServerVerifierBuilder, ServerVerifierHandle,
+    ServerVerifierHandle,
 };
 use std::sync::Arc;
 
@@ -34,21 +32,11 @@ pub(crate) fn pem_chain_to_der(
     Ok(out)
 }
 
-fn revocation_list(crl: &Crl) -> Option<CertificateRevocationListDer<'static>> {
-    crl.der()
-        .map(|der| CertificateRevocationListDer::from(der.to_vec()))
-}
-
-fn server_verifier_over(
-    builder: ServerVerifierBuilder,
-    crl: &Crl,
-    rule: SanRule,
-) -> Result<Arc<ServerVerifierHandle>, VaultError> {
-    builder
-        .with_crls(revocation_list(crl))
-        .with_peer_identity(Arc::new(SanIdentity(rule)))
-        .build()
-        .map_err(|e| VaultError::Handshake(format!("server verifier: {e}")))
+fn identity(trust: &ControlTrust, rule: SanRule) -> Arc<SanIdentity> {
+    Arc::new(SanIdentity {
+        rule,
+        crl: trust.crl(),
+    })
 }
 
 pub(crate) fn certified_key_from_identity(
@@ -92,11 +80,10 @@ fn client_verifier(
     trust: &ControlTrust,
     rule: Option<SanRule>,
 ) -> Result<Arc<ClientVerifierHandle>, VaultError> {
-    let builder = client_cert_verifier_builder(trust.roots(), &trust.policy().tls)?
-        .with_crls(revocation_list(&trust.crl()));
+    let builder = client_cert_verifier_builder(trust.roots(), &trust.policy().tls)?;
     let builder = match rule {
         None => builder.allow_unauthenticated(),
-        Some(rule) => builder.with_peer_identity(Arc::new(SanIdentity(rule))),
+        Some(rule) => builder.with_peer_identity(identity(trust, rule)),
     };
     builder
         .build()
@@ -177,8 +164,10 @@ pub(crate) fn control_server_verifier(
     trust: &ControlTrust,
     accept: SanRule,
 ) -> Result<Arc<ServerVerifierHandle>, VaultError> {
-    let builder = server_cert_verifier_builder(trust.roots(), &trust.policy().tls)?;
-    server_verifier_over(builder, &trust.crl(), accept)
+    server_cert_verifier_builder(trust.roots(), &trust.policy().tls)?
+        .with_peer_identity(identity(trust, accept))
+        .build()
+        .map_err(|e| VaultError::Handshake(format!("server verifier: {e}")))
 }
 
 fn without_resumption(mut config: ServerConfig) -> ServerConfig {

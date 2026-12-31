@@ -71,8 +71,7 @@ impl TestCa {
         }
     }
 
-    /// A CA certificate with its own subject, issued by this one, for signing certificates
-    /// and CRLs as Vault's intermediate is.
+    /// A CA certificate with its own subject, issued by this one, for signing certificates.
     pub fn intermediate(&self, cn: &str, alg: &'static rcgen::SignatureAlgorithm) -> Self {
         let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -179,13 +178,50 @@ impl TestCa {
             .to_vec()
     }
 
+    /// An ML-DSA-87 leaf for `uri` whose serial is `serial`, as rcgen encodes it: a first byte
+    /// at or over `0x80` gains a leading zero byte in the certificate.
+    pub fn leaf_with_serial(&self, uri: &str, serial: &[u8]) -> PlaneIdentity {
+        let (leaf_pem, kp) = self.issue_with(uri, &rcgen::PKCS_ML_DSA_87, None, Some(serial));
+        PlaneIdentity::from_parts_for_test(
+            PlaneKey::MlDsa87,
+            leaf_pem,
+            vec![self.pem.clone()],
+            maknae_io::MaknaeSecretBytes::new(kp.serialize_der().into()).unwrap(),
+        )
+    }
+
+    /// [`TestCa::leaf_with_serial`]'s leaf as the chain `[leaf, self]`, DER, and its PKCS#8 key.
+    pub fn leaf_der_with_serial(
+        &self,
+        uri: &str,
+        serial: &[u8],
+    ) -> (
+        Vec<maknae_crypto::rustls::pki_types::CertificateDer<'static>>,
+        Vec<u8>,
+    ) {
+        let (pem, kp) = self.issue_with(uri, &rcgen::PKCS_ML_DSA_87, None, Some(serial));
+        let leaf = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+        (vec![leaf, self.der.clone().into()], kp.serialize_der())
+    }
+
     fn issue(
         &self,
         uri: &str,
         alg: &'static rcgen::SignatureAlgorithm,
         years: Option<Years>,
     ) -> (String, rcgen::KeyPair) {
+        self.issue_with(uri, alg, years, None)
+    }
+
+    fn issue_with(
+        &self,
+        uri: &str,
+        alg: &'static rcgen::SignatureAlgorithm,
+        years: Option<Years>,
+        serial: Option<&[u8]>,
+    ) -> (String, rcgen::KeyPair) {
         let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
+        p.serial_number = serial.map(rcgen::SerialNumber::from_slice);
         p.distinguished_name = rcgen::DistinguishedName::new();
         p.subject_alt_names = vec![rcgen::SanType::URI(uri.try_into().unwrap())];
         if let Some((from, to)) = years {
@@ -195,19 +231,6 @@ impl TestCa {
         let kp = rcgen::KeyPair::generate_for(alg).unwrap();
         let issuer = rcgen::Issuer::from_params(&self.params, &*self.kp);
         (p.signed_by(&kp, &issuer).unwrap().pem(), kp)
-    }
-
-    /// A complete CRL this CA signs, listing `serials`, current from 2020 to 2100.
-    pub fn crl(&self, serials: &[&[u8]]) -> Vec<u8> {
-        self.sign_crl(&crl_params(serials, (2020, 2100)))
-    }
-
-    pub fn sign_crl(&self, params: &rcgen::CertificateRevocationListParams) -> Vec<u8> {
-        params
-            .signed_by(&rcgen::Issuer::from_params(&self.params, &*self.kp))
-            .unwrap()
-            .der()
-            .to_vec()
     }
 
     pub fn kernel(&self, alg: PlaneKey, years: Option<Years>) -> PlaneIdentity {
@@ -322,26 +345,6 @@ impl rcgen::PublicKeyData for RawKey<'_> {
     }
 }
 
-/// A CRL's contents: `serials` revoked, updated in the first year and due in the second.
-pub fn crl_params(serials: &[&[u8]], (from, to): Years) -> rcgen::CertificateRevocationListParams {
-    rcgen::CertificateRevocationListParams {
-        this_update: rcgen::date_time_ymd(from, 1, 1),
-        next_update: rcgen::date_time_ymd(to, 1, 1),
-        crl_number: rcgen::SerialNumber::from(1u64),
-        issuing_distribution_point: None,
-        revoked_certs: serials
-            .iter()
-            .map(|serial| rcgen::RevokedCertParams {
-                serial_number: rcgen::SerialNumber::from_slice(serial),
-                revocation_time: rcgen::date_time_ymd(from, 1, 1),
-                reason_code: None,
-                invalidity_date: None,
-            })
-            .collect(),
-        key_identifier_method: rcgen::KeyIdMethod::Sha256,
-    }
-}
-
 fn root_params() -> rcgen::CertificateParams {
     let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -353,11 +356,9 @@ pub fn certificate_pem(der: &[u8]) -> String {
     crate::ca::certificate_pem(der)
 }
 
-/// The serial number of a certificate, as its DER encodes it.
+/// The serial number of a certificate, in [`maknae_proto::cert_serial`]'s form.
 pub fn serial(der: &[u8]) -> Vec<u8> {
-    use x509_parser::prelude::FromDer;
-    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der).unwrap();
-    cert.tbs_certificate.raw_serial().to_vec()
+    crate::verify::leaf_serial(der).unwrap()
 }
 
 /// The raw public key a certificate certifies.
@@ -407,29 +408,6 @@ pub fn validity(der: &[u8]) -> (u64, u64) {
         v.not_before.timestamp() as u64,
         v.not_after.timestamp() as u64,
     )
-}
-
-/// A revocation list's contents.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Listed {
-    pub this_update: i64,
-    pub next_update: Option<i64>,
-    /// Each serial and its revocation time.
-    pub revoked: Vec<(Vec<u8>, i64)>,
-}
-
-pub fn listed(crl_der: &[u8]) -> Listed {
-    use x509_parser::prelude::FromDer;
-    let (_, crl) =
-        x509_parser::revocation_list::CertificateRevocationList::from_der(crl_der).unwrap();
-    Listed {
-        this_update: crl.last_update().timestamp(),
-        next_update: crl.next_update().map(|t| t.timestamp()),
-        revoked: crl
-            .iter_revoked_certificates()
-            .map(|r| (r.raw_serial().to_vec(), r.revocation_date.timestamp()))
-            .collect(),
-    }
 }
 
 /// The serial number of an identity's leaf.

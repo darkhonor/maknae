@@ -2106,7 +2106,8 @@ mod tests {
             })
             .await
             .expect("the session is open");
-            crl.install(&int.crl(&[&listed])).unwrap();
+            crl.install(&maknae_vault::encode_list([listed.as_slice()]))
+                .unwrap();
             let ended = tokio::time::timeout(within, async {
                 loop {
                     if read_framed::<StandingDown, _>(&mut session).await.is_err() {
