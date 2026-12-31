@@ -3,7 +3,7 @@
 use super::agent::{dedup, io_error, is_not_found, AgentState};
 use super::agent_access::Run;
 use super::artifact_table::{self, Artifact, ContentKind};
-use super::artifact_write;
+use super::artifact_write::{self, OwnerResolver};
 use super::egress_minting::{root_anchor, try_restart, AsOwner};
 use super::secret_slot::{self, SecretSlot};
 use super::EnrollError;
@@ -19,6 +19,46 @@ const LABEL: &str = "maknaed";
 const DROP_IN: &str = "50-vault-ca.conf";
 const SMALL_FILE: u64 = 64 * 1024;
 const VAULT_CA_COPY: &str = "/etc/maknae/tls/vault-ca.crt";
+const HTTPS_PORT: u16 = 443;
+
+/// The host and port of an `https` URL, the port 443 when the URL names none.
+pub(crate) fn origin(url: &str) -> Option<(String, u16)> {
+    let authority = url
+        .strip_prefix("https://")?
+        .split(['/', '?', '#'])
+        .next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.strip_prefix('[').and_then(|a| a.find(']')) {
+        Some(close) => {
+            let (host, rest) = authority.split_at(close + 2);
+            match rest {
+                "" => (host, None),
+                rest => (host, Some(rest.strip_prefix(':')?)),
+            }
+        }
+        None => match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let port = match port {
+        Some(port) => port.parse().ok()?,
+        None => HTTPS_PORT,
+    };
+    Some((host.to_ascii_lowercase(), port))
+}
+
+fn same_url(a: &str, b: &str) -> bool {
+    match (origin(a), origin(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.trim_end_matches('/') == b.trim_end_matches('/'),
+    }
+}
 
 /// The Vault that holds `maknaed`'s login.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,8 +82,7 @@ impl LoginVault {
     }
 
     fn is(&self, other: &LoginVault) -> bool {
-        self.url.trim_end_matches('/') == other.url.trim_end_matches('/')
-            && self.namespace == other.namespace
+        same_url(&self.url, &other.url) && self.namespace == other.namespace
     }
 
     /// The CA file enroll trusts this Vault with: `--vault-ca` when the file is the copy this
@@ -64,9 +103,10 @@ fn named(url: &str, namespace: Option<&str>) -> String {
     }
 }
 
-/// The Vault of `--vault-url` is the CA's when the URLs match and the CA names no namespace.
+/// The Vault of `--vault-url` is the CA's when both name the same host and port and the CA names
+/// no namespace.
 pub(crate) fn same_vault(enroll_url: &str, ca_url: &str, ca_namespace: Option<&str>) -> bool {
-    ca_namespace.is_none() && enroll_url.trim_end_matches('/') == ca_url.trim_end_matches('/')
+    ca_namespace.is_none() && same_url(enroll_url, ca_url)
 }
 
 /// The record of `maknaed`'s login: the accessors, and the Vault they are in.
@@ -134,14 +174,20 @@ fn field<'a>(doc: &'a Value, key: &str) -> Option<&'a Value> {
     }
 }
 
+/// What enroll asks of the Vault that holds `maknaed`'s login.
 pub(crate) trait DaemonOps {
     async fn read_role_id(&self, mount: &str) -> Result<String, EnrollError>;
     async fn mint(&self, mount: &str) -> Result<(MaknaeSecret, String), EnrollError>;
     async fn list_accessors(&self, mount: &str) -> Result<Vec<String>, EnrollError>;
     async fn destroy(&self, mount: &str, accessor: &str) -> Result<(), EnrollError>;
     async fn role_exists(&self, mount: &str) -> Result<bool, EnrollError>;
-    async fn seal(&self, secret: &MaknaeSecret, custody: &Path) -> Result<(), EnrollError>;
-    /// Removes what holds the SecretID outside its custody file: the keychain item on macOS.
+}
+
+/// Where this host holds `maknaed`'s SecretID.
+pub(crate) trait DaemonCustody {
+    /// Replaces the custody whole, so a failure leaves the earlier one as it was.
+    async fn seal(&self, secret: &MaknaeSecret, files: &DaemonFiles) -> Result<(), EnrollError>;
+    /// Removes what holds the SecretID outside its custody file: the keychain items on macOS.
     async fn forget(&self) -> Result<(), EnrollError>;
 }
 
@@ -179,24 +225,33 @@ impl DaemonFiles {
         }
     }
 
-    fn custody_leaf(&self) -> PathBuf {
-        leaf(&row(ContentKind::SealedDaemonSecretId, self.macos))
+    fn custody_row(&self) -> Artifact {
+        row(ContentKind::SealedDaemonSecretId, self.macos)
     }
 
     pub(crate) fn custody_path(&self) -> PathBuf {
-        self.private.join(self.custody_leaf())
+        self.private.join(leaf(&self.custody_row()))
     }
 
     fn state_leaf(&self) -> PathBuf {
         leaf(&row(ContentKind::DaemonEnrollState, self.macos))
     }
 
-    fn state_path(&self) -> PathBuf {
+    pub(crate) fn state_path(&self) -> PathBuf {
         self.private.join(self.state_leaf())
+    }
+
+    fn drop_in_path(&self) -> PathBuf {
+        self.units.join(Self::drop_in_dir()).join(DROP_IN)
     }
 
     fn anchor(&self, dir: &Path, mode_mask: u32) -> Result<Option<maknae_io::Anchor>, EnrollError> {
         root_anchor(dir, self.root.uid, mode_mask)
+    }
+
+    fn private_anchor(&self) -> Result<maknae_io::Anchor, EnrollError> {
+        self.anchor(&self.private, 0o027)?
+            .ok_or_else(|| EnrollError::State(format!("{} does not exist", self.private.display())))
     }
 
     fn lock_slot(&self) -> Result<Option<maknae_io::AnchorLock>, EnrollError> {
@@ -212,35 +267,44 @@ impl DaemonFiles {
         })
     }
 
-    pub(crate) fn read_record(&self) -> Result<Option<Record>, EnrollError> {
+    fn read_private(&self, file: &Path, mode_mask: u32) -> Result<Option<Vec<u8>>, EnrollError> {
         let Some(anchor) = self.anchor(&self.private, 0o027)? else {
             return Ok(None);
         };
         let target = TargetRequired {
             owner: Some(self.root.uid),
-            mode_mask: Some(0o077),
+            mode_mask: Some(mode_mask),
             nlink_exactly_one: true,
             regular_file: true,
             max_bytes: Some(SMALL_FILE),
         };
-        let path = self.state_path();
-        match anchor.read(&self.state_leaf(), None, target) {
-            Ok(out) => std::str::from_utf8(&out.value)
-                .map_err(|_| EnrollError::State(format!("{} is not UTF-8", path.display())))
-                .and_then(Record::parse)
-                .map(Some)
-                .map_err(|e| EnrollError::State(format!("{}: {e}", path.display()))),
+        match anchor.read(file, None, target) {
+            Ok(out) => Ok(Some(out.value.to_vec())),
             Err(e) if is_not_found(&e) => Ok(None),
-            Err(e) => Err(io_error(&path, e)),
+            Err(e) => Err(io_error(&self.private.join(file), e)),
         }
     }
 
+    pub(crate) fn read_record(&self) -> Result<Option<Record>, EnrollError> {
+        let path = self.state_path();
+        let Some(bytes) = self.read_private(&self.state_leaf(), 0o077)? else {
+            return Ok(None);
+        };
+        std::str::from_utf8(&bytes)
+            .map_err(|_| EnrollError::State(format!("{} is not UTF-8", path.display())))
+            .and_then(Record::parse)
+            .map(Some)
+            .map_err(|e| EnrollError::State(format!("{}: {e}", path.display())))
+    }
+
+    /// A record with no accessor in it records nothing, so it is removed.
     fn write_record(&self, record: &Record) -> Result<(), EnrollError> {
+        let s = &record.state;
+        if s.live.is_empty() && s.pending.is_empty() && s.retiring.is_empty() {
+            return self.remove_record();
+        }
         let r = row(ContentKind::DaemonEnrollState, self.macos);
-        let anchor = self.anchor(&self.private, 0o027)?.ok_or_else(|| {
-            EnrollError::State(format!("{} does not exist", self.private.display()))
-        })?;
-        anchor
+        self.private_anchor()?
             .publish_owned(
                 &leaf(&r),
                 None,
@@ -252,15 +316,41 @@ impl DaemonFiles {
             .map_err(|e| io_error(&self.state_path(), e))
     }
 
+    /// Publishes the custody by rename, so the earlier one stays whole until the new one is.
+    pub(crate) fn publish_custody(
+        &self,
+        bytes: &[u8],
+        owner: FileOwner,
+    ) -> Result<(), EnrollError> {
+        let r = self.custody_row();
+        let path = self.custody_path();
+        self.private_anchor()?
+            .publish_owned(&leaf(&r), None, bytes, Mode(r.mode), owner)
+            .map_err(|e| io_error(&path, e))?;
+        artifact_write::RELABEL.restorecon(&path);
+        Ok(())
+    }
+
+    /// The keychain item the pointer names, when one does.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn pointer_account(&self) -> Option<&'static str> {
+        let bytes = self
+            .read_private(&leaf(&self.custody_row()), 0o027)
+            .ok()??;
+        let doc = maknae_config::load_str(std::str::from_utf8(&bytes).ok()?).ok()?;
+        maknae_vault::parse_pointer(&doc, maknae_vault::KeychainPlane::Daemon)
+            .ok()
+            .map(|item| item.account)
+    }
+
     fn remove_in(&self, dir: &Path, mode_mask: u32, file: &Path) -> Result<(), EnrollError> {
         let Some(anchor) = self.anchor(dir, mode_mask)? else {
             return Ok(());
         };
-        match anchor.remove(file, None) {
-            Ok(_) => Ok(()),
-            Err(e) if is_not_found(&e) => Ok(()),
-            Err(e) => Err(io_error(&dir.join(file), e)),
-        }
+        anchor
+            .remove(file, None)
+            .map(drop)
+            .map_err(|e| io_error(&dir.join(file), e))
     }
 
     fn remove_record(&self) -> Result<(), EnrollError> {
@@ -288,6 +378,19 @@ impl DaemonFiles {
             .map_err(|e| io_error(&self.units.join(&dir), e))
     }
 
+    /// A drop-in or custody that outlived its record, as a package purge leaves the drop-in.
+    fn leftover(&self) -> Result<bool, EnrollError> {
+        for path in [self.drop_in_path(), self.custody_path()] {
+            if maknae_io::presence(&path).map_err(|e| EnrollError::Io {
+                path: path.clone(),
+                source: e.to_string(),
+            })? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Points the unit at the credential just sealed and restarts it if it runs; on macOS
     /// `maknaed` opens the pointer itself.
     fn activate(&self, run: &dyn Run) -> Result<(), EnrollError> {
@@ -307,13 +410,17 @@ impl DaemonFiles {
     }
 
     /// The unit stops loading the credential before the file goes.
-    async fn deactivate<O: DaemonOps>(&self, ops: &O, run: &dyn Run) -> Result<(), EnrollError> {
+    async fn deactivate<C: DaemonCustody>(
+        &self,
+        custody: &C,
+        run: &dyn Run,
+    ) -> Result<(), EnrollError> {
         if !self.macos {
             self.remove_drop_in()?;
             super::agent_unit::systemctl(run, &["daemon-reload"])?;
         }
-        self.remove_in(&self.private, 0o027, &self.custody_leaf())?;
-        ops.forget().await?;
+        self.remove_in(&self.private, 0o027, &leaf(&self.custody_row()))?;
+        custody.forget().await?;
         if self.macos {
             return Ok(());
         }
@@ -334,16 +441,8 @@ pub(crate) fn drop_in_text() -> String {
 pub(crate) enum DaemonStep {
     Place(DaemonFiles, VaultCaConfig),
     Withdraw(DaemonFiles, Record),
-}
-
-impl DaemonStep {
-    /// The Vault the step reaches.
-    pub(crate) fn vault(&self) -> LoginVault {
-        match self {
-            DaemonStep::Place(_, config) => LoginVault::of(config),
-            DaemonStep::Withdraw(_, record) => record.vault.clone(),
-        }
-    }
+    /// Removes a drop-in or custody no record names.
+    Clean(DaemonFiles),
 }
 
 fn approle(config: &VaultCaConfig) -> (&str, &str) {
@@ -352,8 +451,9 @@ fn approle(config: &VaultCaConfig) -> (&str, &str) {
     }
 }
 
-/// A placement when `tls.internal.ca` is `vault`, the withdrawal of a login a record names when it
-/// is not, otherwise nothing; every refusal comes before anything is written.
+/// A placement when `tls.internal.ca` is `vault`; when it is not, the withdrawal of a recorded
+/// login, or the removal of a drop-in or custody no record names. Refuses before anything is
+/// written.
 pub(crate) fn plan(tls: &TlsConfig, files: DaemonFiles) -> Result<Option<DaemonStep>, EnrollError> {
     let record = files.read_record()?;
     let vault = match tls.internal.ca {
@@ -361,12 +461,24 @@ pub(crate) fn plan(tls: &TlsConfig, files: DaemonFiles) -> Result<Option<DaemonS
         CaChoice::Maknae | CaChoice::CertManager => None,
     };
     let Some(vault) = vault else {
-        return Ok(record.map(|r| DaemonStep::Withdraw(files, r)));
+        return Ok(match record {
+            Some(record) => Some(DaemonStep::Withdraw(files, record)),
+            None if files.leftover()? => Some(DaemonStep::Clean(files)),
+            None => None,
+        });
     };
     if let Some(record) = &record {
         check_recorded(&files, record, vault)?;
     }
     Ok(Some(DaemonStep::Place(files, vault.clone())))
+}
+
+/// The way out of a record whose Vault cannot be reached.
+pub(crate) fn way_out(record: &Path) -> String {
+    format!(
+        "destroy each SecretID it lists by its accessor in the Vault it names, then remove {}",
+        record.display()
+    )
 }
 
 /// A login is placed only in the Vault and on the mount its record names.
@@ -379,34 +491,139 @@ fn check_recorded(
     let at = LoginVault::of(vault);
     if !record.vault.is(&at) {
         return Err(EnrollError::State(format!(
-            "{} records maknaed's login in the Vault at {}, but tls.internal.vault names {}; nothing was changed. Take the login back first: set tls.internal.ca to maknae and run maknae enroll, then set it to vault again and enroll",
+            "{} records maknaed's login in the Vault at {}, but tls.internal.vault names {}; nothing was changed. Take the login back first: set tls.internal.ca to maknae and run maknae enroll, then set it to vault again and enroll; if that Vault is gone, {}",
             state.display(),
             record.vault.named(),
-            at.named()
+            at.named(),
+            way_out(&state)
         )));
     }
     let (mount, _) = approle(vault);
     let recorded = &record.state.approle_mount;
     if !recorded.is_empty() && recorded != mount {
         return Err(EnrollError::State(format!(
-            "{} records SecretIDs for {ROLE} on AppRole mount {recorded}, but tls.internal.vault.auth.mount is {mount}; set it to {recorded} and run maknae enroll again, or destroy those SecretIDs in Vault and remove the file",
-            state.display()
+            "{} records SecretIDs for {ROLE} on AppRole mount {recorded}, but tls.internal.vault.auth.mount is {mount}; nothing was changed. Set it to {recorded} and run maknae enroll again, or {}",
+            state.display(),
+            way_out(&state)
         )));
     }
     Ok(())
 }
 
-/// Labels the port of the Vault the step reaches, then, for a placement, refuses a role whose
-/// RoleID is not the configured one. Runs before anything is written.
+/// Where enroll reaches a Vault, and with which CA file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VaultAt {
+    pub url: String,
+    pub namespace: Option<String>,
+    pub ca: PathBuf,
+}
+
+/// The Vault `vault` names and the CA file enroll trusts it with; the error says why that file
+/// cannot be used.
+pub(crate) fn vault_at(
+    vault: LoginVault,
+    vault_ca_flag: &Path,
+    present: impl Fn(&Path) -> std::io::Result<bool>,
+) -> Result<VaultAt, String> {
+    let ca = vault.trusted_with(vault_ca_flag);
+    match present(&ca) {
+        Ok(true) => Ok(VaultAt {
+            url: vault.url,
+            namespace: vault.namespace,
+            ca,
+        }),
+        Ok(false) => Err(format!("{} does not exist", ca.display())),
+        Err(e) => Err(format!("{}: {e}", ca.display())),
+    }
+}
+
+/// What [`prepare`] decides from.
+pub(crate) struct Reach<'a> {
+    pub enroll_url: &'a str,
+    pub vault_ca_flag: &'a Path,
+    pub terminal: bool,
+    pub token_file: Option<&'a Path>,
+}
+
+/// Which Vault the step reaches.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    Nothing,
+    Vault(VaultAt),
+    /// A withdrawal that cannot reach its Vault is done on the host alone, for this reason.
+    HostOnly(String),
+}
+
+/// Decides, before anything is changed, which Vault the step reaches. A placement whose CA file
+/// is missing, or whose Vault needs its own token with no terminal to ask for it, is refused; a
+/// withdrawal in that state is done on the host alone.
+pub(crate) fn prepare(
+    step: &DaemonStep,
+    r: &Reach<'_>,
+    present: impl Fn(&Path) -> std::io::Result<bool>,
+) -> Result<Target, EnrollError> {
+    match step {
+        DaemonStep::Clean(_) => Ok(Target::Nothing),
+        DaemonStep::Place(_, config) => {
+            let at = vault_at(LoginVault::of(config), r.vault_ca_flag, present).map_err(|why| {
+                EnrollError::State(format!(
+                    "tls.internal.vault.ca_file {why}; nothing was changed"
+                ))
+            })?;
+            if !r.terminal && !same_vault(r.enroll_url, &at.url, at.namespace.as_deref()) {
+                let file = r
+                    .token_file
+                    .map(|_| "; --token-file is sent only to --vault-url")
+                    .unwrap_or_default();
+                return Err(EnrollError::State(format!(
+                    "tls.internal.vault is another Vault than --vault-url, and enroll needs a token for the Vault at {}{file}; run maknae enroll at a terminal to be asked for it; nothing was changed",
+                    named(&at.url, at.namespace.as_deref())
+                )));
+            }
+            Ok(Target::Vault(at))
+        }
+        DaemonStep::Withdraw(files, record) => {
+            let state = files.state_path();
+            let names = format!(
+                "{} names the Vault at {}",
+                state.display(),
+                record.vault.named()
+            );
+            let at = match vault_at(record.vault.clone(), r.vault_ca_flag, present) {
+                Ok(at) => at,
+                Err(why) => return Ok(Target::HostOnly(format!("{names}, whose CA file {why}"))),
+            };
+            if r.terminal {
+                return Ok(Target::Vault(at));
+            }
+            if !same_vault(r.enroll_url, &at.url, at.namespace.as_deref()) {
+                return Ok(Target::HostOnly(format!(
+                    "{names}, and enroll asks for its token only at a terminal; --token-file is sent only to --vault-url"
+                )));
+            }
+            match r.token_file {
+                Some(_) => Ok(Target::Vault(at)),
+                None => Ok(Target::HostOnly(format!(
+                    "{names}, and enroll has no token for it: run it at a terminal, or pass --token-file"
+                ))),
+            }
+        }
+    }
+}
+
+/// Labels the port of the CA's Vault, then refuses a role whose RoleID is not the configured
+/// one. Runs before anything but that label is changed; a withdrawal labels nothing.
 pub(crate) async fn check<O: DaemonOps>(
     step: &DaemonStep,
     ops: &O,
     label: impl FnOnce(&str) -> Result<(), EnrollError>,
 ) -> Result<(), EnrollError> {
-    label(&step.vault().url)?;
     match step {
-        DaemonStep::Place(_, config) => check_role_id(ops, config).await,
-        DaemonStep::Withdraw(..) => Ok(()),
+        DaemonStep::Place(_, config) => {
+            label(&config.url)?;
+            check_role_id(ops, config).await
+        }
+        DaemonStep::Withdraw(..) | DaemonStep::Clean(_) => Ok(()),
     }
 }
 
@@ -416,19 +633,20 @@ async fn check_role_id<O: DaemonOps>(ops: &O, config: &VaultCaConfig) -> Result<
         return Ok(());
     }
     Err(EnrollError::State(format!(
-        "the RoleID of the AppRole role {ROLE} on mount {mount} at {} is not tls.internal.vault.auth.role_id; set auth.role_id to that role's RoleID and enroll again; nothing was changed",
+        "the RoleID of the AppRole role {ROLE} on mount {mount} at {} is not tls.internal.vault.auth.role_id; set auth.role_id to that role's RoleID and enroll again; no file was written and no SecretID minted",
         LoginVault::of(config).named()
     )))
 }
 
-struct Slot<'a, O> {
+struct Slot<'a, O, C> {
     ops: &'a O,
+    custody: &'a C,
     files: &'a DaemonFiles,
     mount: &'a str,
     vault: &'a LoginVault,
 }
 
-impl<O: DaemonOps> SecretSlot for Slot<'_, O> {
+impl<O: DaemonOps, C: DaemonCustody> SecretSlot for Slot<'_, O, C> {
     type Sealed = ();
 
     async fn mint(&self) -> Result<(MaknaeSecret, String), EnrollError> {
@@ -443,8 +661,8 @@ impl<O: DaemonOps> SecretSlot for Slot<'_, O> {
     }
 
     async fn seal(&self, secret: &MaknaeSecret) -> Result<(), EnrollError> {
-        self.ops
-            .seal(secret, &self.files.custody_path())
+        self.custody
+            .seal(secret, self.files)
             .await
             .map_err(|e| super::agent::redact_error(e, &super::agent::secret_filter(secret)))
     }
@@ -464,13 +682,23 @@ impl<O: DaemonOps> SecretSlot for Slot<'_, O> {
     }
 }
 
-/// Mints and seals a new SecretID for `maknaed`, then retires the earlier ones; the count retired.
-pub(crate) async fn enroll_daemon<O: DaemonOps>(
+/// What a placement did with the earlier SecretIDs.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Placed {
+    pub destroyed: usize,
+    /// Left valid until the next enroll, for a `maknaed` that still holds one.
+    pub kept: usize,
+}
+
+/// Mints and seals a new SecretID for `maknaed`, then retires the earlier ones. On macOS nothing
+/// restarts `maknaed`, so only the ones an earlier enroll left retiring are destroyed.
+pub(crate) async fn enroll_daemon<O: DaemonOps, C: DaemonCustody>(
     ops: &O,
+    custody: &C,
     files: &DaemonFiles,
     run: &dyn Run,
     vault: &VaultCaConfig,
-) -> Result<usize, EnrollError> {
+) -> Result<Placed, EnrollError> {
     let _slot = files.lock_slot()?;
     let prior = files.read_record()?;
     if let Some(record) = &prior {
@@ -486,22 +714,44 @@ pub(crate) async fn enroll_daemon<O: DaemonOps>(
     };
     let slot = Slot {
         ops,
+        custody,
         files,
         mount,
         vault: &at,
     };
     let (acc, ()) = secret_slot::mint_and_seal(&slot, &base).await?;
     let listed = ops.list_accessors(mount).await?;
-    let retiring = secret_slot::retiring(&base, &listed, &acc);
+    let earlier = secret_slot::retiring(&base, &listed, &acc);
+    let (now, kept): (Vec<String>, Vec<String>) = if files.macos {
+        earlier
+            .iter()
+            .cloned()
+            .partition(|a| base.retiring.contains(a))
+    } else {
+        (earlier.clone(), Vec::new())
+    };
     let live = AgentState {
         live: vec![acc],
         pending: Vec::new(),
-        retiring: retiring.clone(),
+        retiring: earlier,
         ..base
     };
     slot.write_state(&live)?;
     files.activate(run)?;
-    let (_, failures) = secret_slot::retire(&slot, live).await?;
+    let (done, failures) = secret_slot::retire(
+        &slot,
+        AgentState {
+            retiring: now.clone(),
+            ..live
+        },
+    )
+    .await?;
+    if !kept.is_empty() {
+        slot.write_state(&AgentState {
+            retiring: failures.iter().chain(&kept).cloned().collect(),
+            ..done
+        })?;
+    }
     if !failures.is_empty() {
         return Err(EnrollError::MemberRetireFailed {
             member: LABEL.to_string(),
@@ -510,22 +760,35 @@ pub(crate) async fn enroll_daemon<O: DaemonOps>(
             cause: None,
         });
     }
-    Ok(retiring.len())
+    Ok(Placed {
+        destroyed: now.len(),
+        kept: kept.len(),
+    })
 }
 
-/// Takes back the login `record` names: the unit stops loading it and the custody goes before
-/// Vault is reached, then every SecretID recorded or listed for the role is destroyed in the
-/// Vault the record names, and the record goes last so a failure is retried by the next enroll.
-pub(crate) async fn withdraw_daemon<O: DaemonOps>(
-    ops: &O,
+/// Takes back the login the record names: the unit stops loading it and the custody goes before
+/// Vault is reached, so `maknaed` starts without it whatever happens next. Then every SecretID
+/// recorded or listed for the role is destroyed in the Vault the record names, and the record
+/// goes last so a failure is retried by the next enroll. With no Vault to reach, `host_only`
+/// says why, and the record stays.
+pub(crate) async fn withdraw_daemon<O: DaemonOps, C: DaemonCustody>(
+    ops: Option<&O>,
+    custody: &C,
     files: &DaemonFiles,
     run: &dyn Run,
+    host_only: Option<&str>,
 ) -> Result<usize, EnrollError> {
     let _slot = files.lock_slot()?;
     let Some(prior) = files.read_record()? else {
         return Ok(0);
     };
-    files.deactivate(ops, run).await?;
+    files.deactivate(custody, run).await?;
+    let Some(ops) = ops else {
+        return Err(EnrollError::State(format!(
+            "{}; maknaed's login is removed from this host, and its SecretIDs stay valid in that Vault",
+            host_only.unwrap_or("enroll has no client for the Vault the record names")
+        )));
+    };
     let mount = prior.state.approle_mount.clone();
     let listed = if mount.is_empty() {
         Vec::new()
@@ -549,6 +812,7 @@ pub(crate) async fn withdraw_daemon<O: DaemonOps>(
     );
     let slot = Slot {
         ops,
+        custody,
         files,
         mount: &mount,
         vault: &prior.vault,
@@ -580,59 +844,22 @@ pub(crate) async fn withdraw_daemon<O: DaemonOps>(
     Ok(all.len())
 }
 
-/// Where enroll reaches a Vault, and with which CA file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct VaultAt {
-    pub url: String,
-    pub namespace: Option<String>,
-    pub ca: PathBuf,
-}
-
-/// The Vault the step reaches and the CA file enroll trusts it with, refused when that file
-/// does not exist.
-pub(crate) fn vault_at(
-    step: &DaemonStep,
-    vault_ca_flag: &Path,
-    present: impl Fn(&Path) -> std::io::Result<bool>,
-) -> Result<VaultAt, EnrollError> {
-    let vault = step.vault();
-    let ca = vault.trusted_with(vault_ca_flag);
-    let missing = |why: String| {
-        EnrollError::State(format!(
-            "tls.internal.vault.ca_file {}: {why}; nothing was changed",
-            ca.display()
-        ))
-    };
-    match present(&ca) {
-        Ok(true) => {}
-        Ok(false) => return Err(missing("does not exist".to_string())),
-        Err(e) => return Err(missing(e.to_string())),
-    }
-    Ok(VaultAt {
-        url: vault.url,
-        namespace: vault.namespace,
-        ca,
-    })
-}
-
 /// What [`open_vaults`] decides from.
-pub(crate) struct Intake<'a> {
+pub(crate) struct Intake {
     /// The Egress Daemon's minting login is to be placed or taken back, at `enroll`.
     pub minting: bool,
     pub enroll: VaultAt,
     /// The Vault `maknaed`'s login step reaches.
     pub daemon: Option<VaultAt>,
-    pub terminal: bool,
-    pub token_file: Option<&'a Path>,
 }
 
 /// The clients of the minting step and of `maknaed`'s login step. The operator's token, from
 /// `--token-file` or the prompt, goes to `--vault-url`'s Vault and to the CA's when it is the
-/// same Vault; another Vault gets a token asked at the terminal, never `--token-file`, and with
-/// no terminal enroll refuses before any token is read.
+/// same Vault; another Vault gets a token asked at the terminal, never `--token-file`. When that
+/// second prompt follows, `intake` is given the Vault the first token is for.
 pub(crate) fn open_vaults<C>(
-    i: &Intake<'_>,
-    intake: impl FnOnce() -> Result<MaknaeSecret, EnrollError>,
+    i: &Intake,
+    intake: impl FnOnce(Option<&VaultAt>) -> Result<MaknaeSecret, EnrollError>,
     prompt: impl FnOnce(&VaultAt) -> Result<MaknaeSecret, EnrollError>,
     connect: impl Fn(&VaultAt, &MaknaeSecret) -> Result<C, EnrollError>,
 ) -> Result<(Option<C>, Option<C>), EnrollError> {
@@ -641,19 +868,9 @@ pub(crate) fn open_vaults<C>(
         .as_ref()
         .filter(|d| same_vault(&i.enroll.url, &d.url, d.namespace.as_deref()));
     let other = i.daemon.as_ref().filter(|_| shared.is_none());
-    if let Some(other) = other {
-        if !i.terminal {
-            let named = named(&other.url, other.namespace.as_deref());
-            let file = i
-                .token_file
-                .map(|_| "; --token-file is sent only to --vault-url")
-                .unwrap_or_default();
-            return Err(EnrollError::State(format!(
-                "tls.internal.vault is another Vault than --vault-url, and enroll needs a token for the Vault at {named}{file}; run maknae enroll at a terminal to be asked for it; nothing was changed"
-            )));
-        }
-    }
-    let token = (i.minting || shared.is_some()).then(intake).transpose()?;
+    let token = (i.minting || shared.is_some())
+        .then(|| intake(other.map(|_| &i.enroll)))
+        .transpose()?;
     let minting = match (&token, i.minting) {
         (Some(t), true) => Some(connect(&i.enroll, t)?),
         _ => None,
@@ -671,44 +888,96 @@ pub(crate) fn open_vaults<C>(
 
 const MACOS_RESTART_MAKNAED: &str = "sudo launchctl kickstart -k system/io.maknae.maknaed";
 
-/// Runs once the host's enrollment is complete, so a failure here leaves it in place.
-pub(crate) async fn apply<O: DaemonOps>(
+/// Runs once the host's enrollment is complete. Returns the summary, with this step's line when
+/// it succeeded, and its failure, so a failure here does not stop the steps after it.
+pub(crate) async fn apply<O: DaemonOps, C: DaemonCustody>(
     locale: Locale,
     step: &DaemonStep,
     run: &dyn Run,
-    ops: &O,
+    ops: Option<&O>,
+    custody: &C,
+    host_only: Option<&str>,
     summary: String,
-) -> Result<String, EnrollError> {
-    let (line, files) = match step {
+) -> (String, Option<EnrollError>) {
+    let withdraw_failed = |files: &DaemonFiles, e| EnrollError::DaemonLoginWithdrawFailed {
+        record: Some(files.state_path()),
+        cause: Box::new(e),
+    };
+    let (lines, files) = match step {
         DaemonStep::Place(files, config) => {
-            let retired = enroll_daemon(ops, files, run, config)
-                .await
-                .map_err(|e| EnrollError::DaemonLoginFailed(Box::new(e)))?;
+            let Some(ops) = ops else {
+                let e = EnrollError::State(format!(
+                    "enroll has no client for the Vault at {}",
+                    LoginVault::of(config).named()
+                ));
+                return (summary, Some(EnrollError::DaemonLoginFailed(Box::new(e))));
+            };
+            let placed = match enroll_daemon(ops, custody, files, run, config).await {
+                Ok(placed) => placed,
+                Err(e) => return (summary, Some(EnrollError::DaemonLoginFailed(Box::new(e)))),
+            };
             let (mount, _) = approle(config);
-            let line = msg(locale, MsgId::EnrollMintingEnrolled)
+            let mut lines = vec![msg(locale, MsgId::EnrollMintingEnrolled)
                 .replace("{member}", ROLE)
                 .replace("{mount}", mount)
-                .replace("{count}", &retired.to_string());
-            (line, files)
+                .replace("{count}", &placed.destroyed.to_string())];
+            if placed.kept > 0 {
+                lines.push(
+                    msg(locale, MsgId::EnrollDaemonLoginKeptMacos)
+                        .replace("{count}", &placed.kept.to_string()),
+                );
+            }
+            (lines, files)
         }
         DaemonStep::Withdraw(files, _) => {
-            let destroyed = withdraw_daemon(ops, files, run)
-                .await
-                .map_err(|e| EnrollError::DaemonLoginWithdrawFailed(Box::new(e)))?;
-            let line = msg(locale, MsgId::EnrollDaemonLoginWithdrawn)
-                .replace("{count}", &destroyed.to_string());
-            (line, files)
+            match withdraw_daemon(ops, custody, files, run, host_only).await {
+                Ok(destroyed) => (
+                    vec![msg(locale, MsgId::EnrollDaemonLoginWithdrawn)
+                        .replace("{count}", &destroyed.to_string())],
+                    files,
+                ),
+                Err(e) => return (summary, Some(withdraw_failed(files, e))),
+            }
         }
+        DaemonStep::Clean(files) => match clean(custody, files, run).await {
+            Ok(()) => (
+                vec![msg(locale, MsgId::EnrollDaemonLoginCleared).to_string()],
+                files,
+            ),
+            Err(e) => {
+                let e = EnrollError::DaemonLoginWithdrawFailed {
+                    record: None,
+                    cause: Box::new(e),
+                };
+                return (summary, Some(e));
+            }
+        },
     };
-    if !files.macos {
-        return Ok(format!("{line}\n{summary}"));
+    let mut lines = lines;
+    if files.macos {
+        lines.push(
+            msg(locale, MsgId::EnrollDaemonLoginRestartMacos)
+                .replace("{command}", MACOS_RESTART_MAKNAED),
+        );
     }
-    let restart = msg(locale, MsgId::EnrollDaemonLoginRestartMacos)
-        .replace("{command}", MACOS_RESTART_MAKNAED);
-    Ok(format!("{line}\n{restart}\n{summary}"))
+    lines.push(summary);
+    (lines.join("\n"), None)
 }
 
-/// The token prompt for a CA Vault that is not `--vault-url`'s, naming it.
+/// Removes a drop-in or custody that no record names, so `maknaed` starts without a login.
+async fn clean<C: DaemonCustody>(
+    custody: &C,
+    files: &DaemonFiles,
+    run: &dyn Run,
+) -> Result<(), EnrollError> {
+    let _slot = files.lock_slot()?;
+    if files.read_record()?.is_some() {
+        return Ok(());
+    }
+    files.deactivate(custody, run).await
+}
+
+/// The token prompt naming the Vault the token is for.
 pub(crate) fn prompt(locale: Locale, at: &VaultAt) -> String {
     format!(
         "{} {}",
@@ -717,12 +986,14 @@ pub(crate) fn prompt(locale: Locale, at: &VaultAt) -> String {
     )
 }
 
+/// The `systemd-creds` call that seals `maknaed`'s SecretID to its standard output.
+#[cfg(any(test, not(target_os = "macos")))]
+pub(crate) fn credential_argv() -> (maknae_io::program::Program, Vec<String>) {
+    super::seal_argv(maknae_vault::DAEMON_SECRET_ID_CRED_NAME, "-")
+}
+
 pub(crate) struct RealDaemonOps<'a> {
     pub client: &'a maknae_vault::OperatorClient,
-    #[cfg(not(target_os = "macos"))]
-    pub verbose: bool,
-    #[cfg(target_os = "macos")]
-    pub team: &'a str,
 }
 
 impl DaemonOps for RealDaemonOps<'_> {
@@ -748,70 +1019,71 @@ impl DaemonOps for RealDaemonOps<'_> {
     async fn role_exists(&self, mount: &str) -> Result<bool, EnrollError> {
         Ok(self.client.find_role_id(mount, ROLE).await?.is_some())
     }
-
-    #[cfg(not(target_os = "macos"))]
-    async fn seal(&self, secret: &MaknaeSecret, custody: &Path) -> Result<(), EnrollError> {
-        super::seal_linux(
-            secret.expose().as_bytes(),
-            custody,
-            maknae_vault::DAEMON_SECRET_ID_CRED_NAME,
-            self.verbose,
-        )
-        .await?;
-        own_custody(custody, false, &root_resolver())
-    }
-
-    #[cfg(target_os = "macos")]
-    async fn seal(&self, secret: &MaknaeSecret, custody: &Path) -> Result<(), EnrollError> {
-        super::keychain_write::seal_secret_macos(
-            secret.expose(),
-            maknae_vault::KeychainPlane::Daemon,
-            super::keychain_write::DAEMON_BINARY,
-            self.team,
-        )
-        .await?;
-        let r = Artifact {
-            path: custody.to_path_buf(),
-            ..row(ContentKind::SealedDaemonSecretId, true)
-        };
-        artifact_write::write_file(
-            &r,
-            maknae_vault::pointer_document(maknae_vault::KeychainPlane::Daemon).as_bytes(),
-            &root_resolver(),
-        )
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    async fn forget(&self) -> Result<(), EnrollError> {
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    async fn forget(&self) -> Result<(), EnrollError> {
-        super::keychain_write::delete_plane_items_macos(maknae_vault::KeychainPlane::Daemon).await
-    }
-}
-
-fn root_resolver() -> artifact_write::RealOwnerResolver {
-    artifact_write::RealOwnerResolver {
-        operator_uid: 0,
-        operator_gid: 0,
-    }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn own_custody(
-    custody: &Path,
-    macos: bool,
-    resolver: &dyn artifact_write::OwnerResolver,
-) -> Result<(), EnrollError> {
-    artifact_write::apply_ownership_and_mode(
-        &Artifact {
-            path: custody.to_path_buf(),
-            ..row(ContentKind::SealedDaemonSecretId, macos)
-        },
-        resolver,
-    )
+pub(crate) struct RealCustody {
+    pub verbose: bool,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) struct RealCustody<'a> {
+    pub team: &'a str,
+}
+
+const ROOT_RESOLVER: artifact_write::RealOwnerResolver = artifact_write::RealOwnerResolver {
+    operator_uid: 0,
+    operator_gid: 0,
+};
+
+fn custody_owner(
+    files: &DaemonFiles,
+    resolver: &impl OwnerResolver,
+) -> Result<FileOwner, EnrollError> {
+    let (uid, gid) = resolver.resolve(files.custody_row().owner)?;
+    Ok(FileOwner {
+        uid: uid.map_or(files.root.uid, |u| u.as_raw()),
+        gid: gid.map_or(files.root.gid, |g| g.as_raw()),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+impl DaemonCustody for RealCustody {
+    async fn seal(&self, secret: &MaknaeSecret, files: &DaemonFiles) -> Result<(), EnrollError> {
+        let (program, argv) = credential_argv();
+        let sealed =
+            super::encrypt_to_stdout(program, &argv, secret.expose().as_bytes(), self.verbose)
+                .await?;
+        files.publish_custody(&sealed, custody_owner(files, &ROOT_RESOLVER)?)
+    }
+
+    async fn forget(&self) -> Result<(), EnrollError> {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl DaemonCustody for RealCustody<'_> {
+    async fn seal(&self, secret: &MaknaeSecret, files: &DaemonFiles) -> Result<(), EnrollError> {
+        let owner = custody_owner(files, &ROOT_RESOLVER)?;
+        super::keychain_write::seal_daemon_secret_macos(
+            secret.expose(),
+            self.team,
+            files.pointer_account(),
+            |account| {
+                let pointer = maknae_vault::pointer_document_for(
+                    maknae_vault::KeychainPlane::Daemon,
+                    account,
+                );
+                files.publish_custody(pointer.as_bytes(), owner)
+            },
+        )
+        .await
+    }
+
+    async fn forget(&self) -> Result<(), EnrollError> {
+        super::keychain_write::delete_plane_items_macos(maknae_vault::KeychainPlane::Daemon).await
+    }
 }
 
 #[cfg(test)]
@@ -833,6 +1105,8 @@ mod tests {
     const RELOAD: &str = "/usr/bin/systemctl daemon-reload";
     const RESTART: &str = "/usr/bin/systemctl try-restart maknaed.service";
     const DROP_IN_TEXT: &str = "[Unit]\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nLoadCredentialEncrypted=maknaed-secret-id:/etc/maknae/private/maknaed-secret-id.cred\n";
+    const FLAG_CA: &str = "/root/vault-ca.pem";
+    const CA_CA: &str = "/etc/maknae/tls/ca-vault.crt";
 
     #[derive(Default)]
     struct Fake {
@@ -849,6 +1123,13 @@ mod tests {
     impl Fake {
         fn log(&self) -> Vec<String> {
             self.log.borrow().clone()
+        }
+
+        fn failing(lines: &[&str]) -> Self {
+            Fake {
+                fail: lines.iter().map(|l| l.to_string()).collect(),
+                ..Fake::default()
+            }
         }
 
         fn probe(&self, what: &str) {
@@ -902,13 +1183,17 @@ mod tests {
             self.push(format!("role_exists {mount}"))?;
             Ok(!self.role_gone)
         }
+    }
 
-        async fn seal(&self, secret: &MaknaeSecret, custody: &Path) -> Result<(), EnrollError> {
+    impl DaemonCustody for Fake {
+        async fn seal(
+            &self,
+            secret: &MaknaeSecret,
+            files: &DaemonFiles,
+        ) -> Result<(), EnrollError> {
             self.probe("seal");
             self.push("seal".into())?;
-            std::fs::write(custody, secret.expose().as_bytes()).unwrap();
-            std::fs::set_permissions(custody, std::fs::Permissions::from_mode(0o600)).unwrap();
-            Ok(())
+            files.publish_custody(secret.expose().as_bytes(), files.root)
         }
 
         async fn forget(&self) -> Result<(), EnrollError> {
@@ -965,18 +1250,23 @@ mod tests {
         fn record(&self) -> Option<Record> {
             self.files.read_record().unwrap()
         }
+        fn write_state(&self, state: AgentState, vault: LoginVault) {
+            self.files.write_record(&Record { state, vault }).unwrap();
+        }
         fn write_record(&self, live: &[&str], vault: LoginVault) {
-            self.files
-                .write_record(&Record {
-                    state: AgentState {
-                        approle_mount: MOUNT.into(),
-                        role: ROLE.into(),
-                        live: strings(live),
-                        ..AgentState::default()
-                    },
-                    vault,
-                })
-                .unwrap();
+            self.write_state(
+                AgentState {
+                    approle_mount: MOUNT.into(),
+                    role: ROLE.into(),
+                    live: strings(live),
+                    ..AgentState::default()
+                },
+                vault,
+            );
+        }
+        fn plant_drop_in(&self) {
+            std::fs::create_dir_all(self.drop_in().parent().unwrap()).unwrap();
+            std::fs::write(self.drop_in(), DROP_IN_TEXT).unwrap();
         }
         fn probing(&self) -> Fake {
             Fake {
@@ -997,7 +1287,7 @@ mod tests {
     fn config(url: &str, namespace: Option<&str>) -> VaultCaConfig {
         VaultCaConfig {
             url: url.into(),
-            ca_file: PathBuf::from("/etc/maknae/tls/ca-vault.crt"),
+            ca_file: PathBuf::from(CA_CA),
             namespace: namespace.map(str::to_string),
             auth: VaultCaAuth::AppRole {
                 mount: MOUNT.into(),
@@ -1015,19 +1305,41 @@ mod tests {
         tls
     }
 
+    fn live_state(live: &[&str], retiring: &[&str]) -> AgentState {
+        AgentState {
+            approle_mount: MOUNT.into(),
+            role: ROLE.into(),
+            live: strings(live),
+            retiring: strings(retiring),
+            ..AgentState::default()
+        }
+    }
+
     async fn place(h: &Host, fake: &Fake) -> Result<usize, EnrollError> {
-        enroll_daemon(fake, &h.files, fake, &config(URL, None)).await
+        enroll_daemon(fake, fake, &h.files, fake, &config(URL, None))
+            .await
+            .map(|p| p.destroyed)
+    }
+
+    async fn withdraw(files: &DaemonFiles, fake: &Fake) -> Result<usize, EnrollError> {
+        withdraw_daemon(Some(fake), fake, files, fake, None).await
     }
 
     #[tokio::test]
     async fn enroll_seals_maknaeds_secret_id_and_retires_the_earlier_ones() {
         let h = host("seals");
-        h.write_record(&["acc-old"], LoginVault::of(&config(URL, None)));
+        h.write_state(
+            AgentState {
+                pending: strings(&["acc-pending"]),
+                ..live_state(&["acc-old"], &[])
+            },
+            LoginVault::of(&config(URL, None)),
+        );
         let fake = Fake {
             listed: strings(&["acc-old", "acc-stray", "acc-new"]),
             ..Fake::default()
         };
-        assert_eq!(place(&h, &fake).await.unwrap(), 2);
+        assert_eq!(place(&h, &fake).await.unwrap(), 3);
         assert_eq!(
             std::fs::read_to_string(h.files.custody_path()).unwrap(),
             SENTINEL
@@ -1036,6 +1348,8 @@ mod tests {
             h.files.custody_path(),
             h.files.private.join("maknaed-secret-id.cred")
         );
+        let meta = std::fs::metadata(h.files.custody_path()).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o400);
         assert_eq!(
             fake.log(),
             strings(&[
@@ -1046,25 +1360,18 @@ mod tests {
                 RELOAD,
                 RESTART,
                 &format!("destroy {MOUNT} acc-old"),
+                &format!("destroy {MOUNT} acc-pending"),
                 &format!("destroy {MOUNT} acc-stray"),
             ])
         );
         let record = h.record().unwrap();
-        assert_eq!(
-            record.state,
-            AgentState {
-                approle_mount: MOUNT.into(),
-                role: ROLE.into(),
-                live: strings(&["acc-new"]),
-                ..AgentState::default()
-            }
-        );
+        assert_eq!(record.state, live_state(&["acc-new"], &[]));
         assert_eq!(
             record.vault,
             LoginVault {
                 url: URL.into(),
                 namespace: None,
-                ca_file: PathBuf::from("/etc/maknae/tls/ca-vault.crt"),
+                ca_file: PathBuf::from(CA_CA),
             }
         );
         let meta = std::fs::metadata(h.files.state_path()).unwrap();
@@ -1074,19 +1381,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_first_placement_records_maknaeds_role_and_its_one_live_secret_id() {
+        let h = host("first");
+        assert_eq!(place(&h, &Fake::default()).await.unwrap(), 0);
+        assert_eq!(h.record().unwrap().state, live_state(&["acc-new"], &[]));
+    }
+
+    #[tokio::test]
     async fn a_failed_retirement_is_recorded_and_retried_by_the_next_enroll() {
         let h = host("retire-fail");
         h.write_record(&["acc-old"], LoginVault::of(&config(URL, None)));
-        let fake = Fake {
-            fail: [format!("destroy {MOUNT} acc-old")].into(),
-            ..Fake::default()
-        };
+        let fake = Fake::failing(&[&format!("destroy {MOUNT} acc-old")]);
         assert!(matches!(
             place(&h, &fake).await,
             Err(EnrollError::MemberRetireFailed { member, accessors, .. })
                 if member == "maknaed" && accessors == ["acc-old"]
         ));
-        assert_eq!(h.record().unwrap().state.retiring, strings(&["acc-old"]));
+        assert_eq!(
+            h.record().unwrap().state,
+            live_state(&["acc-new"], &["acc-old"])
+        );
         let again = Fake {
             minted: Cell::new(1),
             ..Fake::default()
@@ -1096,31 +1410,25 @@ mod tests {
         for acc in ["acc-old", "acc-new"] {
             assert!(log.contains(&format!("destroy {MOUNT} {acc}")), "{log:?}");
         }
-        assert_eq!(h.record().unwrap().state.live, strings(&["acc-new-1"]));
+        assert_eq!(h.record().unwrap().state, live_state(&["acc-new-1"], &[]));
     }
 
     #[tokio::test]
-    async fn a_seal_that_fails_destroys_the_new_secret_id_and_records_nothing_new() {
+    async fn a_first_placement_whose_seal_fails_destroys_the_new_secret_id_and_leaves_no_record() {
         let h = host("seal-fail");
-        let fake = Fake {
-            fail: ["seal".to_string()].into(),
-            ..Fake::default()
-        };
+        let fake = Fake::failing(&["seal"]);
         assert!(place(&h, &fake).await.is_err());
         assert!(fake.log().contains(&format!("destroy {MOUNT} acc-new")));
-        let record = h.record().unwrap();
-        assert!(record.state.live.is_empty() && record.state.pending.is_empty());
+        assert!(!h.files.state_path().exists());
         assert!(!h.drop_in().exists());
+        assert!(plan(&TlsConfig::default(), h.again()).unwrap().is_none());
     }
 
     #[tokio::test]
     async fn a_seal_whose_new_secret_id_cannot_be_destroyed_names_its_accessor_and_keeps_it_recorded(
     ) {
         let h = host("seal-orphan");
-        let fake = Fake {
-            fail: ["seal".to_string(), format!("destroy {MOUNT} acc-new")].into(),
-            ..Fake::default()
-        };
+        let fake = Fake::failing(&["seal", &format!("destroy {MOUNT} acc-new")]);
         assert!(matches!(
             place(&h, &fake).await,
             Err(EnrollError::MemberOrphanedAccessor { accessor, recorded: true, .. }) if accessor == "acc-new"
@@ -1132,6 +1440,54 @@ mod tests {
         };
         place(&h, &again).await.unwrap();
         assert!(again.log().contains(&format!("destroy {MOUNT} acc-new")));
+    }
+
+    #[test]
+    fn the_pointer_names_the_keychain_item_maknaed_reads_now() {
+        let mut h = host("pointer");
+        h.files.macos = true;
+        assert_eq!(h.files.pointer_account(), None);
+        for account in [maknae_vault::DAEMON_ACCOUNT_ALTERNATE, "secret-id"] {
+            let doc =
+                maknae_vault::pointer_document_for(maknae_vault::KeychainPlane::Daemon, account);
+            h.files
+                .publish_custody(doc.as_bytes(), h.files.root)
+                .unwrap();
+            assert_eq!(h.files.pointer_account(), Some(account));
+        }
+        let doc = maknae_vault::pointer_document_for(maknae_vault::KeychainPlane::Daemon, "other");
+        h.files
+            .publish_custody(doc.as_bytes(), h.files.root)
+            .unwrap();
+        assert_eq!(h.files.pointer_account(), None);
+    }
+
+    #[tokio::test]
+    async fn a_second_enroll_at_once_is_refused_before_vault_is_reached() {
+        let h = host("locked");
+        let _held = h.files.lock_slot().unwrap().unwrap();
+        let fake = Fake::default();
+        let e = place(&h, &fake).await.unwrap_err().to_string();
+        assert!(e.contains("another maknae enroll is running"), "{e}");
+        let e = withdraw(&h.files, &fake).await.unwrap_err().to_string();
+        assert!(e.contains("another maknae enroll is running"), "{e}");
+        assert!(fake.log().is_empty());
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_refused_not_taken_as_no_login() {
+        let h = host("unreadable");
+        h.write_record(&["acc-old"], LoginVault::of(&config(URL, None)));
+        std::fs::set_permissions(h.files.state_path(), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let e = plan(&TlsConfig::default(), h.again())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(&h.files.state_path().display().to_string()),
+            "{e}"
+        );
+        assert!(h.files.read_record().is_err());
     }
 
     #[tokio::test]
@@ -1179,16 +1535,22 @@ mod tests {
                 .is_err()
         );
         assert!(refused.log().is_empty());
-        let other = LoginVault::of(&config("https://old.example:8200", None));
-        h.write_record(&["acc-old"], other);
-        let withdraw = plan(&TlsConfig::default(), h.again()).unwrap().unwrap();
-        let labeled = Fake::default();
-        check(&withdraw, &labeled, |url| {
-            labeled.push(format!("label {url}"))
-        })
-        .await
-        .unwrap();
-        assert_eq!(labeled.log(), strings(&["label https://old.example:8200"]));
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_labels_no_port_and_reads_no_role_id() {
+        let h = host("withdraw-label");
+        h.write_record(&["acc-old"], LoginVault::of(&config(URL, None)));
+        let fake = Fake::default();
+        for step in [
+            plan(&TlsConfig::default(), h.again()).unwrap().unwrap(),
+            DaemonStep::Clean(h.again()),
+        ] {
+            check(&step, &fake, |url| fake.push(format!("label {url}")))
+                .await
+                .unwrap();
+        }
+        assert!(fake.log().is_empty());
     }
 
     #[tokio::test]
@@ -1215,6 +1577,56 @@ mod tests {
         );
     }
 
+    struct AsCaller(RefCell<Vec<artifact_table::Owner>>);
+
+    impl artifact_write::OwnerResolver for AsCaller {
+        fn resolve(
+            &self,
+            owner: artifact_table::Owner,
+        ) -> Result<(Option<nix::unistd::Uid>, Option<nix::unistd::Gid>), EnrollError> {
+            self.0.borrow_mut().push(owner);
+            Ok((Some(nix::unistd::geteuid()), Some(nix::unistd::getegid())))
+        }
+    }
+
+    #[test]
+    fn the_sealed_custody_gets_the_owner_and_mode_its_row_names() {
+        for (macos, owner, mode) in [
+            (false, artifact_table::Owner::RootRoot, 0o400),
+            (true, artifact_table::Owner::RootMaknaeGroup, 0o640),
+        ] {
+            let mut h = host(&format!("own-{macos}"));
+            h.files.macos = macos;
+            let resolver = AsCaller(RefCell::new(Vec::new()));
+            let got = custody_owner(&h.files, &resolver).unwrap();
+            assert_eq!(*resolver.0.borrow(), [owner], "{macos}");
+            assert_eq!(got, h.files.root, "{macos}");
+            h.files.publish_custody(b"sealed", got).unwrap();
+            let meta = std::fs::metadata(h.files.custody_path()).unwrap();
+            assert_eq!(
+                (meta.mode() & 0o7777, meta.uid(), meta.gid()),
+                (mode, got.uid, got.gid),
+                "{macos}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_credential_is_sealed_under_the_name_the_drop_in_loads_and_to_standard_output() {
+        let (program, argv) = credential_argv();
+        assert_eq!(program, Program::SystemdCreds);
+        assert_eq!(
+            argv,
+            strings(&[
+                "encrypt",
+                "--with-key=tpm2",
+                "--name=maknaed-secret-id",
+                "-",
+                "-"
+            ])
+        );
+    }
+
     #[tokio::test]
     async fn on_macos_the_pointer_is_the_custody_and_no_unit_is_touched() {
         let mut h = host("macos");
@@ -1225,15 +1637,73 @@ mod tests {
             h.files.custody_path(),
             h.files.private.join("maknaed-secret-id.keychain")
         );
+        let meta = std::fs::metadata(h.files.custody_path()).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o640);
         assert!(!fake.log().iter().any(|l| l.contains("systemctl")));
         assert!(!h.drop_in().exists());
         let withdrawn = Fake::default();
-        withdraw_daemon(&withdrawn, &h.files, &withdrawn)
-            .await
-            .unwrap();
+        withdraw(&h.files, &withdrawn).await.unwrap();
         assert!(!h.files.custody_path().exists());
         assert!(withdrawn.log().contains(&"forget".to_string()));
         assert!(!withdrawn.log().iter().any(|l| l.contains("systemctl")));
+    }
+
+    #[tokio::test]
+    async fn on_macos_the_earlier_secret_ids_stay_valid_until_the_next_enroll() {
+        let mut h = host("macos-kept");
+        h.files.macos = true;
+        h.write_state(
+            live_state(&["acc-old"], &["acc-retired"]),
+            LoginVault::of(&config(URL, None)),
+        );
+        let fake = Fake {
+            listed: strings(&["acc-old", "acc-retired", "acc-stray"]),
+            ..Fake::default()
+        };
+        let placed = enroll_daemon(&fake, &fake, &h.files, &fake, &config(URL, None))
+            .await
+            .unwrap();
+        assert_eq!(
+            placed,
+            Placed {
+                destroyed: 1,
+                kept: 2
+            }
+        );
+        let destroyed: Vec<_> = fake
+            .log()
+            .into_iter()
+            .filter(|l| l.starts_with("destroy"))
+            .collect();
+        assert_eq!(destroyed, [format!("destroy {MOUNT} acc-retired")]);
+        assert_eq!(
+            h.record().unwrap().state,
+            live_state(&["acc-new"], &["acc-old", "acc-stray"])
+        );
+        let next = Fake {
+            minted: Cell::new(1),
+            listed: strings(&["acc-old", "acc-stray", "acc-new"]),
+            ..Fake::default()
+        };
+        enroll_daemon(&next, &next, &h.files, &next, &config(URL, None))
+            .await
+            .unwrap();
+        let destroyed: Vec<_> = next
+            .log()
+            .into_iter()
+            .filter(|l| l.starts_with("destroy"))
+            .collect();
+        assert_eq!(
+            destroyed,
+            [
+                format!("destroy {MOUNT} acc-old"),
+                format!("destroy {MOUNT} acc-stray")
+            ]
+        );
+        assert_eq!(
+            h.record().unwrap().state,
+            live_state(&["acc-new-1"], &["acc-new"])
+        );
     }
 
     #[tokio::test]
@@ -1249,7 +1719,7 @@ mod tests {
             listed: strings(&["acc-new", "acc-stray"]),
             ..h.probing()
         };
-        assert_eq!(withdraw_daemon(&fake, &h.files, &fake).await.unwrap(), 2);
+        assert_eq!(withdraw(&h.files, &fake).await.unwrap(), 2);
         assert!(!h.drop_in().exists());
         assert!(!h.drop_in().parent().unwrap().exists());
         assert!(!h.files.custody_path().exists());
@@ -1278,23 +1748,51 @@ mod tests {
     #[tokio::test]
     async fn a_withdrawal_whose_destroy_fails_keeps_the_record_unless_the_role_is_gone() {
         let h = host("withdraw-fail");
-        h.write_record(&["acc-old"], LoginVault::of(&config(URL, None)));
-        let fake = Fake {
-            fail: [format!("destroy {MOUNT} acc-old")].into(),
-            ..Fake::default()
-        };
+        h.write_state(
+            AgentState {
+                pending: strings(&["acc-pending"]),
+                ..live_state(&["acc-old"], &[])
+            },
+            LoginVault::of(&config(URL, None)),
+        );
+        let fake = Fake::failing(&[&format!("destroy {MOUNT} acc-old")]);
         assert!(matches!(
-            withdraw_daemon(&fake, &h.files, &fake).await,
+            withdraw(&h.files, &fake).await,
             Err(EnrollError::MemberRetireFailed { .. })
         ));
-        assert_eq!(h.record().unwrap().state.retiring, strings(&["acc-old"]));
+        assert_eq!(h.record().unwrap().state, live_state(&[], &["acc-old"]));
         let gone = Fake {
             role_gone: true,
-            fail: [format!("destroy {MOUNT} acc-old"), format!("list {MOUNT}")].into(),
-            ..Fake::default()
+            ..Fake::failing(&[
+                &format!("destroy {MOUNT} acc-old"),
+                &format!("list {MOUNT}"),
+            ])
         };
-        withdraw_daemon(&gone, &h.files, &gone).await.unwrap();
+        withdraw(&h.files, &gone).await.unwrap();
         assert!(h.record().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_drop_in_or_custody_that_cannot_be_removed_fails_the_withdrawal_and_keeps_the_record()
+    {
+        for which in ["drop-in", "custody"] {
+            let h = host(&format!("stuck-{which}"));
+            place(&h, &Fake::default()).await.unwrap();
+            let stuck = match which {
+                "drop-in" => h.drop_in(),
+                _ => h.files.custody_path(),
+            };
+            std::fs::remove_file(&stuck).unwrap();
+            std::fs::create_dir_all(stuck.join("inner")).unwrap();
+            let fake = Fake::default();
+            let e = withdraw(&h.files, &fake).await.unwrap_err().to_string();
+            assert!(e.contains(&stuck.display().to_string()), "{which}: {e}");
+            assert!(
+                !fake.log().iter().any(|l| l.starts_with("destroy")),
+                "{which}"
+            );
+            assert!(h.record().is_some(), "{which}");
+        }
     }
 
     #[tokio::test]
@@ -1313,38 +1811,130 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(matches!(step, DaemonStep::Withdraw(..)));
-        assert_eq!(step.vault(), recorded);
-        let reached = RefCell::new(Vec::new());
-        let (_, daemon) = open_vaults(
-            &Intake {
-                minting: false,
-                enroll: at(URL, None, "/root/vault-ca.pem"),
-                daemon: Some(VaultAt {
-                    url: recorded.url.clone(),
-                    namespace: recorded.namespace.clone(),
-                    ca: recorded.trusted_with(Path::new("/root/vault-ca.pem")),
-                }),
-                terminal: true,
-                token_file: None,
-            },
-            || panic!("--vault-url's token is not needed"),
-            |_| Ok(token("tty")),
-            |at, t| {
-                reached.borrow_mut().push(seen(at, t));
-                Ok(())
-            },
+        let target = prepare(&step, &reach(true, None), |_| Ok(true)).unwrap();
+        assert_eq!(
+            target,
+            Target::Vault(at(
+                "https://old-ca.example:8200",
+                Some("team-a"),
+                "/etc/maknae/tls/old-ca.crt"
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_that_cannot_reach_its_vault_removes_the_login_from_the_host_and_keeps_the_record(
+    ) {
+        let h = host("host-only");
+        let recorded = LoginVault {
+            url: "https://old-ca.example:8200".into(),
+            namespace: None,
+            ca_file: PathBuf::from("/etc/maknae/tls/old-ca.crt"),
+        };
+        place(&h, &Fake::default()).await.unwrap();
+        h.write_record(&["acc-new"], recorded);
+        let step = plan(&TlsConfig::default(), h.again()).unwrap().unwrap();
+        let state = h.files.state_path().display().to_string();
+        let no_ca = prepare(&step, &reach(true, None), |_| Ok(false)).unwrap();
+        let no_terminal = prepare(&step, &reach(false, Some(Path::new("/root/t"))), |_| {
+            Ok(true)
+        })
+        .unwrap();
+        for target in [&no_ca, &no_terminal] {
+            assert!(
+                matches!(target, Target::HostOnly(why) if why.contains(&state) && why.contains("https://old-ca.example:8200")),
+                "{target:?}"
+            );
+        }
+        let Target::HostOnly(why) = no_terminal else {
+            unreachable!()
+        };
+        assert!(
+            why.contains("--token-file is sent only to --vault-url"),
+            "{why}"
+        );
+        let fake = Fake::default();
+        let (summary, failed) = apply(
+            Locale::EnUs,
+            &step,
+            &fake,
+            None::<&Fake>,
+            &fake,
+            Some(&why),
+            "summary".into(),
+        )
+        .await;
+        assert_eq!(summary, "summary");
+        let e = failed.unwrap().to_string();
+        assert!(
+            e.contains(&why) && e.contains(&format!("remove {state}")),
+            "{e}"
+        );
+        assert!(!h.drop_in().exists() && !h.files.custody_path().exists());
+        assert_eq!(fake.log(), strings(&[RELOAD, "forget", RESTART]));
+        assert_eq!(h.record().unwrap().state.live, strings(&["acc-new"]));
+    }
+
+    #[test]
+    fn a_withdrawal_in_enrolls_own_vault_needs_a_token_from_a_terminal_or_the_token_file() {
+        let h = host("withdraw-token");
+        h.write_record(&["acc-old"], LoginVault::of(&config(URL, None)));
+        let step = plan(&TlsConfig::default(), h.again()).unwrap().unwrap();
+        let shared = |terminal, file| prepare(&step, &reach_at(URL, terminal, file), |_| Ok(true));
+        assert!(matches!(shared(true, None).unwrap(), Target::Vault(_)));
+        assert!(matches!(
+            shared(false, Some(Path::new("/root/t"))).unwrap(),
+            Target::Vault(_)
+        ));
+        assert!(
+            matches!(shared(false, None).unwrap(), Target::HostOnly(why) if why.contains("--token-file"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_drop_in_or_credential_no_record_names_is_removed_so_maknaed_starts() {
+        for which in ["drop-in", "custody"] {
+            let h = host(&format!("leftover-{which}"));
+            match which {
+                "drop-in" => h.plant_drop_in(),
+                _ => {
+                    h.files.publish_custody(b"x", h.files.root).unwrap();
+                }
+            }
+            let step = plan(&TlsConfig::default(), h.again()).unwrap().unwrap();
+            assert!(matches!(step, DaemonStep::Clean(_)), "{which}");
+            assert_eq!(
+                prepare(&step, &reach(false, None), |_| Ok(true)).unwrap(),
+                Target::Nothing
+            );
+            let fake = Fake::default();
+            let (summary, failed) = apply(
+                Locale::EnUs,
+                &step,
+                &fake,
+                None::<&Fake>,
+                &fake,
+                None,
+                "summary".into(),
+            )
+            .await;
+            assert!(failed.is_none(), "{which}: {failed:?}");
+            assert!(
+                summary.starts_with("maknaed had a Vault drop-in"),
+                "{summary}"
+            );
+            assert!(!h.drop_in().exists() && !h.files.custody_path().exists());
+            assert_eq!(fake.log(), strings(&[RELOAD, "forget", RESTART]));
+            assert!(plan(&TlsConfig::default(), h.again()).unwrap().is_none());
+        }
+        let h = host("leftover-vault");
+        h.plant_drop_in();
+        let step = plan(
+            &tls_with(CaChoice::Vault, Some(config(URL, None))),
+            h.again(),
         )
         .unwrap();
-        assert!(daemon.is_some());
-        assert_eq!(
-            *reached.borrow(),
-            [(
-                "https://old-ca.example:8200".to_string(),
-                Some("team-a".to_string()),
-                PathBuf::from("/etc/maknae/tls/old-ca.crt"),
-                "tty".to_string()
-            )]
-        );
+        assert!(matches!(step, Some(DaemonStep::Place(..))));
     }
 
     #[tokio::test]
@@ -1355,6 +1945,7 @@ mod tests {
             &["acc-old"],
             LoginVault::of(&config("https://old.example:8200", None)),
         );
+        let state = h.files.state_path().display().to_string();
         let e = plan(
             &tls_with(CaChoice::Vault, Some(config(URL, None))),
             h.again(),
@@ -1362,7 +1953,9 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            e.contains("https://old.example:8200") && e.contains(URL),
+            e.contains("https://old.example:8200")
+                && e.contains(URL)
+                && e.contains(&format!("remove {state}")),
             "{e}"
         );
         let fake = Fake::default();
@@ -1383,6 +1976,19 @@ mod tests {
             h.again()
         )
         .is_ok());
+        h.write_record(
+            &["acc-old"],
+            LoginVault::of(&config("https://VAULT.example", None)),
+        );
+        assert!(plan(
+            &tls_with(
+                CaChoice::Vault,
+                Some(config("https://vault.example:443", None))
+            ),
+            h.again()
+        )
+        .is_ok());
+        h.write_record(&["acc-old"], LoginVault::of(&config(URL, None)));
         let mut other_mount = config(URL, None);
         other_mount.auth = VaultCaAuth::AppRole {
             mount: "other-approle".into(),
@@ -1404,6 +2010,8 @@ mod tests {
         };
         h.write_record(&["acc-1"], vault.clone());
         assert_eq!(h.record().unwrap().vault, vault);
+        h.write_record(&[], vault);
+        assert!(!h.files.state_path().exists());
         let state = AgentState {
             approle_mount: MOUNT.into(),
             role: ROLE.into(),
@@ -1443,29 +2051,28 @@ mod tests {
     #[test]
     fn the_ca_vault_is_reached_with_its_own_ca_file_which_must_exist_before_anything_changes() {
         let h = host("vault-at");
-        let flag = Path::new("/root/vault-ca.pem");
+        let flag = Path::new(FLAG_CA);
         let mut copy = config(URL, Some("team-a"));
         copy.ca_file = PathBuf::from("/etc/maknae/tls/vault-ca.crt");
-        let step = DaemonStep::Place(h.again(), copy);
         let checked = RefCell::new(Vec::new());
         let present = |p: &Path| {
             checked.borrow_mut().push(p.to_path_buf());
             Ok(true)
         };
         assert_eq!(
-            vault_at(&step, flag, present).unwrap(),
-            at(URL, Some("team-a"), "/root/vault-ca.pem")
+            vault_at(LoginVault::of(&copy), flag, present).unwrap(),
+            at(URL, Some("team-a"), FLAG_CA)
         );
-        let step = DaemonStep::Place(h.again(), config(URL, None));
         assert_eq!(
-            vault_at(&step, flag, present).unwrap(),
+            vault_at(LoginVault::of(&config(URL, None)), flag, present).unwrap(),
             at(URL, None, CA_CA)
         );
         assert_eq!(
             *checked.borrow(),
-            [PathBuf::from("/root/vault-ca.pem"), PathBuf::from(CA_CA)]
+            [PathBuf::from(FLAG_CA), PathBuf::from(CA_CA)]
         );
-        let e = vault_at(&step, flag, |_| Ok(false))
+        let step = DaemonStep::Place(h.again(), config(URL, None));
+        let e = prepare(&step, &reach(true, None), |_| Ok(false))
             .unwrap_err()
             .to_string();
         assert!(
@@ -1474,22 +2081,19 @@ mod tests {
                 && e.contains("nothing was changed"),
             "{e}"
         );
-        assert!(
-            vault_at(&step, flag, |_| Err(std::io::Error::other("denied")))
-                .unwrap_err()
-                .to_string()
-                .contains(CA_CA)
-        );
+        let e = prepare(&step, &reach(true, None), |_| {
+            Err(std::io::Error::other("denied"))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains(CA_CA) && e.contains("denied"), "{e}");
     }
 
     #[test]
     fn a_ca_file_that_is_the_vault_ca_copy_is_trusted_through_the_flag() {
-        let flag = Path::new("/root/vault-ca.pem");
+        let flag = Path::new(FLAG_CA);
         let mut v = LoginVault::of(&config(URL, None));
-        assert_eq!(
-            v.trusted_with(flag),
-            PathBuf::from("/etc/maknae/tls/ca-vault.crt")
-        );
+        assert_eq!(v.trusted_with(flag), PathBuf::from(CA_CA));
         v.ca_file = PathBuf::from("/etc/maknae/tls/vault-ca.crt");
         assert_eq!(v.trusted_with(flag), flag);
     }
@@ -1506,6 +2110,23 @@ mod tests {
         }
     }
 
+    fn reach_at<'a>(
+        enroll_url: &'a str,
+        terminal: bool,
+        token_file: Option<&'a Path>,
+    ) -> Reach<'a> {
+        Reach {
+            enroll_url,
+            vault_ca_flag: Path::new(FLAG_CA),
+            terminal,
+            token_file,
+        }
+    }
+
+    fn reach(terminal: bool, token_file: Option<&Path>) -> Reach<'_> {
+        reach_at("https://enroll.example:8200", terminal, token_file)
+    }
+
     type Seen = (String, Option<String>, PathBuf, String);
 
     fn seen(at: &VaultAt, t: &MaknaeSecret) -> Seen {
@@ -1517,22 +2138,22 @@ mod tests {
         )
     }
 
-    struct Run1 {
-        intakes: Cell<u32>,
+    struct Opened {
+        intakes: RefCell<Vec<Option<VaultAt>>>,
         prompts: RefCell<Vec<VaultAt>>,
         reached: RefCell<Vec<Seen>>,
     }
 
-    fn run_open(i: &Intake<'_>) -> (Result<(bool, bool), EnrollError>, Run1) {
-        let r = Run1 {
-            intakes: Cell::new(0),
+    fn run_open(i: &Intake) -> (Result<(bool, bool), EnrollError>, Opened) {
+        let r = Opened {
+            intakes: RefCell::new(Vec::new()),
             prompts: RefCell::new(Vec::new()),
             reached: RefCell::new(Vec::new()),
         };
         let got = open_vaults(
             i,
-            || {
-                r.intakes.set(r.intakes.get() + 1);
+            |first| {
+                r.intakes.borrow_mut().push(first.cloned());
                 Ok(token("file"))
             },
             |at| {
@@ -1548,9 +2169,6 @@ mod tests {
         (got, r)
     }
 
-    const FLAG_CA: &str = "/root/vault-ca.pem";
-    const CA_CA: &str = "/etc/maknae/tls/ca-vault.crt";
-
     #[tokio::test]
     async fn applying_the_step_reports_maknaeds_mount_and_on_macos_how_to_restart_it() {
         let h = host("apply");
@@ -1559,50 +2177,103 @@ mod tests {
             listed: strings(&["acc-old"]),
             ..Fake::default()
         };
+        let (summary, failed) = apply(
+            Locale::EnUs,
+            &step,
+            &fake,
+            Some(&fake),
+            &fake,
+            None,
+            "summary".into(),
+        )
+        .await;
+        assert!(failed.is_none(), "{failed:?}");
         assert_eq!(
-            apply(Locale::EnUs, &step, &fake, &fake, "summary".into())
-                .await
-                .unwrap(),
+            summary,
             format!("Sealed the SecretID of maknaed for AppRole mount {MOUNT} and destroyed 1 earlier one(s)\nsummary")
+        );
+        let mut on_mac = h.again();
+        on_mac.macos = true;
+        let again = DaemonStep::Place(on_mac, config(URL, None));
+        let next = Fake {
+            minted: Cell::new(1),
+            ..Fake::default()
+        };
+        let (summary, failed) = apply(
+            Locale::EnUs,
+            &again,
+            &next,
+            Some(&next),
+            &next,
+            None,
+            "summary".into(),
+        )
+        .await;
+        assert!(failed.is_none());
+        assert_eq!(
+            summary,
+            format!("Sealed the SecretID of maknaed for AppRole mount {MOUNT} and destroyed 0 earlier one(s)\n1 earlier SecretID(s) of maknaed stay valid until the next enroll, so a maknaed still running keeps working until you restart it\nmaknaed reads its Vault login when it starts; if it is running, restart it: sudo launchctl kickstart -k system/io.maknae.maknaed\nsummary")
         );
         let mut on_mac = h.again();
         on_mac.macos = true;
         let withdraw = DaemonStep::Withdraw(on_mac, h.record().unwrap());
         let gone = Fake::default();
+        let (summary, failed) = apply(
+            Locale::EnUs,
+            &withdraw,
+            &gone,
+            Some(&gone),
+            &gone,
+            None,
+            "summary".into(),
+        )
+        .await;
+        assert!(failed.is_none(), "{failed:?}");
         assert_eq!(
-            apply(Locale::EnUs, &withdraw, &gone, &gone, "summary".into())
-                .await
-                .unwrap(),
-            "tls.internal.ca is not vault: removed maknaed's Vault login, and none of its 1 SecretID(s) remains in Vault\nmaknaed reads its Vault login when it starts; if it is running, restart it: sudo launchctl kickstart -k system/io.maknae.maknaed\nsummary"
+            summary,
+            "tls.internal.ca is not vault: removed maknaed's Vault login, and none of its 2 SecretID(s) remains in Vault\nmaknaed reads its Vault login when it starts; if it is running, restart it: sudo launchctl kickstart -k system/io.maknae.maknaed\nsummary"
         );
     }
 
     #[tokio::test]
-    async fn a_failure_once_the_host_is_enrolled_says_so() {
+    async fn a_failure_once_the_host_is_enrolled_is_returned_beside_the_summary() {
         let h = host("apply-fail");
         let place = DaemonStep::Place(h.again(), config(URL, None));
-        let fake = Fake {
-            fail: [format!("mint {MOUNT}")].into(),
-            ..Fake::default()
-        };
-        assert!(matches!(
-            apply(Locale::EnUs, &place, &fake, &fake, String::new()).await,
-            Err(EnrollError::DaemonLoginFailed(_))
-        ));
+        let fake = Fake::failing(&[&format!("mint {MOUNT}")]);
+        let (summary, failed) = apply(
+            Locale::EnUs,
+            &place,
+            &fake,
+            Some(&fake),
+            &fake,
+            None,
+            "summary".into(),
+        )
+        .await;
+        assert_eq!(summary, "summary");
+        assert!(matches!(failed, Some(EnrollError::DaemonLoginFailed(_))));
         h.write_record(&["acc-old"], LoginVault::of(&config(URL, None)));
         let withdraw = DaemonStep::Withdraw(h.again(), h.record().unwrap());
-        let fake = Fake {
-            fail: [RELOAD.to_string()].into(),
-            ..Fake::default()
-        };
+        let fake = Fake::failing(&[RELOAD]);
+        let (summary, failed) = apply(
+            Locale::EnUs,
+            &withdraw,
+            &fake,
+            Some(&fake),
+            &fake,
+            None,
+            "summary".into(),
+        )
+        .await;
+        assert_eq!(summary, "summary");
         assert!(matches!(
-            apply(Locale::EnUs, &withdraw, &fake, &fake, String::new()).await,
-            Err(EnrollError::DaemonLoginWithdrawFailed(_))
+            failed,
+            Some(EnrollError::DaemonLoginWithdrawFailed { record: Some(ref r), .. }) if *r == h.files.state_path()
         ));
     }
 
     #[test]
-    fn the_prompt_for_another_vault_names_its_url_and_namespace() {
+    fn the_prompt_names_the_vault_and_its_namespace() {
         assert_eq!(
             prompt(Locale::EnUs, &at(URL, Some("team-a"), CA_CA)),
             format!("{URL} (namespace team-a) Vault token: ")
@@ -1624,17 +2295,52 @@ mod tests {
     }
 
     #[test]
+    fn a_url_with_no_port_is_the_same_vault_as_one_naming_443() {
+        assert!(same_vault(
+            "https://vault.example.com:443",
+            "https://vault.example.com",
+            None
+        ));
+        assert!(same_vault(
+            "https://Vault.Example.com/",
+            "https://vault.example.com:443",
+            None
+        ));
+        assert!(!same_vault(
+            "https://vault.example.com:8200",
+            "https://vault.example.com",
+            None
+        ));
+        assert_eq!(
+            origin("https://vault.example.com"),
+            Some(("vault.example.com".into(), 443))
+        );
+        assert_eq!(
+            origin("https://[fd00::1]:8200/"),
+            Some(("[fd00::1]".into(), 8200))
+        );
+        assert_eq!(origin("https://[fd00::1]"), Some(("[fd00::1]".into(), 443)));
+        for refused in [
+            "http://vault.example.com",
+            "https://user@vault.example.com",
+            "https://:8200",
+            "https://vault.example.com:port",
+            "https://[fd00::1]x",
+        ] {
+            assert_eq!(origin(refused), None, "{refused}");
+        }
+    }
+
+    #[test]
     fn one_token_serves_when_the_ca_vault_is_enrolls_vault() {
         for minting in [true, false] {
             let (got, r) = run_open(&Intake {
                 minting,
                 enroll: at(URL, None, FLAG_CA),
                 daemon: Some(at(&format!("{URL}/"), None, CA_CA)),
-                terminal: false,
-                token_file: Some(Path::new("/root/token")),
             });
             assert_eq!(got.unwrap(), (minting, true));
-            assert_eq!(r.intakes.get(), 1);
+            assert_eq!(*r.intakes.borrow(), [None]);
             assert!(r.prompts.borrow().is_empty());
             let mut want = Vec::new();
             if minting {
@@ -1657,11 +2363,9 @@ mod tests {
                 minting,
                 enroll: at(enroll, None, FLAG_CA),
                 daemon: Some(other.clone()),
-                terminal: true,
-                token_file: Some(Path::new("/root/token")),
             });
             assert_eq!(got.unwrap(), (minting, true));
-            assert_eq!(r.intakes.get(), u32::from(minting));
+            assert_eq!(r.intakes.borrow().len(), usize::from(minting));
             assert_eq!(*r.prompts.borrow(), std::slice::from_ref(&other));
             let reached = r.reached.borrow();
             let to_ca: Vec<_> = reached
@@ -1678,25 +2382,48 @@ mod tests {
     }
 
     #[test]
+    fn the_first_prompt_names_its_vault_when_a_second_follows() {
+        let (_, r) = run_open(&Intake {
+            minting: true,
+            enroll: at(URL, None, FLAG_CA),
+            daemon: Some(at("https://other.example:8200", None, CA_CA)),
+        });
+        assert_eq!(*r.intakes.borrow(), [Some(at(URL, None, FLAG_CA))]);
+        let (_, r) = run_open(&Intake {
+            minting: true,
+            enroll: at(URL, None, FLAG_CA),
+            daemon: None,
+        });
+        assert_eq!(*r.intakes.borrow(), [None]);
+    }
+
+    #[test]
     fn with_no_terminal_another_ca_vault_stops_enroll_naming_its_url_before_anything_changes() {
-        for (minting, file) in [(true, Some(Path::new("/root/token"))), (false, None)] {
-            let (got, r) = run_open(&Intake {
-                minting,
-                enroll: at(URL, None, FLAG_CA),
-                daemon: Some(at("https://vault-ca.example:8300", Some("team-a"), CA_CA)),
-                terminal: false,
-                token_file: file,
-            });
-            let e = got.unwrap_err().to_string();
+        let h = host("no-terminal");
+        let step = DaemonStep::Place(
+            h.again(),
+            config("https://vault-ca.example:8300", Some("team-a")),
+        );
+        for file in [Some(Path::new("/root/token")), None] {
+            let e = prepare(&step, &reach_at(URL, false, file), |_| Ok(true))
+                .unwrap_err()
+                .to_string();
             assert!(
                 e.contains("https://vault-ca.example:8300") && e.contains("team-a"),
                 "{e}"
             );
             assert!(e.contains("nothing was changed"), "{e}");
             assert_eq!(e.contains("--token-file"), file.is_some(), "{e}");
-            assert_eq!(r.intakes.get(), 0);
-            assert!(r.prompts.borrow().is_empty() && r.reached.borrow().is_empty());
         }
+        assert!(matches!(
+            prepare(&step, &reach_at(URL, true, None), |_| Ok(true)).unwrap(),
+            Target::Vault(_)
+        ));
+        let shared = DaemonStep::Place(h.again(), config(URL, None));
+        assert!(matches!(
+            prepare(&shared, &reach_at(URL, false, None), |_| Ok(true)).unwrap(),
+            Target::Vault(_)
+        ));
     }
 
     #[test]
@@ -1705,11 +2432,9 @@ mod tests {
             minting: false,
             enroll: at(URL, None, FLAG_CA),
             daemon: Some(at(URL, None, CA_CA)),
-            terminal: true,
-            token_file: None,
         });
         assert_eq!(got.unwrap(), (false, true));
-        assert_eq!(r.intakes.get(), 1);
+        assert_eq!(r.intakes.borrow().len(), 1);
         assert_eq!(
             *r.reached.borrow(),
             [(
@@ -1723,20 +2448,71 @@ mod tests {
             minting: false,
             enroll: at(URL, None, FLAG_CA),
             daemon: None,
-            terminal: true,
-            token_file: None,
         });
         assert_eq!(got.unwrap(), (false, false));
-        assert_eq!(r.intakes.get(), 0);
+        assert!(r.intakes.borrow().is_empty());
         assert!(r.reached.borrow().is_empty());
         let (got, r) = run_open(&Intake {
             minting: true,
             enroll: at(URL, None, FLAG_CA),
             daemon: None,
-            terminal: false,
-            token_file: None,
         });
         assert_eq!(got.unwrap(), (true, false));
-        assert_eq!(r.intakes.get(), 1);
+        assert_eq!(r.intakes.borrow().len(), 1);
+    }
+
+    fn envelope(data: &str) -> String {
+        format!(
+            r#"{{"request_id":"r","lease_id":"","renewable":false,"lease_duration":0,"data":{data},"wrap_info":null,"warnings":null,"auth":null}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn the_real_adapters_speak_to_vault_for_maknaeds_role_on_the_configured_mount() {
+        let vault = maknae_vault::stub_vault::StubVault::start(|method, path| {
+            if path.starts_with("/v1/auth/gone/") {
+                (404, r#"{"errors":[]}"#.into())
+            } else if path.ends_with("/role-id") {
+                (200, envelope(r#"{"role_id":"rid-7"}"#))
+            } else if path.contains("secret-id-accessor/destroy") {
+                (204, String::new())
+            } else if path.contains("/secret-id") && method != "POST" {
+                (200, envelope(r#"{"keys":["a1","a2"]}"#))
+            } else {
+                (404, r#"{"errors":[]}"#.into())
+            }
+        });
+        let h = host("adapters");
+        let ca = h.files.private.join("vault-ca.pem");
+        std::fs::write(&ca, &vault.ca_pem).unwrap();
+        let client = maknae_vault::OperatorClient::new(&vault.url, &ca, token("t")).unwrap();
+        let ops = RealDaemonOps { client: &client };
+        assert_eq!(ops.read_role_id("m1").await.unwrap(), "rid-7");
+        assert_eq!(
+            ops.list_accessors("m1").await.unwrap(),
+            strings(&["a1", "a2"])
+        );
+        ops.destroy("m1", "acc-9").await.unwrap();
+        assert!(ops.role_exists("m1").await.unwrap());
+        assert!(!ops.role_exists("gone").await.unwrap());
+        let paths: Vec<String> = vault.seen().into_iter().map(|(_, p)| p).collect();
+        for want in [
+            "/v1/auth/m1/role/maknaed/role-id",
+            "/v1/auth/m1/role/maknaed/secret-id",
+            "/v1/auth/m1/role/maknaed/secret-id-accessor/destroy",
+            "/v1/auth/gone/role/maknaed/role-id",
+        ] {
+            assert!(
+                paths.iter().any(|p| p.starts_with(want)),
+                "{want}: {paths:?}"
+            );
+        }
+        assert!(
+            paths
+                .iter()
+                .all(|p| p.starts_with("/v1/auth/m1/role/maknaed/")
+                    || p.starts_with("/v1/auth/gone/role/maknaed/")),
+            "{paths:?}"
+        );
     }
 }

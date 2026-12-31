@@ -116,6 +116,14 @@ case "$rc" in
     *) echo "WARNING: could not delete the io.maknae.maknae-egress secret-id-2 keychain item (exit $rc)" >&2
        kc_left="$kc_left io.maknae.maknae-egress(secret-id-2)" ;;
 esac
+rc=0
+security delete-generic-password -a secret-id-alternate -s io.maknae.maknaed /Library/Keychains/System.keychain >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 44 ] || [ -f /Library/Keychains/System.keychain ] || rc="44, no System keychain file"
+case "$rc" in
+    0|44) : ;;
+    *) echo "WARNING: could not delete the io.maknae.maknaed secret-id-alternate keychain item (exit $rc)" >&2
+       kc_left="$kc_left io.maknae.maknaed(secret-id-alternate)" ;;
+esac
 
 # One item per agent under each service; each delete removes the first match.
 delete_agent_items() {

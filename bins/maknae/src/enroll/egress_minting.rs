@@ -1234,10 +1234,8 @@ mod tests {
             minting,
             enroll,
             daemon: None,
-            terminal: false,
-            token_file: None,
         };
-        daemon_login::open_vaults(&i, intake, |_| panic!(), |_, _| Ok(())).map(|(m, _)| m)
+        daemon_login::open_vaults(&i, |_| intake(), |_| panic!(), |_, _| Ok(())).map(|(m, _)| m)
     }
 
     fn token_asked(step: Option<MintingStep>) -> u32 {

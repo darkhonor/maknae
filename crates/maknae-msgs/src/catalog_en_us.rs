@@ -92,6 +92,12 @@ pub(crate) fn text(id: MsgId) -> &'static str {
         MsgId::EnrollDaemonLoginWithdrawn => {
             "tls.internal.ca is not vault: removed maknaed's Vault login, and none of its {count} SecretID(s) remains in Vault"
         }
+        MsgId::EnrollDaemonLoginKeptMacos => {
+            "{count} earlier SecretID(s) of maknaed stay valid until the next enroll, so a maknaed still running keeps working until you restart it"
+        }
+        MsgId::EnrollDaemonLoginCleared => {
+            "maknaed had a Vault drop-in or credential that no login record names: removed it, so maknaed starts without a Vault login"
+        }
         MsgId::EnrollDaemonLoginRestartMacos => {
             "maknaed reads its Vault login when it starts; if it is running, restart it: {command}"
         }

@@ -105,6 +105,10 @@ pub enum MsgId {
     EnrollDaemonLoginWithdrawn,
     /// On macOS `maknaed` reads its Vault login when it starts. Carries `{command}`.
     EnrollDaemonLoginRestartMacos,
+    /// On macOS `maknaed`'s earlier SecretIDs stay valid until the next enroll. Carries `{count}`.
+    EnrollDaemonLoginKeptMacos,
+    /// A drop-in or credential of `maknaed`'s that no record named was removed.
+    EnrollDaemonLoginCleared,
     /// An enrolled agent's read access was granted again. Carries `{agent}` and `{account}`.
     EnrollAgentAccessRefreshed,
     /// `maknae enroll remove-agent` started. Carries `{agent}`.
@@ -171,6 +175,8 @@ pub const ALL: &[MsgId] = &[
     MsgId::EnrollMintingWithdrawn,
     MsgId::EnrollDaemonLoginWithdrawn,
     MsgId::EnrollDaemonLoginRestartMacos,
+    MsgId::EnrollDaemonLoginKeptMacos,
+    MsgId::EnrollDaemonLoginCleared,
     MsgId::EnrollAgentAccessRefreshed,
     MsgId::EnrollAgentRemoveStarted,
     MsgId::EnrollAgentRemoved,
@@ -361,6 +367,8 @@ mod tests {
                 | MsgId::EnrollMintingWithdrawn
                 | MsgId::EnrollDaemonLoginWithdrawn
                 | MsgId::EnrollDaemonLoginRestartMacos
+                | MsgId::EnrollDaemonLoginKeptMacos
+                | MsgId::EnrollDaemonLoginCleared
                 | MsgId::EnrollAgentAccessRefreshed
                 | MsgId::EnrollAgentRemoveStarted
                 | MsgId::EnrollAgentRemoved
@@ -371,7 +379,7 @@ mod tests {
                 | MsgId::CryptoPolicyDrift => {}
             }
         }
-        const VARIANT_COUNT: usize = 52;
+        const VARIANT_COUNT: usize = 54;
         assert_eq!(ALL.len(), VARIANT_COUNT);
         for &id in ALL {
             assert_covered(id);

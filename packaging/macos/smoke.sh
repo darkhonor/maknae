@@ -796,6 +796,9 @@ PROBE
     security add-generic-password -U -a secret-id-2 -s io.maknae.maknae-egress -T /usr/local/bin/maknae-egress \
         -w smoke-sentinel /Library/Keychains/System.keychain \
         && ok "planted the seal key's second keychain item" || fail "could not plant the seal key's second keychain item"
+    security add-generic-password -U -a secret-id-alternate -s io.maknae.maknaed -T /usr/local/bin/maknaed \
+        -w smoke-sentinel /Library/Keychains/System.keychain \
+        && ok "planted maknaed's second keychain item" || fail "could not plant maknaed's second keychain item"
     for svc in io.maknae.maknae-agentd io.maknae.maknae-agentd.identity-key; do
         security add-generic-password -U -a smoke-agent -s "$svc" -T /usr/local/bin/maknae-agentd \
             -w smoke-sentinel /Library/Keychains/System.keychain \
@@ -839,6 +842,16 @@ PROBE
         ok "the seal key's second keychain item removed"
     else
         fail "the seal key's second keychain item: find exited $src (want 44)"
+    fi
+    src=0
+    security find-generic-password -a secret-id-alternate -s io.maknae.maknaed /Library/Keychains/System.keychain \
+        >/dev/null 2>&1 || src=$?
+    if [ ! -f /Library/Keychains/System.keychain ]; then
+        fail "no System keychain file, so exit $src proves nothing about maknaed's second item"
+    elif [ "$src" -eq 44 ]; then
+        ok "maknaed's second keychain item removed"
+    else
+        fail "maknaed's second keychain item: find exited $src (want 44)"
     fi
     for svc in io.maknae.maknae-agentd io.maknae.maknae-agentd.identity-key; do
         src=0

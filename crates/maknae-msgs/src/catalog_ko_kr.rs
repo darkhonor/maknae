@@ -97,6 +97,12 @@ pub(crate) fn text(id: MsgId) -> &'static str {
         MsgId::EnrollDaemonLoginWithdrawn => {
             "tls.internal.ca가 vault가 아니에요. maknaed의 Vault 로그인을 지웠고, SecretID {count}개 중 Vault에 남은 것은 없어요"
         }
+        MsgId::EnrollDaemonLoginKeptMacos => {
+            "maknaed의 이전 SecretID {count}개는 다음 등록까지 유효해요. 실행 중인 maknaed는 다시 시작할 때까지 그대로 동작해요"
+        }
+        MsgId::EnrollDaemonLoginCleared => {
+            "maknaed에 로그인 기록이 없는 Vault 드롭인이나 자격 증명이 있었어요. 지웠으니 maknaed는 Vault 로그인 없이 시작해요"
+        }
         MsgId::EnrollDaemonLoginRestartMacos => {
             "maknaed는 시작할 때 Vault 로그인을 읽어요. 실행 중이라면 다시 시작하세요: {command}"
         }
