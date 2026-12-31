@@ -1009,9 +1009,7 @@ mod tests {
         ] {
             std::fs::write(&copy, text).unwrap();
             std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(mode)).unwrap();
-            let ended = main(args(), &at.join("etc"), &copy)
-                .err()
-                .expect("no start");
+            let ended = main(args(), &at.join("etc"), &copy).expect_err("no start");
             assert!(
                 ended
                     .to_string()

@@ -81,13 +81,21 @@ fn copied(section: &Value) -> Result<TlsConfig, String> {
         unset.profile = side.profile(unset.profile, ExternalProfile::parse, EXTERNAL_PROFILES)?;
         unset.refuse_256_bit_curves = side.refuse_256_bit_curves(unset.refuse_256_bit_curves)?;
     }
+    for (name, keys) in [
+        ("internal", &INTERNAL_KEYS[..]),
+        ("external", &EXTERNAL_KEYS[..]),
+    ] {
+        let side = top.required(name, top.table(name, keys)?)?;
+        for key in keys {
+            side.required(key, side.get(key))?;
+        }
+    }
     Ok(tls)
 }
 
 pub fn settings_from_document(v: &Value) -> Result<Settings, ExternalError> {
     let refused = |why: String| Err(ExternalError::Refused(why));
     let top = match v {
-        Value::Null => return Ok(Settings::default()),
         Value::Map(map) => map,
         _ => return refused("the document must be a mapping".to_string()),
     };
@@ -95,7 +103,7 @@ pub fn settings_from_document(v: &Value) -> Result<Settings, ExternalError> {
         return refused(format!("{key}: unknown key"));
     }
     match top.first() {
-        None => Ok(Settings::default()),
+        None => refused(format!("{TLS_SECTION}: missing")),
         Some((_, section)) => copied(section)
             .map(|tls| settings_of(&tls))
             .map_err(ExternalError::Refused),
@@ -241,43 +249,52 @@ mod tests {
     #[test]
     fn vault_or_cert_manager_in_the_copy_is_an_outside_ca() {
         for (ca, own) in [("maknae", true), ("vault", false), ("cert_manager", false)] {
-            let text = format!("tls:\n  internal:\n    ca: {ca}\n");
+            let text = SHIPPED.replacen("ca: maknae", &format!("ca: {ca}"), 1);
             assert_eq!(parsed(&text).map(|s| s.internal.own_ca), Ok(own), "{ca}");
         }
     }
 
     #[test]
-    fn absent_keys_take_their_defaults() {
-        for text in [
-            "",
-            "{}",
-            "tls: {}\n",
-            "tls: { internal: {}, external: {} }\n",
+    fn a_file_that_lacks_a_value_is_refused_by_its_name() {
+        for (text, why) in [
+            ("", "the document must be a mapping"),
+            ("{}", "tls: missing"),
+            ("tls: {}\n", "tls.internal: missing"),
         ] {
-            assert_eq!(parsed(text), Ok(Settings::default()), "{text:?}");
+            assert_eq!(refusal(text), why, "{text:?}");
         }
-        let one = parsed("tls:\n  external:\n    refuse_256_bit_curves: true\n").unwrap();
-        assert_eq!(
-            one,
-            Settings {
-                external: External {
-                    profile: ExternalProfile::Preferred,
-                    refuse_256_bit_curves: true,
-                },
-                internal: Internal::default(),
-            }
-        );
-        let other = parsed("tls:\n  internal:\n    profile: preferred\n").unwrap();
-        assert_eq!(
-            other,
-            Settings {
-                external: External::default(),
-                internal: Internal {
-                    profile: InternalProfile::Preferred,
-                    ..Internal::default()
-                },
-            }
-        );
+        for (gone, why) in [
+            ("ca: maknae, ", "tls.internal.ca: missing"),
+            ("profile: cnsa2, ", "tls.internal.profile: missing"),
+            (
+                ", refuse_256_bit_curves: true",
+                "tls.internal.refuse_256_bit_curves: missing",
+            ),
+            ("profile: preferred, ", "tls.external.profile: missing"),
+            (
+                ", refuse_256_bit_curves: false",
+                "tls.external.refuse_256_bit_curves: missing",
+            ),
+        ] {
+            assert_eq!(SHIPPED.matches(gone).count(), 1, "{gone}");
+            assert_eq!(refusal(&SHIPPED.replace(gone, "")), why);
+        }
+    }
+
+    #[test]
+    fn a_file_cut_short_anywhere_never_loads_as_other_settings() {
+        let tls = fips_outside_vault_inside();
+        let text = render_settings(&tls);
+        for end in 0..text.len() {
+            let cut = maknae_config::load_str(&text[..end])
+                .map_err(ExternalError::Read)
+                .and_then(|doc| settings_from_document(&doc));
+            assert!(
+                cut.is_err() || cut == Ok(settings_of(&tls)),
+                "{:?}: {cut:?}",
+                &text[..end]
+            );
+        }
     }
 
     #[test]
@@ -353,8 +370,8 @@ mod tests {
             ExternalError::Read(refused.clone()).to_string(),
             format!("cannot read it: {refused}")
         );
-        let file = "tls:\n  external:\n    profile: fips1403\n";
-        let doc = maknae_config::load_str(file);
+        let file = render_settings(&fips_outside_vault_inside());
+        let doc = maknae_config::load_str(&file);
         assert_eq!(
             from_loaded(doc).unwrap().external.profile,
             ExternalProfile::Fips1403
@@ -363,7 +380,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let gone = dir.path().join("external.yaml");
         assert_eq!(load_settings(&gone), Ok(Settings::default()));
-        std::fs::write(&gone, file).unwrap();
+        std::fs::write(&gone, &file).unwrap();
         let own = load_settings(&gone);
         if nix::unistd::geteuid().is_root() {
             assert_eq!(own.unwrap().external.profile, ExternalProfile::Fips1403);

@@ -43271,7 +43271,9 @@ mod notice_verb_tests {
 
     #[tokio::test]
     async fn status_reports_the_file_the_kernel_read() {
-        let file = "tls:\n  external:\n    profile: fips1403\n    refuse_256_bit_curves: true\n";
+        let file = "tls:\n  \
+                    internal: { ca: maknae, profile: cnsa2, refuse_256_bit_curves: true }\n  \
+                    external: { profile: fips1403, refuse_256_bit_curves: true }\n";
         assert_eq!(
             external_at_start("external-file", Some(file)).await,
             ["profile=fips1403", "refuse_256_bit_curves=true"]

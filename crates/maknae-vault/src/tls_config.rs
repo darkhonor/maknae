@@ -164,11 +164,11 @@ impl<'a> Table<'a> {
         format!("{}: {why}", self.at(key))
     }
 
-    fn required<T>(&self, key: &str, found: Option<T>) -> Result<T, String> {
+    pub(crate) fn required<T>(&self, key: &str, found: Option<T>) -> Result<T, String> {
         found.ok_or_else(|| self.refuse(key, "missing"))
     }
 
-    fn get(&self, key: &str) -> Option<&'a Value> {
+    pub(crate) fn get(&self, key: &str) -> Option<&'a Value> {
         self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
