@@ -3064,3 +3064,35 @@ fn the_news_says_tasks_on_hold_only_when_the_counts_cannot_show_the_held_tag() {
     assert!(has_row(&buf, "agents │").is_some(), "{}", all(&buf));
     assert!(has_row(&buf, " 1 task on hold").is_some(), "{}", all(&buf));
 }
+
+#[test]
+fn an_open_list_with_no_rows_is_never_called_too_short_and_an_open_list_hides_the_first_screen() {
+    let mut f = Fixture::new(TRUE);
+    let (buf, _) = f.draw(80, 24);
+    assert!(all(&buf).contains(TAGLINE), "{}", all(&buf));
+    f.listing = Some(task_list(2));
+    let (buf, _) = f.draw(80, 24);
+    assert!(list_top(&buf).is_some(), "{}", all(&buf));
+    assert!(!all(&buf).contains(TAGLINE), "{}", all(&buf));
+    f.listing = Some(Listing {
+        title: "Tasks".into(),
+        rows: Vec::new(),
+        more: "",
+    });
+    for (w, h) in [(80, 24), (40, 10)] {
+        let (buf, _) = f.draw(w, h);
+        assert!(!all(&buf).contains("too short"), "{w}x{h}\n{}", all(&buf));
+    }
+}
+
+#[test]
+fn a_request_head_with_a_long_name_ends_before_the_last_column_of_the_conversation() {
+    let long = "j".repeat(200);
+    let (mut f, _) = desked(["hobi", &long]);
+    let (buf, _) = f.draw(80, 40);
+    let y = has_row(&buf, " you  → jjj").unwrap_or_else(|| panic!("{}", all(&buf)));
+    assert_eq!(buf[(77, y)].symbol(), "j", "{:?}", row(&buf, y));
+    assert_eq!(buf[(78, y)].symbol(), "…", "{:?}", row(&buf, y));
+    assert_ne!(buf[(79, y)].symbol(), "j", "{:?}", row(&buf, y));
+    assert_ne!(buf[(79, y)].symbol(), "…", "{:?}", row(&buf, y));
+}

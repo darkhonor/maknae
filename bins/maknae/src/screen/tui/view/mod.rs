@@ -818,11 +818,7 @@ impl Paint<'_, '_> {
         if more > 0 {
             border.extend([Part::new("─", Role::Accent), Part::new(&count, Role::Dim)]);
         }
-        if self.fit(&border, inner).is_some() {
-            self.right(x + 2, bottom, inner, &border);
-        } else if more > 0 {
-            self.right(x + 2, bottom, inner, &[Part::new(&count, Role::Dim)]);
-        }
+        self.right(x + 2, bottom, inner, &border);
         let names = inner / 2;
         let name_cols = items
             .iter()
