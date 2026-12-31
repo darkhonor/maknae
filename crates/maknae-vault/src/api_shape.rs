@@ -126,7 +126,8 @@ pub(crate) fn refuse_status(op: VaultOp, status: u16) -> VaultError {
             "the token is expired or its policy does not grant sign on this role"
         }
         (VaultOp::PkiSign, 400) => {
-            "the role refused the request; its allowed_uri_sans must admit the name"
+            "the role refused the request: its allowed_uri_sans must admit the name, its \
+             key_type the ML-DSA-87 key, and require_cn must be false"
         }
         _ => "",
     };
@@ -286,7 +287,8 @@ mod tests {
         ));
         assert!(matches!(
             refuse_status(VaultOp::PkiSign, 400),
-            VaultError::VaultStatus { op: "PKI sign", status: 400, hint } if hint.contains("allowed_uri_sans")
+            VaultError::VaultStatus { op: "PKI sign", status: 400, hint }
+                if ["allowed_uri_sans", "key_type", "require_cn"].iter().all(|k| hint.contains(k))
         ));
         assert!(matches!(
             refuse_status(VaultOp::PkiSign, 500),

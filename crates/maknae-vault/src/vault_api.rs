@@ -46,7 +46,6 @@ impl VaultApi {
         Self::in_namespace(url, vault_ca, None)
     }
 
-    /// Every request carries `X-Vault-Namespace: <namespace>` when one is given.
     pub fn in_namespace(
         url: &str,
         vault_ca: &Path,

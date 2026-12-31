@@ -177,6 +177,7 @@ pub enum VaultError {
     IdentityKey(&'static str),
     /// The internal issuer's key, as its credential or keychain item holds it, is malformed.
     IssuerKey(&'static str),
+    InvalidLifetime,
 }
 
 impl From<maknae_crypto::CryptoError> for VaultError {
@@ -361,6 +362,11 @@ impl std::fmt::Display for VaultError {
             VaultError::Issue(why) => write!(f, "the certificate request failed: {why}"),
             VaultError::IdentityKey(why) => write!(f, "the identity key is malformed ({why})"),
             VaultError::IssuerKey(why) => write!(f, "the issuer key is malformed ({why})"),
+            VaultError::InvalidLifetime => write!(
+                f,
+                "a certificate lifetime under one second is not asked for: Vault reads 0s as the \
+                 role's default"
+            ),
             VaultError::GraphKeyAbsent(detail) => write!(
                 f,
                 "no kernel graph key ({detail}): run `sudo maknae enroll`"

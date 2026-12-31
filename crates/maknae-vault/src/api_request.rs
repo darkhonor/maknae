@@ -237,12 +237,19 @@ pub(crate) fn transit_sign_body(input: &[u8]) -> Result<Zeroizing<Vec<u8>>, Vaul
     )
 }
 
+pub(crate) fn pki_ttl(ttl: Duration) -> Result<String, VaultError> {
+    match ttl.as_secs() {
+        0 => Err(VaultError::InvalidLifetime),
+        secs => Ok(format!("{secs}s")),
+    }
+}
+
 pub(crate) fn pki_sign_body(
     csr_pem: &str,
     uri_san: &str,
     ttl: Duration,
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    let ttl = format!("{}s", ttl.as_secs());
+    let ttl = pki_ttl(ttl)?;
     json_body(
         PKI_SIGN_BODY_OVERHEAD + escaped_room(csr_pem) + escaped_room(uri_san) + ttl.len(),
         &PkiSignBody {
@@ -894,6 +901,22 @@ mod tests {
             pki_sign_request(&http(), &base(), &service, "pki", "a/b", body),
             Err(VaultError::InvalidMount(_))
         ));
+    }
+
+    #[test]
+    fn a_lifetime_under_one_second_is_refused_before_any_request() {
+        for short in [Duration::ZERO, Duration::from_millis(999)] {
+            assert!(
+                matches!(
+                    pki_sign_body(CSR_PEM, "s", short),
+                    Err(VaultError::InvalidLifetime)
+                ),
+                "{short:?}"
+            );
+        }
+        let body = pki_sign_body(CSR_PEM, "s", Duration::from_millis(1999)).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["ttl"], "1s");
     }
 
     #[test]

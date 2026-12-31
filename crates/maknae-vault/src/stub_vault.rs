@@ -19,7 +19,6 @@ pub struct StubVault {
     received: Arc<Mutex<Vec<Received>>>,
 }
 
-/// One request as the stub read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Received {
     pub method: String,
@@ -162,7 +161,6 @@ impl StubVault {
         self.tokens.lock().unwrap().clone()
     }
 
-    /// Every request, in the order the stub read them.
     pub fn received(&self) -> Vec<Received> {
         self.received.lock().unwrap().clone()
     }

@@ -101,6 +101,7 @@ impl VaultCa {
         san: &str,
         lifetime: Duration,
     ) -> Result<Vec<u8>, VaultError> {
+        crate::api_request::pki_ttl(lifetime)?;
         let csr_pem = crate::ca::pem_block("CERTIFICATE REQUEST", csr_der);
         let mut slot = self.token.lock().await;
         let held = match slot.take() {
@@ -183,7 +184,6 @@ pub(crate) fn parse_pki_sign(body: &[u8]) -> Result<Vec<u8>, VaultError> {
     Ok(pem.contents)
 }
 
-/// What a component asked to have signed.
 #[derive(Debug, Clone, Copy)]
 pub struct Asked<'a> {
     /// The raw ML-DSA-87 public key of the request.
@@ -200,8 +200,10 @@ pub struct Returned {
     pub not_after: u64,
 }
 
-/// `leaf_der` when it is exactly the leaf `asked` describes, signed by `trust`'s issuing CA and
-/// valid at `now` (unix time) as a server's and as a client's certificate.
+/// `leaf_der` when it is one certificate whose serial has `cert_serial`'s form, for `asked`'s key
+/// and its name alone, not a CA, with key usage digitalSignature alone, ending by `ends_by`,
+/// verifying under `trust` at `now` (unix time) as a server's and a client's certificate, and with
+/// serverAuth and clientAuth as its only extended key usages.
 pub fn check_returned(
     trust: &ControlTrust,
     asked: &Asked<'_>,
@@ -672,6 +674,18 @@ mod tests {
     }
 
     #[test]
+    fn a_returned_leaf_must_have_started_by_now() {
+        let f = Fixture::new();
+        let after_now =
+            |by: Duration| edited(|p| p.not_before = rcgen::date_time_ymd(2030, 1, 1) + by);
+        assert!(f.check(&after_now(Duration::ZERO)).is_ok());
+        assert_says(
+            &f.refusal(&after_now(Duration::from_secs(1))),
+            "does not verify as a server's",
+        );
+    }
+
+    #[test]
     fn a_returned_leaf_may_end_at_ends_by_and_not_a_second_later() {
         let f = Fixture::new();
         let der = f.leaf(&vault_leaf());
@@ -899,6 +913,17 @@ mod tests {
         ca.log_in().await.unwrap();
         ca.sign(&csr(), SAN, DAY3).await.unwrap();
         assert_eq!(rig.sign_tokens().last().unwrap(), "hvs.t2");
+    }
+
+    #[tokio::test]
+    async fn a_lifetime_under_one_second_is_refused_before_vault_is_asked() {
+        let rig = Rig::new(&[200], &[200], None);
+        let ca = rig.ca();
+        assert!(matches!(
+            ca.sign(&csr(), SAN, Duration::from_millis(999)).await,
+            Err(VaultError::InvalidLifetime)
+        ));
+        assert!(rig.stub.received().is_empty());
     }
 
     #[tokio::test]
