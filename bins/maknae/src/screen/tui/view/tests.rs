@@ -2970,3 +2970,44 @@ fn at_40_columns_the_pill_keeps_the_agents_name_and_the_right_side_gives_way() {
     assert!(bottom.ends_with('…'), "{bottom:?}");
     assert_eq!(bottom.chars().count(), 39, "{bottom:?}");
 }
+
+#[test]
+fn the_leading_at_name_is_drawn_in_the_agent_colour_only_for_a_listed_agent() {
+    let strong = TRUE.style(Role::AgentStrong);
+    let text = TRUE.style(Role::Text);
+    let jin = |sends| Aimed::Agent {
+        name: "jin".into(),
+        standing: None,
+        sends,
+    };
+    let jimin = Aimed::Agent {
+        name: "지민".into(),
+        standing: None,
+        sends: true,
+    };
+    for (aim, typed, cols, checked) in [
+        (jin(true), "@jin hello", 4, 12),
+        (jin(false), "@jin hello", 4, 12),
+        (jin(true), "@jin", 4, 12),
+        (jimin, "@지민 안녕", 5, 7),
+        (Aimed::Unknown, "@jin hello", 0, 12),
+        (jin(true), "hello @jin", 0, 12),
+    ] {
+        let mut f = Fixture::said(TRUE);
+        f.aim = aim;
+        f.typed(typed);
+        let (buf, _) = f.draw(80, 24);
+        let (top, x) = input_top(&buf);
+        let y = top + 1;
+        for at in 0..checked {
+            let cell = &buf[(x + 4 + at, y)];
+            let want = if at < cols { strong } else { text };
+            assert_eq!(cell.fg, want.fg.unwrap(), "{typed:?} col {at}");
+            assert_eq!(
+                cell.modifier.contains(Modifier::BOLD),
+                at < cols,
+                "{typed:?} col {at}"
+            );
+        }
+    }
+}

@@ -300,7 +300,20 @@ impl View {
         }
         let sends = matches!(scene.aim, Aimed::Agent { sends: true, .. });
         let role = if sends { Role::Agent } else { Role::Accent };
-        let cursor = paint.input(0, input_top, col, scene.editor, &self.input, shown, role);
+        let typed = scene.editor.text();
+        let name = match scene.aim {
+            Aimed::Agent { .. } if typed.starts_with('@') => {
+                typed.find(char::is_whitespace).unwrap_or(typed.len())
+            }
+            _ => 0,
+        };
+        let input = Input {
+            editor: scene.editor,
+            rows: &self.input,
+            shown,
+            name,
+        };
+        let cursor = paint.input(0, input_top, col, &input, role);
         let waiting = !(one_row || news_row) && header.waiting();
         let pill = if too_short {
             Some(Part::new(TOO_SHORT, Role::WarnPill))
@@ -370,6 +383,16 @@ fn take(spare: &mut u16, want: bool) -> bool {
     let got = want && *spare > 0;
     *spare -= u16::from(got);
     got
+}
+
+/// What the input box draws.
+#[derive(Clone, Copy)]
+struct Input<'a> {
+    editor: &'a Editor,
+    rows: &'a [Row],
+    shown: usize,
+    /// The bytes of the `@name` that aims at a listed agent.
+    name: usize,
 }
 
 /// What the bottom row's keys depend on.
@@ -840,17 +863,13 @@ impl Paint<'_, '_> {
     }
 
     /// The input box from row `y`, its frame in `role`; where the cursor shows.
-    #[allow(clippy::too_many_arguments)]
-    fn input(
-        &mut self,
-        x: u16,
-        y: u16,
-        width: u16,
-        editor: &Editor,
-        rows: &[Row],
-        shown: usize,
-        role: Role,
-    ) -> Position {
+    fn input(&mut self, x: u16, y: u16, width: u16, input: &Input<'_>, role: Role) -> Position {
+        let Input {
+            editor,
+            rows,
+            shown,
+            name,
+        } = *input;
         let height = u16::try_from(shown).unwrap_or(0) + 2;
         self.frame(Rect::new(x, y, width, height), role);
         let text = editor.text();
@@ -891,10 +910,14 @@ impl Paint<'_, '_> {
             }
             let mut piece = Zeroizing::new([0; DISPLAY_PIECE_MAX]);
             let mut before = 0;
+            let mut named = 0;
             draw_text(text, row, &mut |source, c| {
                 let flow = push(self.line, c, &mut piece, cols);
                 if source < cursor {
                     before = self.line.len();
+                }
+                if source < name {
+                    named = self.line.len();
                 }
                 flow
             });
@@ -913,6 +936,11 @@ impl Paint<'_, '_> {
                 self.look.style(Role::Text),
             );
             debug_assert!(placed.whole);
+            let named = cols_before(self.line.as_str(), named, cols);
+            self.buf.set_style(
+                Rect::new(text_x, row_y, named, 1),
+                self.look.style(Role::AgentStrong),
+            );
             self.line.clear();
         }
         if text.is_empty() {
