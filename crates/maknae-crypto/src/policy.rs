@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 const SHA256_ADMITTED: &str =
     "preferred admits SHA-256 (preferred_admits_every_family_maknae_uses)";
+const SHA384_ADMITTED: &str = "every profile admits SHA-384 (sha384_is_fips_180_4)";
 
 /// Client work: the profile of every connection to a service outside Maknae, resolved against
 /// the linked module. It keeps P-256, which most public certificates still use.
@@ -73,6 +74,19 @@ pub fn sha256_hasher() -> digest::Hasher {
     digest::Hasher::new(admitted(), HashAlgorithm::Sha256).expect(SHA256_ADMITTED)
 }
 
+/// SHA-384 of `data` under [`admitted`]: the digest of everything Maknae names itself.
+pub fn sha384(data: &[u8]) -> [u8; 48] {
+    let d = digest::digest(admitted(), HashAlgorithm::Sha384, data).expect(SHA384_ADMITTED);
+    let mut out = [0u8; 48];
+    out.copy_from_slice(&d);
+    out
+}
+
+/// A streaming SHA-384 under [`admitted`].
+pub fn sha384_hasher() -> digest::Hasher {
+    digest::Hasher::new(admitted(), HashAlgorithm::Sha384).expect(SHA384_ADMITTED)
+}
+
 /// Asserts FIPS mode, installs [`policy`]'s provider as the process default if none is
 /// installed, then refuses unless the installed default matches it. Safe to call again.
 pub fn init() -> Result<(), CryptoError> {
@@ -108,6 +122,24 @@ mod tests {
         a.admit_aead(AeadAlgorithm::Aes256Gcm)?;
         a.admit_key_agreement(KeyAgreementAlgorithm::EcdhP384)?;
         a.admit_kdf(KdfAlgorithm::HkdfSha384)
+    }
+
+    #[test]
+    fn sha384_is_fips_180_4() {
+        let hex: String = sha384(b"abc").iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed\
+             8086072ba1e7cc2358baeca134c825a7"
+        );
+    }
+
+    #[test]
+    fn sha384_hasher_matches_sha384() {
+        let mut h = sha384_hasher();
+        h.update(b"sentinel-");
+        h.update(b"565");
+        assert_eq!(h.finish(), sha384(b"sentinel-565"));
     }
 
     #[test]

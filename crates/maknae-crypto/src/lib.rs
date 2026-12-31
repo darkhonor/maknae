@@ -4,13 +4,13 @@
 #![deny(missing_docs)]
 
 pub use crypto_profile_awslc4::rustls;
-pub use crypto_profile_awslc4::{aead, csr, digest, fips, random, sealbox, signature, tls};
+pub use crypto_profile_awslc4::{aead, csr, digest, fips, kem, random, sealbox, signature, tls};
 #[cfg(feature = "test-support")]
 pub use crypto_profile_awslc4::{rcgen, test_support};
 pub use crypto_profile_awslc4::{
     Admitted, AeadAlgorithm, Algorithm, CipherSuite, CryptoError, CsrError, HashAlgorithm,
-    KdfAlgorithm, KeyAgreementAlgorithm, KxGroup, Options, Profile, Resolved, SignatureAlgorithm,
-    TlsError, TlsSignatureScheme, TlsVersion,
+    KdfAlgorithm, KemAlgorithm, KeyAgreementAlgorithm, KxGroup, Options, Profile, Resolved,
+    SignatureAlgorithm, TlsError, TlsSignatureScheme, TlsVersion,
 };
 
 pub mod ca;
@@ -18,6 +18,6 @@ pub mod plane_key;
 mod policy;
 
 pub use policy::{
-    admitted, assert_fips_provider, control_policy, init, policy, sha256, sha256_hasher,
-    signature_policy,
+    admitted, assert_fips_provider, control_policy, init, policy, sha256, sha256_hasher, sha384,
+    sha384_hasher, signature_policy,
 };
