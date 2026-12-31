@@ -373,6 +373,15 @@ mod tests {
     }
 
     #[test]
+    fn a_desk_opened_from_the_list_just_read_is_connected_before_any_call() {
+        for entries in [vec![], vec![enrolled("hobi")]] {
+            let header = summary(&Desk::new(&entries, 0, None));
+            assert_eq!(header.state, HeaderState::Connected, "{}", entries.len());
+            assert!(!header.stale, "{}", entries.len());
+        }
+    }
+
+    #[test]
     fn the_header_takes_the_desks_counts_and_names_the_connection_and_the_login() {
         let entries = [
             entry("hobi", AgentStanding::Enrolled, 1),

@@ -185,7 +185,7 @@ impl Desk {
             warned: false,
             not_taken: 0,
             numbers: Numbers::default(),
-            link: Link::Connecting,
+            link: Link::Connected,
             stale: false,
             roster_at: 0,
             roster_soon: false,
@@ -450,7 +450,7 @@ impl Desk {
         if self.stopped {
             return None;
         }
-        if !matches!(self.link, Link::Connected | Link::Connecting) {
+        if self.link != Link::Connected {
             return (now >= self.roster_at + ROSTER_RETRY_MS).then(|| self.roster());
         }
         let reads = self.rows.iter().all(|row| row.book.reports_waiting() == 0);
@@ -739,7 +739,7 @@ impl Desk {
             .count();
         let read = !self.stopped && listed().all(|row| row.book.list_read());
         let open = self.rows.iter().map(|row| row.book.tasks().len()).sum();
-        let stale = self.stale || !matches!(self.link, Link::Connected | Link::Connecting);
+        let stale = self.stale || self.link != Link::Connected;
         Counts {
             agents: self.complete.then(|| count(enrolled)),
             open: read.then(|| count(open)),
@@ -3904,7 +3904,7 @@ mod tests {
     #[test]
     fn the_link_is_set_from_every_answer() {
         let mut world = World::of(&["hobi"]);
-        assert_eq!(world.desk.link(), Link::Connecting);
+        assert_eq!(world.desk.link(), Link::Connected);
         world.pump();
         assert_eq!(world.desk.link(), Link::Connected);
         for (fault, link) in [
