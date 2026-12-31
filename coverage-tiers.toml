@@ -260,7 +260,8 @@ files = [
   # #875: a member's standing session and stop state; a wrong arm skips a stop, reports one applied
   # that is not, or admits work a kept entry refuses.
   "crates/maknae-vault/src/standing.rs",
-  # #881: the CA's CRL and its parts; a wrong arm admits a listed leaf or drops a list unrefused.
+  # #881: the kernel's revocation list and its parts; a wrong arm admits a listed leaf or installs
+  # a malformed list.
   "crates/maknae-vault/src/crl.rs",
   # The component's side of the issue socket: a wrong arm verifies a proof for another
   # connection, name or key, or installs a leaf for a key or name it did not ask for.

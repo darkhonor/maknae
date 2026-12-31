@@ -129,7 +129,7 @@ trust = "trusted"
 account = "_maknae"
 unit = "systemd · launchd"
 status = "built"
-detail = "The sole PDP. Authorizes on metadata; content passes through only on the prompt relay. Audit writer. Holds the host's internal issuer: signs every component's plane leaf on its issue socket and the revocation list. Orders each launch from the runner or an agent's helper and relays its input and output. Keeps what is stopped and sends it to each component until that component says it has applied it «#875». Binds the people's component socket (Linux), the standing session of a person's helper (#875)."
+detail = "The sole PDP. Authorizes on metadata; content passes through only on the prompt relay. Audit writer. Holds the host's internal issuer: signs every component's plane leaf on its issue socket. Keeps the revocation list, which no CA signs. Orders each launch from the runner or an agent's helper and relays its input and output. Keeps what is stopped and sends it to each component until that component says it has applied it «#875». Binds the people's component socket (Linux), the standing session of a person's helper (#875)."
 
 [[node]]
 id = "launch"
