@@ -740,7 +740,7 @@ fn a_stale_summary_marks_the_counts_last_known_and_never_says_nothing_waiting() 
         let (buf, _) = f.draw(200, 46);
         let header = format!("{}\n{}\n{}", row(&buf, 0), row(&buf, 1), row(&buf, 2));
         assert!(header.contains(header_state(state)), "{at} {header}");
-        assert_eq!(header.contains("(last known)"), stale && known, "{at}");
+        assert_eq!(header.contains("(last known)"), stale, "{at}");
         assert_eq!(
             all(&buf).contains("nothing waiting"),
             !stale && known,
@@ -755,11 +755,16 @@ fn a_stale_summary_marks_the_counts_last_known_and_never_says_nothing_waiting() 
         assert!(text.contains("1 task on hold"), "{at}");
         assert!(!text.contains("nothing waiting"), "{at}");
         if !known {
-            assert!(
-                !text.contains("tasks") && !text.contains("(last known)"),
-                "{text}"
-            );
+            assert!(!text.contains("tasks"), "{text}");
         }
+        assert_eq!(text.contains("(last known)"), stale, "{at}");
+        f.summary.agents = None;
+        f.summary.tasks = None;
+        let (buf, _) = f.draw(200, 46);
+        assert_eq!(all(&buf).contains(" 1 held  (last known)"), stale, "{at}");
+        f.summary.held = 0;
+        let (buf, _) = f.draw(200, 46);
+        assert!(!all(&buf).contains("(last known)"), "{at}: nothing to mark");
     }
 }
 
@@ -818,14 +823,8 @@ fn a_task_count_never_read_is_not_shown() {
             let (buf, _) = f.draw(w, h);
             let text = all(&buf);
             assert!(text.contains("3 agents"), "{state:?} {w}");
-            for absent in [
-                "task ",
-                "tasks",
-                "held",
-                "(last known)",
-                "nothing waiting",
-                "more",
-            ] {
+            assert_eq!(text.contains("(last known)"), stale(state), "{state:?} {w}");
+            for absent in ["task ", "tasks", "held", "nothing waiting", "more"] {
                 assert!(!text.contains(absent), "{state:?} {w} {absent:?}\n{text}");
             }
         }

@@ -530,7 +530,7 @@ impl Header {
             }
             parts.push(Part::new(&self.held, Role::WarnPill));
         }
-        if self.stale && self.tasks.is_some() {
+        if self.stale && !parts.is_empty() {
             parts.push(Part::new(" (last known)", Role::Dim));
         }
         parts
