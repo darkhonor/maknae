@@ -1776,7 +1776,7 @@ An absent section, an absent side and an absent key take the defaults: Maknae's 
 | `refuse_256_bit_curves` | no, default `true` inside and `false` outside | `true` or `false`. `true` refuses P-256, X25519 and Ed25519. |
 | `ca` | no, default `maknae` | `maknae`, `vault` or `cert_manager`. `cert_manager` is checked like the others and stops `maknaed` at start as not supported yet. |
 | `issuing_ca_file` | with `vault` or `cert_manager` | The certificate of the CA that signs this side's certificates. On the internal side it is the only anchor the control plane trusts; nothing trusts a root above it. |
-| `vault.url` | yes, in a `vault` block | An `https` URL of the server alone: no userinfo, path, query or fragment. With no port it is port 443, which a host with Maknae's SELinux policy cannot label for Vault (443 is `http_port_t`): there `maknae enroll` refuses it, naming `tls.internal.vault.url`, before anything changes. Elsewhere it works. |
+| `vault.url` | yes, in a `vault` block | An `https` URL of the server alone: no userinfo, path, query or fragment. With no port it is port 443, which a host with Maknae's SELinux policy cannot label for Vault (443 is `http_port_t`): there `maknae enroll` refuses port 443, naming `tls.internal.vault.url`, before it asks for a token or changes anything. Elsewhere it works. |
 | `vault.ca_file` | yes, in a `vault` block | The CA certificate that checks the Vault server at `url`. |
 | `vault.namespace` | no | A Vault Enterprise namespace. |
 | `vault.auth.type` | yes, in a `vault` block | `approle`. |

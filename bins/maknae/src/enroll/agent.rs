@@ -914,6 +914,14 @@ pub(crate) fn io_error(path: &Path, e: IoError) -> EnrollError {
     }
 }
 
+/// A publish whose directory sync failed has still put the new bytes in place.
+pub(crate) fn published(r: Result<maknae_io::Outcome<()>, IoError>) -> Result<(), IoError> {
+    match r {
+        Ok(_) | Err(IoError::PublishedNotDurable { .. }) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 pub(crate) fn is_not_found(e: &IoError) -> bool {
     matches!(
         e,
@@ -1949,16 +1957,14 @@ pub(crate) fn write_state_file(
     agent: &AgentId,
     state: &AgentState,
 ) -> Result<(), EnrollError> {
-    private
-        .publish_owned(
-            Path::new(&state_file(agent)),
-            None,
-            state.to_yaml().as_bytes(),
-            Mode(0o600),
-            FileOwner { uid: 0, gid: 0 },
-        )
-        .map(|_| ())
-        .map_err(|e| io_error(&state_path(agent), e))
+    published(private.publish_owned(
+        Path::new(&state_file(agent)),
+        None,
+        state.to_yaml().as_bytes(),
+        Mode(0o600),
+        FileOwner { uid: 0, gid: 0 },
+    ))
+    .map_err(|e| io_error(&state_path(agent), e))
 }
 
 pub(crate) fn read_state(
@@ -2533,6 +2539,31 @@ pub(crate) mod tests {
 
     const SENTINEL: &str = "5ec7e7aa-0000-4000-8000-5ec7e7aa0000";
     pub(crate) const ROLE_ID: &str = "role-uuid-1111-2222-3333-444455556666";
+
+    #[test]
+    fn a_publish_whose_directory_sync_failed_is_published() {
+        let path = PathBuf::from("/etc/maknae/private/x");
+        let kind = maknae_io::IoKind::Other { raw: 5 };
+        assert!(published(Err(IoError::PublishedNotDurable {
+            path: path.clone(),
+            kind: kind.clone()
+        }))
+        .is_ok());
+        assert!(published(Ok(maknae_io::Outcome {
+            value: (),
+            effective_strategy: maknae_io::Strategy::Portable,
+        }))
+        .is_ok());
+        for refused in [
+            IoError::Io {
+                path: path.clone(),
+                kind: kind.clone(),
+            },
+            IoError::RemovedNotDurable { path, kind },
+        ] {
+            assert!(published(Err(refused)).is_err());
+        }
+    }
 
     #[derive(Default)]
     pub(crate) struct Fake {

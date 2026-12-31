@@ -2396,14 +2396,14 @@ pub(crate) async fn encrypt_to_stdout(
     run_encrypt(encrypt, plaintext, std::process::Stdio::piped()).await
 }
 
-/// Runs `encrypt` with `plaintext` on its stdin, under umask 077 so the credential it creates
-/// is never readable by group or others.
 async fn seal_with(encrypt: std::process::Command, plaintext: &[u8]) -> Result<(), EnrollError> {
     run_encrypt(encrypt, plaintext, std::process::Stdio::null())
         .await
         .map(drop)
 }
 
+/// Runs `encrypt` with `plaintext` on its stdin, under umask 077 so the credential it creates
+/// is never readable by group or others.
 async fn run_encrypt(
     encrypt: std::process::Command,
     plaintext: &[u8],
@@ -2984,6 +2984,10 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
         daemon_login::DaemonFiles::host(macos),
     )
     .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
+    let selinux = maknae_policy_enforced(
+        maknae_io::presence(Path::new(agent_unit::SELINUX_ENFORCE)),
+        maknae_io::presence(Path::new(agent_unit::SELINUX_POLICY_PACKAGE)),
+    );
     let target = match &daemon {
         Some(step) => daemon_login::prepare(
             step,
@@ -2992,16 +2996,13 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
                 vault_ca_flag: vault_ca_path,
                 terminal: crate::tty::stdin_is_terminal(),
                 token_file: args.token_file.as_deref(),
+                selinux,
             },
             maknae_io::presence,
         )
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?,
         None => daemon_login::Target::Nothing,
     };
-    let selinux = maknae_policy_enforced(
-        maknae_io::presence(Path::new(agent_unit::SELINUX_ENFORCE)),
-        maknae_io::presence(Path::new(agent_unit::SELINUX_POLICY_PACKAGE)),
-    );
     reach_vault(
         vault_url,
         selinux,
@@ -3059,7 +3060,7 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
     }
 
     // ---- Step 2: token intake, only to place or take back a login ---------
-    let (daemon_vault, host_only) = match target {
+    let (daemon_vault, mut host_only) = match target {
         daemon_login::Target::Vault(at) => (Some(at), None),
         daemon_login::Target::HostOnly(why) => (None, Some(why)),
         daemon_login::Target::Nothing => (None, None),
@@ -3085,6 +3086,14 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
             )?)
         },
     )?;
+    let daemon_client = match (daemon_client, &daemon) {
+        (Ok(client), _) => client,
+        (Err(e), Some(step)) => {
+            host_only = Some(daemon_login::host_only_after(step, e)?);
+            None
+        }
+        (Err(e), None) => return Err(e),
+    };
     let minting = minting.zip(minting_client);
     let daemon_ops = daemon_client
         .as_ref()

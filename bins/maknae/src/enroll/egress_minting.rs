@@ -2,7 +2,7 @@
 //! a GitHub App, enroll writes the daemon's role id and seals a SecretID for its unit's
 //! credentials, and takes the login back once it no longer does. macOS does not mint.
 #![cfg_attr(target_os = "macos", allow(dead_code))]
-use super::agent::{io_error, is_not_found, AgentState};
+use super::agent::{io_error, is_not_found, published, AgentState};
 use super::agent_access::Run;
 use super::artifact_table::{self, Artifact, ContentKind};
 use super::artifact_write::{self, OwnerResolver};
@@ -260,16 +260,14 @@ impl MintingFiles {
 
     fn write_state(&self, state: &AgentState) -> Result<(), EnrollError> {
         let r = row(ContentKind::EnrollState);
-        self.existing(&self.private, 0o027)?
-            .publish_owned(
-                &leaf(&r),
-                None,
-                state.to_yaml().as_bytes(),
-                Mode(r.mode),
-                self.root,
-            )
-            .map(drop)
-            .map_err(|e| io_error(&self.state_path(), e))
+        published(self.existing(&self.private, 0o027)?.publish_owned(
+            &leaf(&r),
+            None,
+            state.to_yaml().as_bytes(),
+            Mode(r.mode),
+            self.root,
+        ))
+        .map_err(|e| io_error(&self.state_path(), e))
     }
 
     fn write_role_id(&self, role_id: &str) -> Result<(), EnrollError> {
