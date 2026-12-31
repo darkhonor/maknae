@@ -180,6 +180,7 @@ pub(crate) fn warns(notice: &Notice) -> bool {
         | Notice::Addressing
         | Notice::NobodyAddressed(Some(_))
         | Notice::NoReports
+        | Notice::InboxReading(_)
         | Notice::BoardUnseen(_)
         | Notice::MoreNotShown
         | Notice::Help
@@ -709,6 +710,14 @@ impl Words {
             }
             Notice::InboxIncomplete => {
                 out.put("could not check every agent for reports; enter /inbox again");
+            }
+            Notice::InboxReading(1) => {
+                out.put("1 report for you is at the kernel; if it is not here yet, it follows");
+            }
+            Notice::InboxReading(n) => {
+                out.put(&format!(
+                    "{n} reports for you are at the kernel; those not here yet follow as you read"
+                ));
             }
             Notice::Unanswered(n) => out.unanswered(*n),
             Notice::UnexpectedAnswer => {
@@ -1607,6 +1616,14 @@ mod tests {
                 Notice::InboxIncomplete,
                 "could not check every agent for reports; enter /inbox again",
             ),
+            (
+                Notice::InboxReading(1),
+                "1 report for you is at the kernel; if it is not here yet, it follows",
+            ),
+            (
+                Notice::InboxReading(3),
+                "3 reports for you are at the kernel; those not here yet follow as you read",
+            ),
         ] {
             assert_eq!(said(&notice), line, "{notice:?}");
         }
@@ -2100,6 +2117,7 @@ mod tests {
             (Notice::NoNumberYet, true),
             (Notice::TasksNotRead, true),
             (Notice::InboxIncomplete, true),
+            (Notice::InboxReading(2), false),
             (Notice::Unanswered(1), true),
             (Notice::UnexpectedAnswer, true),
             (Notice::BoardUnseen(BoardUnseen::Exact(1)), false),

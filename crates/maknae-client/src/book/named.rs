@@ -40,8 +40,6 @@ pub(crate) struct Named {
     relist: bool,
     listed_upto: Option<u64>,
     inbox: bool,
-    /// The last inbox read failed.
-    inbox_failed: bool,
     page: Option<(u32, bool)>,
     adopting: Option<Adopting>,
 }
@@ -118,7 +116,6 @@ impl Book {
             relist: false,
             listed_upto: None,
             inbox: false,
-            inbox_failed: false,
             page: None,
             adopting: None,
         });
@@ -207,18 +204,7 @@ impl Book {
     pub(crate) fn inbox(&mut self) {
         if let Plan::Named(named) = &mut self.plan {
             named.inbox = true;
-            named.inbox_failed = false;
         }
-    }
-
-    /// The inbox is still being read.
-    pub(crate) fn inboxing(&self) -> bool {
-        matches!(&self.plan, Plan::Named(named) if named.inbox)
-    }
-
-    /// The inbox read ended in a failure, said to the person.
-    pub(crate) fn inbox_failed(&self) -> bool {
-        matches!(&self.plan, Plan::Named(named) if named.inbox_failed)
     }
 
     /// The tasks are read again now, whatever the last refusal.
@@ -284,14 +270,12 @@ impl Book {
             }
             (Asked::Ack { task, cursor }, Err(e)) => {
                 let refused = matches!(e, Failure::Refused { .. });
-                if refused {
-                    named.acks_after = now + COLLECT_IDLE_MS;
-                }
-                if let Some(p) = named
+                if let Some(at) = named
                     .placed
-                    .iter_mut()
-                    .find(|p| p.task == task && p.cursor == cursor)
+                    .iter()
+                    .position(|p| p.task == task && p.cursor == cursor)
                 {
+                    let p = &mut named.placed[at];
                     p.retry_at = now
                         + if refused {
                             COLLECT_IDLE_MS
@@ -299,6 +283,12 @@ impl Book {
                             COLLECT_OPEN_MS
                         };
                     p.unanswered |= !refused && e.unknown();
+                }
+                if refused {
+                    named.acks_after = now + COLLECT_IDLE_MS;
+                    if core::mem::take(&mut named.inbox) {
+                        self.say(conv, Notice::InboxFailed(e));
+                    }
                 }
             }
             (Asked::Read, Ok(page)) if page.entries.is_empty() => {
@@ -320,7 +310,6 @@ impl Book {
             }
             (Asked::Inbox, Err(e)) => {
                 named.inbox = false;
-                named.inbox_failed = true;
                 self.say(conv, Notice::InboxFailed(e));
             }
             (_, _) => {}

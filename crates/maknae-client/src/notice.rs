@@ -142,6 +142,8 @@ pub enum Notice {
     NoReports,
     /// Not every agent could be checked for reports.
     InboxIncomplete,
+    /// The reports the agent list gave the listed agents, which `/inbox` reads.
+    InboxReading(u32),
     Unanswered(u32),
     UnexpectedAnswer,
     BoardUnseen(BoardUnseen),
@@ -207,6 +209,7 @@ impl Notice {
             | Notice::NoLongerListed
             | Notice::NoReports
             | Notice::InboxIncomplete
+            | Notice::InboxReading(_)
             | Notice::Unanswered(_)
             | Notice::UnexpectedAnswer
             | Notice::BoardUnseen(_)

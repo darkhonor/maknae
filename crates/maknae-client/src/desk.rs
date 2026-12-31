@@ -123,8 +123,6 @@ struct Row {
     behind: u32,
     /// The reports the last agent list gave the agent, this session's own among them.
     waiting: u32,
-    /// Its inbox is read for the last `/inbox`.
-    asked: bool,
     board: bool,
 }
 
@@ -151,14 +149,13 @@ pub struct Desk {
     poll_from: usize,
     polled_at: Option<u64>,
     board: BoardUnseen,
-    /// After an `/inbox`, whether an agent's read brought a report or failed.
-    inbox: Option<bool>,
     stopped: bool,
     lost: usize,
     #[cfg(test)]
     typed_only: bool,
+    /// Every answer to an `/inbox`, in order.
     #[cfg(test)]
-    no_reports: usize,
+    answers: Vec<Notice>,
 }
 
 impl core::fmt::Debug for Desk {
@@ -194,13 +191,12 @@ impl Desk {
             poll_from: 0,
             polled_at: None,
             board: BoardUnseen::Exact(0),
-            inbox: None,
             stopped: false,
             lost: 0,
             #[cfg(test)]
             typed_only: false,
             #[cfg(test)]
-            no_reports: 0,
+            answers: Vec::new(),
         };
         desk.update(entries, undecided);
         desk.addressed = address.and_then(|name| desk.find(name));
@@ -490,8 +486,8 @@ impl Desk {
                     self.lost_address(lost, conv);
                     self.open_inbox(conv);
                 }
-                Err(Some(e)) => self.say(conv, None, Notice::ReadFailed(e)),
-                Err(None) => self.say(conv, None, Notice::UnexpectedAnswer),
+                Err(Some(e)) => self.answer(conv, Notice::ReadFailed(e)),
+                Err(None) => self.answer(conv, Notice::UnexpectedAnswer),
             },
             Some(Flight::Roster) => {
                 if let Ok(lost) = self.agents_read(answer, now) {
@@ -515,17 +511,11 @@ impl Desk {
         let row = self.row(who);
         let reported = row.book.reported();
         row.book.done(answer, now, conv);
-        let mut found = false;
         if let Some((fresh, more)) = row.book.take_inbox_page() {
-            found = fresh > 0;
             row.behind = match more {
                 true => row.behind.saturating_sub(fresh).max(1),
                 false => 0,
             };
-        }
-        if row.asked && !row.book.inboxing() {
-            row.asked = false;
-            found |= row.book.inbox_failed();
         }
         let learned = row.book.reported() > reported;
         let answered = row.book.link();
@@ -534,16 +524,6 @@ impl Desk {
             None => answered,
             Some(link) => link.unwrap_or(self.link),
         };
-        if let Some(any) = self.inbox.as_mut() {
-            *any |= found;
-            if !self.rows.iter().any(|row| row.asked) {
-                let any = *any;
-                self.inbox = None;
-                if !any {
-                    self.say_no_reports(conv);
-                }
-            }
-        }
     }
 
     /// An agent list read: the rows follow it, or the counts are stale. Ok
@@ -575,6 +555,9 @@ impl Desk {
     fn update(&mut self, entries: &[AgentEntry], undecided: u32) -> Option<Who> {
         let mut complete = undecided == 0 && entries.len() <= AGENTS_MAX;
         let mut on = alloc::vec![false; self.rows.len()];
+        for row in &mut self.rows {
+            row.waiting = 0;
+        }
         for entry in entries.iter().take(AGENTS_MAX) {
             let standing = Standing::of(entry.standing);
             complete &= standing.is_some();
@@ -589,7 +572,6 @@ impl Desk {
                         undecided: false,
                         behind: 0,
                         waiting: 0,
-                        asked: false,
                         board: false,
                     });
                     on.push(false);
@@ -638,27 +620,25 @@ impl Desk {
         }
     }
 
-    /// The answer to `/inbox`'s agent list: every listed agent the list gave
-    /// a report reads its inbox. None waits only once every read has ended
-    /// without a report or a failure.
+    /// The answer to `/inbox`, from the agent list it read: every listed agent
+    /// the list gave a report reads its inbox, and nothing is claimed later.
     fn open_inbox(&mut self, conv: &mut Conversation) {
-        let mut asked = false;
+        let mut waiting = 0u32;
         for row in self
             .rows
             .iter_mut()
             .filter(|row| row.listed && row.waiting > 0)
         {
             row.book.inbox();
-            row.asked = true;
-            asked = true;
+            waiting = waiting.saturating_add(row.waiting);
         }
-        self.inbox = None;
         if !self.complete {
-            self.say(conv, None, Notice::InboxIncomplete);
-        } else if asked {
-            self.inbox = Some(false);
-        } else {
-            self.say_no_reports(conv);
+            self.answer(conv, Notice::InboxIncomplete);
+        }
+        if waiting > 0 {
+            self.answer(conv, Notice::InboxReading(waiting));
+        } else if self.complete {
+            self.answer(conv, Notice::NoReports);
         }
         if self.board != BoardUnseen::Exact(0) {
             self.say(conv, None, Notice::BoardUnseen(self.board));
@@ -935,12 +915,10 @@ impl Desk {
         self.unsaid.say(conv, who, notice);
     }
 
-    fn say_no_reports(&mut self, conv: &mut Conversation) {
+    fn answer(&mut self, conv: &mut Conversation, notice: Notice) {
         #[cfg(test)]
-        {
-            self.no_reports += 1;
-        }
-        self.say(conv, None, Notice::NoReports);
+        self.answers.push(notice.clone());
+        self.say(conv, None, notice);
     }
 }
 
@@ -967,7 +945,7 @@ fn common(a: &str, b: &str) -> usize {
 mod tests {
     use super::*;
     use crate::notice::{Cause, Command, Sent};
-    use crate::store::Body;
+    use crate::store::{Body, EntryId};
     use crate::text::{Escaper, Flow};
     use maknae_proto::{
         AgentStanding, StoppedAllView, TaskCursor, TaskId, TaskRef, TaskState, TaskView,
@@ -2355,9 +2333,8 @@ mod tests {
         removed: Vec<Gone>,
         /// Every report this session was given, by task and cursor.
         received: BTreeSet<(TaskRef, u64)>,
-        /// At the last `/inbox` agent list: the newest report ordinal and who was listed.
-        inbox_at: Option<(u64, Vec<bool>)>,
-        no_reports: usize,
+        /// The `/inbox` lines entered, and the agent lists answered for them.
+        inboxes: (usize, usize),
     }
 
     impl World {
@@ -2376,8 +2353,7 @@ mod tests {
                 epoch: 0,
                 removed: Vec::new(),
                 received: BTreeSet::new(),
-                inbox_at: None,
-                no_reports: 0,
+                inboxes: (0, 0),
             }
         }
 
@@ -2391,6 +2367,7 @@ mod tests {
 
         fn enter(&mut self, line: &str) -> Went {
             self.epoch += 1;
+            self.inboxes.0 += usize::from(line == "/inbox");
             let went = self
                 .desk
                 .enter(Zeroizing::new(line.into()), self.now, &mut self.conv);
@@ -2424,13 +2401,20 @@ mod tests {
                         self.received.insert((e.task.clone(), e.cursor.seq()));
                     }
                 }
-                if ok && self.desk.flight == Some(Flight::Typed(Turn::Inbox)) {
-                    let listed = self.model.agents.iter().map(|a| a.2).collect();
-                    self.inbox_at = Some((self.model.rseq, listed));
-                }
+                let inbox = (self.desk.flight == Some(Flight::Typed(Turn::Inbox)))
+                    .then(|| self.inbox_answer(answer.as_ref().err()));
+                let answered = self.desk.answers.len();
                 self.calls.push((self.now, sig.clone()));
                 self.desk.done(answer, self.now, &mut self.conv);
-                self.no_reports_explained();
+                if let Some(want) = &inbox {
+                    self.inboxes.1 += 1;
+                    assert_eq!(self.desk.answers[answered..], *want, "the answer to /inbox");
+                }
+                assert_eq!(
+                    self.desk.answers.len() - answered,
+                    inbox.as_ref().map_or(0, Vec::len),
+                    "an /inbox answered later"
+                );
                 self.last.insert(sig, (self.now, ok, self.epoch));
                 if typed {
                     self.epoch += 1;
@@ -2458,25 +2442,30 @@ mod tests {
             }
         }
 
-        /// "No reports" was said only when every report at the kernel at the
-        /// last `/inbox` list, for an agent on it, had reached this session.
-        fn no_reports_explained(&mut self) {
-            if self.desk.no_reports == self.no_reports {
-                return;
+        /// What `/inbox` answers from the agent list the model just gave, or
+        /// failed to give: "no reports" only while the kernel holds none for a
+        /// listed agent, this session's own included.
+        fn inbox_answer(&self, failed: Option<&Failure>) -> Vec<Notice> {
+            if let Some(e) = failed {
+                return vec![Notice::ReadFailed(e.clone())];
             }
-            self.no_reports = self.desk.no_reports;
-            let (upto, listed) = self.inbox_at.as_ref().expect("said after an /inbox list");
-            for t in &self.model.tasks {
-                let Some(rseq) = t.rseq.filter(|r| r <= upto) else {
-                    continue;
-                };
-                let never = !self.received.contains(&(t.task.clone(), rseq));
-                assert!(
-                    !(Model::collectable(t) && listed[t.agent] && never),
-                    "no reports said while {}:{rseq} waits, never held here",
-                    self.model.agents[t.agent].0
-                );
+            let (entries, undecided) = self.model.roster();
+            let waiting: u32 = entries.iter().map(|e| e.waiting).sum();
+            let reading = (waiting > 0).then_some(Notice::InboxReading(waiting));
+            if undecided > 0 {
+                return [Notice::InboxIncomplete]
+                    .into_iter()
+                    .chain(reading)
+                    .collect();
             }
+            let held = self.model.tasks.iter().any(|t| {
+                Model::collectable(t)
+                    && entries
+                        .iter()
+                        .any(|e| e.agent == self.model.agents[t.agent].0)
+            });
+            assert_eq!(held, waiting > 0);
+            vec![reading.unwrap_or(Notice::NoReports)]
         }
 
         fn seen_before_removed(&self, g: &Gone) {
@@ -2597,6 +2586,17 @@ mod tests {
             out
         }
 
+        fn first_report(&self) -> EntryId {
+            let mut at = self.conv.first();
+            while let Some(id) = at {
+                if matches!(self.conv.body(id), Some(Body::Report { .. })) {
+                    return id;
+                }
+                at = self.conv.next(id);
+            }
+            panic!("no report in the conversation");
+        }
+
         fn number(&self, who: Who, task: &TaskRef) -> u32 {
             self.desk.rows[usize::from(who.0)]
                 .book
@@ -2690,7 +2690,7 @@ mod tests {
         world.pump();
         world.enter("/inbox");
         world.pump();
-        let first = world.conv.first().unwrap();
+        let first = world.first_report();
         world.conv.seen(first, first);
         world.observe();
         world.pump();
@@ -2962,7 +2962,7 @@ mod tests {
             "a list read in between"
         );
         assert_eq!(world.desk.counts().inbox, 1);
-        let first = world.conv.first().unwrap();
+        let first = world.first_report();
         world.conv.seen(first, first);
         world.observe();
         world.pump();
@@ -3387,23 +3387,99 @@ mod tests {
     }
 
     #[test]
-    fn inbox_with_only_this_sessions_unseen_report_says_none_wait_once_its_read_came_back_empty() {
+    fn inbox_with_only_this_sessions_unseen_report_says_it_is_at_the_kernel_and_never_later_that_none_wait(
+    ) {
         let mut world = World::of(&["hobi"]);
         world.pump();
         placed_unseen(&mut world);
         world.enter("/inbox");
         world.pump();
-        world.run(world.now + 3_000, 100, false);
-        assert_eq!(no_reports_said(&world), 0, "its own report is still unseen");
+        assert_eq!(world.desk.answers, [Notice::InboxReading(1)]);
         assert!(!world.desk.counts().nothing_waiting);
         let from = world.calls.len();
         world.draw();
-        world.run(world.now + 1_000, 100, true);
-        assert_eq!(no_reports_said(&world), 1);
+        world.run(world.now + 3_000, 100, true);
         assert!(world.calls[from..]
             .iter()
             .any(|(_, s)| *s == inbox_of(HOBI)));
+        assert_eq!(world.desk.answers, [Notice::InboxReading(1)]);
+        assert_eq!(no_reports_said(&world), 0);
         assert_eq!(world.reports().len(), 1, "nothing else was read");
+    }
+
+    #[test]
+    fn a_report_that_reaches_jin_while_hobis_read_waits_is_never_answered_with_none_waiting() {
+        let mut world = World::of(&["hobi", "jin"]);
+        world.pump();
+        placed_unseen(&mut world);
+        world.enter("/inbox");
+        world.pump();
+        world.model.give(1, TaskState::Reported);
+        world.run(world.now + 2_000, 100, false);
+        world.draw();
+        world.run(world.now + 3_000, 100, true);
+        assert_eq!(
+            no_reports_said(&world),
+            0,
+            "said while jin's report is at the kernel"
+        );
+        assert_eq!(world.desk.answers, [Notice::InboxReading(1)]);
+    }
+
+    #[test]
+    fn an_agent_whose_acknowledgements_are_refused_ends_its_inbox_with_one_failure_said() {
+        let mut world = World::of(&["hobi"]);
+        world.pump();
+        placed_unseen(&mut world);
+        world.model.give(0, TaskState::Reported);
+        world.fault = Box::new(|sig| match sig {
+            sig if is_ack(sig) => Fault::Refuse,
+            _ => Fault::None,
+        });
+        world.draw();
+        world.pump();
+        world.enter("/inbox");
+        world.run(world.now + MINUTE, 100, true);
+        let failed = world
+            .notices()
+            .into_iter()
+            .filter(|n| *n == (Some(HOBI), Notice::InboxFailed(REFUSED)))
+            .count();
+        assert_eq!(failed, 1, "{:?}", world.notices());
+        assert_eq!(world.desk.answers, [Notice::InboxReading(2)]);
+    }
+
+    #[test]
+    fn a_second_inbox_after_an_agent_left_the_list_is_answered() {
+        let mut world = World::of(&["hobi", "jin"]);
+        world.pump();
+        for line in ["@jin tidy", "tidy"] {
+            let task = world.given(line);
+            world.model.work(&task);
+            world.model.report(&task);
+        }
+        world.run(world.now + 3_000, 100, false);
+        assert_eq!(world.reports().len(), 2, "both read and placed, unseen");
+        world.enter("/inbox");
+        world.pump();
+        world.model.agents[1].2 = false;
+        world.run(world.now + ROSTER_EVERY_MS, 100, false);
+        assert!(!world.desk.rows[1].listed);
+        world.enter("/inbox");
+        world.pump();
+        let mut at = world.conv.first();
+        while let Some(id) = at {
+            if world.conv.who(id) == Some(HOBI) {
+                world.conv.seen(id, id);
+            }
+            at = world.conv.next(id);
+        }
+        world.observe();
+        world.run(world.now + 3_000, 100, false);
+        assert_eq!(
+            world.desk.answers,
+            [Notice::InboxReading(2), Notice::InboxReading(1)]
+        );
     }
 
     #[test]
@@ -4051,6 +4127,10 @@ mod tests {
                 world.model.reports_left().is_empty(),
                 "seed {seed}: {:?} left",
                 world.model.reports_left()
+            );
+            assert_eq!(
+                world.inboxes.0, world.inboxes.1,
+                "seed {seed}: an /inbox unanswered"
             );
         }
     }
