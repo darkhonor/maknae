@@ -132,7 +132,8 @@ Every component reads the copy of `tls`, `/etc/maknae-external/external.yaml`, a
 1. Stop every Maknae unit (`maknaed`, `maknae-egress`, `maknae-proxy`, the tool runners, the agents and their helpers).
 2. Edit `tls` in `/etc/maknae/maknae.yaml`. For another CA, put its issuing CA certificate where `issuing_ca_file` names, under `/etc/maknae`.
 3. Run `sudo maknae first-start`. It writes the copy and the anchor; on a refusal it names the key and changes nothing.
-4. Start the units: `maknaed` first, since every component asks it for its certificate, then the others.
+4. When `tls.internal.ca` is `vault`, or was before the edit, run `sudo maknae enroll`, which places or takes back `maknaed`'s Vault login ([Vault as the internal CA](#vault-as-the-internal-ca)).
+5. Start the units: `maknaed` first, since every component asks it for its certificate, then the others.
 
 On Linux each unit requires `maknae-first-start.service`, so a reboot also runs first start before any of them. On macOS nothing orders `io.maknae.first-start` before the daemons, so a boot alone does not apply an edit: take the steps above.
 
@@ -140,6 +141,7 @@ What is refused in between:
 
 - A component reads the copy and the anchor at its start, and one left running keeps what it read. After a change of CA its handshakes with a component started under the new anchor fail, because neither end's certificate verifies under the other's anchor; after a change of profile, a handshake between two ends on different profiles may fail. Restart each.
 - A copy that a program cannot accept stops it at its start; its refusal names the file and `sudo maknae first-start`.
+- `maknaed` follows `tls` in the file at each start, with no `maknae baseline-accept`, and does not start while the copy or the anchor copy differs from it; its refusal names `sudo maknae first-start`. A `tls` section it refuses stops it too, even over an accepted baseline.
 
 After a change of the internal CA:
 
@@ -248,7 +250,11 @@ The package creates the group, and enroll adds you to it. Log out and back in (o
 
 ### 2. The daemon's issuer
 
-`maknaed` signs its own certificate with the host's internal issuer. It reads the certificate from `/etc/maknae/tls/maknae-internal-issuer.crt`, which it refuses unless the file and every directory above it are root's and writable by no one else. It reads the key from its unit's credential `maknae-internal-issuer-key` (`LoadCredentialEncrypted=maknae-internal-issuer-key:/etc/maknae/private/maknae-internal-issuer-key.cred` in `maknaed.service`), and on macOS from the System-keychain item that `/etc/maknae/private/maknaed-issuer-key.keychain` names, which opens only for the signed `maknaed`. It refuses to start without both, or when the key is not the certificate's. It reads nothing from Vault. First start made both (Chapter 1).
+With Maknae's own CA inside (the default), `maknaed` signs its own certificate with the host's internal issuer. It reads the certificate from `/etc/maknae/tls/maknae-internal-issuer.crt`, which it refuses unless the file and every directory above it are root's and writable by no one else. It reads the key from its unit's credential `maknae-internal-issuer-key` (`LoadCredentialEncrypted=maknae-internal-issuer-key:/etc/maknae/private/maknae-internal-issuer-key.cred` in `maknaed.service`), and on macOS from the System-keychain item that `/etc/maknae/private/maknaed-issuer-key.keychain` names, which opens only for the signed `maknaed`. It refuses to start without both, or when the key is not the certificate's. It reads nothing from Vault. First start made both (Chapter 1).
+
+With Vault inside (`tls.internal.ca: vault`), it has its certificate signed by that Vault instead, with the login enroll placed ([Vault as the internal CA](#vault-as-the-internal-ca)), and checks it under the site's issuing CA before it serves anything. It does not start without that Vault.
+
+Before either, it checks what it can on the host: that `/etc/maknae-external/external.yaml` holds the `tls` it runs, that the anchor copy `/etc/maknae/tls/maknae-int-ca.crt` is the internal side's issuing CA, and that the two sides' issuing CAs are not one. Each refusal names `sudo maknae first-start` or the key to fix ([configuration, 6.10](configuration.md#610-the-tls-section)).
 
 ### 3. The socket directories
 
@@ -653,7 +659,7 @@ The host meets [Requirements](requirements.md): its operating system, the TPM2 t
 
 - **You are a Vault user with a password set** ([first-provider step 1](first-provider.md#1-create-the-user-in-vault)): the operator who enrolls is also the user who holds the conversation.
 - **The Vault CA** as a PEM file on the host, and, only when the Egress Daemon will mint GitHub App tokens, **an operator Vault token carrying the `maknae-enroll` policy** ([External services](requirements.md#external-services)).
-- **`deploy/vault-pki` applied** before `sudo maknae enroll` (`deploy/vault-pki/README.md`): the userpass mount, the KV mount and your Vault user. The module requires `egress_bind_cidrs`: give it this host's address, from which alone the Egress Daemon's minting login works when it mints GitHub App tokens ([Mint GitHub App tokens](#mint-github-app-tokens)). Vault issues no certificate: first start makes the host's own certificate authority (Chapter 1).
+- **`deploy/vault-pki` applied** before `sudo maknae enroll` (`deploy/vault-pki/README.md`): the userpass mount, the KV mount and your Vault user. The module requires `egress_bind_cidrs`: give it this host's address, from which alone the Egress Daemon's minting login works when it mints GitHub App tokens ([Mint GitHub App tokens](#mint-github-app-tokens)). Vault issues no certificate unless `tls.internal.ca` is `vault` ([Vault as the internal CA](#vault-as-the-internal-ca)): by default first start makes the host's own certificate authority (Chapter 1).
 - **The RPM, built on the target OS** (`packaging/rpm/README.md`), so its SELinux module is compiled against that host's policy.
 - **#365 PR 1 landed** (writes are subject-side attempts, and the SELinux policy lets `maknaed` receive no-access home descriptors). Before it, the shipped SELinux policy refuses every write on an enforcing host (`denied { ioctl }` for `maknaed_t` on `user_home_t` `dir`), and the trail records `fs.write` `deny`, reason `mutation descriptor missing`.
 - **#365 PR 2 landed** (reads are subject-side attempts).
@@ -741,6 +747,16 @@ sudo rm /etc/maknae/private/maknaed-enroll-state.yaml
 ```
 
 To move the login to another Vault or AppRole mount, take it back first: set `tls.internal.ca` to `maknae` and enroll, then set it to `vault` and enroll again. Enroll refuses a placement whose record names another Vault or mount, naming the record and the same way out.
+
+**When Vault is away at start.** `maknaed` logs in once at each start and waits at most 30 seconds for Vault to answer. When the login fails it does not start, and journals:
+
+```
+maknaed: refusing to start: the internal side's CA, Vault at <url>, did not log maknaed in: <cause>; maknaed does not start without it: check that this Vault is reachable and unsealed and that `sudo maknae enroll` placed maknaed's login, then start maknaed
+```
+
+It exits 1. systemd starts it again 5 seconds later (`Restart=on-failure`, `RestartSec=5s`), and keeps trying while Vault stays away: with 5 seconds between starts it never reaches systemd's default limit of 5 starts in 10 seconds. launchd starts it again after a non-zero exit (`KeepAlive` with `SuccessfulExit` false), at most once every 5 seconds (`ThrottleInterval`). Every other component waits for `maknaed`: each journals `asking for the plane leaf failed (…); asking again in <n>s`. A `maknaed` already running is not affected until its own certificate is due again: it asks Vault at two thirds of the certificate's 72 hours and keeps serving on the one it holds while Vault is away.
+
+A missing SecretID stops the start before Vault is reached: `<path> does not exist: maknaed has no Vault login; run sudo maknae enroll`.
 
 **A drop-in with no login.** A package purge (deb) or erase (rpm) removes the drop-in, but a drop-in or credential can still outlive its record, as when the record was removed by hand. `maknaed` does not start while its drop-in names a credential that is gone. When `tls.internal.ca` is not `vault`, enroll removes a drop-in or credential that no record names, and says so.
 
@@ -1709,7 +1725,7 @@ To withdraw trust from a component's certificate before it ends, revoke its seri
 maknae cert-revoke <serial>
 ```
 
-- **Finding the serial.** Every certificate `maknaed` signs is recorded as a `cert.issue` permit, whose reason reads `issued: serial <hex>, not after <unix>`; the record's `object` names the component, such as `maknae-egress` or `maknae-agent-<id>`. The serial is 1 to 20 bytes in hexadecimal, two digits to a byte; anything else is refused with `maknae: a serial is 1 to 20 bytes in hexadecimal, two digits to a byte`.
+- **Finding the serial.** Every certificate `maknaed` signs is recorded as a `cert.issue` permit, whose reason reads `issued: serial <hex>, not after <unix>, by <CA>`, the CA `maknae` or, with Vault inside, `vault <url>/<pki_mount>`; the record's `object` names the component, such as `maknae-egress` or `maknae-agent-<id>`. The serial is 1 to 20 bytes in hexadecimal, two digits to a byte; anything else is refused with `maknae: a serial is 1 to 20 bytes in hexadecimal, two digits to a byte`.
 
   ```bash
   sudo jq -c 'select(.action == "cert.issue" and .outcome.result == "permit") | {ts, object, reason: .outcome.reason}' /var/log/maknae/audit.jsonl | tail

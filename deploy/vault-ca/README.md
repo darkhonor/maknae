@@ -125,7 +125,10 @@ change that would replace one of them, and `terraform destroy`. It does not guar
    `namespace:` to each `vault` block.
 5. Attach the `maknae-enroll-ca` policy to the identity of the operator who enrolls the host, then
    follow the [runbook](../../docs/runbook.md): `sudo maknae first-start` again, then `sudo maknae
-   enroll`, which mints `maknaed`'s SecretID and seals it, then start the services.
+   enroll`, which mints `maknaed`'s SecretID and seals it, then start the services. `maknaed`
+   checks the copies first start wrote, logs in to Vault and checks the certificate Vault signs
+   for it before it serves anything; it does not start while this Vault is away (runbook, "When
+   Vault is away at start").
 
 The RoleID is not secret; it is in the `tls` block and the `maknaed_role_id` output.
 
