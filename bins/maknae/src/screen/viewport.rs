@@ -77,18 +77,21 @@ impl Viewport {
     /// stays held, at most at the last page, until [`Viewport::top`] finds
     /// the rest fits the region drawn.
     pub fn scroll(&mut self, conv: &mut Page, by: Scroll) {
-        self.released = None;
         let (rows, height) = (self.rows(), u32::from(self.height));
         let keep = self.anchor.is_some() && matches!(by, Scroll::Down(_) | Scroll::PageDown);
         let to = match by {
             Scroll::Bottom => None,
             Scroll::Top => conv.first_item().map(|item| Pos { item, row: 0 }),
-            _ if height == 0 => return,
+            _ if height == 0 => {
+                self.released = None;
+                return;
+            }
             Scroll::Up(n) => self.top(conv).map(|top| rows.up(conv, top, n)),
             Scroll::PageUp => self.top(conv).map(|top| rows.up(conv, top, height)),
             Scroll::Down(n) => self.down(conv, n),
             Scroll::PageDown => self.down(conv, height),
         };
+        self.released = None;
         self.anchor = to
             .filter(|pos| keep || rows.overflows(conv, *pos, height))
             .map(|pos| rows.hold(conv, pos));
@@ -411,6 +414,20 @@ mod tests {
         assert!(v.following());
         conv.store.push_note("fresh").unwrap();
         assert_eq!(region(&mut v, &mut conv)[9], "fresh");
+    }
+
+    #[test]
+    fn an_up_scroll_that_ends_following_is_not_undone_by_a_frame_not_shown() {
+        let mut conv = lines(30);
+        let mut v = fitted(40, 8);
+        v.scroll(&mut conv, Scroll::Up(2));
+        v.top(&mut conv);
+        assert!(!v.following());
+        v.fit(40, 40);
+        v.scroll(&mut conv, Scroll::Up(1));
+        assert!(v.following());
+        v.not_shown();
+        assert!(v.following());
     }
 
     #[test]
