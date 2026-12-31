@@ -238,6 +238,24 @@ pub fn yaml_map(pairs: Vec<(&str, Yaml)>) -> Yaml {
     Yaml::Hash(h)
 }
 
+pub fn yaml_of(value: &maknae_config::Value) -> Yaml {
+    use maknae_config::Value;
+    match value {
+        Value::Null => Yaml::Null,
+        Value::Bool(b) => Yaml::Boolean(*b),
+        Value::Int(n) => Yaml::Integer(*n),
+        Value::Float(f) => Yaml::Real(format!("{f:?}")),
+        Value::Str(s) => Yaml::String(s.clone()),
+        Value::Seq(items) => Yaml::Array(items.iter().map(yaml_of).collect()),
+        Value::Map(entries) => Yaml::Hash(
+            entries
+                .iter()
+                .map(|(k, v)| (Yaml::String(k.clone()), yaml_of(v)))
+                .collect(),
+        ),
+    }
+}
+
 /// Emit a `Yaml` document to a `String` (trailing newline). `YamlEmitter::dump`
 /// only fails on a `fmt::Write` error, which an in-memory `String` target never
 /// produces — the `expect` is infallible in practice.

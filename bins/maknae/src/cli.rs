@@ -3612,9 +3612,9 @@ mod tests {
                 assert_eq!(args.vault_ca, Some(std::path::PathBuf::from("/tmp/ca.crt")));
                 assert_eq!(args.vault_url.as_deref(), Some("https://v.example:8200"));
                 assert_eq!(args.deployment_id.as_deref(), Some("dev-01"));
-                assert_eq!(args.userpass_mount, "maknae-userpass");
-                assert_eq!(args.kv_mount, "maknae-kv");
-                assert_eq!(args.user_prefix, "maknae/users");
+                assert_eq!(args.userpass_mount, None);
+                assert_eq!(args.kv_mount, None);
+                assert_eq!(args.user_prefix, None);
                 assert!(!args.rotate);
                 assert!(!args.rotate_seal_key);
                 assert!(!args.verbose);
@@ -3930,9 +3930,9 @@ mod tests {
         let cli = Cli::try_parse_from(argv).expect("parses");
         match cli.command.unwrap() {
             Command::Enroll(args) => {
-                assert_eq!(args.userpass_mount, "corp-userpass");
-                assert_eq!(args.kv_mount, "corp-kv");
-                assert_eq!(args.user_prefix, "corp/users");
+                assert_eq!(args.userpass_mount.as_deref(), Some("corp-userpass"));
+                assert_eq!(args.kv_mount.as_deref(), Some("corp-kv"));
+                assert_eq!(args.user_prefix.as_deref(), Some("corp/users"));
                 assert!(args.rotate);
                 assert!(args.rotate_seal_key);
                 assert!(args.verbose);

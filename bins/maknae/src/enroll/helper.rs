@@ -1,6 +1,7 @@
 //! The hidden operator-context helper (`enroll-helper`, spec §4.1). `mod.rs`
-//! re-execs this via `sudo -u $SUDO_USER` for the one step that must run AS the
-//! operator: writing the CLI configuration set (`provision`). Never invoked
+//! re-execs this via `sudo -u $SUDO_USER` for the steps that must run AS the
+//! operator: reading the CLI configuration file (`check`) and writing the CLI
+//! configuration set (`provision`). Never invoked
 //! directly by an operator — hidden from `--help` at the clap level (`cli.rs`).
 //!
 //! First act, always: self-verify the process actually landed in the
@@ -14,8 +15,8 @@ use std::io::Read;
 use std::path::PathBuf;
 
 pub async fn dispatch(args: HelperArgs) -> Result<(), EnrollError> {
-    let HelperVerb::Provision(id) = args.verb;
-    assert_operator_context(&id)?;
+    let (HelperVerb::Provision(id) | HelperVerb::Check(id)) = &args.verb;
+    assert_operator_context(id)?;
     let mut payload = String::new();
     std::io::stdin()
         .read_to_string(&mut payload)
@@ -23,7 +24,12 @@ pub async fn dispatch(args: HelperArgs) -> Result<(), EnrollError> {
             path: PathBuf::from("<stdin>"),
             source: e.to_string(),
         })?;
-    provision(ProvisionJob::from_yaml(&payload)?, id.verbose)
+    let job = ProvisionJob::from_yaml(&payload)?;
+    let owner = nix::unistd::geteuid().as_raw();
+    match args.verb {
+        HelperVerb::Check(_) => cli_file(&job, owner).map(drop),
+        HelperVerb::Provision(id) => provision(job, owner, id.verbose),
+    }
 }
 
 /// The helper's mandatory first act (spec §4.1): prove it actually landed at
@@ -95,16 +101,25 @@ fn parse_id_dash_g(text: &str) -> Result<Vec<u32>, EnrollError> {
         .collect()
 }
 
-fn provision(job: ProvisionJob, verbose: bool) -> Result<(), EnrollError> {
-    let table = artifact_table::artifact_table(&job.cli_dir, job.macos);
-    let cli_yaml = super::build_cli_yaml(
+fn cli_file(job: &ProvisionJob, owner: u32) -> Result<String, EnrollError> {
+    let path = job.cli_dir.join("maknae.yaml");
+    let existing = super::read_config_file(&path, owner)?;
+    super::build_cli_yaml(
+        existing.as_ref(),
         &job.deployment_id,
         &job.vault_url,
-        &job.userpass_mount,
+        job.userpass_mount.as_deref(),
         &job.kv_mount,
         &job.user_prefix,
-        job.macos,
-    );
+        job.socket_path.as_deref(),
+    )
+    .map(|doc| super::emit(&doc))
+    .map_err(|why| super::unusable(&path, &why))
+}
+
+fn provision(job: ProvisionJob, owner: u32, verbose: bool) -> Result<(), EnrollError> {
+    let table = artifact_table::artifact_table(&job.cli_dir, job.macos);
+    let cli_yaml = cli_file(&job, owner)?;
 
     let mut contents = std::collections::BTreeMap::new();
     contents.insert(job.cli_dir.join("maknae.yaml"), cli_yaml.into_bytes());
@@ -130,7 +145,104 @@ fn provision(job: ProvisionJob, verbose: bool) -> Result<(), EnrollError> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
+    use maknae_config::Value;
+
+    fn job(cli_dir: &std::path::Path, socket_path: Option<&str>) -> ProvisionJob {
+        ProvisionJob {
+            cli_dir: cli_dir.to_path_buf(),
+            macos: false,
+            deployment_id: "dev-01".into(),
+            vault_url: "https://v.example:8200".into(),
+            userpass_mount: None,
+            kv_mount: "host-kv".into(),
+            user_prefix: "host/users".into(),
+            socket_path: socket_path.map(str::to_string),
+            vault_ca_pem: String::new(),
+        }
+    }
+
+    fn written(job: &ProvisionJob) -> Value {
+        maknae_config::load_str(&cli_file(job, nix::unistd::geteuid().as_raw()).unwrap()).unwrap()
+    }
+
+    fn get<'a>(doc: &'a Value, path: &[&str]) -> Option<&'a Value> {
+        path.iter().try_fold(doc, |v, key| match v {
+            Value::Map(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_persons_file_keeps_what_the_host_does_not_set() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("maknae-helper-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("maknae.yaml");
+        let text = "core:\n  deployment_id: old-site\n  locale: ko-KR\n\
+                    vault:\n  url: https://old.example:8200\n  auth:\n    type: userpass\n    mount: site-userpass\n  kv_mount: old-kv\n  user_prefix: old/users\n\
+                    transport:\n  socket_path: /run/old.sock\n  read_timeout_ms: 9000\n\
+                    session:\n  theme: dark\n";
+        std::fs::write(&file, text).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = maknae_config::load_str(text).unwrap();
+        let s = |v: &str| Value::Str(v.to_string());
+
+        let after = written(&job(&d, Some("/run/site/maknaed.sock")));
+        assert_eq!(get(&after, &["core", "deployment_id"]), Some(&s("dev-01")));
+        assert_eq!(get(&after, &["core", "locale"]), Some(&s("ko-KR")));
+        assert_eq!(
+            get(&after, &["vault", "url"]),
+            Some(&s("https://v.example:8200"))
+        );
+        assert_eq!(get(&after, &["vault", "kv_mount"]), Some(&s("host-kv")));
+        assert_eq!(
+            get(&after, &["vault", "user_prefix"]),
+            Some(&s("host/users"))
+        );
+        assert_eq!(
+            get(&after, &["vault", "auth"]),
+            get(&before, &["vault", "auth"])
+        );
+        assert_eq!(
+            get(&after, &["transport", "socket_path"]),
+            Some(&s("/run/site/maknaed.sock"))
+        );
+        assert_eq!(
+            get(&after, &["transport", "read_timeout_ms"]),
+            Some(&Value::Int(9000))
+        );
+        assert_eq!(get(&after, &["session"]), get(&before, &["session"]));
+
+        let after = written(&job(&d, None));
+        assert_eq!(get(&after, &["transport"]), get(&before, &["transport"]));
+
+        std::fs::write(&file, "vault: [unclosed\n").unwrap();
+        for e in [
+            cli_file(&job(&d, None), nix::unistd::geteuid().as_raw()),
+            cli_file(
+                &job(&d, None),
+                nix::unistd::geteuid().as_raw().wrapping_add(1),
+            ),
+        ] {
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains(&file.display().to_string()), "{e}");
+        }
+        std::fs::write(&file, "transport: /run/old.sock\n").unwrap();
+        let e = cli_file(
+            &job(&d, Some("/run/x.sock")),
+            nix::unistd::geteuid().as_raw(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains(&file.display().to_string()) && e.contains("`transport` is not a mapping"),
+            "{e}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     #[cfg(not(target_os = "linux"))]

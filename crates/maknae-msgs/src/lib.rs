@@ -55,8 +55,8 @@ pub enum MsgId {
     EnrollGraphKeyKept,
     /// Enroll created a graph key while a kernel graph store exists.
     EnrollGraphStoreExists,
-    /// Enroll wrote `deployment.account_source: none`: this host has no
-    /// systemd-userdbd, so account state is not checked.
+    /// The `maknae.yaml` enroll wrote holds `deployment.account_source: none` on
+    /// `linux-host`, so account state is not checked.
     EnrollAccountSourceNone,
     /// Re-exec'd operator-context CLI provisioning (spec §4.1 step 7).
     EnrollProvisioningCli,

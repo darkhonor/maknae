@@ -2084,13 +2084,7 @@ pub(crate) fn read_host() -> Result<HostEnrollment, EnrollError> {
     let path = Path::new(HOST_CONFIG);
     let out = maknae_io::read_absolute(
         path,
-        TargetRequired {
-            owner: Some(0),
-            mode_mask: Some(0o022),
-            nlink_exactly_one: false,
-            regular_file: true,
-            max_bytes: Some(1 << 20),
-        },
+        crate::enroll::config_file_required(0),
         StrategyPref::Auto,
     )
     .map_err(|e| {
@@ -3999,13 +3993,17 @@ pub(crate) mod tests {
             name: "ops".into(),
             home: std::path::PathBuf::from("/home/ops"),
         };
-        let text = crate::enroll::build_daemon_yaml(
-            "dev-01",
-            "/var/log/maknae/audit.jsonl",
-            false,
-            true,
-            None,
-            &op,
+        let text = crate::enroll::emit(
+            &crate::enroll::build_daemon_yaml(
+                None,
+                "dev-01",
+                "/var/log/maknae/audit.jsonl",
+                false,
+                true,
+                None,
+                &op,
+            )
+            .unwrap(),
         );
         let vault = || "https://v.example:8200".to_string();
         assert_eq!(

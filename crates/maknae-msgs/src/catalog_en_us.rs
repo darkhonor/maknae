@@ -38,7 +38,7 @@ pub(crate) fn text(id: MsgId) -> &'static str {
             "a kernel graph store already exists and cannot be opened with the new key; run sudo maknae reseed"
         }
         MsgId::EnrollAccountSourceNone => {
-            "warning: this host has no systemd-userdbd, so enroll wrote deployment.account_source: none; locked and expired accounts are not refused until it is installed and the key is set to userdb"
+            "warning: /etc/maknae/maknae.yaml holds deployment.account_source: none, so locked and expired accounts are not refused until systemd-userdbd is installed and the key is set to userdb"
         }
         MsgId::EnrollProvisioningCli => "Writing your CLI configuration",
         MsgId::EnrollPostureSummary => "Enrollment complete. CLI config: {cli_dir}",
