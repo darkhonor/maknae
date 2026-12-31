@@ -7,6 +7,7 @@ After=tpm2.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/maknae first-start
+SuccessExitStatus=10
 
 [Install]
 WantedBy=multi-user.target
