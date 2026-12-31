@@ -1074,6 +1074,20 @@ async fn first_start_on(
     };
     let (present, mut known) = survey(store, layout, tls.map(|t| t.internal.ca)).await?;
     let steps = missing(&present).map_err(|why| refusal(layout, why))?;
+    if let TlsSource::Unreadable(cause) = source {
+        if let Some(ca) = steps.iter().find_map(|step| match step {
+            Step::CreateRoot => Some(Ca::Root),
+            Step::CreateIssuer(Ca::Internal) => Some(Ca::Internal),
+            _ => None,
+        }) {
+            return Err(Error::Refused(format!(
+                "{} is missing, so first start would make a new {}; {}; it must be readable before a new one is made, because the copies of the internal side's issuing CA are kept; {NOTHING_WRITTEN}",
+                layout.describe(&SealedKey::Ca(ca)),
+                common_name(ca),
+                unreadable(cause)
+            )));
+        }
+    }
 
     let mut made: Vec<(Ca, Created)> = Vec::new();
     let mut root = None;
@@ -3756,6 +3770,48 @@ pub(crate) mod tests {
             );
             assert!(e.ends_with("; nothing was written"), "{case}: {e}");
             assert_eq!(*store.calls.borrow(), [], "{case}");
+            assert_eq!(snapshot(&p.0), before, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_configuration_that_cannot_be_read_makes_no_new_root_or_internal_issuer() {
+        for ((case, yaml), macos, gone) in UNREADABLE.into_iter().flat_map(|c| {
+            [false, true]
+                .into_iter()
+                .flat_map(move |macos| [Ca::Root, Ca::Internal].map(|ca| (c, macos, ca)))
+        }) {
+            let case = format!("{case}, macos {macos}, {gone:?} key gone");
+            let p = Prefix::new("kept-new-ca");
+            let l = layout(&p, macos);
+            let store = if macos {
+                Recording::keychain()
+            } else {
+                Recording::default()
+            };
+            first_start(&store, &l, NOW).await.unwrap();
+            store.forget(SealedKey::Ca(gone));
+            break_configuration(&l, &case, yaml);
+            let before = snapshot(&p.0);
+            store.clear_calls();
+
+            let e = first_start_raw(&store, &l, NOW + 60).await.unwrap_err();
+            let message = e.to_string();
+            assert!(
+                message.starts_with(&format!(
+                    "{} is missing, so first start would make a new {}; /etc/maknae/maknae.yaml and its config.d cannot be read: ",
+                    l.describe(&SealedKey::Ca(gone)),
+                    common_name(gone)
+                )),
+                "{case}: {message}"
+            );
+            assert!(
+                message.ends_with("; it must be readable before a new one is made, because the copies of the internal side's issuing CA are kept; nothing was written"),
+                "{case}: {message}"
+            );
+            assert_eq!(exit(Err(e)), ExitCode::FAILURE, "{case}");
+            assert_eq!(store.stored(), [], "{case}");
+            assert_eq!(store.loaded(), [], "{case}");
             assert_eq!(snapshot(&p.0), before, "{case}");
         }
     }
