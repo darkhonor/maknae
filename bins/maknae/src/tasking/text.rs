@@ -3,6 +3,7 @@ use crate::screen::escape::display_piece;
 use crate::screen::escape::Safe;
 use crate::screen::escape::DISPLAY_PIECE_MAX;
 use crate::screen::{HeaderState, MenuItem};
+use maknae_client::ui::PALETTES;
 use maknae_client::{
     Body, Cause, Command, Escaper, Failure, Notice, Reason, Repo, Sent, Standing, Steer, Subject,
     TaskLine, Unbound, Untrusted, Who,
@@ -44,7 +45,7 @@ const COMMANDS: [(&str, &str); 7] = [
     ("/help", "the commands and keys"),
 ];
 
-const SESSION_COMMANDS: [(&str, &str); 12] = [
+const SESSION_COMMANDS: [(&str, &str); 13] = [
     ("@name <text>", "give name one task; the address stays"),
     (
         "@name",
@@ -67,11 +68,12 @@ const SESSION_COMMANDS: [(&str, &str); 12] = [
     ),
     ("/status", "[n]: one task in full, or every open task"),
     ("/list", "every task you have with the addressed agent"),
+    ("/theme", "[name]: list the palettes, or switch to one"),
     ("/bye", "leave; tasks keep running and their reports wait"),
     ("/help", "the commands and keys"),
 ];
 
-const MENU: [(&str, &str); 10] = [
+const MENU: [(&str, &str); 11] = [
     ("/tasks", "your open tasks with every agent, held first"),
     ("/inbox", "read the reports that are waiting"),
     ("/agents", "the agents you can task"),
@@ -80,6 +82,7 @@ const MENU: [(&str, &str); 10] = [
     ("/drop", "[n]: drop task n, or the newest open task"),
     ("/status", "[n]: one task in full, or every open task"),
     ("/list", "every task you have with the addressed agent"),
+    ("/theme", "[name]: list the palettes, or switch to one"),
     ("/help", "the commands and keys"),
     ("/bye", "leave; tasks keep running and their reports wait"),
 ];
@@ -92,6 +95,26 @@ const KEYS: [&str; 6] = [
     "Ctrl-C clears the line; twice on an empty line leaves",
     "Ctrl-D on an empty line leaves; Ctrl-Z suspends",
 ];
+
+/// Every palette's name, in list order.
+pub(crate) fn palettes() -> String {
+    PALETTES.map(|(name, _)| name).join(", ")
+}
+
+/// What `/theme` says of a palette.
+pub(crate) fn palette_words(name: &str) -> &'static str {
+    match name {
+        "dark" => "Maknae's purple and gold",
+        "light" => "dark text on a light background",
+        "contrast" => "the strongest contrast",
+        "seoul-night" => "navy, violet, pink and river blue",
+        "catppuccin" => "soft pastels",
+        "gruvbox" => "warm and retro",
+        "system" => "your terminal's own colours",
+        "mono" => "no colour",
+        _ => "",
+    }
+}
 
 /// What a close notice says; the agent's text is never read for it.
 pub fn close_line(close: TaskClose) -> &'static str {
@@ -195,6 +218,8 @@ pub(crate) fn warns(notice: &Notice) -> bool {
         | Notice::MoreNotShown
         | Notice::Help
         | Notice::UnknownCommand
+        | Notice::Wearing(_)
+        | Notice::UnknownPalette
         | Notice::Usage(_) => false,
     }
 }
@@ -236,6 +261,7 @@ pub const AT_USAGE: &str = "usage: @name [text]";
 pub const TASKS_USAGE: &str = "usage: /tasks";
 pub const INBOX_USAGE: &str = "usage: /inbox";
 pub const AGENTS_USAGE: &str = "usage: /agents";
+pub const THEME_USAGE: &str = "usage: /theme [name]";
 
 pub const STOP_ALL_UNKNOWN: &str =
     "stopping all of your work was refused or its outcome is unknown";
@@ -738,6 +764,15 @@ impl Words {
             Notice::Help if self.desk => out.help(&SESSION_COMMANDS),
             Notice::Help => out.help(&COMMANDS),
             Notice::UnknownCommand => out.put(UNKNOWN_COMMAND),
+            Notice::Wearing(name) => {
+                out.put("using the ");
+                out.put(name);
+                out.put(" palette for this session");
+            }
+            Notice::UnknownPalette => {
+                out.put("no palette of that name; there are ");
+                out.put(&palettes());
+            }
             Notice::Usage(command) => out.put(match command {
                 Command::Add => ADD_USAGE,
                 Command::Stop => STOP_USAGE,
@@ -750,6 +785,7 @@ impl Words {
                 Command::Tasks => TASKS_USAGE,
                 Command::Inbox => INBOX_USAGE,
                 Command::Agents => AGENTS_USAGE,
+                Command::Theme => THEME_USAGE,
             }),
         }
     }
@@ -1583,6 +1619,15 @@ mod tests {
                 Notice::InboxFailed(Failure::Unreadable),
                 "could not read j\\u{001b}in's reports: the kernel's answer could not be read; try again",
             ),
+            (Notice::Usage(Command::Theme), "usage: /theme [name]"),
+            (
+                Notice::Wearing("seoul-night"),
+                "using the seoul-night palette for this session",
+            ),
+            (
+                Notice::UnknownPalette,
+                "no palette of that name; there are dark, light, contrast, seoul-night, catppuccin, gruvbox, system, mono",
+            ),
             (Notice::Usage(Command::At), "usage: @name [text]"),
             (Notice::Usage(Command::Tasks), "usage: /tasks"),
             (Notice::Usage(Command::Inbox), "usage: /inbox"),
@@ -1830,7 +1875,7 @@ mod tests {
             names,
             [
                 "/tasks", "/inbox", "/agents", "/add", "/stop", "/drop", "/status", "/list",
-                "/help", "/bye"
+                "/theme", "/help", "/bye"
             ]
         );
         let names: Vec<_> = menu("/s").into_iter().map(|m| m.name).collect();
@@ -1900,7 +1945,7 @@ mod tests {
         let session = said(&Words::desk(&["hobi".into()]));
         let rows: Vec<&str> = session.split('\n').collect();
         assert_eq!(
-            rows[..12],
+            rows[..13],
             [
                 "@name <text> give name one task; the address stays",
                 "@name address name: plain text is then a task for that agent",
@@ -1912,11 +1957,12 @@ mod tests {
                 "/drop [n]: drop task n, or the addressed agent's newest open task",
                 "/status [n]: one task in full, or every open task",
                 "/list every task you have with the addressed agent",
+                "/theme [name]: list the palettes, or switch to one",
                 "/bye leave; tasks keep running and their reports wait",
                 "/help the commands and keys",
             ]
         );
-        assert_eq!(rows[12..], KEYS);
+        assert_eq!(rows[13..], KEYS);
         let line = said(&Words::new("hobi"));
         assert_eq!(
             line.split('\n').collect::<Vec<_>>(),

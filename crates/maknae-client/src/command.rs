@@ -57,6 +57,9 @@ pub enum Typed {
     Tasks,
     Inbox,
     Agents,
+    Themes,
+    /// The palette's name, as a byte range of the line.
+    Theme(Range<usize>),
     Usage(Command),
     /// Every other line, as [`parse`] reads it.
     Line(Parsed),
@@ -74,7 +77,14 @@ pub fn parse_desk(line: &str) -> Typed {
         };
     }
     if let Some(rest) = line.strip_prefix('/') {
-        let (word, args, _) = word_and_args(rest);
+        let (word, args, from) = word_and_args(rest);
+        if word == "theme" {
+            return match args.contains(char::is_whitespace) {
+                true => Typed::Usage(Command::Theme),
+                false if args.is_empty() => Typed::Themes,
+                false => Typed::Theme(from..from + args.len()),
+            };
+        }
         let found = match word {
             "tasks" => Some((Typed::Tasks, Command::Tasks)),
             "inbox" => Some((Typed::Inbox, Command::Inbox)),
@@ -283,6 +293,25 @@ mod tests {
     }
 
     #[test]
+    fn theme_takes_one_name_or_none() {
+        for line in ["/theme", "/theme  ", "/theme\t"] {
+            assert_eq!(parse_desk(line), Typed::Themes, "{line:?}");
+        }
+        for (line, name) in [
+            ("/theme light", "light"),
+            ("/theme  seoul-night ", "seoul-night"),
+            ("/theme 서울", "서울"),
+        ] {
+            let Typed::Theme(at) = parse_desk(line) else {
+                panic!("{line:?}");
+            };
+            assert_eq!(&line[at], name);
+        }
+        let two = parse_desk("/theme light now");
+        assert_eq!(two, Typed::Usage(Command::Theme));
+    }
+
+    #[test]
     fn every_other_line_parses_as_parse_does() {
         for line in [
             "",
@@ -330,6 +359,7 @@ mod tests {
             "/add 2x",
             "/Tasks",
             "/tasksx",
+            "/themes",
             " /inbox",
         ] {
             assert_eq!(parse_desk(line), Typed::Line(parse(line)), "{line:?}");
@@ -341,7 +371,7 @@ mod tests {
         for line in ["@jin hi", "@jin", "@"] {
             assert_eq!(parse(line), Parsed::Request, "{line}");
         }
-        for line in ["/tasks", "/inbox", "/agents"] {
+        for line in ["/tasks", "/inbox", "/agents", "/theme", "/theme light"] {
             assert_eq!(parse(line), Parsed::Unknown, "{line}");
         }
     }

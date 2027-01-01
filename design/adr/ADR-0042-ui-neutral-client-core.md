@@ -82,7 +82,7 @@ This is the reasoning of AGENTS.md's core principle 7, modular by contract where
    - **A client is a policy enforcement point, and `maknaed` stays the only decision point** ([ADR-0035](ADR-0035-policy-enforcement-points-placement-and-trust-tiers.md) decisions 1 and 2). It enforces toward the model's tool calls, not toward its own user, who controls the program. It uses the policy in the graph to refuse early or to hide what cannot succeed. Nothing in the graph is permission, and decision 4 stands: every request is still decided by `maknaed`, which accepts no graph from a client.
    - **The policy portion is that person's own rights and limits,** never the rules, the deny lists or another person's rights. No settings file can supply or change it. How it is delivered is decided with [#876](https://github.com/darkhonor/maknae/issues/876).
    - **The vocabulary is `maknae_graph::ui`, and the settings file is `~/.maknae/ui.yaml`** *(added 2027-01-01, #913)*. Two records so far: the interface, and the palette it wears. Kinds 1 to 99 are common to every client and 100 and up belong to one platform. The policy portion gets kinds of its own with #876; until then a graph that holds any other kind is refused.
-   - **A person picks a palette by name and sets no single colour** *(added 2027-01-01, maintainer)*. The palettes are in the core, so every client that links it shows the same colours, and a test holds each to WCAG 2.0 AA contrast before it ships.
+   - **A person picks a palette by name and sets no single colour** *(added 2027-01-01, maintainer)*. The palettes are in the core, so every client that links it shows the same colours, and a test holds each to WCAG 2.0 AA contrast before it ships. *(Noted 2027-01-01, [#889](https://github.com/darkhonor/maknae/issues/889): a palette holds either its fixed colours or one of two words, `system` for the colours the person's own system gives a program and `plain` for none. A test can hold only the fixed ones to a contrast. `/theme` switches for the session and writes no file. A person's request for no colour, such as `NO_COLOR`, chooses the default and never overrides a palette they name.)*
    - *Failure it prevents:* two parts of an interface disagreeing about what the person may do, or a settings file passing for policy.
 
 ## Alternatives considered
@@ -104,6 +104,6 @@ This is the reasoning of AGENTS.md's core principle 7, modular by contract where
 
 ## Not decided here
 
-- Which library draws the terminal session (#886), its layout (#884) and its themes (#889).
+- Which library draws the terminal session (#886), its layout (#884) and ~~its themes (#889)~~ *(decided 2027-01-01, decision 9)*.
 - ~~The record kinds of the interface graph and the name of its settings file (#913).~~ *(Decided 2027-01-01, decision 9.)*
 - Any web, desktop or mobile interface, its toolkit or its language, except that an iPhone client is written in Swift (decision 8).

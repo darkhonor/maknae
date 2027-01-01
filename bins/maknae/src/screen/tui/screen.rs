@@ -1,6 +1,6 @@
 use super::encode::{EncodeError, Encoder};
 use super::place::unsure;
-use crate::screen::term::{Session, TermError, TerminalSize, Writer, Written};
+use crate::screen::term::{Session, TermError, TerminalSize, Writer, Written, UNLOAD};
 use nix::errno::Errno;
 use ratatui::backend::Backend;
 use ratatui::buffer::Buffer;
@@ -55,6 +55,8 @@ pub(crate) struct Screen {
     /// The window the encoder draws for.
     size: TerminalSize,
     enter_owed: bool,
+    /// What a console is sent after the modes; empty on any other terminal.
+    colours: Vec<u8>,
     /// The frame with the writer follows the modes.
     entering: bool,
     redraw_owed: bool,
@@ -71,6 +73,7 @@ impl Screen {
             writer: session.writer()?,
             size,
             enter_owed: false,
+            colours: Vec::new(),
             entering: false,
             redraw_owed: true,
             unsure: 0,
@@ -124,7 +127,8 @@ impl Screen {
         encoder.flush()?;
         let frame = encoder.take().ok_or(EncodeError::Busy)?;
         self.terminal.swap_buffers();
-        Ok(self.writer.send(self.enter_owed, frame)?)
+        let enter = self.enter_owed.then(|| self.colours.clone());
+        Ok(self.writer.send(enter, frame)?)
     }
 
     pub(crate) fn busy(&self) -> bool {
@@ -164,6 +168,18 @@ impl Screen {
             self.redraw_owed = true;
             TermError::Write(e).into()
         })
+    }
+
+    /// The next frame draws every cell, after `load` when a console needs one.
+    /// A console that was given a palette and needs none now gets its own back.
+    pub(crate) fn wear(&mut self, load: Option<Vec<u8>>) {
+        match load {
+            Some(load) => self.colours = load,
+            None if self.colours.is_empty() => {}
+            None => self.colours = UNLOAD.to_vec(),
+        }
+        self.enter_owed |= !self.colours.is_empty();
+        self.blank();
     }
 
     /// Takes the window's size again; the next frame clears and draws every
@@ -233,10 +249,13 @@ mod tests {
     };
     use crate::screen::tui::encode::frame_capacity;
     use crate::screen::tui::place::place_row;
+    use nix::sys::signal::{kill, Signal};
     use nix::sys::termios::{tcgetattr, tcsetattr, SetArg};
+    use nix::sys::wait::WaitStatus;
     use ratatui::buffer::Cell;
     use ratatui::style::Style;
     use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -244,6 +263,13 @@ mod tests {
     /// Row 3 written over in full, and text from column 61 that no row reaches.
     const SCRIBBLE: &[u8] = b"\x1b[?2026h\x1b[3;1HXXXXXXXX\x1b[3;61Hjunk\x1b[?2026l";
     const TUI_CHILD: &str = "screen::tui::screen::tests::tui_child";
+    const CONSOLE_CHILD: &str = "screen::tui::screen::tests::console_child";
+    const GONE_CHILD: &str = "screen::tui::screen::tests::gone_child";
+    const LOAD: &[u8] = b"\x1b]P013111c\x1b]P7e9e6f2";
+    /// A console is left in this order: its colours, a clear, the modes.
+    const LEFT_CLEAN: &[u8] = b"\x1b[0m\x1b]R\x1b[H\x1b[2J\x1b[?2026l\x1b[?1007l";
+    /// A console left again once a panic was reported: no clear.
+    const LEFT_AGAIN: &[u8] = b"\x1b[0m\x1b]R\x1b[?2026l\x1b[?1007l";
 
     fn text(y: u16, word: &str) -> String {
         format!("{y:02}가-{word}")
@@ -413,12 +439,38 @@ mod tests {
     #[test]
     #[ignore = "the child process of the stop and continue test"]
     fn tui_child() {
+        child(None);
+    }
+
+    #[test]
+    #[ignore = "the child process of the console's stop and continue test"]
+    fn console_child() {
+        child(Some(LOAD.to_vec()));
+    }
+
+    #[test]
+    #[ignore = "the child process that ends before it draws again"]
+    fn gone_child() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let session = Session::enter().unwrap();
+        let mut screen = Screen::open(&session).unwrap();
+        screen.wear(Some(LOAD.to_vec()));
+        assert!(screen.draw(painter("row")).unwrap());
+        assert_eq!(shown(&runtime(), &session, &mut screen), Shown::Whole);
+        assert!(session.suspend().unwrap());
+        assert!(session.suspend().unwrap());
+    }
+
+    fn child(load: Option<Vec<u8>>) {
         if std::env::var_os(CHILD).is_none() {
             return;
         }
         let rt = runtime();
         let session = Session::enter().unwrap();
         let mut screen = Screen::open(&session).unwrap();
+        screen.wear(load);
         assert!(screen.draw(painter("row")).unwrap());
         let mut key = [0u8; 1];
         loop {
@@ -458,6 +510,176 @@ mod tests {
         child.leave(&pty);
         assert!(pty.out.wait_for(LEAVE));
         assert_eq!(modes(&pty.slave), before);
+    }
+
+    fn count(bytes: &[u8], what: &[u8]) -> usize {
+        bytes.windows(what.len()).filter(|at| *at == what).count()
+    }
+
+    #[test]
+    fn a_console_is_given_its_palette_before_the_frame_and_its_own_back_on_leaving() {
+        let _one = one_session();
+        let mut open = opened();
+        open.screen.wear(Some(LOAD.to_vec()));
+        let from = open.model.fed;
+        open.draw_shown("two");
+        assert!(open.pty.out.seen[from..].starts_with(&[ENTER, LOAD].concat()));
+        assert!(open.model.term.loaded);
+        assert_eq!(open.model.term.rows(), expected(24, "two"));
+        let fed = open.model.fed;
+        open.draw_shown("row");
+        let once = &open.pty.out.seen[fed..];
+        assert_eq!(count(once, LOAD), 0, "the palette was loaded again");
+        let Open {
+            mut pty,
+            mut model,
+            session,
+            screen,
+            ..
+        } = open;
+        drop(screen);
+        drop(session);
+        assert!(
+            pty.out.wait_for(LEFT_CLEAN),
+            "the console was not left clean"
+        );
+        model.catch_up(&pty);
+        assert!(!model.term.loaded);
+        assert!(model.term.rows().iter().all(String::is_empty));
+    }
+
+    #[test]
+    fn a_console_that_goes_back_to_its_own_colours_gets_them_before_the_frame() {
+        let _one = one_session();
+        let mut open = opened();
+        open.screen.wear(Some(LOAD.to_vec()));
+        open.draw_shown("two");
+        open.screen.wear(None);
+        open.draw_shown("row");
+        assert!(!open.model.term.loaded);
+        assert_eq!(open.model.term.rows(), expected(24, "row"));
+        open.close();
+    }
+
+    #[test]
+    fn a_terminal_given_no_palette_is_left_wiped_and_sent_no_colour() {
+        let _one = one_session();
+        let mut open = opened();
+        open.screen.wear(None);
+        open.draw_shown("two");
+        let Open {
+            mut pty,
+            session,
+            screen,
+            ..
+        } = open;
+        drop(screen);
+        drop(session);
+        assert!(pty.out.wait_for(LEAVE));
+        pty.out.arriving_within(Duration::from_millis(100));
+        assert_eq!(count(&pty.out.seen, b"\x1b]"), 0);
+        let wiped = b"\x1b[0m\x1b[H\x1b[2J";
+        assert!(pty.out.seen.ends_with(&[FRAME_END, wiped, LEAVE].concat()));
+    }
+
+    #[test]
+    fn a_console_is_left_clean_before_a_stop_and_loaded_again_after_it() {
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let before = modes(&pty.slave);
+        let child = Child::spawn(&mut pty, CONSOLE_CHILD, JOB);
+        let from = pty.out.upto().len();
+        pty.type_keys(b"\x1a");
+        stopped_restored_then_continued(&mut pty, &child, &before);
+        let since = &pty.out.upto()[from..];
+        assert_eq!(count(since, LEFT_CLEAN), 1);
+        assert_eq!(count(since, &[ENTER, LOAD].concat()), 1);
+        child.leave(&pty);
+        assert!(pty.out.wait_for(LEFT_CLEAN));
+    }
+
+    #[test]
+    fn a_session_stopped_again_or_ended_before_it_redraws_leaves_the_shells_screen_alone() {
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let before = modes(&pty.slave);
+        let child = Child::spawn(&mut pty, GONE_CHILD, JOB);
+        let stopped = Some(WaitStatus::Stopped(child.pid, Signal::SIGSTOP));
+        assert_eq!(child.status(WAIT), stopped);
+        assert!(pty.out.wait_for(LEAVE));
+        kill(child.pid, Signal::SIGCONT).unwrap();
+        assert_eq!(child.status(WAIT), stopped);
+        assert_eq!(modes(&pty.slave), before);
+        kill(child.pid, Signal::SIGCONT).unwrap();
+        child.exits();
+        assert_eq!(modes(&pty.slave), before);
+        pty.out.arriving_within(Duration::from_millis(100));
+        let after = &pty.out.seen[pty.out.upto().len()..];
+        assert_eq!(count(after, b"\x1b"), 0, "written on the shell's screen");
+    }
+
+    /// Panics on a thread of its own, with the session's hook the only one heard.
+    fn panic_elsewhere() {
+        let _ = std::thread::spawn(|| panic!("a network task")).join();
+    }
+
+    #[test]
+    fn a_panic_leaves_a_console_clean_once_and_a_late_frame_is_not_written() {
+        let _one = one_session();
+        let original = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let mut open = opened();
+        open.screen.wear(Some(LOAD.to_vec()));
+        open.draw_shown("two");
+        panic_elsewhere();
+        let late = open.screen.draw(painter("one")).unwrap();
+        let Open {
+            mut pty,
+            session,
+            screen,
+            ..
+        } = open;
+        drop(screen);
+        drop(session);
+        std::panic::set_hook(original);
+        assert!(late);
+        assert!(pty.out.wait_for(LEFT_CLEAN));
+        assert!(pty.out.wait_for(b"\x1b[?1049l"));
+        let at = pty.out.upto().len();
+        pty.out.arriving_within(Duration::from_millis(300));
+        assert_eq!(pty.out.seen.len(), at, "written after the panic's restore");
+    }
+
+    #[test]
+    fn a_palette_a_panic_overtook_is_taken_back_when_its_frame_ends() {
+        let _one = one_session();
+        let original = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let mut open = opened();
+        stopped(&open.pty);
+        open.screen.wear(Some(LOAD.to_vec()));
+        // The writer clears this once it has begun the frame.
+        open.session.away().store(true, Ordering::SeqCst);
+        let drawn = open.screen.draw(painter("two")).unwrap();
+        let deadline = Instant::now() + WAIT;
+        while open.session.away().load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let begun = !open.session.away().load(Ordering::SeqCst);
+        panic_elsewhere();
+        let ended = open.session.is_ended();
+        resumed(&open.pty);
+        let Open {
+            mut pty, session, ..
+        } = open;
+        drop(session);
+        std::panic::set_hook(original);
+        assert!(drawn && begun && ended);
+        assert!(pty.out.wait_for(LOAD), "the frame was never written");
+        assert!(pty.out.wait_for(LEFT_AGAIN), "the palette was left");
+        pty.out.arriving_within(Duration::from_millis(300));
+        let after = &pty.out.seen[pty.out.upto().len()..];
+        assert_eq!(count(after, b"\x1b]P"), 0);
     }
 
     #[test]

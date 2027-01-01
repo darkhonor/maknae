@@ -6,6 +6,7 @@ use crate::screen::plain::{Line, Lines};
 use crate::screen::rows::shown;
 use crate::screen::run::Ending;
 use crate::screen::term::{both_terminals, Session, TermError};
+use crate::screen::tui::theme::Env;
 use crate::session_screen::{skin, Skin};
 use crate::stderr::errln;
 use crate::tasking::session;
@@ -600,7 +601,8 @@ pub(crate) async fn run_bare() -> ExitCode {
 impl Plane {
     fn skin(&self) -> Skin {
         let home = maknae_io::session_home();
-        skin(&self.dir, home.as_deref().and_then(Path::to_str))
+        let home = home.as_deref().and_then(Path::to_str);
+        skin(&self.dir, home, Env::read())
     }
 
     fn opening(&self, wait: bool) -> Opening {
@@ -2314,7 +2316,8 @@ mod tests {
 
     /// The look of a person with no `ui.yaml`.
     fn no_settings() -> Skin {
-        skin(Path::new("/nonexistent/sentinel-913"), None)
+        let env = crate::session_screen::testing::env("xterm", None);
+        skin(Path::new("/nonexistent/sentinel-913"), None, env)
     }
 
     /// Opens plain `maknae`'s session on a pty with `fake`.
@@ -3216,17 +3219,101 @@ mod tests {
 
     #[test]
     fn a_session_wears_the_palette_its_person_names() {
-        // In 24-bit or 256 colours, by the environment the test runs in.
-        let drawn = |bytes: &[u8], grounds: [&[u8]; 2]| {
-            let has = |ground: &[u8]| bytes.windows(ground.len()).any(|at| at == ground);
-            grounds.into_iter().any(has)
-        };
-        let light: [&[u8]; 2] = [b"48;2;251;250;255", b"48;5;231"];
-        let dark: [&[u8]; 2] = [b"48;2;19;17;28", b"48;5;233"];
+        let drawn =
+            |bytes: &[u8], ground: &[u8]| bytes.windows(ground.len()).any(|at| at == ground);
+        let light = b"48;2;251;250;255";
+        let dark = b"48;2;19;17;28";
         let worn = wearing("theme: light\n", "connected");
         assert!(drawn(&worn, light) && !drawn(&worn, dark));
         let worn = wearing("theme: dark\n", "connected");
         assert!(drawn(&worn, dark) && !drawn(&worn, light));
+    }
+
+    /// Opens plain `maknae` on a terminal `env` describes, enters each of
+    /// `lines` until the screen says its text, and leaves; every byte it was sent.
+    fn entered(env: Env, yaml: &str, lines: &[(&str, &str)]) -> Vec<u8> {
+        let home = crate::session_screen::testing::Home::with_ui(yaml);
+        let _one = crate::screen::testing::one_session();
+        let fake = enrolled(&["hobi"]);
+        let (mut pty, done) = screen_wearing(&fake, NoLogins::lasting(), home.skin_on(env));
+        assert!(pty.shows("connected"), "never connected");
+        for (line, text) in lines {
+            pty.type_keys(format!("{line}\r").as_bytes());
+            assert!(
+                pty.shows(text),
+                "{line} never said {text}: {:#?}",
+                pty.model.term.rows()
+            );
+        }
+        pty.type_keys(b"/bye\r");
+        ended(&mut pty, &done);
+        assert!(pty.pty.out.wait_for(crate::screen::term::LEAVE));
+        pty.pty.out.seen.clone()
+    }
+
+    fn at(bytes: &[u8], what: &[u8]) -> Option<usize> {
+        bytes.windows(what.len()).position(|at| at == what)
+    }
+
+    #[test]
+    fn theme_changes_the_palette_while_the_session_runs() {
+        let env = crate::session_screen::testing::env("xterm", None);
+        let sent = entered(
+            env,
+            "",
+            &[
+                ("/theme", "Palettes"),
+                ("/theme light", "using the light palette"),
+            ],
+        );
+        let dark = at(&sent, b"48;2;19;17;28").expect("never dark");
+        let light = at(&sent, b"48;2;251;250;255").expect("never light");
+        assert!(dark < light);
+        assert_eq!(at(&sent[light..], b"48;2;19;17;28"), None, "dark came back");
+        assert_eq!(at(&sent, b"\x1b]"), None, "a palette was loaded");
+    }
+
+    #[test]
+    fn no_color_draws_none_until_a_palette_is_named() {
+        let env = crate::session_screen::testing::env("xterm", Some("1"));
+        let sent = entered(env, "", &[("@hobi one", "#1 submitted")]);
+        let coloured = |bytes: &[u8]| {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            let sgr = text.split("\x1b[").filter_map(|s| s.split_once('m'));
+            let codes =
+                sgr.filter(|(codes, _)| codes.bytes().all(|b| b.is_ascii_digit() || b == b';'));
+            let codes: Vec<u16> = codes
+                .flat_map(|(codes, _)| {
+                    codes
+                        .split(';')
+                        .map(|c| c.parse().unwrap_or(0))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            codes.iter().any(|code| *code >= 30)
+        };
+        assert!(!coloured(&sent), "a colour was sent");
+        let sent = entered(env, "", &[("/theme light", "using the light palette")]);
+        assert!(coloured(&sent));
+    }
+
+    #[test]
+    fn a_console_is_loaded_with_the_palette_before_it_is_drawn_and_reset_at_the_end() {
+        let env = crate::session_screen::testing::env("linux", None);
+        let sent = entered(env, "", &[("/theme light", "using the light palette")]);
+        let dark = at(&sent, b"\x1b]P013111c").expect("dark was never loaded");
+        let light = at(&sent, b"\x1b]P0fbfaff").expect("light was never loaded");
+        let frame = at(&sent, b"\x1b[?2026h").unwrap();
+        assert!(dark < frame && frame < light);
+        assert_eq!(at(&sent, b"48;"), None, "a colour beyond the 16 was sent");
+        let reset = at(&sent, b"\x1b]R").expect("the colours were left loaded");
+        assert!(reset > light);
+        let own = entered(env, "theme: system\n", &[]);
+        assert_eq!(
+            at(&own, b"\x1b]"),
+            None,
+            "system changed the console's colours"
+        );
     }
 
     #[test]

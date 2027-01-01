@@ -502,7 +502,7 @@ color: "#ffd700"
 ```
 
 - `text` (required): 1 to 256 bytes, with no control character, line or paragraph separator, or format character (bidirectional overrides included).
-- `color` (optional): `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, or `"#rrggbb"`. Quote a `#rrggbb` value, since an unquoted `#` starts a YAML comment. The banner's text is black or white, whichever has the higher contrast against the colour. Without `color` the banner is shown in reverse video.
+- `color` (optional): `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, or `"#rrggbb"`. Quote a `#rrggbb` value, since an unquoted `#` starts a YAML comment. The banner's text is black or white, whichever has the higher contrast against the colour. A bare Linux console may show a `#rrggbb` colour as its nearest own ([2.13](#213-uiyaml-913-889)). Without `color` the banner is shown in reverse video.
 - Any other key refuses.
 - **Ownership and mode.** A regular file, not a symlink, owned by root and not group- or other-writable. `<config-dir>` must be owned by root and not group- or other-writable, or the file is refused, naming the directory. Only a missing file inside such a directory reads as no banner; a missing directory, a symlink, the wrong owner or mode, an invalid file and a read error each refuse.
 - **Invalid file.** An invalid `banner.yaml` refuses `maknaed`'s start, naming `banner.yaml` and the reason. A reload (`SIGHUP`) reads it again: an invalid file refuses the whole reload, as an invalid `authz.yaml` does, so the running policy and banner stay and the refusal is recorded in the trail; a removed file removes the banner.
@@ -847,7 +847,7 @@ The file must be a regular file owned by root and not writable by group or other
 
 Each process reads it once, at its own start: the CLI wherever it reaches the kernel or Vault (`maknae login` and `maknae enroll` included), each Agent Daemon, the Egress Daemon, the forward proxy, both tool runners and every launch helper, a person's and an agent's. Each installs `tls.external` for its connections to services outside Maknae and builds its connections to other components under `tls.internal`. A refused file stops that process from starting, and its refusal names the file and ends ``run `sudo maknae first-start`, which writes it again from the tls section of maknae.yaml``. `maknae first-start` and `maknae ca renew` do not read it: they install `tls.external` from the `tls` section they read. A change takes a restart of each process. `maknaed` reads the file at its start and installs `tls.external` for its connection to Vault, which it opens only when Vault is the internal CA. It builds its own connections under the `tls` section of `maknae.yaml`, and refuses to start on a file it refuses or one that does not hold that section's values (§6.10). `maknae status` prints the sides it started under as `external_at_start     ca=<ca> profile=<name> refuse_256_bit_curves=<true|false>` and `internal_at_start` likewise, or `not reported` from a kernel that does not report them.
 
-### 2.13 `ui.yaml` (#913)
+### 2.13 `ui.yaml` (#913, #889)
 
 `~/.maknae/ui.yaml` says how your full-screen sessions look. It is optional, and you write it yourself:
 
@@ -857,11 +857,32 @@ theme: light
 
 | Key | Type | Required | Meaning |
 |---|---|---|---|
-| `theme` | string | no; without it `dark` | The palette, by name: `dark` (Maknae's purple and gold on a dark background) or `light` (dark text on a light background). |
+| `theme` | string | no; without it `dark`, or `mono` under `NO_COLOR` | The palette, by name, from the table below. |
 
-There is no setting for a single colour or for a width: a session uses the window's whole width. The operator's banner keeps its own colours under every palette ([2.7](#27-banneryaml-630)). A terminal that announces 24-bit colour (`COLORTERM` is `truecolor` or `24bit`) gets the palette's exact colours, and any other gets the nearest of the 256.
+| Palette | Look |
+|---|---|
+| `dark` | Maknae's purple and gold on a dark background |
+| `light` | dark text on a light background |
+| `contrast` | the strongest contrast: text at 7:1 or more, on black |
+| `seoul-night` | deep navy, violet, neon pink and river blue |
+| `catppuccin` | soft pastels, after Catppuccin Mocha |
+| `gruvbox` | warm and retro, after Gruvbox dark, with three shades lightened so they can be read |
+| `system` | the terminal's own 16 colours and its own background; how well it reads depends on the terminal |
+| `mono` | no colour; dim, bold and reversed text only |
 
-The file is read once, when a full-screen session opens. A session without a terminal has no colours and does not read it. **A file that cannot be used never stops a session:** it opens in `dark`, and its first line names the file and the reason, for example `~/.maknae/ui.yaml: no palette is named lilac; there are dark and light. Using the dark palette.` That covers a name there is no palette for, any key but `theme`, YAML that does not parse, and a file other accounts can read (§2.2).
+`/theme` in a session lists the palettes, and `/theme <name>` switches to one until the session ends. It writes nothing to this file.
+
+`NO_COLOR`, set to anything but the empty string, starts a session in `mono`. A palette you name, here or with `/theme`, wins over it.
+
+There is no setting for a single colour or for a width: a session uses the window's whole width. The operator's banner keeps its own colours under every palette and under `NO_COLOR` ([2.7](#27-banneryaml-630)), with one exception on a bare Linux console, below. A terminal that announces 24-bit colour (`COLORTERM` is `truecolor` or `24bit`) gets the palette's exact colours, and any other gets the nearest of the 256.
+
+**A bare Linux console** (`TERM` is `linux`) has 16 colours, so a session loads its palette into them. It puts the console's standard colours back when it ends, is suspended, or is stopped by a signal it handles or a crash. `system` and `mono` load nothing. Three limits:
+
+- What cannot run cannot restore. After `kill -9`, after a `SIGSTOP` from outside until the session is resumed, or when you leave while the console is still taking a screen update (it is held by Scroll Lock, or very slow), the palette stays loaded. `printf '\033]R'; clear` puts the standard colours back.
+- The console's standard colours come back, not ones you had loaded yourself: a console does not say what it holds. Use `system` if you load your own.
+- Under `system` and `mono`, a banner colour given as `#rrggbb` is shown in the one of the console's eight background colours nearest in hue, because nothing is loaded to hold the exact one: `#007a33` is shown as the standard green, and a very dark colour or one with almost no hue as black or grey. The text on a yellow is black there, because a console's own yellow may be much lighter than the standard one.
+
+The file is read once, when a full-screen session opens. A session without a terminal has no colours and does not read it. **A file that cannot be used never stops a session:** it opens in `dark`, and its first line names the file and the reason, for example `~/.maknae/ui.yaml: no palette is named lilac; there are dark, light, contrast, seoul-night, catppuccin, gruvbox, system, mono. Using the dark palette.` Under `NO_COLOR` it opens in `mono` instead. That covers a name there is no palette for, any key but `theme`, YAML that does not parse, and a file other accounts can read (§2.2).
 
 ## 3. Sections and precedence
 
@@ -1892,7 +1913,7 @@ and `providers.yaml` is read by the CLI. One name below is not the config crate'
 | `maknae.yaml`, any `config.d/` member, `<config-dir>` or `config.d/` not root-owned, or group/other-writable: `<path> must be owned by root and not group- or world-writable, as must every maknae.yaml and config.d source and the directories that hold them` | `SourceNotRootOwned` |
 | `core.handling.policy` names a system the build does not carry: `core.handling.policy names a classification system this build does not carry: '<name>'` | `UnknownClassificationPolicy` |
 | `providers.yaml` (§6.1.1) malformed, or no entry selectable: `providers.yaml: <reason>` | `UserProviders` |
-| `ui.yaml` (§2.13): not a mapping, or a `theme` that is not 1 to 32 ASCII letters, digits and `-`. Any other key is `UnknownKey`. Neither stops a session: it opens in `dark`, and its first line reads `~/.maknae/ui.yaml: <reason>. Using the dark palette.` | `InvalidUi` |
+| `ui.yaml` (§2.13): not a mapping, or a `theme` that is not 1 to 32 ASCII letters, digits and `-`. Any other key is `UnknownKey`. Neither stops a session: it opens in `dark` (`mono` under `NO_COLOR`), and its first line reads `~/.maknae/ui.yaml: <reason>. Using the <name> palette.` | `InvalidUi` |
 | `sensitive.yaml` (§2.5), host or personal: a missing `sensitive:` key, a `schema_version` other than `1`, an entry that is not a quoted string, or an entry that is relative, uses `~name`, or has a `.` or `..` component. An unknown key reads `sensitive.yaml: unknown key '<key>' in 'sensitive.yaml'`, and every other cause `sensitive.yaml: <reason>`. A missing host file is `NotFound` and refuses start | `InvalidSensitive` |
 | `tools.yaml` (§2.8): a document that does not parse or is not a mapping, a `schema_version` other than `1`, a top-level key other than `schema_version`, `credential_classes` and `tools`, or a credential class named `none`. Reads `tools.yaml: <reason>`. A missing file is an empty catalog, and an entry that fails its own checks is disabled alone | `ToolsError` (`Invalid`, or `Config` wrapping the loader's error, such as `UnknownKey`) |
 | `audit.readers` not a list of strings, an entry outside `^[a-z_][a-z0-9_-]{0,30}[$]?$`, or a name listed twice (§6.3) | `InvalidAudit` |
