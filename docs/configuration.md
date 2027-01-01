@@ -502,7 +502,7 @@ color: "#ffd700"
 ```
 
 - `text` (required): 1 to 256 bytes, with no control character, line or paragraph separator, or format character (bidirectional overrides included).
-- `color` (optional): `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, or `"#rrggbb"`. Quote a `#rrggbb` value, since an unquoted `#` starts a YAML comment. The banner's text is black or white, whichever has the higher contrast against the colour. Without `color` the banner is shown in reverse video.
+- `color` (optional): `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, or `"#rrggbb"`. Quote a `#rrggbb` value, since an unquoted `#` starts a YAML comment. The banner's text is black or white, whichever has the higher contrast against the colour. A bare Linux console may show a `#rrggbb` colour as its nearest own ([2.13](#213-uiyaml-913-889)). Without `color` the banner is shown in reverse video.
 - Any other key refuses.
 - **Ownership and mode.** A regular file, not a symlink, owned by root and not group- or other-writable. `<config-dir>` must be owned by root and not group- or other-writable, or the file is refused, naming the directory. Only a missing file inside such a directory reads as no banner; a missing directory, a symlink, the wrong owner or mode, an invalid file and a read error each refuse.
 - **Invalid file.** An invalid `banner.yaml` refuses `maknaed`'s start, naming `banner.yaml` and the reason. A reload (`SIGHUP`) reads it again: an invalid file refuses the whole reload, as an invalid `authz.yaml` does, so the running policy and banner stay and the refusal is recorded in the trail; a removed file removes the banner.
@@ -880,7 +880,7 @@ There is no setting for a single colour or for a width: a session uses the windo
 
 - What cannot run cannot restore. After `kill -9`, after a `SIGSTOP` from outside until the session is resumed, or when you leave while the console is still taking a screen update (it is held by Scroll Lock, or very slow), the palette stays loaded. `printf '\033]R'; clear` puts the standard colours back.
 - The console's standard colours come back, not ones you had loaded yourself: a console does not say what it holds. Use `system` if you load your own.
-- Under `system` and `mono`, a banner colour given as `#rrggbb` is shown in the nearest of the console's eight background colours, because nothing is loaded to hold the exact one. `#007a33` is shown as the standard green.
+- Under `system` and `mono`, a banner colour given as `#rrggbb` is shown in the one of the console's eight background colours nearest in hue, because nothing is loaded to hold the exact one: `#007a33` is shown as the standard green, and a colour with almost no hue as black or grey.
 
 The file is read once, when a full-screen session opens. A session without a terminal has no colours and does not read it. **A file that cannot be used never stops a session:** it opens in `dark`, and its first line names the file and the reason, for example `~/.maknae/ui.yaml: no palette is named lilac; there are dark, light, contrast, seoul-night, catppuccin, gruvbox, system, mono. Using the dark palette.` Under `NO_COLOR` it opens in `mono` instead. That covers a name there is no palette for, any key but `theme`, YAML that does not parse, and a file other accounts can read (§2.2).
 

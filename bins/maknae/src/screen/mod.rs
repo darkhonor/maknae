@@ -754,8 +754,12 @@ pub(crate) mod testing {
             self.statuses.recv_timeout(within).ok()
         }
 
-        pub(crate) fn leave(mut self, pty: &Pty) {
+        pub(crate) fn leave(self, pty: &Pty) {
             pty.type_keys(b"\x04");
+            self.exits();
+        }
+
+        pub(crate) fn exits(mut self) {
             assert_eq!(self.status(WAIT), Some(WaitStatus::Exited(self.pid, 0)));
             self.exited = true;
         }

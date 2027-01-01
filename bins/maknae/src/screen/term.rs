@@ -69,6 +69,9 @@ type Hook = Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>;
 /// What the session, its writer and its panic hook tell one another.
 #[derive(Default)]
 struct Status {
+    /// The terminal is a shell's again: a stop put it back, and no frame has
+    /// followed.
+    away: AtomicBool,
     /// A palette was handed to a console at least once.
     loaded: AtomicBool,
     /// The panic hook has the restorer, and has used it.
@@ -78,6 +81,9 @@ struct Status {
 
 impl Status {
     fn leaving(&self) -> Vec<u8> {
+        if self.away.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
         let colours = match self.loaded.load(Ordering::SeqCst) {
             true => UNLOAD,
             false => RESET,
@@ -116,7 +122,7 @@ struct Restorer {
 
 impl Restorer {
     fn leave(&self) {
-        put_back(
+        let _ = put_back(
             &self.input,
             &self.saved,
             &self.output,
@@ -126,10 +132,10 @@ impl Restorer {
 }
 
 /// The saved termios at once, then `leaving` if the terminal takes it within
-/// [`LEAVE_WAIT`].
-fn put_back(input: &OwnedFd, saved: &Termios, output: &OwnedFd, leaving: &[u8]) {
+/// [`LEAVE_WAIT`]; whether it did.
+fn put_back(input: &OwnedFd, saved: &Termios, output: &OwnedFd, leaving: &[u8]) -> bool {
     restore_termios(input, saved);
-    let _ = write_bounded(output, leaving, LEAVE_WAIT);
+    write_bounded(output, leaving, LEAVE_WAIT).is_ok()
 }
 
 fn restore_termios(input: &OwnedFd, saved: &Termios) {
@@ -225,6 +231,11 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn away(&self) -> &AtomicBool {
+        &self.status.away
+    }
+
     fn slot(&self) -> MutexGuard<'_, Option<Restorer>> {
         self.restorer.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -248,7 +259,8 @@ impl Session {
         if self.is_ended() {
             return Err(TermError::Ended);
         }
-        self.put_back(&self.status.leaving());
+        let left = self.put_back(&self.status.leaving());
+        self.status.away.store(left, Ordering::SeqCst);
         raise(Signal::SIGSTOP).map_err(TermError::Stop)?;
         self.reenter()?;
         Ok(true)
@@ -268,8 +280,8 @@ impl Session {
         Ok(())
     }
 
-    fn put_back(&self, leaving: &[u8]) {
-        put_back(&self.input, &self.saved, &self.output, leaving);
+    fn put_back(&self, leaving: &[u8]) -> bool {
+        put_back(&self.input, &self.saved, &self.output, leaving)
     }
 }
 
@@ -416,6 +428,9 @@ impl Writer {
                 for Job { enter, mut frame } in todo {
                     let mut result = Ok(());
                     if !shared.panicked.load(Ordering::SeqCst) {
+                        if enter.is_some() {
+                            shared.away.store(false, Ordering::SeqCst);
+                        }
                         let enter = enter.map_or_else(Vec::new, |load| [ENTER, &load].concat());
                         result =
                             write_all(&output, &enter).and_then(|()| write_all(&output, &frame));

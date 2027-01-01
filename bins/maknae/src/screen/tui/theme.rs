@@ -155,36 +155,26 @@ fn standard(color: BannerColor) -> u32 {
     }
 }
 
-fn console_contrast(color: BannerColor) -> Contrast {
-    let [_, r, g, b] = standard(color).to_be_bytes();
-    BannerColor::Rgb(r, g, b).contrast()
-}
-
-/// The nearest background a console has with no palette loaded: of a 24-bit
-/// colour it keeps one bit a channel, so a dark one turns black.
+/// The background nearest in hue that a console has with no palette loaded: of
+/// a 24-bit colour it keeps one bit a channel, so a dark one turns black.
 fn console_ground(color: BannerColor) -> BannerColor {
-    let BannerColor::Rgb(..) = color else {
+    use BannerColor::{Black, Blue, Cyan, Green, Magenta, Red, White, Yellow};
+    let BannerColor::Rgb(r, g, b) = color else {
         return color;
     };
+    let rgb = [r, g, b].map(u32::from);
+    let most = u32::from(r.max(g).max(b));
+    let least = u32::from(r.min(g).min(b));
+    if 4 * (most - least) < most || most == 0 {
+        return if most < 0x55 { Black } else { White };
+    }
     let far = |named: &BannerColor| {
-        let (a, b) = (
-            standard(*named).to_be_bytes(),
-            standard(color).to_be_bytes(),
-        );
-        let apart = |(a, b): (u8, u8)| u32::from(a.abs_diff(b)).pow(2);
-        a.into_iter().zip(b).map(apart).sum::<u32>()
+        let [_, held @ ..] = standard(*named).to_be_bytes();
+        let apart = |(held, c): (u8, u32)| u32::from(held).abs_diff(c * 0xaa / most).pow(2);
+        held.into_iter().zip(rgb).map(apart).sum::<u32>()
     };
-    let named = [
-        BannerColor::Black,
-        BannerColor::Red,
-        BannerColor::Green,
-        BannerColor::Yellow,
-        BannerColor::Blue,
-        BannerColor::Magenta,
-        BannerColor::Cyan,
-        BannerColor::White,
-    ];
-    named.into_iter().min_by_key(far).unwrap_or(color)
+    let hues = [Red, Green, Yellow, Blue, Magenta, Cyan];
+    hues.into_iter().min_by_key(far).unwrap_or(White)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -238,10 +228,14 @@ impl Look {
     pub(crate) fn console_load(self, banner: Option<&BannerSpec>) -> Option<Vec<u8>> {
         let colours = self.loaded()?;
         let (ground, ink) = match banner.and_then(|spec| spec.color) {
-            Some(color) => match console_contrast(color) {
-                Contrast::BlackText => (standard(color), 0x000000),
-                Contrast::WhiteText => (standard(color), 0xffffff),
-            },
+            Some(color) => {
+                let ground = standard(color);
+                let [_, r, g, b] = ground.to_be_bytes();
+                match BannerColor::Rgb(r, g, b).contrast() {
+                    Contrast::BlackText => (ground, 0x000000),
+                    Contrast::WhiteText => (ground, 0xffffff),
+                }
+            }
             None => (standard(BannerColor::White), 0x000000),
         };
         let mut load = String::new();
@@ -336,12 +330,9 @@ impl Look {
                 .bg(Color::Reset)
                 .add_modifier(Modifier::REVERSED);
         };
-        let (color, contrast) = match self.console {
-            true => {
-                let ground = console_ground(color);
-                (ground, console_contrast(ground))
-            }
-            false => (color, color.contrast()),
+        let color = match self.console {
+            true => console_ground(color),
+            false => color,
         };
         let background = match color {
             BannerColor::Black => Color::Black,
@@ -355,7 +346,7 @@ impl Look {
             BannerColor::White => Color::Gray,
             BannerColor::Rgb(r, g, b) => Color::Rgb(r, g, b),
         };
-        let text = match contrast {
+        let text = match color.contrast() {
             Contrast::BlackText => Color::Black,
             Contrast::WhiteText => Color::White,
         };
@@ -841,13 +832,22 @@ mod tests {
         };
         for (color, bg, fg) in [
             (BannerColor::Green, Color::Green, Color::Black),
-            (BannerColor::Yellow, Color::Yellow, Color::White),
+            (BannerColor::Yellow, Color::Yellow, Color::Black),
             (of(0x007a33), Color::Green, Color::Black),
             (of(0x7f7f7f), Color::Gray, Color::Black),
             (of(0x0078d7), Color::Cyan, Color::Black),
             (of(0xc8102e), Color::Red, Color::White),
-            (of(0x502b85), Color::Blue, Color::White),
-            (of(0xff8c00), Color::Yellow, Color::White),
+            (of(0x502b85), Color::Magenta, Color::White),
+            (of(0xff8c00), Color::Yellow, Color::Black),
+            (of(0xfce83a), Color::Yellow, Color::Black),
+            (of(0x003a10), Color::Green, Color::Black),
+            (of(0xffe0e0), Color::Gray, Color::Black),
+            (of(0x404040), Color::Black, Color::White),
+            (of(0x000000), Color::Black, Color::White),
+            (of(0x604860), Color::Magenta, Color::White),
+            (of(0x604960), Color::Gray, Color::Black),
+            (of(0x545454), Color::Black, Color::White),
+            (of(0x555555), Color::Gray, Color::Black),
             (of(0xaa00b0), Color::Magenta, Color::White),
             (of(0x0a0a0a), Color::Black, Color::White),
         ] {
