@@ -287,7 +287,7 @@ mod tests {
                     return shown;
                 }
                 let mut text = String::new();
-                conv.draw(pos.item, row, &mut |c| {
+                conv.draw(pos.item, row, &mut |_, c| {
                     text.push(c);
                     Flow::More
                 });

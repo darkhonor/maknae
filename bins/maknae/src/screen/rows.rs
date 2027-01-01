@@ -1,7 +1,8 @@
 use super::wrap::{cell_width, RowSpan, Wrapper};
 use crate::screen::escape::{display_piece, DISPLAY_PIECE_MAX};
+use crate::screen::markdown::{layout, Face, Layout, Line, Marks, Piece, What, FORMAT_SOURCE_MAX};
 use crate::tasking::text::Words;
-use maknae_client::{Body, Conversation, EntryId, Escaper, Flow};
+use maknae_client::{Body, Conversation, EntryId, Escaper, FixedText, Flow};
 use std::collections::VecDeque;
 use std::ops::Range;
 use zeroize::Zeroizing;
@@ -10,17 +11,23 @@ pub(crate) const EARLIER_OUTPUT_DROPPED: &str = "earlier output dropped";
 const CHECKPOINT_ROWS: u32 = 64;
 const TAB_STOP: usize = 8;
 const TAB_SPACES: &str = "        ";
+const LAYOUTS_BYTES_MAX: usize = 4 * 1024 * 1024;
 
 /// A place in an entry's shown text: `shown` is its offset there, `source` the
-/// offset in the entry's line and then its stored text of the character whose
-/// piece holds it, `col` the tab column before that character, and `skip` the
-/// bytes of its piece before it.
+/// offset of the character whose piece holds it, `col` the tab column before
+/// that character, and `skip` the bytes of its piece before it. On `line` 0,
+/// the entry's line and then its stored text as sent, `source` is an offset
+/// in them. On line `n` of a formatted report, the character is in piece
+/// `piece` of its layout's line `n - 1`, `source` is an offset in that piece,
+/// and `shown` counts from the line's start.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 struct Mark {
     shown: usize,
     source: usize,
     col: usize,
     skip: u8,
+    line: u32,
+    piece: u32,
 }
 
 impl Mark {
@@ -60,6 +67,7 @@ impl Escaper for Shown<'_> {
                 source: at.source + c.len_utf8(),
                 col,
                 skip: 0,
+                ..at
             };
             if (self.each)(at, rest) == Flow::Stop {
                 return Flow::Stop;
@@ -69,11 +77,17 @@ impl Escaper for Shown<'_> {
     }
 }
 
-/// Hands `to` what entry `id` shows from `from`: the line `words` write for
-/// it, then its stored text.
-fn read_from(store: &Conversation, words: &Words, id: EntryId, from: usize, to: &mut Shown<'_>) {
+/// Hands `to` the line `words` write for entry `id` from `from`; the line's
+/// length, and whether `to` asked for more.
+fn read_line(
+    store: &Conversation,
+    words: &Words,
+    id: EntryId,
+    from: usize,
+    to: &mut Shown<'_>,
+) -> (usize, Flow) {
     let Some(body) = store.body(id) else {
-        return;
+        return (0, Flow::Stop);
     };
     let (mut line_len, mut flow) = (0, Flow::More);
     words.line(store.who(id), &body, &mut |piece| {
@@ -85,9 +99,25 @@ fn read_from(store: &Conversation, words: &Words, id: EntryId, from: usize, to: 
             }
         }
     });
+    (line_len, flow)
+}
+
+/// Hands `to` what entry `id` shows from `from`: the line `words` write for
+/// it, then its stored text.
+fn read_from(store: &Conversation, words: &Words, id: EntryId, from: usize, to: &mut Shown<'_>) {
+    let (line_len, flow) = read_line(store, words, id, from, to);
     if flow == Flow::More {
         store.read(id, from.saturating_sub(line_len), to);
     }
+}
+
+fn line_len(store: &Conversation, words: &Words, id: EntryId) -> usize {
+    let Some(body) = store.body(id) else {
+        return 0;
+    };
+    let mut len = 0;
+    words.line(store.who(id), &body, &mut |piece| len += piece.len());
+    len
 }
 
 /// Hands `each` the characters entry `id` shows from `from`; the mark where they end.
@@ -129,6 +159,95 @@ fn each_char(
     };
     read(&mut shown);
     shown.at
+}
+
+/// Hands on to `to` the first `left` bytes of a text.
+struct Upto<'t, 'f> {
+    left: usize,
+    to: &'t mut Shown<'f>,
+}
+
+impl Escaper for Upto<'_, '_> {
+    fn raw(&mut self, text: &str) -> Flow {
+        let Some(part) = text.get(..self.left.min(text.len())) else {
+            return Flow::Stop;
+        };
+        self.left -= part.len();
+        if self.to.raw(part) == Flow::Stop || self.left == 0 {
+            Flow::Stop
+        } else {
+            Flow::More
+        }
+    }
+}
+
+/// Hands `to` what `what` shows from byte `from` of its text.
+fn read_piece(
+    store: &Conversation,
+    id: EntryId,
+    layout: &Layout,
+    what: &What,
+    from: usize,
+    to: &mut Shown<'_>,
+) {
+    match what {
+        What::Source(at) => {
+            let mut upto = Upto {
+                left: at.len().saturating_sub(from),
+                to,
+            };
+            store.read(id, at.start as usize + from, &mut upto);
+        }
+        What::Decoded(at) => {
+            to.raw(layout.decoded(at.clone()).get(from..).unwrap_or_default());
+        }
+        What::Maknae(word) => {
+            to.raw(word.text().get(from..).unwrap_or_default());
+        }
+        What::Pad(n) => {
+            for _ in from..usize::from(*n) {
+                if to.raw(" ") == Flow::Stop {
+                    return;
+                }
+            }
+        }
+        What::Rule => {}
+    }
+}
+
+/// Hands `each` the characters of `line`'s text from `from`; the mark where they end.
+fn line_chars(
+    store: &Conversation,
+    id: EntryId,
+    layout: &Layout,
+    line: &Line,
+    from: Mark,
+    each: &mut dyn FnMut(Mark, char) -> Flow,
+) -> Mark {
+    let mut at = from;
+    let mut flow = Flow::More;
+    let pieces = layout.text(line);
+    for piece in pieces.get(from.piece as usize..).unwrap_or_default() {
+        let start = at;
+        at = each_char(
+            start,
+            &mut |mark, c| {
+                flow = each(mark, c);
+                flow
+            },
+            |to| read_piece(store, id, layout, &piece.what, start.source, to),
+        );
+        if flow == Flow::Stop {
+            return at;
+        }
+        at = Mark {
+            piece: at.piece + 1,
+            source: 0,
+            skip: 0,
+            ..at
+        };
+    }
+    at
 }
 
 /// Hands `each` the rows, from row `row` on, of the shown text `chars` reads
@@ -187,27 +306,6 @@ fn wrap_rows(
     }
 }
 
-/// Rows `rows` of what `chars` reads from a checkpoint `from` at row `row`, into the empty `out`.
-fn rows_in(
-    width: u16,
-    from: Mark,
-    row: u32,
-    rows: Range<u32>,
-    chars: impl FnOnce(Mark, &mut dyn FnMut(Mark, char) -> Flow) -> Mark,
-    out: &mut Vec<Row>,
-) {
-    wrap_rows(width, from, row, false, chars, &mut |k, r| {
-        if rows.contains(&k) {
-            out.push(r);
-        }
-        if out.len() == rows.len() {
-            Flow::Stop
-        } else {
-            Flow::More
-        }
-    });
-}
-
 /// The rows `text` shows at `width`, made as an entry's are, into `out` (cleared
 /// first); when the last has no room for one more column, an empty row after it.
 pub(crate) fn text_rows(text: &str, width: u16, out: &mut Vec<Row>) {
@@ -252,7 +350,8 @@ pub(crate) fn shown(
     read_from(store, words, id, 0, &mut to);
 }
 
-/// One row of an entry: its span in the entry's shown text, and where it starts.
+/// One row of an entry: its span in the shown text of the entry or, on a
+/// formatted report, of its line, and where it starts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Row {
     pub span: RowSpan,
@@ -268,6 +367,143 @@ impl Row {
     /// Whether the row starts inside the piece of that character.
     pub(crate) fn mid_piece(&self) -> bool {
         self.from.skip > 0
+    }
+}
+
+/// What an entry's rows are read from: a layout when it is drawn formatted.
+struct Text<'p> {
+    store: &'p Conversation,
+    words: &'p Words,
+    id: EntryId,
+    /// The bytes of the line `words` write for it.
+    head: usize,
+    layout: Option<&'p Layout>,
+}
+
+impl<'p> Text<'p> {
+    /// The layout line `row` is on, when it is on one.
+    fn line(&self, row: &Row) -> Option<(&'p Layout, &'p Line)> {
+        let layout = self.layout?;
+        let at = row.from.line.checked_sub(1)?;
+        Some((layout, layout.lines().get(at as usize)?))
+    }
+
+    /// Hands `each` the rows at `width` from row `row`, which starts at
+    /// `from`, each with its place, until it says stop; `carried` is the
+    /// largest place of the rows before.
+    fn rows(
+        &self,
+        width: u16,
+        from: Mark,
+        mut row: u32,
+        mut carried: usize,
+        each: &mut dyn FnMut(u32, Row, usize) -> Flow,
+    ) {
+        let (store, words, id, head) = (self.store, self.words, self.id, self.head);
+        let Some(layout) = self.layout else {
+            wrap_rows(
+                width,
+                from,
+                row,
+                false,
+                |from, each| chars_from(store, words, id, from, each),
+                &mut |k, r| each(k, r, r.from.source.checked_sub(head).map_or(0, |s| s + 1)),
+            );
+            return;
+        };
+        let mut flow = Flow::More;
+        if from.line == 0 {
+            wrap_rows(
+                width,
+                from,
+                row,
+                false,
+                |from, each| {
+                    each_char(from, each, |to| {
+                        read_line(store, words, id, from.source, to);
+                    })
+                },
+                &mut |k, r| {
+                    if r.from.source >= head {
+                        return Flow::Stop;
+                    }
+                    row = k + 1;
+                    flow = each(k, r, 0);
+                    flow
+                },
+            );
+            if flow == Flow::Stop {
+                return;
+            }
+        }
+        let lines = layout.lines();
+        for (i, line) in lines
+            .iter()
+            .enumerate()
+            .skip(from.line.saturating_sub(1) as usize)
+        {
+            if !layout.shows(line, width) {
+                continue;
+            }
+            let n = i as u32 + 1;
+            let start = if from.line == n {
+                from
+            } else {
+                Mark {
+                    line: n,
+                    ..Mark::default()
+                }
+            };
+            let cols = width.saturating_sub(layout.prefix_cols(line));
+            let pieces = layout.text(line);
+            let end = lines.get(i + 1).map_or(usize::MAX, |next| next.at as usize);
+            let mut place = |r: &Row| {
+                let at = if r.from.shown == 0 {
+                    (!pieces.is_empty()).then_some(line.at as usize)
+                } else {
+                    match pieces.get(r.from.piece as usize).map(|piece| &piece.what) {
+                        Some(What::Source(at)) => {
+                            Some(at.start as usize + r.from.source).filter(|&at| at < end)
+                        }
+                        _ => None,
+                    }
+                };
+                carried = at.map_or(carried, |at| carried.max(at + 1));
+                carried
+            };
+            if let [Piece {
+                what: What::Rule, ..
+            }] = pieces
+            {
+                let r = Row {
+                    span: RowSpan {
+                        start: 0,
+                        end: usize::from(cols),
+                    },
+                    from: start,
+                };
+                if each(row, r, place(&r)) == Flow::Stop {
+                    return;
+                }
+                row += 1;
+                continue;
+            }
+            wrap_rows(
+                cols,
+                start,
+                row,
+                false,
+                |from, each| line_chars(store, id, layout, line, from, each),
+                &mut |k, r| {
+                    row = k + 1;
+                    flow = each(k, r, place(&r));
+                    flow
+                },
+            );
+            if flow == Flow::Stop {
+                return;
+            }
+        }
     }
 }
 
@@ -296,6 +532,19 @@ struct WrapIndex {
     width: u16,
     rows: u32,
     checkpoints: Vec<Mark>,
+    /// The largest place of the rows before each checkpoint.
+    carried: Vec<usize>,
+}
+
+enum Format {
+    /// Not built yet, or dropped to keep the layouts under [`LAYOUTS_BYTES_MAX`].
+    Unknown,
+    /// A report `layout` refuses, shown as sent.
+    Plain,
+    Built {
+        layout: Layout,
+        order: u64,
+    },
 }
 
 struct Record {
@@ -303,15 +552,52 @@ struct Record {
     /// The rows drawn so far at `Page::drawn_width`, while not yet seen.
     drawn: Option<Range<u32>>,
     index: Option<WrapIndex>,
+    format: Format,
+}
+
+impl Record {
+    fn layout_bytes(&self) -> usize {
+        match &self.format {
+            Format::Built { layout, .. } => layout.bytes(),
+            Format::Unknown | Format::Plain => 0,
+        }
+    }
+
+    fn order(&self) -> Option<u64> {
+        match self.format {
+            Format::Built { order, .. } => Some(order),
+            Format::Unknown | Format::Plain => None,
+        }
+    }
+}
+
+/// Copies an entry's text into a buffer sized for it.
+struct Copied(FixedText);
+
+impl Escaper for Copied {
+    fn raw(&mut self, piece: &str) -> Flow {
+        match self.0.push_str(piece) {
+            Ok(()) => Flow::More,
+            Err(_) => Flow::Stop,
+        }
+    }
 }
 
 /// The conversation as rows: the store, each entry's wrap at the width last
-/// asked, and the rows drawn of each entry not yet seen.
+/// asked, the layout of each report drawn formatted, and the rows drawn of
+/// each entry not yet seen.
 pub(crate) struct Page {
     pub store: Conversation,
     words: Words,
     records: VecDeque<Record>,
     drawn_width: u16,
+    formatted: bool,
+    marks: Marks,
+    view: u32,
+    /// Layouts built so far.
+    built: u64,
+    #[cfg(test)]
+    formats: usize,
 }
 
 impl Page {
@@ -321,6 +607,88 @@ impl Page {
             words,
             records: VecDeque::new(),
             drawn_width: 0,
+            formatted: false,
+            marks: Marks {
+                console: false,
+                surface: true,
+                plain: false,
+            },
+            view: 0,
+            built: 0,
+            #[cfg(test)]
+            formats: 0,
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the session switches reports with it from #888's next change"
+        )
+    )]
+    pub(crate) fn formatted(&self) -> bool {
+        self.formatted
+    }
+
+    /// Draws reports formatted or as sent.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the session switches reports with it from #888's next change"
+        )
+    )]
+    pub(crate) fn set_formatted(&mut self, on: bool) {
+        if on != self.formatted {
+            self.formatted = on;
+            self.changed();
+        }
+    }
+
+    /// Formats reports for a terminal that cannot show what `marks` names.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the session sets the marks with it from #888's next change"
+        )
+    )]
+    pub(crate) fn set_marks(&mut self, marks: Marks) {
+        if marks != self.marks {
+            self.marks = marks;
+            self.changed();
+            for record in &mut self.records {
+                record.format = Format::Unknown;
+            }
+        }
+    }
+
+    /// Changes whenever the rows do, so rows drawn before do not count after.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the view checks its marks with it from #888's next change"
+        )
+    )]
+    pub(crate) fn view(&self) -> u32 {
+        self.view
+    }
+
+    /// Forgets every wrap and the rows drawn of each entry not yet seen.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the session switches reports from #888's next change"
+        )
+    )]
+    fn changed(&mut self) {
+        self.view = self.view.wrapping_add(1);
+        for record in &mut self.records {
+            record.index = None;
+            record.drawn = None;
         }
     }
 
@@ -355,6 +723,7 @@ impl Page {
                 id,
                 drawn: None,
                 index: None,
+                format: Format::Unknown,
             });
             next = self.store.next(id);
         }
@@ -451,44 +820,186 @@ impl Page {
             }
             return;
         }
-        let checkpoint = (rows.start / CHECKPOINT_ROWS) as usize;
-        let Some(&from) = self
-            .index(id, width)
-            .and_then(|i| i.checkpoints.get(checkpoint))
-        else {
-            return;
-        };
-        let (store, words) = (&self.store, &self.words);
-        rows_in(
-            width,
-            from,
-            checkpoint as u32 * CHECKPOINT_ROWS,
-            rows,
-            |from, each| chars_from(store, words, id, from, each),
-            out,
-        );
+        self.rows_from(id, width, rows.start, &mut |k, row, _| {
+            if rows.contains(&k) {
+                out.push(row);
+            }
+            if out.len() == rows.len() {
+                Flow::Stop
+            } else {
+                Flow::More
+            }
+        });
     }
 
-    /// Hands the characters of `row` of `id` to `put`, until it says stop.
-    pub(crate) fn draw(&self, id: EntryId, row: &Row, put: &mut dyn FnMut(char) -> Flow) {
+    /// Hands the characters of `row` of `id` to `put` with their faces, until
+    /// it says stop; on a formatted report, those after the row's prefix.
+    pub(crate) fn draw(&mut self, id: EntryId, row: &Row, put: &mut dyn FnMut(Face, char) -> Flow) {
         if id == EntryId::DROPPED_NOTICE {
             let text = EARLIER_OUTPUT_DROPPED
                 .get(row.span.start..row.span.end)
                 .unwrap_or_default();
             for c in text.chars() {
-                if put(c) == Flow::Stop {
+                if put(Face::default(), c) == Flow::Stop {
                     return;
                 }
             }
             return;
         }
+        let Some(text) = self.text(id) else {
+            return;
+        };
         let end = row.span.end;
-        chars_from(&self.store, &self.words, id, row.from, &mut |at, c| {
+        let Some((layout, line)) = text.line(row) else {
+            chars_from(text.store, text.words, id, row.from, &mut |at, c| {
+                if at.shown >= end {
+                    return Flow::Stop;
+                }
+                put(Face::default(), c)
+            });
+            return;
+        };
+        let pieces = layout.text(line);
+        if let [Piece {
+            what: What::Rule,
+            face,
+        }] = pieces
+        {
+            for _ in 0..end {
+                if put(*face, '─') == Flow::Stop {
+                    return;
+                }
+            }
+            return;
+        }
+        line_chars(text.store, id, layout, line, row.from, &mut |at, c| {
             if at.shown >= end {
                 return Flow::Stop;
             }
-            put(c)
+            let face = pieces
+                .get(at.piece as usize)
+                .map_or(Face::default(), |piece| piece.face);
+            put(face, c)
         });
+    }
+
+    /// Hands the prefix of `row` of `id` to `put` with its faces, until it
+    /// says stop; the columns it takes.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the view draws prefixes with it from #888's next change"
+        )
+    )]
+    pub(crate) fn prefix(
+        &mut self,
+        id: EntryId,
+        row: &Row,
+        put: &mut dyn FnMut(Face, char) -> Flow,
+    ) -> u16 {
+        let Some(text) = self.text(id) else {
+            return 0;
+        };
+        let Some((layout, line)) = text.line(row) else {
+            return 0;
+        };
+        let pieces = if row.from.shown == 0 {
+            layout.first(line)
+        } else {
+            layout.rest(line)
+        };
+        let mut flow = Flow::More;
+        for piece in pieces {
+            each_char(
+                Mark::default(),
+                &mut |_, c| {
+                    flow = put(piece.face, c);
+                    flow
+                },
+                |to| read_piece(text.store, id, layout, &piece.what, 0, to),
+            );
+            if flow == Flow::Stop {
+                break;
+            }
+        }
+        layout.prefix_cols(line)
+    }
+
+    /// Whether `row` of `id` is drawn on the surface colour: a line of a code block.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the view draws code blocks with it from #888's next change"
+        )
+    )]
+    pub(crate) fn ground(&mut self, id: EntryId, row: &Row) -> bool {
+        self.text(id)
+            .and_then(|text| text.line(row))
+            .is_some_and(|(_, line)| line.ground)
+    }
+
+    /// Where row `row` of `id` at `width` is in its text, the same in either
+    /// view: on a report, 0 on the line `words` write for it, else 1 + the
+    /// offset of a character of its text; on any other entry, the row.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the session keeps the reader's place with it from #888's next change"
+        )
+    )]
+    pub(crate) fn place(&mut self, id: EntryId, width: u16, row: u32) -> usize {
+        if !self.is_report(id) {
+            return row as usize;
+        }
+        let mut place = 0;
+        self.rows_from(id, width, row, &mut |k, _, p| {
+            place = p;
+            if k < row {
+                Flow::More
+            } else {
+                Flow::Stop
+            }
+        });
+        place
+    }
+
+    /// The first row of `id` at `width` with the largest place not past `place`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the session keeps the reader's place with it from #888's next change"
+        )
+    )]
+    pub(crate) fn row_at(&mut self, id: EntryId, width: u16, place: usize) -> u32 {
+        if !self.is_report(id) {
+            return u32::try_from(place).unwrap_or(u32::MAX);
+        }
+        let (mut at, mut last) = (0, None);
+        self.rows_from(id, width, 0, &mut |k, _, p| {
+            if p > place {
+                return Flow::Stop;
+            }
+            if last != Some(p) {
+                (at, last) = (k, Some(p));
+            }
+            Flow::More
+        });
+        at
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the session keeps the reader's place with it from #888's next change"
+        )
+    )]
+    fn is_report(&self, id: EntryId) -> bool {
+        matches!(self.store.body(id), Some(Body::Report { .. }))
     }
 
     /// Forgets the rows drawn of every entry not yet seen when `width` is not the
@@ -528,6 +1039,33 @@ impl Page {
         }
     }
 
+    /// Hands `each` the rows of `id` at `width`, each with its place, from the
+    /// checkpoint before row `row` on, until it says stop.
+    fn rows_from(
+        &mut self,
+        id: EntryId,
+        width: u16,
+        row: u32,
+        each: &mut dyn FnMut(u32, Row, usize) -> Flow,
+    ) {
+        let checkpoint = (row / CHECKPOINT_ROWS) as usize;
+        let Some((from, carried)) = self
+            .index(id, width)
+            .and_then(|i| Some((*i.checkpoints.get(checkpoint)?, *i.carried.get(checkpoint)?)))
+        else {
+            return;
+        };
+        if let Some(text) = self.text(id) {
+            text.rows(
+                width,
+                from,
+                checkpoint as u32 * CHECKPOINT_ROWS,
+                carried,
+                each,
+            );
+        }
+    }
+
     fn index(&mut self, id: EntryId, width: u16) -> Option<&WrapIndex> {
         let at = self.record_at(id)?;
         let fresh = self.records[at]
@@ -535,30 +1073,102 @@ impl Page {
             .as_ref()
             .is_some_and(|i| i.width == width);
         if !fresh {
-            let (store, words) = (&self.store, &self.words);
-            let mut rows = 0u32;
-            let mut checkpoints = Vec::new();
-            wrap_rows(
-                width,
-                Mark::default(),
-                0,
-                false,
-                |from, each| chars_from(store, words, id, from, each),
-                &mut |k, row| {
-                    if k.is_multiple_of(CHECKPOINT_ROWS) {
-                        checkpoints.push(row.from);
-                    }
-                    rows = k + 1;
-                    Flow::More
-                },
-            );
+            let text = self.text(id)?;
+            let (mut rows, mut last) = (0u32, 0);
+            let (mut checkpoints, mut carried) = (Vec::new(), Vec::new());
+            text.rows(width, Mark::default(), 0, 0, &mut |k, row, place| {
+                if k.is_multiple_of(CHECKPOINT_ROWS) {
+                    checkpoints.push(row.from);
+                    carried.push(last);
+                }
+                last = place;
+                rows = k + 1;
+                Flow::More
+            });
             self.records[at].index = Some(WrapIndex {
                 width,
                 rows,
                 checkpoints,
+                carried,
             });
         }
         self.records[at].index.as_ref()
+    }
+
+    /// What entry `id`'s rows are read from, its layout built if it is drawn formatted.
+    fn text(&mut self, id: EntryId) -> Option<Text<'_>> {
+        let at = self.record_at(id)?;
+        let formatted = self.format(at);
+        let layout = match &self.records[at].format {
+            Format::Built { layout, .. } if formatted => Some(layout),
+            _ => None,
+        };
+        Some(Text {
+            store: &self.store,
+            words: &self.words,
+            id,
+            head: line_len(&self.store, &self.words, id),
+            layout,
+        })
+    }
+
+    /// Whether the entry at record `at` is drawn formatted, its layout built
+    /// when it has none.
+    fn format(&mut self, at: usize) -> bool {
+        let id = self.records[at].id;
+        if !self.formatted || !matches!(self.store.body(id), Some(Body::Report { .. })) {
+            return false;
+        }
+        if matches!(self.records[at].format, Format::Unknown) {
+            self.records[at].format = self.build(id);
+            self.budget(at);
+        }
+        matches!(self.records[at].format, Format::Built { .. })
+    }
+
+    fn build(&mut self, id: EntryId) -> Format {
+        let len = self.store.text_len(id);
+        if len > FORMAT_SOURCE_MAX {
+            return Format::Plain;
+        }
+        #[cfg(test)]
+        {
+            self.formats += 1;
+        }
+        let mut copy = Copied(FixedText::with_capacity(len));
+        self.store.read(id, 0, &mut copy);
+        let built = (copy.0.len() == len)
+            .then(|| layout(copy.0.as_str(), self.marks))
+            .flatten();
+        match built {
+            Some(layout) => {
+                self.built += 1;
+                Format::Built {
+                    layout,
+                    order: self.built,
+                }
+            }
+            None => Format::Plain,
+        }
+    }
+
+    /// Drops the layouts built longest ago, never the one at record `kept`,
+    /// until they hold at most [`LAYOUTS_BYTES_MAX`]; a dropped one is built
+    /// again, to the same rows, when it is next read.
+    fn budget(&mut self, kept: usize) {
+        for _ in 0..self.records.len() {
+            if self.records.iter().map(Record::layout_bytes).sum::<usize>() <= LAYOUTS_BYTES_MAX {
+                return;
+            }
+            let oldest = (0..self.records.len())
+                .filter(|&at| at != kept)
+                .filter_map(|at| Some((self.records[at].order()?, at)))
+                .min();
+            let Some((_, at)) = oldest else {
+                return;
+            };
+            self.records[at].format = Format::Unknown;
+        }
     }
 }
 
@@ -577,6 +1187,18 @@ pub(crate) fn push_request(store: &mut Conversation, text: &str) -> EntryId {
 /// Pushes a report of `text` on task #1, collected by a session of its own as it opens.
 #[cfg(test)]
 pub(crate) fn push_report(store: &mut Conversation, text: &str) -> EntryId {
+    let id = push_closing(store, text, None);
+    assert!(matches!(store.body(id), Some(Body::Report { .. })));
+    id
+}
+
+/// Pushes a report of `text` on task #1 that closes it with `close`, as [`push_report`] does.
+#[cfg(test)]
+pub(crate) fn push_closing(
+    store: &mut Conversation,
+    text: &str,
+    close: Option<maknae_proto::TaskClose>,
+) -> EntryId {
     use crate::tasking::session::Session;
     use maknae_client::{Answer, Op, Standing};
     use maknae_proto::{SecretText, TaskCursor, TaskId, TaskRef, TaskReportPage, TaskReportView};
@@ -591,7 +1213,7 @@ pub(crate) fn push_report(store: &mut Conversation, text: &str) -> EntryId {
     let report = TaskReportView {
         task: TaskRef::from_id(&TaskId([1; 16])),
         agent: "hobi".into(),
-        close: None,
+        close,
         text: SecretText::from(Zeroizing::new(text.into())),
         at_secs: 0,
         cursor: TaskCursor::from_seq(1),
@@ -601,9 +1223,7 @@ pub(crate) fn push_report(store: &mut Conversation, text: &str) -> EntryId {
         next: None,
     };
     session.done(Ok(Answer::Reports(page)), 0, store);
-    let id = store.last().unwrap();
-    assert!(matches!(store.body(id), Some(Body::Report { .. })));
-    id
+    store.last().unwrap()
 }
 
 /// What [`push_desk`] put in the conversation.
@@ -745,6 +1365,9 @@ pub(crate) fn push_desk(store: &mut Conversation, names: [&str; 2]) -> Desked {
 mod tests {
     use super::*;
     use crate::screen::escape::{display_safe_len, DISPLAY_EXPANSION};
+    use crate::screen::markdown::{
+        hostile_markdown, layout, Face, Layout, Marks, Piece, Tone, What, FORMAT_SOURCE_MAX,
+    };
     use crate::screen::tui::place::placed_whole;
     use crate::screen::wrap::{random_text, rows_for};
     use maknae_client::BLOCK_BYTES;
@@ -762,9 +1385,9 @@ mod tests {
         text
     }
 
-    fn drawn(page: &Page, id: EntryId, row: &Row) -> String {
+    fn drawn(page: &mut Page, id: EntryId, row: &Row) -> String {
         let mut text = String::new();
-        page.draw(id, row, &mut |c| {
+        page.draw(id, row, &mut |_, c| {
             text.push(c);
             Flow::More
         });
@@ -979,7 +1602,7 @@ mod tests {
                 assert_eq!(out.len(), 1, "row {r}");
                 assert_eq!(out[0].span, span, "row {r}");
                 assert_eq!(
-                    drawn(&page, id, &out[0]),
+                    drawn(&mut page, id, &out[0]),
                     full[span.start..span.end],
                     "row {r}"
                 );
@@ -1018,7 +1641,7 @@ mod tests {
             for row in &out {
                 let text = &full[row.span.start..row.span.end];
                 assert!(text.starts_with('e'), "{text:?}");
-                assert_eq!(drawn(&page, id, row), text);
+                assert_eq!(drawn(&mut page, id, row), text);
             }
         }
     }
@@ -1046,7 +1669,7 @@ mod tests {
                 assert_eq!(pair[0].span.end, pair[1].span.start);
             }
             for row in &out {
-                let drawn = drawn(&page, id, row);
+                let drawn = drawn(&mut page, id, row);
                 assert_eq!(drawn, full[row.span.start..row.span.end]);
                 assert!(placed_whole(&drawn, width), "{width} {drawn:?}");
             }
@@ -1086,7 +1709,7 @@ mod tests {
                     );
                     for row in &out {
                         let span = row.span;
-                        assert_eq!(drawn(&page, id, row), full[span.start..span.end]);
+                        assert_eq!(drawn(&mut page, id, row), full[span.start..span.end]);
                     }
                 }
             }
@@ -1172,7 +1795,7 @@ mod tests {
         let mut out = Vec::new();
         page.rows_of(a, 10, 0..1, &mut out);
         let row = out[0];
-        assert_eq!(drawn(&page, a, &row), "a".repeat(10));
+        assert_eq!(drawn(&mut page, a, &row), "a".repeat(10));
         assert!(!page.has_item(EntryId::DROPPED_NOTICE));
         let b = page.store.push_note(&"b".repeat(128)).unwrap();
         assert!(!page.has_item(a));
@@ -1180,7 +1803,7 @@ mod tests {
         assert_eq!(page.item_rows(a, 10), 0);
         page.rows_of(a, 10, 0..7, &mut out);
         assert!(out.is_empty());
-        assert_eq!(drawn(&page, a, &row), "");
+        assert_eq!(drawn(&mut page, a, &row), "");
         assert_eq!(page.records.len(), 1);
         assert_eq!(page.records[0].id, b);
     }
@@ -1276,10 +1899,838 @@ mod tests {
             assert_eq!(out.len(), 1, "row {r}");
             assert_eq!(out[0].span, span, "row {r}");
             assert_eq!(
-                drawn(&page, id, &out[0]),
+                drawn(&mut page, id, &out[0]),
                 full[span.start..span.end],
                 "row {r}"
             );
+        }
+    }
+
+    const SHOWN: Marks = Marks {
+        console: false,
+        surface: true,
+        plain: false,
+    };
+    const CONSOLE: Marks = Marks {
+        console: true,
+        ..SHOWN
+    };
+    const HEAD: &str = "hobi #1 · while you were away";
+
+    fn formatted_page() -> Page {
+        let mut page = Page::new(Conversation::new(1 << 22, 4096), words());
+        page.set_formatted(true);
+        page
+    }
+
+    fn all_rows(page: &mut Page, id: EntryId, width: u16) -> Vec<Row> {
+        let total = page.item_rows(id, width);
+        let mut out = Vec::new();
+        page.rows_of(id, width, 0..total, &mut out);
+        assert_eq!(out.len(), total as usize);
+        out
+    }
+
+    /// `row` of `id` as it is seen: its prefix, then its text.
+    fn row_text(page: &mut Page, id: EntryId, row: &Row) -> String {
+        let mut text = String::new();
+        page.prefix(id, row, &mut |_, c| {
+            text.push(c);
+            Flow::More
+        });
+        page.draw(id, row, &mut |_, c| {
+            text.push(c);
+            Flow::More
+        });
+        text
+    }
+
+    fn shown_rows(page: &mut Page, id: EntryId, width: u16) -> Vec<String> {
+        all_rows(page, id, width)
+            .iter()
+            .map(|row| row_text(page, id, row))
+            .collect()
+    }
+
+    fn faced(page: &mut Page, id: EntryId, row: &Row) -> Vec<(Face, char)> {
+        let mut out = Vec::new();
+        page.draw(id, row, &mut |face, c| {
+            out.push((face, c));
+            Flow::More
+        });
+        out
+    }
+
+    fn sent_rows(page: &mut Page, id: EntryId, width: u16) -> Vec<String> {
+        let on = page.formatted();
+        page.set_formatted(false);
+        let rows = shown_rows(page, id, width);
+        page.set_formatted(on);
+        rows
+    }
+
+    #[test]
+    fn a_page_starts_as_sent_and_only_reports_are_formatted() {
+        let md = "# Head\n\n- **a** *b*\n- `c`\n\n> q\n";
+        let mut page = Page::new(Conversation::new(1 << 20, 4096), words());
+        assert!(!page.formatted());
+        let request = push_request(&mut page.store, md);
+        let note = page.store.push_note(md).unwrap();
+        let closed = push_closing(&mut page.store, md, Some(maknae_proto::TaskClose::Stopped));
+        assert!(matches!(page.store.body(closed), Some(Body::Closed { .. })));
+        let report = push_report(&mut page.store, md);
+        let ids = [request, note, closed, report];
+        let sent: Vec<Vec<String>> = ids
+            .iter()
+            .map(|&id| shown_rows(&mut page, id, 40))
+            .collect();
+        assert_eq!(
+            sent[3],
+            [HEAD, "# Head", "", "- **a** *b*", "- `c`", "", "> q", ""]
+        );
+        page.set_formatted(true);
+        assert!(page.formatted());
+        for (id, rows) in ids.iter().zip(&sent).take(3) {
+            assert_eq!(&shown_rows(&mut page, *id, 40), rows, "{id:?}");
+        }
+        assert_eq!(
+            shown_rows(&mut page, report, 40),
+            [HEAD, "Head", "", "• a b", "• c", "", "▎ q"]
+        );
+        page.set_formatted(false);
+        assert_eq!(shown_rows(&mut page, report, 40), sent[3]);
+    }
+
+    #[test]
+    fn a_formatted_report_wraps_each_line_inside_its_prefix() {
+        let para: Vec<String> = (0..40).map(|i| format!("w{i}")).collect();
+        let para = para.join(" ");
+        let mut page = formatted_page();
+        let id = push_report(&mut page.store, &format!("- > {para}\n"));
+        let rows = all_rows(&mut page, id, 40);
+        let texts: Vec<String> = rows
+            .iter()
+            .map(|row| row_text(&mut page, id, row))
+            .collect();
+        assert!(texts.len() > 4, "{texts:?}");
+        assert_eq!(texts[0], HEAD);
+        assert_eq!(texts[0], sent_rows(&mut page, id, 40)[0]);
+        let mut words = Vec::new();
+        for (k, text) in texts.iter().enumerate().skip(1) {
+            let prefix = if k == 1 { "• ▎ " } else { "  ▎ " };
+            let rest = text
+                .strip_prefix(prefix)
+                .unwrap_or_else(|| panic!("row {k}: {text:?}"));
+            assert!(placed_whole(text, 40), "{text:?}");
+            if let Some(next) = texts.get(k + 1) {
+                let next = next["  ▎ ".len()..].split(' ').next().unwrap();
+                let longer = format!("{} {next}", text.trim_end());
+                assert!(!placed_whole(&longer, 40), "row {k} could hold {next}");
+            }
+            words.push(rest.trim_end().to_string());
+        }
+        assert_eq!(words.join(" "), para);
+        let cols: Vec<u16> = rows
+            .iter()
+            .map(|row| page.prefix(id, row, &mut |_, _| Flow::More))
+            .collect();
+        assert_eq!(cols[0], 0);
+        assert!(cols[1..].iter().all(|&c| c == 4), "{cols:?}");
+
+        let narrow = shown_rows(&mut page, id, 0);
+        let text_at = narrow.iter().position(|t| t.starts_with("• ▎ ")).unwrap();
+        let head: String = narrow[..text_at].concat();
+        assert_eq!(head.replace(' ', ""), HEAD.replace(' ', ""));
+        let mut body = String::new();
+        for (k, text) in narrow.iter().enumerate().skip(text_at) {
+            let prefix = if k == text_at { "• ▎ " } else { "  ▎ " };
+            let rest = text
+                .strip_prefix(prefix)
+                .unwrap_or_else(|| panic!("{text:?}"));
+            assert_eq!(rest.trim_end().chars().count(), 1, "{text:?}");
+            body.push_str(rest.trim_end());
+        }
+        assert_eq!(body, para.replace(' ', ""));
+    }
+
+    #[test]
+    fn a_formatted_row_hands_each_character_its_face() {
+        let mut page = formatted_page();
+        let md = "# Big\n\nsome **bold** and `code`\n\n```\nfn x()\n```\n\n---\n";
+        let id = push_report(&mut page.store, md);
+        let rows = all_rows(&mut page, id, 40);
+        let texts: Vec<String> = rows
+            .iter()
+            .map(|row| row_text(&mut page, id, row))
+            .collect();
+        let rule = "─".repeat(40);
+        assert_eq!(
+            texts,
+            [
+                HEAD,
+                "Big",
+                "",
+                "some bold and code",
+                "",
+                "fn x()",
+                "",
+                rule.as_str()
+            ]
+        );
+        let plain = Face::default();
+        let bold = Face {
+            bold: true,
+            ..plain
+        };
+        let code = Face {
+            code: true,
+            tone: Tone::Code,
+            ..plain
+        };
+        let line = Face {
+            tone: Tone::Line,
+            ..plain
+        };
+        let runs = |runs: &[(Face, &str)]| -> Vec<(Face, char)> {
+            runs.iter()
+                .flat_map(|(face, text)| text.chars().map(|c| (*face, c)))
+                .collect()
+        };
+        assert_eq!(faced(&mut page, id, &rows[0]), runs(&[(plain, HEAD)]));
+        assert_eq!(faced(&mut page, id, &rows[1]), runs(&[(bold, "Big")]));
+        assert_eq!(
+            faced(&mut page, id, &rows[3]),
+            runs(&[
+                (plain, "some "),
+                (bold, "bold"),
+                (plain, " and "),
+                (code, "code")
+            ])
+        );
+        assert_eq!(faced(&mut page, id, &rows[5]), runs(&[(plain, "fn x()")]));
+        assert_eq!(faced(&mut page, id, &rows[7]), runs(&[(line, &rule)]));
+        let ground: Vec<bool> = rows.iter().map(|row| page.ground(id, row)).collect();
+        assert_eq!(
+            ground,
+            [false, false, false, false, false, true, false, false]
+        );
+        assert_eq!(
+            shown_rows(&mut page, id, 12).last().unwrap(),
+            &"─".repeat(12)
+        );
+
+        let quote = push_report(&mut page.store, "> q");
+        let rows = all_rows(&mut page, quote, 40);
+        let laid = layout("> q", SHOWN).unwrap();
+        let bar = laid.first(&laid.lines()[0])[0].face;
+        let mut prefix = Vec::new();
+        let cols = page.prefix(quote, &rows[1], &mut |face, c| {
+            prefix.push((face, c));
+            Flow::More
+        });
+        assert_eq!(cols, 2);
+        assert_eq!(prefix, [(bar, '▎'), (bar, ' ')]);
+        assert_eq!(bar.tone, Tone::Line);
+        let mut head = Vec::new();
+        assert_eq!(
+            page.prefix(quote, &rows[0], &mut |face, c| {
+                head.push((face, c));
+                Flow::More
+            }),
+            0
+        );
+        assert!(head.is_empty());
+        assert!(!page.ground(quote, &rows[1]));
+    }
+
+    #[test]
+    fn rows_found_through_a_checkpoint_match_a_full_wrap_when_formatted() {
+        let mut text = String::new();
+        for _ in 0..40 {
+            text.push_str(&format!("> {}\n\n", "\u{1b}a".repeat(6)));
+        }
+        text.push_str("```\n");
+        for _ in 0..90 {
+            text.push_str("ab\tc\td\n");
+        }
+        text.push_str("```\n");
+        let (mut in_escape, mut in_tab) = (false, false);
+        for width in [6, 7, 9, 40] {
+            let mut page = formatted_page();
+            let id = push_report(&mut page.store, &text);
+            let full = all_rows(&mut page, id, width);
+            let drawn: Vec<String> = full.iter().map(|r| row_text(&mut page, id, r)).collect();
+            let total = full.len() as u32;
+            assert!(total > 200, "{width} {total}");
+            let mut out = Vec::new();
+            for r in 0..total {
+                page.rows_of(id, width, r..r + 1, &mut out);
+                assert_eq!(out, [full[r as usize]], "{width} row {r}");
+                assert_eq!(row_text(&mut page, id, &out[0]), drawn[r as usize]);
+            }
+            let edges = (1..=total / CHECKPOINT_ROWS).flat_map(|k| {
+                let at = k * CHECKPOINT_ROWS;
+                [at - 1..(at + 1).min(total), at..(at + 2).min(total)]
+            });
+            for range in edges.chain([0..total, 3..total, total - 1..total + 5]) {
+                page.rows_of(id, width, range.clone(), &mut out);
+                let end = (range.end.min(total)) as usize;
+                assert_eq!(out, full[range.start as usize..end], "{width} {range:?}");
+            }
+            let laid = layout(&text, SHOWN).unwrap();
+            let index = page.records[0].index.as_ref().unwrap();
+            assert_eq!(index.rows, total);
+            for mark in index
+                .checkpoints
+                .iter()
+                .filter(|m| m.line > 0 && m.skip > 0)
+            {
+                if laid.lines()[mark.line as usize - 1].ground {
+                    in_tab = true;
+                } else {
+                    in_escape = true;
+                }
+            }
+        }
+        assert!(in_escape && in_tab, "{in_escape} {in_tab}");
+    }
+
+    /// What `pieces` show, each character as the page hands it on: escaped,
+    /// and a tab as the spaces to the next stop from the start of the line.
+    fn rendered(src: &str, laid: &Layout, pieces: &[Piece]) -> String {
+        let (mut out, mut col) = (String::new(), 0);
+        let mut buf = [0; DISPLAY_PIECE_MAX];
+        for piece in pieces {
+            let text = match &piece.what {
+                What::Source(at) => src[at.start as usize..at.end as usize].to_string(),
+                What::Decoded(at) => laid.decoded(at.clone()).to_string(),
+                What::Maknae(word) => word.text().to_string(),
+                What::Pad(n) => " ".repeat(usize::from(*n)),
+                What::Rule => String::new(),
+            };
+            for c in text.chars() {
+                assert!(c != '\n' && c != '\r', "{src:?}");
+                if c == '\t' {
+                    let n = TAB_STOP - col % TAB_STOP;
+                    out.push_str(&" ".repeat(n));
+                    col += n;
+                } else {
+                    out.push_str(display_piece(c, &mut buf));
+                    col += cell_width(c);
+                }
+            }
+        }
+        out
+    }
+
+    /// `src` as sent, each character escaped, a tab to its stop.
+    fn rendered_sent(src: &str) -> String {
+        let (mut out, mut col) = (String::new(), 0);
+        let mut buf = [0; DISPLAY_PIECE_MAX];
+        for c in src.chars() {
+            match c {
+                '\n' => {
+                    out.push('\n');
+                    col = 0;
+                }
+                '\t' => {
+                    let n = TAB_STOP - col % TAB_STOP;
+                    out.push_str(&" ".repeat(n));
+                    col += n;
+                }
+                _ => {
+                    out.push_str(display_piece(c, &mut buf));
+                    col += cell_width(c);
+                }
+            }
+        }
+        out
+    }
+
+    fn wrapped(text: &str, width: u16) -> Vec<&str> {
+        let mut spans = Vec::new();
+        rows_for(text, width, &mut spans);
+        spans.iter().map(|s| &text[s.start..s.end]).collect()
+    }
+
+    /// The rows a report of `src` is seen in at `width`: the head, then each
+    /// line `shows` admits, wrapped on its own inside its prefix.
+    fn rows_wanted(src: &str, width: u16) -> Vec<String> {
+        let Some(laid) = layout(src, SHOWN) else {
+            let full = format!("{HEAD}\n{}", rendered_sent(src));
+            return wrapped(&full, width)
+                .into_iter()
+                .map(String::from)
+                .collect();
+        };
+        let mut rows: Vec<String> = wrapped(HEAD, width).into_iter().map(String::from).collect();
+        for line in laid.lines().iter().filter(|line| laid.shows(line, width)) {
+            let cols = width.saturating_sub(laid.prefix_cols(line));
+            let first = rendered(src, &laid, laid.first(line));
+            let rest = rendered(src, &laid, laid.rest(line));
+            if matches!(
+                laid.text(line),
+                [Piece {
+                    what: What::Rule,
+                    ..
+                }]
+            ) {
+                rows.push(format!("{first}{}", "─".repeat(usize::from(cols))));
+                continue;
+            }
+            let text = rendered(src, &laid, laid.text(line));
+            for (k, row) in wrapped(&text, cols).into_iter().enumerate() {
+                rows.push(format!("{}{row}", if k == 0 { &first } else { &rest }));
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn every_character_of_a_formatted_report_is_on_its_rows() {
+        let mut page = formatted_page();
+        let (mut tried, mut formatted) = (0, 0);
+        for seed in 0..300_u64 {
+            let src = hostile_markdown(seed, 1 + (seed as usize * 37) % 300);
+            let id = push_report(&mut page.store, &src);
+            tried += 1;
+            formatted += usize::from(layout(&src, SHOWN).is_some());
+            for width in [36, 80] {
+                let rows = shown_rows(&mut page, id, width);
+                assert_eq!(rows, rows_wanted(&src, width), "{width} {src:?}");
+                for row in &rows {
+                    assert!(placed_whole(row, width), "{width} {row:?} of {src:?}");
+                    assert!(
+                        !row.chars().any(maknae_proto::is_display_unsafe),
+                        "{row:?} of {src:?}"
+                    );
+                }
+            }
+        }
+        assert!(formatted * 10 >= tried * 9, "{formatted} of {tried}");
+    }
+
+    #[test]
+    fn a_table_is_aligned_where_it_fits_and_source_where_it_does_not() {
+        let mut page = formatted_page();
+        let table = push_report(
+            &mut page.store,
+            "|name|value|\n|:-|-:|\n|alpha|1|\n|beta|22|\n",
+        );
+        assert_eq!(
+            shown_rows(&mut page, table, 80),
+            [
+                HEAD,
+                "name   value",
+                "────────────",
+                "alpha      1",
+                "beta      22"
+            ]
+        );
+        let (a, b) = ("a".repeat(20), "b".repeat(30));
+        let wide = push_report(&mut page.store, &format!("|{a}|{b}|\n|-|-|\n|c|d|\n"));
+        let aligned = [
+            HEAD.to_string(),
+            format!("{a}  {b}"),
+            "─".repeat(52),
+            format!("c{}  d{}", " ".repeat(19), " ".repeat(29)),
+        ];
+        assert_eq!(shown_rows(&mut page, wide, 80), aligned);
+        assert_eq!(shown_rows(&mut page, wide, 52), aligned);
+        let source = format!("|{a}|{b}|");
+        assert_eq!(
+            shown_rows(&mut page, wide, 51),
+            [HEAD, &source[..51], &source[51..], "|-|-|", "|c|d|"]
+        );
+        let rows = shown_rows(&mut page, wide, 36);
+        assert_eq!(rows[1..].concat(), format!("{source}|-|-||c|d|"));
+        assert_eq!(rows.len(), 1 + 4);
+        assert!(rows.iter().all(|row| placed_whole(row, 36)));
+
+        let quoted = push_report(&mut page.store, "> |abc|de|\n> |-|-|\n> |f|g|\n");
+        let rows = shown_rows(&mut page, quoted, 9);
+        assert_eq!(
+            rows[rows.len() - 3..],
+            ["▎ abc  de", "▎ ───────", "▎ f    g "]
+        );
+        let rows = shown_rows(&mut page, quoted, 8);
+        assert_eq!(
+            rows[rows.len() - 4..],
+            ["▎ |abc|d", "▎ e|", "▎ |-|-|", "▎ |f|g|"]
+        );
+    }
+
+    #[test]
+    fn a_report_is_seen_once_every_formatted_row_was_drawn_and_not_before() {
+        let mut page = formatted_page();
+        let longer = push_report(&mut page.store, &"![a](b) ".repeat(10));
+        let sent = sent_rows(&mut page, longer, 40).len() as u32;
+        let total = page.item_rows(longer, 40);
+        assert!(total > sent, "{total} {sent}");
+        page.mark_rows(longer, 40, 0..sent);
+        assert_eq!(page.store.is_seen(longer), Some(false));
+        page.mark_rows(longer, 40, sent..total - 1);
+        assert_eq!(page.store.is_seen(longer), Some(false));
+        page.mark_rows(longer, 40, total - 1..total);
+        assert_eq!(page.store.is_seen(longer), Some(true));
+
+        let shorter = push_report(&mut page.store, "```\nx\n```\n");
+        let sent = sent_rows(&mut page, shorter, 40).len() as u32;
+        let total = page.item_rows(shorter, 40);
+        assert_eq!(total, 2);
+        assert!(sent > total, "{sent}");
+        page.mark_rows(shorter, 40, 1..total);
+        assert_eq!(page.store.is_seen(shorter), Some(false));
+        page.mark_rows(shorter, 40, 0..1);
+        assert_eq!(page.store.is_seen(shorter), Some(true));
+    }
+
+    #[test]
+    fn rows_drawn_in_one_view_do_not_count_in_the_other() {
+        let mut page = Page::new(Conversation::new(1 << 20, 4096), words());
+        let view = page.view();
+        page.set_formatted(false);
+        page.set_marks(SHOWN);
+        assert_eq!(page.view(), view);
+        page.set_formatted(true);
+        let on = page.view();
+        assert_ne!(on, view);
+        page.set_formatted(true);
+        page.set_marks(SHOWN);
+        assert_eq!(page.view(), on);
+        page.set_marks(CONSOLE);
+        let console = page.view();
+        assert!(console != on && console != view);
+        page.set_marks(CONSOLE);
+        assert_eq!(page.view(), console);
+        page.set_formatted(false);
+        assert!(![view, on, console].contains(&page.view()));
+        page.set_formatted(true);
+        page.set_marks(SHOWN);
+
+        let done = push_report(&mut page.store, "# done");
+        let n = page.item_rows(done, 40);
+        page.mark_rows(done, 40, 0..n);
+        assert_eq!(page.store.is_seen(done), Some(true));
+
+        let md = "![a](b) ".repeat(10);
+        let id = push_report(&mut page.store, &md);
+        let formatted = page.item_rows(id, 40);
+        let sent = sent_rows(&mut page, id, 40).len() as u32;
+        assert!(formatted > 3 && sent > 2, "{formatted} {sent}");
+        page.mark_rows(id, 40, 0..2);
+        page.set_formatted(false);
+        assert_eq!(page.store.is_seen(id), Some(false));
+        page.mark_rows(id, 40, 2..sent);
+        assert_eq!(page.store.is_seen(id), Some(false));
+        page.set_formatted(true);
+        page.set_formatted(false);
+        assert_eq!(page.store.is_seen(id), Some(false));
+        page.mark_rows(id, 40, 2..sent);
+        page.mark_rows(id, 40, 0..2);
+        assert_eq!(page.store.is_seen(id), Some(true));
+
+        let other = push_report(&mut page.store, &md);
+        page.set_formatted(true);
+        page.mark_rows(other, 40, 0..2);
+        page.set_marks(CONSOLE);
+        let console = page.item_rows(other, 40);
+        page.mark_rows(other, 40, 2..console);
+        assert_eq!(page.store.is_seen(other), Some(false));
+        page.set_marks(CONSOLE);
+        page.set_formatted(true);
+        page.mark_rows(other, 40, 0..2);
+        assert_eq!(page.store.is_seen(other), Some(true));
+        assert_eq!(page.store.is_seen(done), Some(true));
+    }
+
+    #[test]
+    fn a_report_over_the_size_bound_reads_as_sent_in_both_views_and_is_parsed_once() {
+        let mut page = formatted_page();
+        let lines = "**a**\n".repeat(FORMAT_SOURCE_MAX / 6);
+        let over = push_report(&mut page.store, &format!("{lines}**a**"));
+        assert_eq!(page.store.text_len(over), FORMAT_SOURCE_MAX + 1);
+        let at = push_report(&mut page.store, &format!("{lines}abcd"));
+        assert_eq!(page.store.text_len(at), FORMAT_SOURCE_MAX);
+        let deep = push_report(&mut page.store, &format!("{}x\n", "- ".repeat(17)));
+        assert!(layout(&format!("{}x\n", "- ".repeat(17)), SHOWN).is_none());
+        for id in [over, deep] {
+            let rows = shown_rows(&mut page, id, 80);
+            assert_eq!(rows, sent_rows(&mut page, id, 80));
+            assert!(rows
+                .iter()
+                .any(|row| row.contains("**") || row.contains("- -")));
+        }
+        assert_eq!(page.formats, 1);
+        let rows = shown_rows(&mut page, at, 80);
+        assert!(!rows.iter().any(|row| row.contains("**")));
+        assert_eq!(page.formats, 2);
+        let mut out = Vec::new();
+        for width in [80, 40, 120, 0, 80] {
+            for id in [over, at, deep] {
+                let n = page.item_rows(id, width);
+                page.rows_of(id, width, n / 2..n, &mut out);
+                for row in &out {
+                    row_text(&mut page, id, row);
+                    page.ground(id, row);
+                }
+                let place = page.place(id, width, n / 2);
+                page.row_at(id, width, place);
+            }
+            page.set_formatted(false);
+            page.set_formatted(true);
+            page.set_marks(SHOWN);
+        }
+        assert_eq!(page.formats, 2);
+        assert_eq!(shown_rows(&mut page, at, 80), rows);
+        page.set_marks(CONSOLE);
+        for id in [over, at, deep] {
+            page.item_rows(id, 80);
+        }
+        assert_eq!(page.formats, 4);
+    }
+
+    fn built(page: &Page, id: EntryId) -> bool {
+        page.records
+            .iter()
+            .any(|r| r.id == id && matches!(r.format, Format::Built { .. }))
+    }
+
+    fn held(page: &Page) -> usize {
+        page.records.iter().map(Record::layout_bytes).sum()
+    }
+
+    #[test]
+    fn layouts_past_the_budget_are_dropped_and_rebuild_to_the_same_rows() {
+        let big = "- a\n".repeat(16_000);
+        let bytes = layout(&big, SHOWN).unwrap().bytes();
+        assert!(
+            2 * bytes <= LAYOUTS_BYTES_MAX && 3 * bytes > LAYOUTS_BYTES_MAX,
+            "{bytes}"
+        );
+        let mut page = formatted_page();
+        let ids: Vec<EntryId> = (0..3).map(|_| push_report(&mut page.store, &big)).collect();
+        let first = shown_rows(&mut page, ids[0], 80);
+        let mut window = Vec::new();
+        page.rows_of(ids[0], 80, 100..110, &mut window);
+        page.item_rows(ids[1], 80);
+        assert!(built(&page, ids[0]) && built(&page, ids[1]));
+        page.item_rows(ids[2], 80);
+        assert!(!built(&page, ids[0]) && built(&page, ids[1]) && built(&page, ids[2]));
+        assert!(held(&page) <= LAYOUTS_BYTES_MAX);
+        assert_eq!(page.formats, 3);
+
+        let texts: Vec<String> = window
+            .iter()
+            .map(|r| row_text(&mut page, ids[0], r))
+            .collect();
+        assert_eq!(texts, first[100..110]);
+        assert!(built(&page, ids[0]) && !built(&page, ids[1]) && built(&page, ids[2]));
+        assert!(held(&page) <= LAYOUTS_BYTES_MAX);
+        assert_eq!(page.formats, 4);
+        assert_eq!(shown_rows(&mut page, ids[0], 80), first);
+        assert_eq!(page.formats, 4);
+        page.rows_of(ids[1], 80, 0..3, &mut window);
+        assert!(window.iter().all(|r| !page.ground(ids[1], r)));
+        assert!(built(&page, ids[0]) && built(&page, ids[1]) && !built(&page, ids[2]));
+        assert_eq!(page.formats, 5);
+    }
+
+    /// The row `row` of `id` at `width` comes to in the other view, which stays.
+    fn switched(page: &mut Page, id: EntryId, width: u16, row: u32) -> u32 {
+        let place = page.place(id, width, row);
+        page.set_formatted(!page.formatted());
+        page.row_at(id, width, place)
+    }
+
+    fn there_and_back(page: &mut Page, id: EntryId, width: u16, row: u32) -> u32 {
+        let there = switched(page, id, width, row);
+        switched(page, id, width, there)
+    }
+
+    #[test]
+    fn a_place_finds_the_row_with_the_same_text_in_the_other_view() {
+        let md = "# Title\n\n- one\n- two\n  - nested\n\n> quoted\n\n|a|b|\n|-|-|\n|c|d|\n";
+        let mut page = formatted_page();
+        let id = push_report(&mut page.store, md);
+        assert_eq!(
+            shown_rows(&mut page, id, 80),
+            [
+                HEAD,
+                "Title",
+                "",
+                "• one",
+                "• two",
+                "  • nested",
+                "",
+                "▎ quoted",
+                "",
+                "a  b",
+                "────",
+                "c  d"
+            ]
+        );
+        assert_eq!(
+            sent_rows(&mut page, id, 80),
+            [
+                HEAD,
+                "# Title",
+                "",
+                "- one",
+                "- two",
+                "  - nested",
+                "",
+                "> quoted",
+                "",
+                "|a|b|",
+                "|-|-|",
+                "|c|d|",
+                ""
+            ]
+        );
+        let to_sent: Vec<u32> = (0..12)
+            .map(|row| {
+                page.set_formatted(true);
+                switched(&mut page, id, 80, row)
+            })
+            .collect();
+        assert_eq!(to_sent, [0, 1, 1, 3, 4, 5, 5, 7, 7, 9, 10, 11]);
+        let to_formatted: Vec<u32> = (0..13)
+            .map(|row| {
+                page.set_formatted(false);
+                switched(&mut page, id, 80, row)
+            })
+            .collect();
+        assert_eq!(to_formatted, [0, 1, 1, 3, 4, 5, 5, 7, 7, 9, 10, 11, 11]);
+        page.set_formatted(true);
+        for row in [0, 1, 3, 4, 5, 7, 9, 10, 11] {
+            assert_eq!(there_and_back(&mut page, id, 80, row), row);
+            assert_eq!(there_and_back(&mut page, id, 80, row), row);
+            assert!(page.formatted());
+        }
+        for on in [true, false] {
+            page.set_formatted(on);
+            let mut last = 0;
+            for place in 0..md.len() + 3 {
+                let row = page.row_at(id, 80, place);
+                assert!(row >= last, "{on} {place}");
+                last = row;
+            }
+            assert_eq!(last, page.item_rows(id, 80) - 1);
+        }
+
+        let note = page.store.push_note(md).unwrap();
+        for on in [true, false] {
+            page.set_formatted(on);
+            assert_eq!(page.place(note, 80, 3), 3);
+            assert_eq!(page.row_at(note, 80, 3), 3);
+            assert_eq!(page.row_at(note, 80, 7), 7);
+        }
+
+        page.set_formatted(true);
+        let para: Vec<String> = (0..400).map(|i| format!("w{i}")).collect();
+        let long = push_report(&mut page.store, &format!("> {}\n", para.join(" ")));
+        let rows = shown_rows(&mut page, long, 40);
+        let first_word = |row: &str| row.split(' ').nth(1).unwrap().to_string();
+        let word = first_word(&rows[20]);
+        let there = switched(&mut page, long, 40, 20);
+        let sent = shown_rows(&mut page, long, 40);
+        assert!(
+            sent[there as usize].split(' ').any(|w| w == word),
+            "{word} {:?}",
+            sent[there as usize]
+        );
+        let back = switched(&mut page, long, 40, there);
+        let sent_word = sent[there as usize].split(' ').next().unwrap().to_string();
+        assert!(back <= 20, "{back}");
+        assert!(
+            rows[back as usize].split(' ').any(|w| w == sent_word),
+            "{sent_word} {:?}",
+            rows[back as usize]
+        );
+
+        let mut code = String::from("```\n");
+        for n in 1..=60 {
+            if n % 20 == 0 {
+                code.push('\n');
+            } else {
+                code.push_str(&format!("line {n}\n"));
+            }
+        }
+        code.push_str("```\n");
+        let block = push_report(&mut page.store, &code);
+        let rows = shown_rows(&mut page, block, 40);
+        let sent = sent_rows(&mut page, block, 40);
+        let find =
+            |rows: &[String], text: &str| rows.iter().position(|r| r == text).unwrap() as u32;
+        let five = find(&rows, "line 5");
+        let there = switched(&mut page, block, 40, five);
+        assert_eq!(sent[there as usize], "line 5");
+        assert_eq!(switched(&mut page, block, 40, there), five);
+        let blank = find(&rows, "line 19") + 1;
+        assert_eq!(rows[blank as usize], "");
+        let there = switched(&mut page, block, 40, blank);
+        assert_eq!(sent[there as usize], "line 19");
+        let sent_blank = find(&sent, "line 19") + 1;
+        assert_eq!(switched(&mut page, block, 40, sent_blank), blank - 1);
+
+        let md = "see [x][r] and more\n\nmiddle\n\n[r]: http://example.com/aaaa/bbbb/cccc\n";
+        let linked = push_report(&mut page.store, md);
+        let rows = shown_rows(&mut page, linked, 20);
+        let see = find(&rows, "see x[r] ");
+        let at = see as usize;
+        assert_eq!(
+            rows[at..at + 6],
+            [
+                "see x[r] ",
+                "<http://example.com/",
+                "aaaa/bbbb/cccc> and ",
+                "more",
+                "",
+                "middle"
+            ]
+        );
+        let sent = sent_rows(&mut page, linked, 20);
+        let middle = find(&sent, "middle");
+
+        page.set_formatted(false);
+        assert_eq!(switched(&mut page, linked, 20, middle), see + 5);
+        assert_eq!(
+            switched(&mut page, linked, 20, see + 2),
+            find(&sent, "see [x][r] and more")
+        );
+        page.set_formatted(true);
+        assert_eq!(page.place(linked, 20, see + 1), page.place(linked, 20, see));
+        assert_eq!(page.place(linked, 20, see + 2), page.place(linked, 20, see));
+        assert_eq!(
+            page.place(linked, 20, see + 3),
+            1 + md.find("more").unwrap()
+        );
+    }
+
+    #[test]
+    fn places_never_decrease_down_a_generated_report() {
+        let mut page = formatted_page();
+        for seed in 0..100_u64 {
+            let src = hostile_markdown(seed, 1 + (seed as usize * 53) % 300);
+            let id = push_report(&mut page.store, &src);
+            for (on, width) in [(true, 36), (true, 80), (false, 36), (false, 80)] {
+                page.set_formatted(on);
+                let total = page.item_rows(id, width);
+                let places: Vec<usize> = (0..total).map(|r| page.place(id, width, r)).collect();
+                assert_eq!(places[0], 0, "{src:?}");
+                assert!(
+                    places.windows(2).all(|w| w[0] <= w[1]),
+                    "{on} {width} {src:?}"
+                );
+                assert!(places.iter().all(|&p| p <= 1 + src.len()), "{src:?}");
+                for (row, &place) in places.iter().enumerate() {
+                    let first = page.row_at(id, width, place);
+                    assert!(first as usize <= row, "{on} {width} {row} {src:?}");
+                    assert_eq!(places[first as usize], place, "{on} {width} {row} {src:?}");
+                    assert!(first == 0 || places[first as usize - 1] < place);
+                }
+            }
         }
     }
 }

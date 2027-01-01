@@ -1149,7 +1149,7 @@ impl Paint<'_, '_> {
             for (k, row) in (from..).zip(rows.iter()) {
                 let (glyph, mark, role) = self.mark(body.as_ref(), k);
                 self.put(mark_x, y, GUTTER, glyph.chars(), mark);
-                page.draw(item, row, &mut |c| push(self.line, c, &mut piece, width));
+                page.draw(item, row, &mut |_, c| push(self.line, c, &mut piece, width));
                 let placed = place_row(
                     self.buf,
                     x,

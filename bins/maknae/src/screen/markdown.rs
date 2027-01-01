@@ -1,10 +1,3 @@
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the page formats reports with it from #888's next change"
-    )
-)]
 //! A report's Markdown as a bounded layout of ranges of its stored text (#888):
 //! every source byte is shown, or is markup whose meaning is shown, or the
 //! report is not formatted at all.
