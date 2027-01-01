@@ -20,7 +20,7 @@ use crate::screen::escape::{display_piece, DISPLAY_PIECE_MAX};
 use crate::screen::tui::measure::{joins, measured, UNIT_BYTES};
 use crate::screen::tui::MAX_COLS;
 
-/// A longer report is shown as sent: the parser's first pass cannot be bounded otherwise.
+/// A longer report is shown as sent: with the markers each line may open, this bounds the parser's first pass.
 pub(crate) const FORMAT_SOURCE_MAX: usize = 65_536;
 /// The most columns a line's prefix takes.
 pub(crate) const PREFIX_COLS_MAX: u16 = 24;
@@ -218,6 +218,8 @@ pub(crate) fn layout(source: &str, marks: Marks) -> Option<Layout> {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 struct Cost {
+    markers: usize,
+    column: usize,
     events: usize,
     depth: usize,
     prefix: usize,
@@ -229,6 +231,8 @@ struct Cost {
 impl Cost {
     fn note(&mut self, bound: Bound, used: usize) {
         let peak = match bound {
+            Bound::Markers => &mut self.markers,
+            Bound::Column => &mut self.column,
             Bound::Events => &mut self.events,
             Bound::Depth => &mut self.depth,
             Bound::Prefix => &mut self.prefix,
@@ -245,8 +249,15 @@ fn cost(source: &str, marks: Marks) -> Option<Cost> {
     build(source, marks, Limits::NONE).map(|built| built.1.peak)
 }
 
+#[cfg(test)]
+thread_local! {
+    static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy)]
 enum Bound {
+    Markers,
+    Column,
     Events,
     Depth,
     Prefix,
@@ -256,6 +267,8 @@ enum Bound {
 
 /// The bounds a layout of `len` source bytes is built within.
 struct Limits {
+    markers: usize,
+    column: usize,
     events: usize,
     depth: usize,
     prefix: usize,
@@ -266,6 +279,8 @@ struct Limits {
 impl Limits {
     fn of(len: usize) -> Limits {
         Limits {
+            markers: 16,
+            column: 64,
             events: 2 * len + 64,
             depth: 16,
             prefix: usize::from(PREFIX_COLS_MAX),
@@ -276,6 +291,8 @@ impl Limits {
 
     #[cfg(test)]
     const NONE: Limits = Limits {
+        markers: usize::MAX,
+        column: usize::MAX,
         events: usize::MAX,
         depth: usize::MAX,
         prefix: usize::MAX,
@@ -285,6 +302,8 @@ impl Limits {
 
     fn of_bound(&self, bound: Bound) -> usize {
         match bound {
+            Bound::Markers => self.markers,
+            Bound::Column => self.column,
             Bound::Events => self.events,
             Bound::Depth => self.depth,
             Bound::Prefix => self.prefix,
@@ -309,6 +328,18 @@ const TEXT: Face = Face {
     tone: Tone::Text,
     ..DIM
 };
+
+/// Whether `line` is a thematic break of `-` or `*`, which opens no container.
+fn is_rule(line: &[u8]) -> bool {
+    let mark = line.first().copied();
+    matches!(mark, Some(b'-' | b'*'))
+        && line
+            .iter()
+            .all(|&b| Some(b) == mark || b == b' ' || b == b'\t')
+        && line.iter().filter(|&&b| Some(b) == mark).count() >= 3
+}
+
+const WHITE: [char; 4] = [' ', '\t', '\r', '\n'];
 
 fn is_white(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
@@ -459,6 +490,7 @@ enum Zone {
 }
 
 struct TableRow {
+    at: Range<usize>,
     cells: Range<usize>,
 }
 
@@ -542,6 +574,9 @@ fn build(src: &str, marks: Marks, limits: Limits) -> Option<(Layout, Build<'_>)>
         last_at: 0,
         line_start: (0, 0),
     };
+    build.markers()?;
+    #[cfg(test)]
+    PARSES.with(|n| n.set(n.get() + 1));
     for (event, at) in Parser::new_ext(src, OPTIONS).into_offset_iter() {
         build.event(event, at)?;
     }
@@ -569,6 +604,46 @@ impl<'s> Build<'s> {
         #[cfg(test)]
         self.peak.note(bound, used);
         (used <= self.limits.of_bound(bound)).then_some(())
+    }
+
+    /// Bounds the containers the parser's first pass walks on each line: a
+    /// marker opens one, and indentation keeps it open on later lines.
+    fn markers(&mut self) -> Option<()> {
+        for line in self.src.as_bytes().split(|&b| b == b'\n' || b == b'\r') {
+            let (mut col, mut count, mut i) = (0, 0, 0);
+            while let Some(&b) = line.get(i) {
+                let len = match b {
+                    b' ' | b'\t' => {
+                        col = if b == b' ' {
+                            col + 1
+                        } else {
+                            col + 4 - col % 4
+                        };
+                        i += 1;
+                        continue;
+                    }
+                    b'>' => 1,
+                    b'-' | b'+' | b'*' if !is_rule(&line[i..]) => 1,
+                    b'0'..=b'9' => {
+                        let digits = line[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+                        if digits > 9 || !matches!(line.get(i + digits), Some(b'.' | b')')) {
+                            break;
+                        }
+                        digits + 1
+                    }
+                    _ => break,
+                };
+                if b != b'>' && !matches!(line.get(i + len), None | Some(b' ' | b'\t')) {
+                    break;
+                }
+                count += 1;
+                self.within(Bound::Markers, count)?;
+                self.within(Bound::Column, col)?;
+                col += len;
+                i += len;
+            }
+        }
+        Some(())
     }
 
     fn within_layout(&mut self) -> Option<()> {
@@ -622,7 +697,9 @@ impl<'s> Build<'s> {
                 self.leaf(&at)?;
                 self.marked(at.clone(), false)?;
                 self.push(What::Maknae(Word::Space), self.face(), at.start)?;
-                self.after_leaf(at)
+                self.after_leaf(at)?;
+                self.broke = false;
+                Some(())
             }
             Event::HardBreak => {
                 self.leaf(&at)?;
@@ -658,11 +735,11 @@ impl<'s> Build<'s> {
             }
             Tag::Heading { .. } => {
                 self.block(at.start)?;
-                let hashes = self.src[at.clone()]
-                    .bytes()
-                    .take_while(|&b| b == b'#')
-                    .count();
-                let run = if self.keeps_emphasis() {
+                let bytes = self.src.as_bytes();
+                let hashes = bytes[at.clone()].iter().take_while(|&&b| b == b'#').count();
+                let atx = (1..=6).contains(&hashes)
+                    && bytes.get(at.start + hashes).is_none_or(|&b| is_white(b));
+                let run = if self.keeps_emphasis() || !atx {
                     0..0
                 } else {
                     at.start..at.start + hashes
@@ -752,10 +829,12 @@ impl<'s> Build<'s> {
 
     fn row(&mut self, at: Range<usize>, kind: Kind) -> Option<()> {
         self.gap(at.start, false)?;
+        let at = at.start..at.start + self.src[at].trim_end_matches(WHITE).len();
         let table = self.table.as_mut()?;
         table.zone = Zone::Row;
         let cells = table.cells.len();
         table.rows.push(TableRow {
+            at,
             cells: cells..cells,
         });
         self.enter(kind)
@@ -778,9 +857,16 @@ impl<'s> Build<'s> {
                 self.leave()
             }
             TagEnd::Heading(level) => {
-                let content = self.open.last().is_some_and(|open| open.content);
+                let (content, atx) = match self.open.last() {
+                    Some(Open {
+                        kind: Kind::Heading { run },
+                        content,
+                        ..
+                    }) => (*content, !run.is_empty()),
+                    _ => return None,
+                };
                 if content && !self.keeps_emphasis() {
-                    let closing = if self.src.as_bytes()[at.start] == b'#' {
+                    let closing = if atx {
                         b'#'
                     } else if level == HeadingLevel::H1 {
                         b'='
@@ -799,6 +885,7 @@ impl<'s> Build<'s> {
                 self.leave()
             }
             TagEnd::CodeBlock => {
+                self.container_end(at.start, true)?;
                 if let Some(Kind::Code {
                     fence: Some(fence), ..
                 }) = self.open.last().map(|open| &open.kind)
@@ -809,10 +896,14 @@ impl<'s> Build<'s> {
                     }
                 }
                 self.gap(at.end, false)?;
-                self.container_end(at.start, true)?;
+                self.line_open = false;
                 self.leave()
             }
             TagEnd::Emphasis | TagEnd::Strong => {
+                if self.keeps_emphasis() {
+                    let width = if tag == TagEnd::Strong { 2 } else { 1 };
+                    self.kept(at.end.checked_sub(width)?..at.end)?;
+                }
                 self.gap(at.end, false)?;
                 self.leave()
             }
@@ -908,10 +999,8 @@ impl<'s> Build<'s> {
         Some(())
     }
 
-    fn delimiters(&self, at: &Range<usize>, width: usize) -> Option<[Range<usize>; 2]> {
-        if self.keeps_emphasis() {
-            return Some([0..0, 0..0]);
-        }
+    /// The marks of an emphasis at `at`, consumed; a kept opening mark is shown here.
+    fn delimiters(&mut self, at: &Range<usize>, width: usize) -> Option<[Range<usize>; 2]> {
         let bytes = self.src.as_bytes();
         let marks = [
             at.start..at.start + width,
@@ -921,7 +1010,19 @@ impl<'s> Build<'s> {
             && marks
                 .iter()
                 .all(|mark| bytes[mark.clone()].iter().all(|&b| b == b'*' || b == b'_')))
-        .then_some(marks)
+        .then_some(())?;
+        if !self.keeps_emphasis() {
+            return Some(marks);
+        }
+        self.kept(marks[0].clone())?;
+        Some([0..0, 0..0])
+    }
+
+    /// Shows a mark a kept emphasis keeps, as typed and dim.
+    fn kept(&mut self, mark: Range<usize>) -> Option<()> {
+        self.gap(mark.start, false)?;
+        self.push(What::Source(range(mark.clone())), DIM, mark.start)?;
+        self.take(mark.end)
     }
 
     fn item(&mut self, at: Range<usize>) -> Option<()> {
@@ -994,6 +1095,7 @@ impl<'s> Build<'s> {
                 self.take(typed_end)?;
             }
         }
+        self.gap(line_end, false)?;
         self.line_open = false;
         self.enter(Kind::Code {
             fence: Some(fence),
@@ -1111,7 +1213,7 @@ impl<'s> Build<'s> {
                 self.address(dest, bracket)?;
                 if let Some(title) = title {
                     self.push(What::Maknae(Word::Space), DIM, bracket)?;
-                    self.push(What::Source(range(title)), DIM, bracket)?;
+                    self.typed(title, DIM)?;
                 }
             }
             Tail::Reference { dest } => {
@@ -1120,7 +1222,7 @@ impl<'s> Build<'s> {
                 let label = bracket + 1..at.end;
                 if !label.is_empty() {
                     (bytes[label.start] == b'[' && bytes[label.end - 1] == b']').then_some(())?;
-                    self.push(What::Source(range(label)), DIM, bracket)?;
+                    self.typed(label, DIM)?;
                 }
                 self.address(dest, bracket)?;
             }
@@ -1157,8 +1259,7 @@ impl<'s> Build<'s> {
         }
         let cols = widths.iter().sum::<u32>() + 2 * (columns as u32).saturating_sub(1);
         table.source_only |= cols > u32::from(MAX_COLS);
-        let lines = self.table_lines(at.clone());
-        table.source_only |= lines.len() != table.rows.len() + 1;
+        let lines = self.table_lines(&table, at.end)?;
         if !table.source_only {
             for row in &table.rows {
                 let mut measure = Measure::new();
@@ -1207,45 +1308,33 @@ impl<'s> Build<'s> {
         Some(())
     }
 
-    /// The source lines of the table at `at`, each past its container's markers and trimmed.
-    fn table_lines(&self, at: Range<usize>) -> Vec<Range<usize>> {
-        let bytes = self.src.as_bytes();
-        let quotes = self.quote_depth();
-        let mut lines = Vec::new();
-        let mut start = at.start;
-        while start < at.end {
-            let end = bytes[start..at.end]
-                .iter()
-                .position(|&b| b == b'\n' || b == b'\r')
-                .map_or(at.end, |p| start + p);
-            let mut seen = 0;
-            let mut from = start;
-            for &b in &bytes[start..end] {
-                match b {
-                    b' ' | b'\t' => from += 1,
-                    b'>' if seen < quotes => {
-                        seen += 1;
-                        from += 1;
-                    }
-                    _ => break,
-                }
+    /// The source lines of a table ending at `end`: each row where the parser
+    /// places it, and the delimiter row between the head and the next row,
+    /// past its container's markers.
+    fn table_lines(&self, table: &Table, end: usize) -> Option<Vec<Range<usize>>> {
+        let (head, rows) = table.rows.split_first()?;
+        let next = rows.first().map_or(end, |row| row.at.start);
+        let mut start = head.at.end;
+        let mut delimiter = Vec::new();
+        for line in self.src.get(start..next)?.split_inclusive(['\n', '\r']) {
+            let body = line
+                .trim_start_matches([' ', '\t', '>'])
+                .trim_end_matches(WHITE);
+            let from = start + line.len() - line.trim_start_matches([' ', '\t', '>']).len();
+            if !body.is_empty() {
+                delimiter.push(from..from + body.len());
             }
-            let to = bytes[from..end]
-                .iter()
-                .rposition(|&b| !is_white(b))
-                .map_or(from, |p| from + p + 1);
-            if to > from {
-                lines.push(from..to);
-            }
-            start = end + usize::from(end < at.end);
-            if bytes.get(end) == Some(&b'\r')
-                && bytes.get(end + 1) == Some(&b'\n')
-                && end + 1 < at.end
-            {
-                start += 1;
-            }
+            start += line.len();
         }
-        lines
+        (delimiter.len() == 1).then_some(())?;
+        let rows = rows.iter().map(|row| row.at.clone());
+        Some(
+            [head.at.clone()]
+                .into_iter()
+                .chain(delimiter)
+                .chain(rows)
+                .collect(),
+        )
     }
 
     /// The pieces of an aligned row: each cell padded to its column, two spaces between.
@@ -1338,8 +1427,18 @@ impl<'s> Build<'s> {
     }
 
     fn text_leaf(&mut self, text: &str, at: Range<usize>) -> Option<()> {
+        let pad = (at.is_empty() && !text.is_empty() && text.bytes().all(|b| b == b' '))
+            .then(|| u16::try_from(text.len()).ok());
         if let Some(Kind::Code { .. }) = self.open.last().map(|open| &open.kind) {
-            return self.typed_lines(at, TEXT, true);
+            return match pad {
+                Some(pad) => {
+                    if !self.joins_line() {
+                        self.code_line(at.start, None)?;
+                    }
+                    self.push(What::Pad(pad?), TEXT, at.start)
+                }
+                None => self.typed_lines(at, TEXT, true),
+            };
         }
         let face = self.face();
         let bytes = self.src.as_bytes();
@@ -1357,16 +1456,20 @@ impl<'s> Build<'s> {
             Some(_) => self.typed(at, face),
             None => {
                 if let Some(end) = self.entity(text, &at) {
-                    let start = self.decoded.len();
-                    self.decoded.push_str(text).ok()?;
-                    self.push(
-                        What::Decoded(range(start..self.decoded.len())),
-                        face,
-                        at.start,
-                    )?;
+                    if text.contains(['\n', '\r']) {
+                        self.push(What::Maknae(Word::Space), face, at.start)?;
+                    } else {
+                        let start = self.decoded.len();
+                        self.decoded.push_str(text).ok()?;
+                        self.push(
+                            What::Decoded(range(start..self.decoded.len())),
+                            face,
+                            at.start,
+                        )?;
+                    }
                     self.marked(end..at.end, false)
-                } else if at.is_empty() && !text.is_empty() && text.bytes().all(|b| b == b' ') {
-                    self.push(What::Pad(u16::try_from(text.len()).ok()?), face, at.start)
+                } else if let Some(pad) = pad {
+                    self.push(What::Pad(pad?), face, at.start)
                 } else {
                     self.typed(at, face)
                 }
@@ -1434,9 +1537,10 @@ impl<'s> Build<'s> {
     /// Shows `at` as typed, a line ending ending the line; `code` lines are on the surface.
     fn typed_lines(&mut self, at: Range<usize>, face: Face, code: bool) -> Option<()> {
         for (line, ends) in self.source_lines(at) {
+            let first = self.src.as_bytes().get(line.start).copied();
             if !line.is_empty() {
-                if !self.line_open && code {
-                    self.code_line(line.start)?;
+                if !self.joins_line() && code {
+                    self.code_line(line.start, first)?;
                 }
                 let face = match self.open.last().map(|open| &open.kind) {
                     Some(Kind::Code { tone, .. }) if code => Face {
@@ -1448,8 +1552,8 @@ impl<'s> Build<'s> {
                 self.push(What::Source(range(line.clone())), face, line.start)?;
             }
             if ends {
-                if !self.line_open && code {
-                    self.code_line(line.start)?;
+                if !self.joins_line() && code {
+                    self.code_line(line.start, first)?;
                 }
                 self.line_open = false;
             }
@@ -1458,8 +1562,7 @@ impl<'s> Build<'s> {
     }
 
     /// Begins a line of a code block; a diff's tone follows its first character.
-    fn code_line(&mut self, at: usize) -> Option<()> {
-        let first = self.src.as_bytes().get(at).copied();
+    fn code_line(&mut self, at: usize, first: Option<u8>) -> Option<()> {
         if let Some(Open {
             kind: Kind::Code { diff, tone, .. },
             ..
@@ -1614,10 +1717,6 @@ impl<'s> Build<'s> {
         self.line_empty = true;
         self.quotes_seen = Some(0);
         self.broke = true;
-        if self.standalone {
-            self.line_open = false;
-            self.standalone = false;
-        }
     }
 
     /// Shows `shown`, a run of a gap, as typed and dim.
@@ -1626,8 +1725,9 @@ impl<'s> Build<'s> {
             table.source_only = true;
             return Some(());
         }
+        let joins = self.joins_line();
         let bytes = self.src.as_bytes();
-        let inline = (self.line_open && !self.standalone)
+        let inline = (joins && !self.standalone)
             || self.open.last().is_some_and(|open| {
                 !matches!(
                     open.kind,
@@ -1635,14 +1735,11 @@ impl<'s> Build<'s> {
                 )
             });
         let shown = if inline {
-            if self.broke {
-                self.line_open = false;
-            }
             let horizontal = |b: &u8| *b == b' ' || *b == b'\t';
             let before = bytes[gap.start..shown.start]
                 .iter()
                 .rev()
-                .take_while(|b| horizontal(b))
+                .take_while(|b| joins && horizontal(b))
                 .count();
             let after = bytes[shown.end..gap.end]
                 .iter()
@@ -1691,6 +1788,11 @@ impl<'s> Build<'s> {
     }
 
     fn push(&mut self, what: What, face: Face, at: usize) -> Option<()> {
+        if let What::Source(span) | What::Decoded(span) = &what {
+            if span.is_empty() {
+                return Some(());
+            }
+        }
         if let Some(table) = &mut self.table {
             if table.zone == Zone::Cell {
                 let shown = match &what {
@@ -1725,12 +1827,20 @@ impl<'s> Build<'s> {
             table.source_only = true;
             return Some(());
         }
-        if !self.line_open {
+        if !self.joins_line() {
             self.begin_line(at, false, None)?;
         }
         self.add(what, face, true)?;
         self.broke = false;
         Some(())
+    }
+
+    /// Whether the last line takes the next piece: no line ending passed since its last piece.
+    fn joins_line(&mut self) -> bool {
+        if self.broke {
+            self.line_open = false;
+        }
+        self.line_open
     }
 
     /// Adds a piece to the last line's text; `counted` when its text is not counted yet.
@@ -1761,6 +1871,7 @@ impl<'s> Build<'s> {
         self.place_items();
         self.line_open = true;
         self.standalone = false;
+        self.broke = false;
         Some(())
     }
 
@@ -1980,6 +2091,23 @@ pub(crate) fn hostile_markdown(seed: u64, bytes: usize) -> String {
         "|x|y|z|\n",
         "-|-\n",
         "1|2\n",
+        "- [a]: b\n\n  text\n",
+        "1. [a]: x\n  [b]: y\n\n   .z\n",
+        "- ```\n\tx\n",
+        "> ```\n>\t\tx\n",
+        "-\t\tx\n",
+        ">\t\t+x\n",
+        "[a](b \"t\nu\")",
+        "[a][b\nc]",
+        "[b\nc]: z\n",
+        "&#10;",
+        "&#13;",
+        "&NewLine;",
+        "#tag\n===\n",
+        "## ] #",
+        "|**a**|*b*|\n|-|-|\n",
+        "```diff \u{b}\n",
+        "- - - -\n",
     ];
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut out = String::with_capacity(bytes + 32);
@@ -1998,6 +2126,7 @@ mod tests {
     use crate::screen::escape::{display_piece, DISPLAY_PIECE_MAX};
     use crate::screen::tui::measure::first_unit;
     use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Parser, Tag, TagEnd};
+    use std::cell::Cell;
 
     const SHOWN: Marks = Marks {
         console: false,
@@ -2169,8 +2298,111 @@ mod tests {
                 "```diff\r\n+a\r\n-b\r\n```\r\n",
                 &["{d:diff}", "▒{+:+a}", "▒{-:-b}"],
             ),
+            ("#tag\n===", &["{b:#tag}"]),
+            (
+                "- ```\n  if x:\n\treturn 1\n  ```",
+                &["▒• if x:", "▒    return 1"],
+            ),
+            (">\t\tfoo", &["▒{l:▎ }  foo"]),
+            ("-\t\tfoo", &["▒•   foo"]),
+            ("- ```diff\n\t+a\n  ```", &["• {d:diff}", "▒    +a"]),
+            (
+                "> ```diff\n>\t\t-a\n> ```",
+                &["{l:▎ }{d:diff}", "▒{l:▎ }  \t-a"],
+            ),
+            ("```diff \u{b}\n+a\n```", &["{d:diff \u{b}}", "▒{+:+a}"]),
+            ("```  \u{b}\n+a\n```", &["{d:\u{b}}", "▒+a"]),
         ] {
             assert_eq!(styled(src), lines, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn text_a_line_ending_parts_never_shares_a_line() {
+        for (src, lines) in [
+            (
+                "1. [a]: http://good.example\n\n   .evil/x",
+                &["1. [a]: http://good.example", "   ", "   .evil/x"][..],
+            ),
+            ("- [a]: b\n\n  text", &["• [a]: b", "  ", "  text"]),
+            (
+                "- [a]: b\n  [c]: d\n\n  text",
+                &["• [a]: b", "  [c]: d", "  ", "  text"],
+            ),
+            (
+                "> - [a]: b\n>\n>   text",
+                &["▎ • [a]: b", "▎   ", "▎   text"],
+            ),
+            ("- [a]: b\n\n  [x](y)", &["• [a]: b", "  ", "  x <y>"]),
+            (
+                "- [a]: b\n\n  ![i](u)",
+                &["• [a]: b", "  ", "  [image: i] <u>"],
+            ),
+            ("- [a]: b\n\n  *e*", &["• [a]: b", "  ", "  e"]),
+            ("- [a]: b\n\n  &amp;", &["• [a]: b", "  ", "  &"]),
+            ("a\nb", &["a b"]),
+            ("`a\nb`", &["`a b`"]),
+            ("a <b\nc> d", &["a <b c> d"]),
+            ("[a](b \"t\nu\")", &["a <b> \"t u\""]),
+            ("[a][b\nc]\n\n[b c]: /x", &["a[b c] </x>", "", "[b c]: /x"]),
+            ("x &#10; y &#13; z &NewLine;", &["x   y   z  "]),
+        ] {
+            assert_eq!(plain(src), lines, "{src:?}");
+        }
+        let src = "|a|b|\n|-|-|\n|x&#10;y|z|";
+        assert_eq!(drawn(src, &formatted(src, SHOWN), u16::MAX)[2], "x y  z");
+    }
+
+    #[test]
+    fn a_table_s_source_form_is_each_row_as_typed_under_its_prefix() {
+        let rows = ["|a|b|", "|-|-|", "|c|d|"];
+        for (src, prefix) in [
+            ("|a|b|\n|-|-|\n|c|d|", ["", "", ""]),
+            ("> |a|b|\n> |-|-|\n> |c|d|", ["▎ ", "▎ ", "▎ "]),
+            (">|a|b|\n>|-|-|\n>|c|d|", ["▎ ", "▎ ", "▎ "]),
+            ("> > |a|b|\n> >|-|-|\n>>  |c|d|", ["▎ ▎ ", "▎ ▎ ", "▎ ▎ "]),
+            ("- |a|b|\n  |-|-|\n  |c|d|", ["• ", "  ", "  "]),
+            ("-\t|a|b|\n\t|-|-|\n\t|c|d|", ["• ", "  ", "  "]),
+            ("- > |a|b|\n  > |-|-|\n  >|c|d|", ["• ▎ ", "  ▎ ", "  ▎ "]),
+            ("|a|b|\r\n|-|-|\r\n|c|d|\r\n", ["", "", ""]),
+            ("|a|b|\t\n|-|-| \n|c|d| \t ", ["", "", ""]),
+        ] {
+            let layout = formatted(src, SHOWN);
+            let expected: Vec<String> = prefix
+                .iter()
+                .zip(rows)
+                .map(|(p, r)| format!("{p}{r}"))
+                .collect();
+            assert_eq!(drawn(src, &layout, 0), expected, "{src:?}");
+        }
+        assert_eq!(plain("> a|b\n> -|-\nc|d"), ["▎ a  b", "▎ ────", "c|d"]);
+        let src = "- |a|b|\n  |-|-|\n  |c|d|";
+        assert_eq!(plain(src), ["• a  b", "  ────", "  c  d"]);
+        assert_eq!(plain("|a|b|\n|-|-|\n|c|"), ["a  b", "────", "c   "]);
+        let joined = "|a|\u{301}b|\n|-|-|";
+        assert!(formatted(joined, SHOWN)
+            .lines()
+            .iter()
+            .all(|line| line.table.is_none()));
+    }
+
+    #[test]
+    fn a_layout_holds_no_empty_piece() {
+        for src in ["## ] #", "# a #", "a\n\n&amp;", "[a]()"] {
+            let layout = formatted(src, SHOWN);
+            assert!(
+                layout.pieces.iter().all(|piece| !empty(&piece.what)),
+                "{src:?}"
+            );
+        }
+        assert_eq!(plain("## ] #"), ["]"]);
+    }
+
+    fn empty(what: &What) -> bool {
+        match what {
+            What::Source(at) | What::Decoded(at) => at.is_empty(),
+            What::Pad(n) => *n == 0,
+            What::Maknae(_) | What::Rule => false,
         }
     }
 
@@ -2321,6 +2553,17 @@ mod tests {
             styled_with("Set\n===\n\n# a #", PLAIN),
             ["Set", "{d:===}", "", "{d:# }a{d: #}"]
         );
+        assert_eq!(styled_with("#tag\n===", PLAIN), ["#tag", "{d:===}"]);
+        let src = "|**a**|*b*|\n|-|-|";
+        for marks in [CONSOLE, PLAIN] {
+            let layout = formatted(src, marks);
+            assert_eq!(layout.lines()[0].table, Some((10, Form::Aligned)));
+            assert_eq!(
+                drawn(src, &layout, u16::MAX),
+                ["**a**  *b*", &"─".repeat(10)]
+            );
+        }
+        assert_eq!(styled_with(src, PLAIN)[0], "{d:**}a{d:**}  {d:*}{i:b}{d:*}");
     }
 
     /// The columns `text` takes once escaped, unit by unit.
@@ -2483,6 +2726,72 @@ mod tests {
         assert!(layout(&past, SHOWN).is_none());
     }
 
+    /// How many times `layout` of `src` runs the parser, and whether it formats.
+    fn parses(src: &str) -> (usize, bool) {
+        PARSES.with(|n| n.set(0));
+        let formatted = layout(src, SHOWN).is_some();
+        (PARSES.with(Cell::get), formatted)
+    }
+
+    #[test]
+    fn a_line_opening_too_many_containers_is_refused_before_the_parser() {
+        let markers = "> - 1. + 2) * 123456789. >>>>>>>>>";
+        assert_eq!(costed(markers).markers, 16);
+        assert_eq!(parses(markers).0, 1);
+        let past = format!("{markers}>");
+        assert_eq!(costed(&past).markers, 17);
+        assert_eq!(parses(&past), (0, false));
+        for (src, count) in [
+            ("-\n+\t* a", 2),
+            ("- -a", 1),
+            ("1234567890. a", 0),
+            ("1.a", 0),
+            ("a - b", 0),
+            ("> * * *\n\nx", 1),
+            ("* - - -\n\nx", 1),
+            ("+ + + a", 3),
+            ("- a\r- b\r\n- c", 1),
+        ] {
+            assert_eq!(costed(src).markers, count, "{src:?}");
+        }
+
+        let (at, past) = (
+            format!("{}-", " ".repeat(64)),
+            format!("{}-", " ".repeat(65)),
+        );
+        assert_eq!((costed(&at).column, costed(&past).column), (64, 65));
+        assert_eq!(parses(&at), (1, true));
+        assert_eq!(parses(&past), (0, false));
+        let (at, past) = (
+            format!("{}-", "\t".repeat(16)),
+            format!("{} -", "  \t".repeat(16)),
+        );
+        assert_eq!((costed(&at).column, costed(&past).column), (64, 65));
+        assert_eq!(parses(&at), (1, true));
+        assert_eq!(parses(&past), (0, false));
+
+        for rule in [
+            format!("x\n\n{}", "- ".repeat(30_000)),
+            format!("x\n\n> > * *{}", " *\t".repeat(20_000)),
+        ] {
+            assert_eq!(parses(&rule), (1, true), "{:?}", &rule[..20]);
+        }
+        let fill = |head: String, line: &str| {
+            let lines = (FORMAT_SOURCE_MAX - head.len()) / line.len();
+            head + &line.repeat(lines)
+        };
+        for deep in [
+            fill("- ".repeat(16_000) + "```\n", "\n"),
+            fill("- ".repeat(16_384), "<!--\n"),
+            fill("- ".repeat(16_384), "    a\n"),
+            fill("- ".repeat(16_384), "b\n"),
+            fill(">".repeat(32_768), "a\n"),
+            fill("+ ".repeat(17), "\n"),
+        ] {
+            assert_eq!(parses(&deep), (0, false), "{:?}", &deep[..20]);
+        }
+    }
+
     #[test]
     fn an_ordinary_compact_report_is_formatted() {
         let header = (0..12)
@@ -2576,13 +2885,17 @@ mod tests {
                 Event::End(TagEnd::Heading(level)) => {
                     let (h, has) = heads.pop().unwrap();
                     if has && !keep {
-                        let run =
-                            src[h.clone()].len() - src[h.clone()].trim_start_matches('#').len();
+                        let setext = src[h.clone()].trim_end_matches(WS).contains(['\n', '\r']);
+                        let run = if setext {
+                            0
+                        } else {
+                            src[h.clone()].len() - src[h.clone()].trim_start_matches('#').len()
+                        };
                         mark(&mut m, h.start..h.start + run);
-                        let closing = match (run, level) {
-                            (1.., _) => '#',
-                            (0, HeadingLevel::H1) => '=',
-                            (0, _) => '-',
+                        let closing = match (setext, level) {
+                            (false, _) => '#',
+                            (true, HeadingLevel::H1) => '=',
+                            (true, _) => '-',
                         };
                         let t = src[..h.end].trim_end_matches(WS);
                         let q = t.trim_end_matches(closing);
@@ -2716,41 +3029,204 @@ mod tests {
         m
     }
 
-    /// The `&…;` runs the parser decoded.
-    fn entities(src: &str) -> Vec<bool> {
-        let mut m = vec![false; src.len()];
+    /// The `&…;` runs the parser decoded, with what each decodes to.
+    fn entities(src: &str) -> Vec<(Range<usize>, String)> {
+        let mut out = Vec::new();
         for (event, r) in Parser::new_ext(src, OPTIONS).into_offset_iter() {
             if let Event::Text(t) = &event {
                 if offset_in(src, t).is_none() && src[r.clone()].starts_with('&') {
                     if let Some(semi) = src[r.clone()].find(';') {
-                        mark(&mut m, r.start..r.start + semi + 1);
+                        out.push((r.start..r.start + semi + 1, t.to_string()));
                     }
                 }
             }
         }
-        m
+        out
+    }
+
+    fn is_ending(c: char) -> bool {
+        c == '\n' || c == '\r'
+    }
+
+    /// The line endings Markdown joins into one line, and the destinations a
+    /// reference link repeats from its definition.
+    fn joins(src: &str) -> (Vec<bool>, Vec<Range<usize>>) {
+        let (mut joined, mut repeated) = (vec![false; src.len()], Vec::new());
+        for (event, r) in Parser::new_ext(src, OPTIONS).into_offset_iter() {
+            match &event {
+                Event::SoftBreak | Event::Code(_) | Event::InlineHtml(_) => {
+                    mark(&mut joined, r.clone())
+                }
+                Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                    mark(&mut joined, r.clone());
+                    if let Some(a) = offset_in(src, dest_url).filter(|a| !r.contains(a)) {
+                        repeated.push(a..a + dest_url.len());
+                    }
+                }
+                _ => {}
+            }
+        }
+        (joined, repeated)
+    }
+
+    /// Each code block's lines as the parser sends its text. A text that
+    /// starts with LF right after a CR, sent or skipped, ends one line with
+    /// both; any other line ending the parser skips between texts ends a line.
+    fn code_lines(src: &str) -> Vec<String> {
+        let (mut lines, mut code, mut last) = (Vec::new(), None::<String>, None::<Range<usize>>);
+        for (event, r) in Parser::new_ext(src, OPTIONS).into_offset_iter() {
+            match event {
+                Event::Start(Tag::CodeBlock(_)) => (code, last) = (Some(String::new()), None),
+                Event::Text(t) => {
+                    if let Some(code) = &mut code {
+                        let split = last
+                            .as_ref()
+                            .is_some_and(|l| l.end == r.start && src[l.clone()].ends_with('\r'));
+                        let t = match t.strip_prefix('\n') {
+                            Some(rest) if split => rest,
+                            _ => &t,
+                        };
+                        let skipped = last.as_ref().is_some_and(|l| {
+                            let gap = &src[l.end..r.start];
+                            gap.contains(is_ending) && !(gap.ends_with('\r') && t.starts_with('\n'))
+                        });
+                        if skipped && !code.ends_with('\n') {
+                            code.push('\n');
+                        }
+                        code.push_str(&t.replace("\r\n", "\n").replace('\r', "\n"));
+                        last = Some(r);
+                    }
+                }
+                Event::End(TagEnd::CodeBlock) => {
+                    let text = code.take().unwrap();
+                    let mut block: Vec<String> = text.split('\n').map(str::to_owned).collect();
+                    if block.len() > 1 && text.ends_with('\n') {
+                        block.pop();
+                    }
+                    lines.extend(block);
+                }
+                _ => {}
+            }
+        }
+        lines
+    }
+
+    /// Each table row as the parser places it, past its container's prefix.
+    fn table_rows(src: &str) -> Vec<Range<u32>> {
+        Parser::new_ext(src, OPTIONS)
+            .into_offset_iter()
+            .filter(|(event, _)| matches!(event, Event::Start(Tag::TableHead | Tag::TableRow)))
+            .map(|(_, r)| range(r.start..r.start + src[r].trim_end_matches(WS).len()))
+            .collect()
     }
 
     fn accounted_for(src: &str, marks: Marks, layout: &Layout) {
+        let sources: Vec<&Range<u32>> = layout
+            .lines()
+            .iter()
+            .filter(|line| layout.shows(line, 0))
+            .flat_map(|line| layout.text(line))
+            .filter_map(|piece| match &piece.what {
+                What::Source(at) => Some(at),
+                _ => None,
+            })
+            .collect();
+        for row in table_rows(src) {
+            assert!(
+                sources.contains(&&row),
+                "row {row:?} of {src:?} with {marks:?}"
+            );
+        }
         let (consumed, entities) = (consumed(src, marks), entities(src));
+        let (joined, repeated) = joins(src);
+        for piece in &layout.pieces {
+            let text = piece_text(src, layout, piece);
+            assert!(
+                !empty(&piece.what) && !text.contains(is_ending),
+                "piece {text:?} of {src:?} with {marks:?}"
+            );
+        }
+        let code: Vec<String> = layout
+            .lines()
+            .iter()
+            .filter(|line| line.ground)
+            .map(|line| {
+                layout
+                    .text(line)
+                    .iter()
+                    .map(|piece| piece_text(src, layout, piece))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(code, code_lines(src), "code of {src:?} with {marks:?}");
         for width in [0, u16::MAX] {
-            let mut shown = vec![false; src.len()];
-            for line in layout
+            let lines: Vec<&Line> = layout
                 .lines()
                 .iter()
                 .filter(|line| layout.shows(line, width))
-            {
+                .collect();
+            let mut shown = vec![false; src.len()];
+            for line in &lines {
                 for piece in line_pieces(layout, line).chain(layout.rest(line)) {
                     if let What::Source(at) = &piece.what {
                         mark(&mut shown, at.start as usize..at.end as usize);
                     }
                 }
             }
+            let decoded: Vec<&(Range<usize>, String)> = entities
+                .iter()
+                .filter(|(at, text)| !shown[at.start] && !text.contains(is_ending))
+                .collect();
+            let mut decodes = vec![false; src.len()];
+            for (at, _) in entities.iter().filter(|(at, _)| !shown[at.start]) {
+                mark(&mut decodes, at.clone());
+            }
+            let drawn: Vec<&str> = lines
+                .iter()
+                .flat_map(|line| layout.text(line))
+                .filter_map(|piece| match &piece.what {
+                    What::Decoded(at) => Some(layout.decoded(at.clone())),
+                    _ => None,
+                })
+                .collect();
+            let wanted: Vec<&str> = decoded.iter().map(|(_, text)| text.as_str()).collect();
+            assert_eq!(
+                drawn, wanted,
+                "entities of {src:?} at width {width} with {marks:?}"
+            );
             for (i, c) in src.char_indices() {
                 assert!(
-                    WS.contains(&c) || shown[i] || consumed[i] || entities[i],
+                    WS.contains(&c) || shown[i] || consumed[i] || decodes[i],
                     "byte {i} ({c:?}) of {src:?} is hidden at width {width} with {marks:?}"
                 );
+            }
+            let mut entity = decoded.iter().map(|(at, _)| at.clone());
+            for line in &lines {
+                let (mut last, mut space) = (None::<usize>, false);
+                for piece in layout.text(line) {
+                    let at = match &piece.what {
+                        What::Source(at) => {
+                            let at = at.start as usize..at.end as usize;
+                            (!repeated.contains(&at)).then_some(at)
+                        }
+                        What::Decoded(_) => entity.next(),
+                        What::Maknae(Word::Space) => {
+                            space = true;
+                            None
+                        }
+                        What::Maknae(_) | What::Pad(_) | What::Rule => None,
+                    };
+                    let Some(at) = at else { continue };
+                    if let Some(end) = last.filter(|&end| end <= at.start) {
+                        for e in (end..at.start).filter(|&e| is_ending(src.as_bytes()[e] as char)) {
+                            assert!(
+                                joined[e] && space,
+                                "byte {e} of {src:?} is a line ending inside a line, width {width} with {marks:?}"
+                            );
+                        }
+                    }
+                    (last, space) = (Some(at.end), false);
+                }
             }
         }
     }

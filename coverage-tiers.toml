@@ -603,7 +603,7 @@ files = [
   "bins/maknae/src/screen/keys.rs",
   "bins/maknae/src/screen/editor.rs",
   "bins/maknae/src/screen/rows.rs",
-  # #888: reports as Markdown. A byte the layout neither shows nor names as markup hides text an agent sent; a bound missed lets one report stall the session.
+  # #888: reports as Markdown. A byte the layout neither shows nor names as markup hides text an agent sent, and text from two source lines drawn as one shows text it never sent; a report past the size or container-marker bound that reaches the parser stalls the session.
   "bins/maknae/src/screen/markdown.rs",
   "bins/maknae/src/screen/wrap.rs",
   "bins/maknae/src/screen/viewport.rs",
