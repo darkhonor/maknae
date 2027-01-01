@@ -2975,10 +2975,10 @@ mod tests {
         }
     }
 
-    /// `rows` rows of report text, numbered from 1.
+    /// `rows` rows of report text, numbered from 1, a list so that none joins the next.
     fn tall(rows: usize) -> &'static str {
         let text: String = (1..=rows)
-            .map(|n| format!("row {n:02} of the report\n"))
+            .map(|n| format!("- row {n:02} of the report\n"))
             .collect();
         Box::leak(text.into_boxed_str())
     }

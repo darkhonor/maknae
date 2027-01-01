@@ -32,6 +32,14 @@ struct Hold {
     at: At,
 }
 
+/// The hold [`Viewport::keep`] left, at `width`, and the place it came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Kept {
+    hold: Hold,
+    place: usize,
+    width: u16,
+}
+
 /// Where the conversation region looks: following the newest row, or held at a
 /// row while new output arrives below it.
 #[derive(Debug, Default)]
@@ -39,6 +47,7 @@ pub struct Viewport {
     anchor: Option<Hold>,
     /// The hold [`Viewport::top`] let go of for a frame not yet known shown.
     released: Option<Hold>,
+    kept: Option<Kept>,
     width: u16,
     height: u16,
 }
@@ -92,6 +101,7 @@ impl Viewport {
             Scroll::PageDown => self.down(conv, height),
         };
         self.released = None;
+        self.kept = None;
         self.anchor = to
             .filter(|pos| keep || rows.overflows(conv, *pos, height))
             .map(|pos| rows.hold(conv, pos));
@@ -128,6 +138,42 @@ impl Viewport {
             self.released = self.anchor.take();
         }
         self.bottom(conv)
+    }
+
+    /// Runs `change` on the page and keeps a hold on a text row on the same
+    /// text. The place taken is used again while the hold stays where it put
+    /// it, so switching back and forth never drifts.
+    pub(crate) fn keep(&mut self, conv: &mut Page, change: impl FnOnce(&mut Page)) {
+        let view = conv.view();
+        let held = match self.anchor {
+            Some(
+                hold @ Hold {
+                    item,
+                    at: At::Text(row),
+                },
+            ) => Some(match self.kept {
+                Some(kept) if kept.hold == hold && kept.width == self.width => (item, kept.place),
+                _ => (item, conv.place(item, self.width, row)),
+            }),
+            Some(_) | None => None,
+        };
+        change(conv);
+        if conv.view() == view {
+            return;
+        }
+        self.released = None;
+        self.kept = held.map(|(item, place)| {
+            let hold = Hold {
+                item,
+                at: At::Text(conv.row_at(item, self.width, place)),
+            };
+            self.anchor = Some(hold);
+            Kept {
+                hold,
+                place,
+                width: self.width,
+            }
+        });
     }
 
     /// The frame drawn was shown as drawn: a hold it let go of is gone.
@@ -555,6 +601,220 @@ mod tests {
         v.shown();
         v.not_shown();
         assert!(!v.following(), "taken back once, a hold is the view's own");
+    }
+
+    fn held(v: &Viewport) -> Option<(EntryId, At)> {
+        v.anchor.map(|hold| (hold.item, hold.at))
+    }
+
+    /// The top row's entry and its text, drawn without a prefix.
+    fn top_text(v: &mut Viewport, conv: &mut Page) -> (EntryId, String) {
+        let pos = v.top(conv).unwrap();
+        let At::Text(row) = v.rows().hold(conv, pos).at else {
+            panic!("{pos:?} is on a lead row");
+        };
+        let mut rows = Vec::new();
+        conv.rows_of(pos.item, v.width, row..row + 1, &mut rows);
+        let mut text = String::new();
+        conv.draw(pos.item, &rows[0], &mut |_, c| {
+            text.push(c);
+            Flow::More
+        });
+        (pos.item, text)
+    }
+
+    fn switch(v: &mut Viewport, conv: &mut Page) {
+        let on = !conv.formatted();
+        v.keep(conv, |page| page.set_formatted(on));
+    }
+
+    /// A formatted page holding a report of `text` between notes.
+    fn report_page(text: &str) -> (Page, EntryId) {
+        let mut conv = page(Conversation::new(1 << 20, 4096));
+        conv.set_formatted(true);
+        conv.store.push_note("before").unwrap();
+        let id = push_report(&mut conv.store, text);
+        for i in 0..10 {
+            conv.store.push_note(&format!("after {i}")).unwrap();
+        }
+        (conv, id)
+    }
+
+    fn bold_paragraph() -> String {
+        (0..120)
+            .map(|i| match i % 5 {
+                4 => format!("**w{i}**"),
+                _ => format!("w{i}"),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn linked_sources() -> String {
+        (0..10)
+            .map(|i| format!("- **Source {i}**: see [the report](https://example.com/{i}) here."))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_held_view_keeps_its_text_across_a_switch() {
+        let md = format!("First paragraph.\n\n{}", bold_paragraph());
+        let (mut conv, report) = report_page(&md);
+        let mut v = fitted(40, 3);
+        v.scroll(&mut conv, Scroll::Top);
+        v.scroll(&mut conv, Scroll::Down(12));
+        let (item, formatted) = top_text(&mut v, &mut conv);
+        assert_eq!(item, report);
+        let first = formatted.split(' ').next().unwrap().to_string();
+        assert!(
+            first.starts_with('w') && !formatted.contains('*'),
+            "{formatted:?}"
+        );
+        switch(&mut v, &mut conv);
+        assert!(!conv.formatted());
+        let (item, sent) = top_text(&mut v, &mut conv);
+        assert_eq!(item, report);
+        let words: Vec<&str> = sent.split(' ').map(|w| w.trim_matches('*')).collect();
+        assert!(words.contains(&first.as_str()), "{first} in {sent:?}");
+        switch(&mut v, &mut conv);
+        assert_eq!(top_text(&mut v, &mut conv), (report, formatted));
+
+        let mut following = fitted(40, 3);
+        switch(&mut following, &mut conv);
+        assert!(following.following());
+        assert_eq!(region(&mut following, &mut conv)[2], "after 9");
+
+        let mut lead = fitted(40, 3);
+        lead.scroll(&mut conv, Scroll::Top);
+        lead.scroll(&mut conv, Scroll::Down(1));
+        assert_eq!(held(&lead), Some((report, At::Lead(1))));
+        switch(&mut lead, &mut conv);
+        assert_eq!(held(&lead), Some((report, At::Lead(1))));
+
+        let mut unfitted = Viewport::new();
+        switch(&mut unfitted, &mut conv);
+        assert!(unfitted.following());
+        let mut notes = lines(30);
+        let mut v = fitted(40, 4);
+        v.scroll(&mut notes, Scroll::Up(3));
+        let top = held(&v);
+        switch(&mut v, &mut notes);
+        assert_eq!(held(&v), top);
+        assert_eq!(region(&mut v, &mut notes)[0], "line 23");
+    }
+
+    #[test]
+    fn any_number_of_switches_returns_each_view_to_the_same_row() {
+        let mut moved = 0;
+        for text in [bold_paragraph(), linked_sources()] {
+            for start in [true, false] {
+                let (mut conv, id) = report_page(&text);
+                conv.set_formatted(start);
+                let rows = conv.item_rows(id, 40);
+                assert!(rows > 8, "{rows}");
+                for row in 0..rows {
+                    let place = conv.place(id, 40, row);
+                    conv.set_formatted(!start);
+                    let there = conv.row_at(id, 40, place);
+                    conv.set_formatted(start);
+                    moved += usize::from(there != row);
+                    let mut v = fitted(40, 4);
+                    v.anchor = Some(Hold {
+                        item: id,
+                        at: At::Text(row),
+                    });
+                    let mut tops = Vec::new();
+                    for _ in 0..20 {
+                        switch(&mut v, &mut conv);
+                        tops.push(held(&v));
+                    }
+                    assert_eq!(conv.formatted(), start);
+                    for (k, top) in tops.iter().enumerate() {
+                        let at = [there, row][k % 2];
+                        assert_eq!(*top, Some((id, At::Text(at))), "{start} {row} {k}");
+                    }
+                }
+            }
+        }
+        assert!(moved > 0, "no row moves in the other view");
+    }
+
+    #[test]
+    fn a_scroll_between_two_switches_takes_a_fresh_place() {
+        let (mut conv, id) = report_page(&bold_paragraph());
+        let rows = conv.item_rows(id, 40);
+        let mut moved = 0;
+        for row in 1..rows - 1 {
+            let mut v = fitted(40, 4);
+            v.anchor = Some(Hold {
+                item: id,
+                at: At::Text(row),
+            });
+            switch(&mut v, &mut conv);
+            let there = held(&v);
+            v.scroll(&mut conv, Scroll::Down(1));
+            v.scroll(&mut conv, Scroll::Up(1));
+            assert_eq!(held(&v), there);
+            let Some((_, At::Text(at))) = there else {
+                panic!("{there:?}");
+            };
+            let place = conv.place(id, 40, at);
+            switch(&mut v, &mut conv);
+            let fresh = conv.row_at(id, 40, place);
+            assert_eq!(held(&v), Some((id, At::Text(fresh))), "row {row}");
+            moved += usize::from(fresh != row);
+        }
+        assert!(moved > 0, "no row tells a fresh place from the one kept");
+    }
+
+    #[test]
+    fn a_change_that_changes_no_row_leaves_the_view_alone() {
+        let md = "```\nfirst\n\nsecond\n\nthird\n```\n\n---\n\nlast";
+        let (mut conv, id) = report_page(md);
+        let rows = conv.item_rows(id, 40);
+        let row = (0..rows)
+            .find(|&r| {
+                let place = conv.place(id, 40, r);
+                conv.row_at(id, 40, place) != r
+            })
+            .expect("a row that shares its place with the one above");
+        let mut v = fitted(40, 4);
+        v.anchor = Some(Hold {
+            item: id,
+            at: At::Text(row),
+        });
+        let view = conv.view();
+        v.keep(&mut conv, |page| {
+            page.set_marks(crate::screen::markdown::Marks {
+                console: false,
+                surface: true,
+                plain: false,
+            });
+        });
+        assert_eq!(conv.view(), view);
+        assert_eq!(held(&v), Some((id, At::Text(row))));
+    }
+
+    #[test]
+    fn a_switch_drops_a_hold_let_go_of_and_a_change_of_nothing_keeps_it() {
+        let let_go = |conv: &mut Page| {
+            let mut v = fitted(40, 8);
+            v.scroll(conv, Scroll::Up(2));
+            v.fit(40, 10);
+            v.top(conv);
+            assert!(v.following());
+            v
+        };
+        let mut conv = lines(30);
+        let mut v = let_go(&mut conv);
+        switch(&mut v, &mut conv);
+        v.not_shown();
+        assert!(v.following());
+        let mut v = let_go(&mut conv);
+        v.keep(&mut conv, |_| {});
+        v.not_shown();
+        assert!(!v.following());
     }
 
     #[test]

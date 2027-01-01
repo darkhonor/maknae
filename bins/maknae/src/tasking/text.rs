@@ -96,6 +96,8 @@ const KEYS: [&str; 6] = [
     "Ctrl-D on an empty line leaves; Ctrl-Z suspends",
 ];
 
+const SESSION_KEY: &str = "Ctrl-R shows reports formatted or as sent";
+
 /// Every palette's name, in list order.
 pub(crate) fn palettes() -> String {
     PALETTES.map(|(name, _)| name).join(", ")
@@ -761,7 +763,11 @@ impl Words {
             Notice::BoardUnseen(unseen) => out.board_unseen(*unseen),
             Notice::SignedOut => out.put(crate::agent::LOGIN_EXPIRED),
             Notice::MoreNotShown => out.put(MORE_NOTICES),
-            Notice::Help if self.desk => out.help(&SESSION_COMMANDS),
+            Notice::Help if self.desk => {
+                out.help(&SESSION_COMMANDS);
+                out.put("\n");
+                out.put(SESSION_KEY);
+            }
             Notice::Help => out.help(&COMMANDS),
             Notice::UnknownCommand => out.put(UNKNOWN_COMMAND),
             Notice::Wearing(name) => {
@@ -1962,7 +1968,8 @@ mod tests {
                 "/help the commands and keys",
             ]
         );
-        assert_eq!(rows[13..], KEYS);
+        assert_eq!(rows[13..19], KEYS);
+        assert_eq!(rows[19..], ["Ctrl-R shows reports formatted or as sent"]);
         let line = said(&Words::new("hobi"));
         assert_eq!(
             line.split('\n').collect::<Vec<_>>(),

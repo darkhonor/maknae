@@ -334,6 +334,13 @@ impl<C: Caller> Driver<C> {
             self.suspend()?;
             return Ok(None);
         }
+        if key == Key::Ctrl('r') {
+            let on = !self.conversation.formatted();
+            self.viewport
+                .keep(&mut self.conversation, |page| page.set_formatted(on));
+            self.dirty = true;
+            return Ok(None);
+        }
         if self.viewport.key(&mut self.conversation, &key) {
             self.dirty = true;
             return Ok(None);
@@ -413,6 +420,8 @@ impl<C: Caller> Driver<C> {
         if self.worn != Some(look) {
             self.worn = Some(look);
             self.view.wear(look);
+            self.viewport
+                .keep(&mut self.conversation, |page| page.set_marks(look.marks()));
             self.screen.wear(look.console_load(self.banner.as_ref()));
         }
         let summary = self.caller.summary();
@@ -640,6 +649,7 @@ mod tests {
         seen: Arc<Mutex<Seen>>,
         refused_leaves: u32,
         leave_on_dismiss: bool,
+        look: Look,
     }
 
     impl Fake {
@@ -652,6 +662,7 @@ mod tests {
                     seen: Arc::clone(&seen),
                     refused_leaves: 0,
                     leave_on_dismiss: false,
+                    look: LOOK,
                 },
                 seen,
             )
@@ -705,7 +716,7 @@ mod tests {
         }
 
         fn look(&self) -> Look {
-            LOOK
+            self.look
         }
 
         fn waiting(&self) -> Vec<(String, u32)> {
@@ -1104,6 +1115,198 @@ mod tests {
             "\\u{001b}[1;1H\\u{001b}[2J\\u{202e}UNCLASSIFIED//TEST"
         )(&hostile));
         assert!(showing("\\u{2028}x\\u{001b}[?25l")(&hostile));
+    }
+
+    /// The style of the first cell that starts `text`, on the first row holding it.
+    fn style_of(term: &Term, text: &str) -> Option<String> {
+        let chars: Vec<String> = text.chars().map(String::from).collect();
+        term.cells.iter().enumerate().find_map(|(r, row)| {
+            (0..row.len().saturating_sub(chars.len() - 1))
+                .find(|&c| row[c..c + chars.len()] == chars[..])
+                .map(|c| term.styles[r][c].clone())
+        })
+    }
+
+    fn bold(style: &str) -> bool {
+        style.starts_with("1;") || style.starts_with("1m")
+    }
+
+    /// Draws a frame, waits for it, and takes it as shown whole.
+    async fn whole(driver: &mut Driver<Fake>, model: &mut Model, pty: &mut Pty) {
+        driver.draw().unwrap();
+        assert_eq!(written(driver).await, Shown::Whole);
+        driver.shown(Shown::Whole).unwrap();
+        model.frame(pty);
+    }
+
+    #[test]
+    fn ctrl_r_switches_reports_between_formatted_and_as_sent() {
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let mut page = empty();
+        page.set_formatted(true);
+        push_report(&mut page.store, "**sentinel888** plain");
+        let (caller, seen) = Fake::new(Pace::Idle, Step::Unchanged);
+        let (_events, done) = drive_with(&pty, caller, None, page);
+        let mut model = first(&mut pty);
+        let formatted = |t: &Term| {
+            !showing("**sentinel888**")(t) && style_of(t, "sentinel888").is_some_and(|s| bold(&s))
+        };
+        assert!(formatted(&model.term), "{:?}", model.term.rows());
+        pty.type_keys(b"typed");
+        assert!(model.until(&mut pty, showing("❯ typed")));
+        pty.type_keys(b"\x12");
+        assert!(
+            model.until(&mut pty, |t| {
+                showing("**sentinel888** plain")(t)
+                    && style_of(t, "sentinel888").is_some_and(|s| !bold(&s))
+            }),
+            "{:?}",
+            model.term.rows()
+        );
+        assert!(showing("❯ typed")(&model.term));
+        pty.type_keys(b"\x12");
+        assert!(model.until(&mut pty, formatted), "{:?}", model.term.rows());
+        pty.type_keys(b"\r\x04");
+        assert_eq!(ended(&done), Ok(Exit::Bye));
+        assert_eq!(seen.lock().unwrap().submitted, ["typed"]);
+    }
+
+    #[test]
+    fn switching_the_view_acknowledges_nothing() {
+        use crate::screen::viewport::Scroll;
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let mut page = empty();
+        page.set_formatted(true);
+        let words: Vec<String> = (0..600)
+            .map(|i| match i % 5 {
+                4 => format!("**w{i}**"),
+                _ => format!("w{i}"),
+            })
+            .collect();
+        let report = push_report(&mut page.store, &words.join(" "));
+        let first = |term: &Term| {
+            let top = region_top(term);
+            let word = top.split(' ').find(|w| w.starts_with('w'));
+            word.expect("a word on the top row").to_string()
+        };
+        runtime().block_on(async {
+            let mut driver = opened(&pty, page);
+            let mut model = Model::new(24, 80);
+            let unseen =
+                |driver: &Driver<Fake>| driver.conversation.store.is_seen(report) == Some(false);
+            driver
+                .viewport
+                .scroll(&mut driver.conversation, Scroll::Top);
+            whole(&mut driver, &mut model, &mut pty).await;
+            driver
+                .viewport
+                .scroll(&mut driver.conversation, Scroll::PageDown);
+            whole(&mut driver, &mut model, &mut pty).await;
+            let word = first(&model.term);
+            assert_eq!(driver.key(Key::Ctrl('r')).unwrap(), None);
+            assert!(driver.dirty);
+            whole(&mut driver, &mut model, &mut pty).await;
+            let top = region_top(&model.term);
+            let words: Vec<&str> = top.split(' ').map(|w| w.trim_matches('*')).collect();
+            assert!(words.contains(&word.as_str()), "{word} in {top:?}");
+            while !driver.viewport.following() {
+                driver
+                    .viewport
+                    .scroll(&mut driver.conversation, Scroll::PageDown);
+                whole(&mut driver, &mut model, &mut pty).await;
+            }
+            assert!(showing("**w599**")(&model.term));
+            assert!(
+                unseen(&driver),
+                "rows drawn in two views were counted as one"
+            );
+            for _ in 0..4 {
+                driver.key(Key::Ctrl('r')).unwrap();
+                whole(&mut driver, &mut model, &mut pty).await;
+                assert!(unseen(&driver), "a switch acknowledged the report");
+            }
+            driver
+                .viewport
+                .scroll(&mut driver.conversation, Scroll::Top);
+            whole(&mut driver, &mut model, &mut pty).await;
+            while !driver.viewport.following() {
+                assert!(unseen(&driver));
+                driver
+                    .viewport
+                    .scroll(&mut driver.conversation, Scroll::PageDown);
+                whole(&mut driver, &mut model, &mut pty).await;
+            }
+            assert_eq!(driver.conversation.store.is_seen(report), Some(true));
+        });
+    }
+
+    #[test]
+    fn a_palette_without_a_surface_shows_the_code_marks() {
+        use crate::screen::viewport::Scroll;
+        use maknae_client::ui::Ink;
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let mut page = empty();
+        page.set_formatted(true);
+        let spans: Vec<String> = (0..300).map(|i| format!("`x{i}`")).collect();
+        push_report(&mut page.store, &format!("**bold888** {}", spans.join(" ")));
+        for i in 0..20 {
+            page.store.push_note(&format!("note {i}")).unwrap();
+        }
+        runtime().block_on(async {
+            let mut driver = opened(&pty, page);
+            driver.caller.look = Look {
+                ink: Ink::Plain,
+                ..LOOK
+            };
+            let mut model = Model::new(24, 80);
+            driver
+                .viewport
+                .scroll(&mut driver.conversation, Scroll::Top);
+            whole(&mut driver, &mut model, &mut pty).await;
+            let body = style_of(&model.term, "bold888").expect("the report is shown");
+            assert!(
+                !bold(&body) && showing("**bold888** `x0`")(&model.term),
+                "{body:?}"
+            );
+            driver
+                .viewport
+                .scroll(&mut driver.conversation, Scroll::Down(12));
+            whole(&mut driver, &mut model, &mut pty).await;
+            let spans = |top: &str| -> Vec<String> {
+                top.split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|w| w.starts_with('x'))
+                    .map(String::from)
+                    .collect()
+            };
+            let top = region_top(&model.term);
+            assert!(top.contains('`'), "{top:?}");
+            let word = spans(&top)[0].clone();
+            driver.caller.look = LOOK;
+            whole(&mut driver, &mut model, &mut pty).await;
+            let top = region_top(&model.term);
+            assert!(!top.contains('`'), "{top:?}");
+            assert!(spans(&top).contains(&word), "{word} in {top:?}");
+            driver.caller.look = Look {
+                ink: Ink::System,
+                ..LOOK
+            };
+            whole(&mut driver, &mut model, &mut pty).await;
+            let top = region_top(&model.term);
+            assert!(top.contains('`'), "{top:?}");
+            assert!(spans(&top).contains(&word), "{word} in {top:?}");
+            driver
+                .viewport
+                .scroll(&mut driver.conversation, Scroll::Top);
+            whole(&mut driver, &mut model, &mut pty).await;
+            let body = style_of(&model.term, "bold888").expect("the report is shown");
+            assert!(
+                bold(&body) && showing("bold888 `x0`")(&model.term),
+                "{body:?}"
+            );
+        });
     }
 
     #[test]

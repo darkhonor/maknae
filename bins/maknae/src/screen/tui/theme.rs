@@ -300,13 +300,6 @@ impl Look {
     }
 
     /// What a report's formatting must leave as typed on this terminal.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the session gives the page its marks with it from #888's next change"
-        )
-    )]
     pub(crate) fn marks(self) -> Marks {
         Marks {
             console: self.console,

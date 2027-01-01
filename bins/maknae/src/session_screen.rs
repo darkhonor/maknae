@@ -236,7 +236,7 @@ pub(crate) async fn full_screen<T: Tasker, S: TokenSupply>(
     }
     let mut screen = Screen::new(desk, ask_tx, start, skin.env, skin.palette);
     screen.pump(0, &mut conversation);
-    let page = Page::new(conversation, Words::desk(screen.desk.names()));
+    let page = page(conversation, screen.desk.names());
     let driver = match Driver::new(
         enter,
         screen,
@@ -262,6 +262,13 @@ pub(crate) async fn full_screen<T: Tasker, S: TokenSupply>(
     let left = Left::of_desk(&screen.desk);
     drop(screen);
     (left.end(end), left)
+}
+
+/// The session's conversation as rows, reports formatted.
+fn page(conversation: Conversation, names: &[String]) -> Page {
+    let mut page = Page::new(conversation, Words::desk(names));
+    page.set_formatted(true);
+    page
 }
 
 pub(crate) fn screen_end(result: Result<Exit, ScreenError>, stopped: bool) -> End {
@@ -585,6 +592,22 @@ mod tests {
         assert_eq!(screen.complete("@j"), Some("i".into()));
         assert_eq!(screen.complete("/ag"), Some("ents ".into()));
         assert_eq!(screen.complete("ho"), None);
+    }
+
+    #[test]
+    fn the_session_opens_with_reports_formatted() {
+        let mut conv = Conversation::new(1 << 20, 4096);
+        let id = crate::screen::rows::push_report(&mut conv, "**sentinel888** text");
+        let mut page = page(conv, &["hobi".into()]);
+        assert!(page.formatted());
+        let mut rows = Vec::new();
+        page.rows_of(id, 80, 1..2, &mut rows);
+        let mut text = String::new();
+        page.draw(id, &rows[0], &mut |_, c| {
+            text.push(c);
+            maknae_client::Flow::More
+        });
+        assert_eq!(text, "sentinel888 text");
     }
 
     #[test]

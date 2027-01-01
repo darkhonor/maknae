@@ -658,25 +658,11 @@ impl Page {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the session switches reports with it from #888's next change"
-        )
-    )]
     pub(crate) fn formatted(&self) -> bool {
         self.formatted
     }
 
     /// Draws reports formatted or as sent.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the session switches reports with it from #888's next change"
-        )
-    )]
     pub(crate) fn set_formatted(&mut self, on: bool) {
         if on != self.formatted {
             self.formatted = on;
@@ -685,13 +671,6 @@ impl Page {
     }
 
     /// Formats reports for a terminal that cannot show what `marks` names.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the session sets the marks with it from #888's next change"
-        )
-    )]
     pub(crate) fn set_marks(&mut self, marks: Marks) {
         if marks != self.marks {
             self.marks = marks;
@@ -708,13 +687,6 @@ impl Page {
     }
 
     /// Forgets every wrap and the rows drawn of each entry not yet seen.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the session switches reports from #888's next change"
-        )
-    )]
     fn changed(&mut self) {
         self.view = self.view.wrapping_add(1);
         for record in &mut self.records {
@@ -960,13 +932,6 @@ impl Page {
     /// Where row `row` of `id` at `width` is in its text, the same in either
     /// view: on a report, 0 on the line `words` write for it, else 1 + the
     /// offset of a character of its text; on any other entry, the row.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the session keeps the reader's place with it from #888's next change"
-        )
-    )]
     pub(crate) fn place(&mut self, id: EntryId, width: u16, row: u32) -> usize {
         if !self.is_report(id) {
             return row as usize;
@@ -985,13 +950,6 @@ impl Page {
     }
 
     /// The first row of `id` at `width` with the largest place not past `place`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the session keeps the reader's place with it from #888's next change"
-        )
-    )]
     pub(crate) fn row_at(&mut self, id: EntryId, width: u16, place: usize) -> u32 {
         if !self.is_report(id) {
             return u32::try_from(place).unwrap_or(u32::MAX);
@@ -1009,13 +967,6 @@ impl Page {
         at
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the session keeps the reader's place with it from #888's next change"
-        )
-    )]
     fn is_report(&self, id: EntryId) -> bool {
         matches!(self.store.body(id), Some(Body::Report { .. }))
     }
