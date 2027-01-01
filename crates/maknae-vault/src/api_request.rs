@@ -1,4 +1,5 @@
-use crate::api_shape::{addr_refusal, VaultOp};
+use crate::api_shape::{url_refusal, VaultOp};
+use crate::pki_sign::pki_sign_path;
 use crate::transit::{
     approle_credential, approle_login_path, transit_sign_path, TRANSIT_SIGN_INPUT_MAX_BYTES,
 };
@@ -20,6 +21,7 @@ use zeroize::Zeroizing;
 
 pub(crate) const X_VAULT_TOKEN: &str = "X-Vault-Token";
 pub(crate) const X_VAULT_WRAP_TTL: &str = "X-Vault-Wrap-TTL";
+pub(crate) const X_VAULT_NAMESPACE: &str = "X-Vault-Namespace";
 const X_VAULT_REQUEST: &str = "X-Vault-Request";
 const JSON: &str = "application/json";
 const LOGIN_BODY_OVERHEAD: usize = r#"{"password":""}"#.len();
@@ -27,13 +29,14 @@ const LOOKUP_BODY_OVERHEAD: usize = r#"{"token":""}"#.len();
 const APPROLE_BODY_OVERHEAD: usize = r#"{"role_id":"","secret_id":""}"#.len();
 const SIGN_BODY_OVERHEAD: usize = r#"{"input":"","signature_algorithm":"pkcs1v15"}"#.len();
 const KV_WRITE_BODY_OVERHEAD: usize = r#"{"data":{"":""}}"#.len();
+const PKI_SIGN_BODY_OVERHEAD: usize = r#"{"csr":"","uri_sans":"","ttl":"","format":"pem"}"#.len();
 const PKCS1V15: &str = "pkcs1v15";
 
-fn checked_addr(addr: &str) -> Result<url::Url, VaultError> {
-    let parsed = url::Url::parse(addr)
-        .map_err(|_| VaultError::InvalidAddr("the Vault address is not a URL".into()))?;
-    if let Some(part) = addr_refusal(&parsed, addr) {
-        return Err(VaultError::InvalidAddr(format!(
+fn checked_url(url: &str) -> Result<url::Url, VaultError> {
+    let parsed = url::Url::parse(url)
+        .map_err(|_| VaultError::InvalidUrl("the Vault address is not a URL".into()))?;
+    if let Some(part) = url_refusal(&parsed, url) {
+        return Err(VaultError::InvalidUrl(format!(
             "the Vault address must not carry {part}"
         )));
     }
@@ -46,14 +49,14 @@ pub enum VaultHost {
     Name(String),
 }
 
-pub fn vault_host_port(addr: &str) -> Result<(VaultHost, u16), VaultError> {
-    let parsed = checked_addr(addr)?;
+pub fn vault_host_port(url: &str) -> Result<(VaultHost, u16), VaultError> {
+    let parsed = checked_url(url)?;
     let host = match parsed.host() {
         Some(url::Host::Ipv4(a)) => VaultHost::Ip(IpAddr::V4(a)),
         Some(url::Host::Ipv6(a)) => VaultHost::Ip(IpAddr::V6(a)),
         Some(url::Host::Domain(d)) => VaultHost::Name(d.to_string()),
         None => {
-            return Err(VaultError::InvalidAddr(
+            return Err(VaultError::InvalidUrl(
                 "the Vault address has no host".into(),
             ))
         }
@@ -64,11 +67,11 @@ pub fn vault_host_port(addr: &str) -> Result<(VaultHost, u16), VaultError> {
 pub(crate) struct ApiBase(String);
 
 impl ApiBase {
-    pub(crate) fn new(addr: &str) -> Result<Self, VaultError> {
-        let parsed = checked_addr(addr)?;
+    pub(crate) fn new(url: &str) -> Result<Self, VaultError> {
+        let parsed = checked_url(url)?;
         let host = parsed
             .host_str()
-            .ok_or_else(|| VaultError::InvalidAddr("the Vault address has no host".into()))?;
+            .ok_or_else(|| VaultError::InvalidUrl("the Vault address has no host".into()))?;
         let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
         Ok(Self(format!("https://{host}{port}/v1/")))
     }
@@ -102,6 +105,14 @@ struct AppRoleBody<'a> {
 struct SignBody<'a> {
     input: &'a str,
     signature_algorithm: &'a str,
+}
+
+#[derive(Serialize)]
+struct PkiSignBody<'a> {
+    csr: &'a str,
+    uri_sans: &'a str,
+    ttl: &'a str,
+    format: &'a str,
 }
 
 #[derive(Serialize)]
@@ -222,6 +233,30 @@ pub(crate) fn transit_sign_body(input: &[u8]) -> Result<Zeroizing<Vec<u8>>, Vaul
         &SignBody {
             input: &input,
             signature_algorithm: PKCS1V15,
+        },
+    )
+}
+
+pub(crate) fn pki_ttl(ttl: Duration) -> Result<String, VaultError> {
+    match ttl.as_secs() {
+        0 => Err(VaultError::InvalidLifetime),
+        secs => Ok(format!("{secs}s")),
+    }
+}
+
+pub(crate) fn pki_sign_body(
+    csr_pem: &str,
+    uri_san: &str,
+    ttl: Duration,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let ttl = pki_ttl(ttl)?;
+    json_body(
+        PKI_SIGN_BODY_OVERHEAD + escaped_room(csr_pem) + escaped_room(uri_san) + ttl.len(),
+        &PkiSignBody {
+            csr: csr_pem,
+            uri_sans: uri_san,
+            ttl: &ttl,
+            format: "pem",
         },
     )
 }
@@ -375,6 +410,20 @@ pub(crate) fn transit_sign_request(
     finish(body_request(builder, body))
 }
 
+pub(crate) fn pki_sign_request(
+    http: &Client,
+    base: &ApiBase,
+    token: &MaknaeSecret,
+    mount: &str,
+    role: &str,
+    body: Zeroizing<Vec<u8>>,
+) -> Result<Request, VaultError> {
+    let path = pki_sign_path(mount, role)?;
+    let token = client_token(VaultOp::PkiSign, None, None, Some(token))?;
+    let builder = authed(start(http, Method::POST, base.url(&path)), token)?;
+    finish(body_request(builder, body))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_methods)]
@@ -431,7 +480,7 @@ mod tests {
             "https://vault.example/prefix",
         ] {
             assert!(
-                matches!(ApiBase::new(bad), Err(VaultError::InvalidAddr(_))),
+                matches!(ApiBase::new(bad), Err(VaultError::InvalidUrl(_))),
                 "{bad}"
             );
         }
@@ -442,7 +491,7 @@ mod tests {
             };
             assert!(!msg.contains("p@") && !msg.contains("u:p"), "{msg}");
         }
-        for (addr, base) in [
+        for (url, base) in [
             (
                 "https://vault.example:8200/",
                 "https://vault.example:8200/v1/",
@@ -455,13 +504,13 @@ mod tests {
                 "https://xn--bcher-kva.example/v1/",
             ),
         ] {
-            assert_eq!(ApiBase::new(addr).unwrap().as_str(), base, "{addr}");
+            assert_eq!(ApiBase::new(url).unwrap().as_str(), base, "{url}");
         }
     }
 
     #[test]
     fn the_vault_host_and_port_come_from_the_address() {
-        for (addr, host, port) in [
+        for (url, host, port) in [
             (
                 "https://vault.example:8200/",
                 VaultHost::Name("vault.example".into()),
@@ -498,7 +547,7 @@ mod tests {
                 1,
             ),
         ] {
-            assert_eq!(vault_host_port(addr).unwrap(), (host, port), "{addr}");
+            assert_eq!(vault_host_port(url).unwrap(), (host, port), "{url}");
         }
     }
 
@@ -513,7 +562,7 @@ mod tests {
             "https://vault.example/#f",
         ] {
             assert!(
-                matches!(vault_host_port(bad), Err(VaultError::InvalidAddr(_))),
+                matches!(vault_host_port(bad), Err(VaultError::InvalidUrl(_))),
                 "{bad}"
             );
         }
@@ -524,10 +573,10 @@ mod tests {
     }
 
     #[test]
-    fn a_plaintext_vault_address_is_refused() {
+    fn a_plaintext_vault_url_is_refused() {
         assert!(matches!(
             ApiBase::new("http://vault.example:8200"),
-            Err(VaultError::InvalidAddr(_))
+            Err(VaultError::InvalidUrl(_))
         ));
     }
 
@@ -811,6 +860,78 @@ mod tests {
         let body = transit_sign_body(&[0xfb, 0xff]).unwrap();
         let req = transit_sign_request(&http(), &base(), &service, "t", "k", body).unwrap();
         assert!(body_json(&req)["input"] == "+/8=");
+    }
+
+    const CSR_PEM: &str =
+        "-----BEGIN CERTIFICATE REQUEST-----\nAQID\n-----END CERTIFICATE REQUEST-----\n";
+
+    #[test]
+    fn the_pki_sign_request_carries_the_csr_name_and_lifetime_and_no_usage() {
+        let service = MaknaeSecret::vault_token(Zeroizing::new("hvs.service".into())).unwrap();
+        let body = pki_sign_body(
+            CSR_PEM,
+            "spiffe://d/plane/kernel",
+            Duration::from_secs(259_200),
+        )
+        .unwrap();
+        let passed = (body.as_ptr(), body.len());
+        let req =
+            pki_sign_request(&http(), &base(), &service, "maknae-pki-int", "maknae", body).unwrap();
+        assert_eq!(sent(&req), passed);
+        assert_eq!(*req.method(), Method::POST);
+        assert_eq!(header(&req, "content-type"), JSON);
+        assert_eq!(header(&req, X_VAULT_REQUEST), "true");
+        assert_eq!(
+            req.url().as_str(),
+            "https://vault.example:8200/v1/maknae-pki-int/sign/maknae"
+        );
+        let t = req.headers().get(X_VAULT_TOKEN).unwrap();
+        assert!(t.to_str().unwrap() == "hvs.service" && t.is_sensitive());
+        assert!(
+            body_json(&req)
+                == serde_json::json!({
+                    "csr": CSR_PEM,
+                    "uri_sans": "spiffe://d/plane/kernel",
+                    "ttl": "259200s",
+                    "format": "pem"
+                })
+        );
+        let body = pki_sign_body(CSR_PEM, "s", Duration::from_secs(3600)).unwrap();
+        assert!(matches!(
+            pki_sign_request(&http(), &base(), &service, "pki", "a/b", body),
+            Err(VaultError::InvalidMount(_))
+        ));
+    }
+
+    #[test]
+    fn a_lifetime_under_one_second_is_refused_before_any_request() {
+        for short in [Duration::ZERO, Duration::from_millis(999)] {
+            assert!(
+                matches!(
+                    pki_sign_body(CSR_PEM, "s", short),
+                    Err(VaultError::InvalidLifetime)
+                ),
+                "{short:?}"
+            );
+        }
+        let body = pki_sign_body(CSR_PEM, "s", Duration::from_millis(1999)).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["ttl"], "1s");
+    }
+
+    #[test]
+    fn the_pki_sign_body_is_sized_once_and_never_grows() {
+        let worst = "\u{1}".repeat(300);
+        for (csr, san) in [
+            (CSR_PEM, "spiffe://d/plane/kernel"),
+            (worst.as_str(), worst.as_str()),
+        ] {
+            let body = pki_sign_body(csr, san, Duration::from_secs(u64::MAX)).unwrap();
+            assert!(body.len() <= body.capacity(), "{csr:?}");
+            let ttl = format!("{}s", u64::MAX);
+            let room = PKI_SIGN_BODY_OVERHEAD + 6 * csr.len() + 6 * san.len() + ttl.len();
+            assert!(body.capacity() <= room, "{csr:?}");
+        }
     }
 
     #[test]

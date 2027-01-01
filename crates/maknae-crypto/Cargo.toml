@@ -25,7 +25,7 @@ crypto-profile-awslc4 = "=0.10.4"
 rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs", "fips", "pem"] }
 # The major maknae-vault already uses, so the workspace has one x509-parser.
 x509-parser = { version = "0.18", default-features = false }
-# rcgen's validity and CRL times are `time::OffsetDateTime`.
+# rcgen's validity times are `time::OffsetDateTime`.
 time = { version = "0.3.55", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 

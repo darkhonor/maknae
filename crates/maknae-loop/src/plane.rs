@@ -1424,7 +1424,7 @@ mod tests {
         std::fs::write(dir.join("tls/vault-ca.crt"), pem()).unwrap();
         let login = maknae_vault::AgentLogin {
             config_dir: dir.to_path_buf(),
-            addr: "https://127.0.0.1:1".into(),
+            url: "https://127.0.0.1:1".into(),
             approle_mount: "agents-approle".into(),
             role_id: "agent-role".into(),
         };
@@ -1490,7 +1490,7 @@ mod tests {
         std::fs::write(dir.path().join("tls/vault-ca.crt"), &vault.ca_pem).unwrap();
         let login = maknae_vault::AgentLogin {
             config_dir: dir.path().to_path_buf(),
-            addr: vault.addr.clone(),
+            url: vault.url.clone(),
             approle_mount: "agents-approle".into(),
             role_id: "agent-role".into(),
         };

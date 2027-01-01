@@ -437,10 +437,10 @@ fn person_login() -> PersonLogin {
     ];
     let doc = maknae_config::load_config(&dir, &specs).expect("the person's maknae.yaml loads");
     let vault = maknae_vault::vault_config_from_document(&doc).unwrap();
-    let api = VaultApi::new(&vault.addr, &dir.join("tls").join("vault-ca.crt")).unwrap();
+    let api = VaultApi::new(&vault.url, &dir.join("tls").join("vault-ca.crt")).unwrap();
     let now = maknae_io::now_unix().unwrap();
     let token = maknae_vault::read_user_token(&dir)
-        .and_then(|t| t.usable_at(api.vault_addr(), now))
+        .and_then(|t| t.usable_at(api.vault_url(), now))
         .expect("the person has run `maknae login`");
     let username = maknae_io::user_by_uid(maknae_io::effective_uid())
         .unwrap()
@@ -468,7 +468,12 @@ async fn person_link(login: &PersonLogin) -> PersonLink {
             .unwrap();
     let deployment_id = maknae_vault::deployment_id_of(&login.doc).unwrap();
     let ca = maknae_vault::read_public_issuer().unwrap();
-    let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
+    let trust = ControlTrust::from_pin(
+        &ca,
+        maknae_vault::Crl::none(),
+        maknae_crypto::Internal::default(),
+    )
+    .unwrap();
     PersonLink {
         transport,
         trust,
@@ -504,7 +509,12 @@ async fn agent_plane() -> AgentFront {
     login.log_in().await.expect("the agent logs in to Vault");
     let ca =
         maknae_vault::load_owned_ca_pin_in(&config_dir.join("tls"), 0, Path::new("/")).unwrap();
-    let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
+    let trust = ControlTrust::from_pin(
+        &ca,
+        maknae_vault::Crl::none(),
+        maknae_crypto::Internal::default(),
+    )
+    .unwrap();
     let key =
         maknae_vault::read_agent_identity_key(&id, uid).expect("the unit holds the identity key");
     let subject = maknae_vault::PlaneSubject::Agent(id.clone());
@@ -2147,7 +2157,7 @@ async fn intake_reach(port: u16, opened_to: &str) -> maknae_proto::ReachReply {
         kv_mount: kv.into(),
         user_prefix: prefix.into(),
         agent_prefix: None,
-        vault_addr: "https://vault.example:8200".into(),
+        vault_url: "https://vault.example:8200".into(),
     };
     let cfg = maknae_deputy::reach::admit::ReachConfig {
         file: Some(&minting),

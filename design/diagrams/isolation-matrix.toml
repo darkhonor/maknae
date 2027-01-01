@@ -233,14 +233,14 @@ evidence = "crates/maknae-kernel/src/run.rs · crates/maknae-loop/src/agent.rs"
 subject = "kernel"
 object = "key_a"
 right = "none"
-control = "maknaed holds no Vault login, and the wrapping token reaches it only sealed: the seal private key is held only by the Egress Daemon (Linux root:root 0400 credential loaded by LoadCredentialEncrypted into the _maknae-egress unit; macOS keychain item whose ACL trusts only the egress binary); residual: maknaed can attach a user's sealed token to content of its own choosing, using the key without reading it"
+control = "maknaed holds no Vault login by default; with tls.internal.ca: vault it holds an AppRole login on the role maknaed whose policy only signs at the internal PKI role. Either way the wrapping token reaches it only sealed: the seal private key is held only by the Egress Daemon (Linux root:root 0400 credential loaded by LoadCredentialEncrypted into the _maknae-egress unit; macOS keychain item whose ACL trusts only the egress binary); residual: maknaed can attach a user's sealed token to content of its own choosing, using the key without reading it"
 evidence = "packaging/common/maknae-egress.service · bins/maknae/src/first_start.rs · crates/maknae-vault/src/seal_key_io.rs · ADR-0028 · ADR-0043"
 
 [[cell]]
 subject = "kernel"
 object = "key_b"
 right = "none"
-control = "as for A's key: no Vault login in maknaed and no seal private key; the same residual: maknaed can attach B's sealed token to content of its own choosing"
+control = "as for A's key: no Vault login in maknaed by default (with tls.internal.ca: vault, one that only signs certificates), and no seal private key; the same residual: maknaed can attach B's sealed token to content of its own choosing"
 evidence = "packaging/common/maknae-egress.service · crates/maknae-vault/src/seal_key_io.rs · ADR-0028 · ADR-0043"
 
 [[cell]]

@@ -140,7 +140,12 @@ fn serving(
     let order = PlaneListener::control_from_inherited(
         order,
         ServerIdentity::from_leaf_for_test(chain, key),
-        ControlTrust::from_pin(&int.pin(), maknae_vault::Crl::none()).unwrap(),
+        ControlTrust::from_pin(
+            &int.pin(),
+            maknae_vault::Crl::none(),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap(),
         SanRule::for_plane(Plane::Kernel, DOMAIN),
     )
     .unwrap();
@@ -201,7 +206,12 @@ async fn the_order_socket_serves_its_identity_to_the_kernel_alone() {
     maknae_crypto::init().unwrap();
     let root = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
     let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
-    let trust = ControlTrust::from_pin(&int.pin(), maknae_vault::Crl::none()).unwrap();
+    let trust = ControlTrust::from_pin(
+        &int.pin(),
+        maknae_vault::Crl::none(),
+        maknae_crypto::Internal::default(),
+    )
+    .unwrap();
     let (chain, key) = int.leaf_der(
         &Plane::Runner(Audience::People).uri_san(DOMAIN),
         &PKCS_ML_DSA_87,
@@ -565,7 +575,12 @@ fn an_order_socket_that_is_not_a_listening_unix_socket_is_refused() {
     maknae_crypto::init().unwrap();
     let root = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
     let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
-    let trust = ControlTrust::from_pin(&int.pin(), maknae_vault::Crl::none()).unwrap();
+    let trust = ControlTrust::from_pin(
+        &int.pin(),
+        maknae_vault::Crl::none(),
+        maknae_crypto::Internal::default(),
+    )
+    .unwrap();
     let (chain, key) = int.leaf_der(
         &Plane::Runner(Audience::People).uri_san(DOMAIN),
         &PKCS_ML_DSA_87,
@@ -988,8 +1003,8 @@ async fn a_kernel_leaf_the_kernel_lists_is_refused_at_the_members_order_socket()
                 let mut session = rig.dial(listed.clone()).await.unwrap();
                 standing(&mut session).await.unwrap();
                 applied(&mut session, 1).await.unwrap();
-                let der = rig.ca.crl(&[&serial]);
-                for part in (0..).map_while(|i| CrlPart::of(&der, i)) {
+                let list = maknae_vault::encode_list([serial.as_slice()]);
+                for part in (0..).map_while(|i| CrlPart::of(&list, i)) {
                     write_framed(&mut session, &StandingDown::CrlPart(part))
                         .await
                         .unwrap();

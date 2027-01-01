@@ -60,7 +60,8 @@ async fn run(id: maknae_config::AgentId) -> Result<(), String> {
         let _ = stop_tx.send(true);
     });
 
-    maknae_vault::init_crypto(std::path::Path::new(maknae_vault::HOST_EXTERNAL_PATH))?;
+    let settings =
+        maknae_vault::init_crypto(std::path::Path::new(maknae_vault::HOST_EXTERNAL_PATH))?;
     let config_dir = PathBuf::from(CONFIG_DIR);
     let cfg = maknae_config::load_agent_client(&config_dir, &id).map_err(|e| e.to_string())?;
     let enrollment =
@@ -88,7 +89,8 @@ async fn run(id: maknae_config::AgentId) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?,
     );
-    let (trust, crl) = plane_impl::issuer_trust(&config_dir, 0, std::path::Path::new("/"))?;
+    let (trust, crl) =
+        plane_impl::issuer_trust(&config_dir, 0, std::path::Path::new("/"), settings.internal)?;
     let key = maknae_vault::read_agent_identity_key(&id, enrollment.uid)
         .map_err(|e| format!("the agent's identity key: {e}"))?;
     let subject = maknae_vault::PlaneSubject::Agent(id.clone());

@@ -208,7 +208,19 @@ mod tests {
             liveness: view,
             incidents: u64::MAX,
             notices: u64::MAX,
-            external: maknae_vault::external_status(maknae_crypto::External::default()),
+            external: maknae_vault::side_status(
+                maknae_vault::CaChoice::CertManager.as_str(),
+                maknae_crypto::ExternalProfile::Preferred.as_str(),
+                false,
+            ),
+            internal: maknae_vault::side_status(
+                maknae_vault::CaChoice::CertManager.as_str(),
+                maknae_crypto::InternalProfile::Fips1403.as_str(),
+                false,
+            )
+            .into_iter()
+            .chain(["warning=the internal profile is fips1403, weaker than cnsa2".to_string()])
+            .collect(),
         };
         let framed = maknae_proto::encode_response(&maknae_proto::Response {
             protocol_version: maknae_proto::PROTOCOL_VERSION,

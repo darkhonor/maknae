@@ -32,6 +32,8 @@ disable_agent_instances() {
     done
     rm -f /etc/systemd/system/maknae-egress.service.d/50-minting.conf
     rmdir /etc/systemd/system/maknae-egress.service.d 2>/dev/null || :
+    rm -f /etc/systemd/system/maknaed.service.d/50-vault-ca.conf
+    rmdir /etc/systemd/system/maknaed.service.d 2>/dev/null || :
 }
 
 remove_fence_user_dropins() {

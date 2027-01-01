@@ -1,4 +1,5 @@
 use maknae_launch_gate::exit::End;
+use std::sync::Arc;
 
 pub fn dispatch(mut args: impl Iterator<Item = String>) -> Result<(), End> {
     match args.nth(1).as_deref() {
@@ -25,14 +26,13 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
     use crate::podman::target::{Places, Podman, Site};
     use maknae_config::{LAUNCH_DIR, LAUNCH_FILE};
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
 
-    maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
     let uid = maknae_io::effective_uid();
     let runtime_dir =
         boot::open_dir("--runtime-dir", &dirs.runtime, uid).map_err(|e| e.to_string())?;
     boot::open_dir("--socket-dir", &dirs.socket, uid).map_err(|e| e.to_string())?;
     let state_dir = boot::open_dir("--state-dir", &dirs.state, uid).map_err(|e| e.to_string())?;
+    let internal = maknae_vault::init_crypto(Path::new(maknae_vault::HOST_EXTERNAL_PATH))?.internal;
     let config_dir = Path::new("/etc/maknae");
     let site_file = Path::new(LAUNCH_DIR).join(LAUNCH_FILE);
     let site = maknae_config::load_launch_file_if_present(&site_file).map_err(|e| e.to_string())?;
@@ -81,9 +81,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
         maknae_vault::read_public_issuer,
     )
     .map_err(|e| e.to_string())?;
-    let crl = maknae_vault::Crl::none();
-    let trust =
-        maknae_vault::ControlTrust::from_pin(&ca, Arc::clone(&crl)).map_err(|e| e.to_string())?;
+    let (trust, crl) = control_trust(&ca, internal)?;
     let control = Arc::clone(&trust);
     let tmpfs = maknae_io::is_tmpfs(&runtime_dir).map_err(|e| e.to_string())?;
     let selinux =
@@ -192,6 +190,18 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
     };
     let idle = dirs.idle;
     let stops = stops.ok_or("a person's helper opened no feed for the kernel's stop state")?;
+    let kernel_uid = match maknae_io::user_by_name(KERNEL_ACCOUNT) {
+        Ok(Some(user)) => user.uid.as_raw(),
+        Ok(None) => {
+            return Err(format!(
+                "the account {KERNEL_ACCOUNT} does not exist; the kernel's stop state comes from it"
+            )
+            .into())
+        }
+        Err(e) => {
+            return Err(format!("the account {KERNEL_ACCOUNT} could not be looked up: {e}").into())
+        }
+    };
     let served = runtime.block_on(async move {
         use crate::serve;
 
@@ -203,6 +213,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
             Arc::new(|line: &str| eprintln!("maknae-launch: {line}")),
             Arc::new(stops),
             crl,
+            maknae_launch_gate::report::served_by(kernel_uid),
         );
         crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
             .map_err(|e| format!("systemd cannot be told the helper is ready: {e}"))?;
@@ -212,3 +223,37 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
 }
 
 const OWN_CONTEXT: &str = "/proc/self/attr/current";
+const KERNEL_ACCOUNT: &str = "_maknae";
+
+/// The trust anchored on `ca` under `internal`, and the revocation list it checks against.
+fn control_trust(
+    ca: &maknae_vault::CaBundle,
+    internal: maknae_crypto::Internal,
+) -> Result<(Arc<maknae_vault::ControlTrust>, Arc<maknae_vault::Crl>), String> {
+    let crl = maknae_vault::Crl::none();
+    let trust = maknae_vault::ControlTrust::from_pin(ca, Arc::clone(&crl), internal)
+        .map_err(|e| e.to_string())?;
+    Ok((trust, crl))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_launch_helper_anchors_under_the_setting_it_is_given() {
+        let anchor =
+            maknae_vault::test_pki::TestCa::root_on(&maknae_crypto::rcgen::PKCS_ECDSA_P384_SHA384);
+        let outside = maknae_crypto::Internal {
+            own_ca: false,
+            ..maknae_crypto::Internal::default()
+        };
+        assert!(control_trust(&anchor.pin(), outside).is_ok());
+        assert_eq!(
+            control_trust(&anchor.pin(), maknae_crypto::Internal::default())
+                .err()
+                .unwrap(),
+            maknae_vault::VaultError::ControlAnchor("ecdsa-p384-sha384".into()).to_string()
+        );
+    }
+}

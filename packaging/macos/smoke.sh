@@ -787,7 +787,7 @@ PROBE
     # --- uninstall, asserted --------------------------------------------------
     # Planted: phase 2 never enrolls, so an absence check would pass on nothing.
     local svc app
-    for svc in io.maknae.maknae-egress io.maknae.maknae-egress.identity-key io.maknae.maknae-proxy.identity-key io.maknae.maknaed.issuer io.maknae.maknae.root-ca-key io.maknae.maknae.client-issuer-key; do
+    for svc in io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-egress.identity-key io.maknae.maknae-proxy.identity-key io.maknae.maknaed.issuer io.maknae.maknae.root-ca-key io.maknae.maknae.client-issuer-key; do
         app="${svc#io.maknae.}"
         security add-generic-password -U -a secret-id -s "$svc" -T "/usr/local/bin/${app%%.*}" \
             -w smoke-sentinel /Library/Keychains/System.keychain \
@@ -796,6 +796,9 @@ PROBE
     security add-generic-password -U -a secret-id-2 -s io.maknae.maknae-egress -T /usr/local/bin/maknae-egress \
         -w smoke-sentinel /Library/Keychains/System.keychain \
         && ok "planted the seal key's second keychain item" || fail "could not plant the seal key's second keychain item"
+    security add-generic-password -U -a secret-id-alternate -s io.maknae.maknaed -T /usr/local/bin/maknaed \
+        -w smoke-sentinel /Library/Keychains/System.keychain \
+        && ok "planted maknaed's second keychain item" || fail "could not plant maknaed's second keychain item"
     for svc in io.maknae.maknae-agentd io.maknae.maknae-agentd.identity-key; do
         security add-generic-password -U -a smoke-agent -s "$svc" -T /usr/local/bin/maknae-agentd \
             -w smoke-sentinel /Library/Keychains/System.keychain \
@@ -818,7 +821,7 @@ PROBE
     [ ! -e "/Library/LaunchDaemons/${LABEL}.plist" ] && ok "plist removed" || fail "plist still present"
     [ ! -e /usr/local/lib/maknae ] && ok "FIPS dylib removed" || fail "FIPS dylib still present"
     local src
-    for svc in io.maknae.maknae-egress io.maknae.maknae-egress.identity-key io.maknae.maknae-proxy.identity-key io.maknae.maknaed.issuer io.maknae.maknae.root-ca-key io.maknae.maknae.client-issuer-key; do
+    for svc in io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-egress.identity-key io.maknae.maknae-proxy.identity-key io.maknae.maknaed.issuer io.maknae.maknae.root-ca-key io.maknae.maknae.client-issuer-key; do
         src=0
         security find-generic-password -a secret-id -s "$svc" /Library/Keychains/System.keychain \
             >/dev/null 2>&1 || src=$?
@@ -840,6 +843,16 @@ PROBE
     else
         fail "the seal key's second keychain item: find exited $src (want 44)"
     fi
+    src=0
+    security find-generic-password -a secret-id-alternate -s io.maknae.maknaed /Library/Keychains/System.keychain \
+        >/dev/null 2>&1 || src=$?
+    if [ ! -f /Library/Keychains/System.keychain ]; then
+        fail "no System keychain file, so exit $src proves nothing about maknaed's second item"
+    elif [ "$src" -eq 44 ]; then
+        ok "maknaed's second keychain item removed"
+    else
+        fail "maknaed's second keychain item: find exited $src (want 44)"
+    fi
     for svc in io.maknae.maknae-agentd io.maknae.maknae-agentd.identity-key; do
         src=0
         security find-generic-password -a smoke-agent -s "$svc" /Library/Keychains/System.keychain \
@@ -853,7 +866,7 @@ PROBE
         fi
     done
     [ -d /etc/maknae ] && ok "config RETAINED (correct)" || fail "uninstall removed /etc/maknae"
-    [ -f /etc/maknae-external/external.yaml ] && ok "outgoing-connection setting RETAINED (correct)" \
+    [ -f /etc/maknae-external/external.yaml ] && ok "TLS settings RETAINED (correct)" \
         || fail "uninstall removed /etc/maknae-external/external.yaml"
     local led lrc=0
     led="$(ls -led /etc/maknae 2>/dev/null)" || lrc=$?

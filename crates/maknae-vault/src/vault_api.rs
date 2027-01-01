@@ -1,10 +1,12 @@
 use crate::api_request::{
     approle_login_body, approle_login_request, delete_metadata_request, kv_write_body, login_body,
-    login_request, lookup_body, lookup_request, revoke_self_request, transit_sign_body,
-    transit_sign_request, unwrap_request, wrapped_read_request, wrapped_write_request, ApiBase,
+    login_request, lookup_body, lookup_request, pki_sign_body, pki_sign_request,
+    revoke_self_request, transit_sign_body, transit_sign_request, unwrap_request,
+    wrapped_read_request, wrapped_write_request, ApiBase, X_VAULT_NAMESPACE,
 };
 use crate::api_shape::{admit_response, append_bounded, oversize, VaultOp, MAX_VAULT_BODY_BYTES};
-use crate::transit::{parse_service_login, parse_sign_reply, ServiceLogin};
+use crate::pki_sign::parse_pki_sign;
+use crate::transit::{parse_service_login, parse_sign_reply, service_mount, ServiceLogin};
 use crate::user_login::{parse_login, UserLogin};
 use crate::wrap::{
     kv_data_path, kv_metadata_path, parse_lookup, parse_wrapped_read, parse_wrapped_write,
@@ -13,6 +15,7 @@ use crate::wrap::{
 use crate::{UserAuth, UserAuthMethod, VaultError};
 use maknae_crypto::assert_fips_provider;
 use maknae_io::MaknaeSecret;
+use reqwest::header::HeaderValue;
 use std::path::Path;
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -22,6 +25,13 @@ pub const VAULT_API_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct VaultApi {
     base: ApiBase,
     http: reqwest::Client,
+    namespace: Option<HeaderValue>,
+}
+
+fn namespace_header(namespace: &str) -> Result<HeaderValue, VaultError> {
+    service_mount("Vault namespace", namespace)?;
+    HeaderValue::from_str(namespace)
+        .map_err(|_| VaultError::InvalidMount("Vault namespace is not a header value".into()))
 }
 
 fn transport(op: VaultOp, e: reqwest::Error) -> VaultError {
@@ -32,14 +42,38 @@ fn transport(op: VaultOp, e: reqwest::Error) -> VaultError {
 }
 
 impl VaultApi {
-    pub fn new(addr: &str, vault_ca: &Path) -> Result<Self, VaultError> {
-        assert_fips_provider()?;
-        let base = ApiBase::new(addr)?;
-        let http = crate::http::hardened_http_client(vault_ca, VAULT_API_TIMEOUT)?;
-        Ok(Self { base, http })
+    pub fn new(url: &str, vault_ca: &Path) -> Result<Self, VaultError> {
+        Self::in_namespace(url, vault_ca, None)
     }
 
-    pub fn vault_addr(&self) -> &str {
+    pub fn in_namespace(
+        url: &str,
+        vault_ca: &Path,
+        namespace: Option<&str>,
+    ) -> Result<Self, VaultError> {
+        assert_fips_provider()?;
+        Self::trusting(url, vault_ca, &crate::read_storage(vault_ca)?, namespace)
+    }
+
+    /// As [`Self::in_namespace`], trusting `pem`, the bytes read from `vault_ca`.
+    pub fn trusting(
+        url: &str,
+        vault_ca: &Path,
+        pem: &[u8],
+        namespace: Option<&str>,
+    ) -> Result<Self, VaultError> {
+        assert_fips_provider()?;
+        let base = ApiBase::new(url)?;
+        let namespace = namespace.map(namespace_header).transpose()?;
+        let http = crate::http::hardened_http_client_from(vault_ca, pem, VAULT_API_TIMEOUT)?;
+        Ok(Self {
+            base,
+            http,
+            namespace,
+        })
+    }
+
+    pub fn vault_url(&self) -> &str {
         self.base.as_str()
     }
 
@@ -144,6 +178,23 @@ impl VaultApi {
         parse_sign_reply(&body)
     }
 
+    /// `POST <mount>/sign/<role>`; Vault's role sets every usage. Returns `data.certificate`,
+    /// DER, unchecked.
+    pub async fn pki_sign(
+        &self,
+        token: &MaknaeSecret,
+        mount: &str,
+        role: &str,
+        csr_pem: &str,
+        uri_san: &str,
+        ttl: Duration,
+    ) -> Result<Vec<u8>, VaultError> {
+        let body = pki_sign_body(csr_pem, uri_san, ttl)?;
+        let req = pki_sign_request(&self.http, &self.base, token, mount, role, body)?;
+        let body = self.execute(VaultOp::PkiSign, req).await?;
+        parse_pki_sign(&body)
+    }
+
     async fn execute(
         &self,
         op: VaultOp,
@@ -155,9 +206,13 @@ impl VaultApi {
     async fn execute_within(
         &self,
         op: VaultOp,
-        req: reqwest::Request,
+        mut req: reqwest::Request,
         cap: usize,
     ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        if let Some(namespace) = &self.namespace {
+            req.headers_mut()
+                .insert(X_VAULT_NAMESPACE, namespace.clone());
+        }
         let mut resp = self.http.execute(req).await.map_err(|e| transport(op, e))?;
         admit_response(op, resp.status().as_u16(), resp.content_length(), cap)?;
         let mut body = Zeroizing::new(Vec::with_capacity(cap));
@@ -205,7 +260,7 @@ mod tests {
         maknae_crypto::init().unwrap();
         assert!(matches!(
             VaultApi::new("http://127.0.0.1:1", &ca().1),
-            Err(VaultError::InvalidAddr(_))
+            Err(VaultError::InvalidUrl(_))
         ));
         let absent = std::env::temp_dir().join("mv-vault-api-absent/vault-ca.crt");
         assert!(matches!(
@@ -219,11 +274,11 @@ mod tests {
         maknae_crypto::init().unwrap();
         let (_dir, ca) = ca();
         let api = VaultApi::new("https://127.0.0.1:1", &ca).unwrap();
-        assert_eq!(api.vault_addr(), "https://127.0.0.1:1/v1/");
+        assert_eq!(api.vault_url(), "https://127.0.0.1:1/v1/");
         assert_eq!(
             VaultApi::new("HTTPS://Vault.Example:443/", &ca)
                 .unwrap()
-                .vault_addr(),
+                .vault_url(),
             "https://vault.example/v1/"
         );
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -355,6 +410,53 @@ mod tests {
                 &MaknaeSecret::new(Zeroizing::new("a b".to_string())).unwrap()
             )),
             Err(VaultError::InvalidSecret { .. })
+        ));
+    }
+
+    #[test]
+    fn a_namespace_that_is_not_a_vault_path_is_refused() {
+        maknae_crypto::init().unwrap();
+        let (_dir, ca) = ca();
+        for bad in ["", "../x", "a b", "a\nb", "/a"] {
+            assert!(
+                matches!(
+                    VaultApi::in_namespace("https://127.0.0.1:1", &ca, Some(bad)),
+                    Err(VaultError::InvalidMount(m)) if m.starts_with("Vault namespace")
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(VaultApi::in_namespace("https://127.0.0.1:1", &ca, Some("team/a")).is_ok());
+    }
+
+    #[test]
+    fn a_dead_vault_fails_the_pki_sign_as_a_transport_error() {
+        maknae_crypto::init().unwrap();
+        let (_dir, ca) = ca();
+        let api = VaultApi::in_namespace("https://127.0.0.1:1", &ca, Some("team")).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let service = MaknaeSecret::vault_token(Zeroizing::new("hvs.s".into())).unwrap();
+        let pem = "-----BEGIN CERTIFICATE REQUEST-----\nAQID\n-----END CERTIFICATE REQUEST-----\n";
+        let sign = |mount, role| {
+            rt.block_on(api.pki_sign(
+                &service,
+                mount,
+                role,
+                pem,
+                "spiffe://d/plane/kernel",
+                Duration::from_secs(3600),
+            ))
+        };
+        assert!(matches!(
+            sign("pki", "maknae"),
+            Err(VaultError::VaultTransport { op: "PKI sign", .. })
+        ));
+        assert!(matches!(
+            sign("../pki", "maknae"),
+            Err(VaultError::InvalidMount(_))
         ));
     }
 

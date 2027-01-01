@@ -213,6 +213,30 @@ fn github_app(
     })
 }
 
+fn mint_vault(vault: &[(String, Value)]) -> Result<MintVault, ConfigError> {
+    crate::reject_unknown_keys(&format!("{MINTING_FILE}/vault"), vault, &["auth"])?;
+    let auth = match field(vault, "auth") {
+        Some(Value::Map(m)) => m,
+        Some(_) => return Err(err("'vault.auth' must be a mapping")),
+        None => return Err(err("'vault.auth' is required")),
+    };
+    crate::reject_unknown_keys(
+        &format!("{MINTING_FILE}/vault.auth"),
+        auth,
+        &["type", "mount"],
+    )?;
+    let kind = string_field(auth, "vault.auth.", "type", |_| true)?;
+    if kind != crate::APPROLE_AUTH_TYPE {
+        return Err(err(format!(
+            "'vault.auth.type' {kind:?} is not '{}'",
+            crate::APPROLE_AUTH_TYPE
+        )));
+    }
+    Ok(MintVault {
+        approle_mount: string_field(auth, "vault.auth.", "mount", mount_or_key)?,
+    })
+}
+
 pub fn minting_from_document(v: &Value) -> Result<MintingFile, ConfigError> {
     let Value::Map(m) = v else {
         return Err(err("expected a mapping at the top level"));
@@ -232,10 +256,7 @@ pub fn minting_from_document(v: &Value) -> Result<MintingFile, ConfigError> {
         Some(Value::Map(vm)) => vm,
         Some(_) => return Err(err("'vault' must be a mapping")),
     };
-    crate::reject_unknown_keys(&format!("{MINTING_FILE}/vault"), vault, &["approle_mount"])?;
-    let vault = MintVault {
-        approle_mount: string_field(vault, "vault.", "approle_mount", mount_or_key)?,
-    };
+    let vault = mint_vault(vault)?;
     let github_apps = match field(m, "github_apps") {
         None => BTreeMap::new(),
         Some(Value::Map(entries)) => entries
@@ -337,7 +358,9 @@ mod tests {
 
     const FULL: &str = concat!(
         "vault:\n",
-        "  approle_mount: approle-mint\n",
+        "  auth:\n",
+        "    type: approle\n",
+        "    mount: approle-mint\n",
         "apis:\n",
         "  github.com:\n",
         "    provider: github\n",
@@ -374,7 +397,7 @@ mod tests {
 
     fn app(api: &str, mount: &str, key: &str) -> String {
         format!(
-            "vault:\n  approle_mount: m\napis:\n  x.example:\n    provider: github\n    api: \"{api}\"\ngithub_apps:\n  a:\n    app_id: 1\n    installation_id: 2\n    host: x.example\n    api: \"{api}\"\n    transit_mount: {mount}\n    transit_key: {key}\n"
+            "vault:\n  auth:\n    type: approle\n    mount: m\napis:\n  x.example:\n    provider: github\n    api: \"{api}\"\ngithub_apps:\n  a:\n    app_id: 1\n    installation_id: 2\n    host: x.example\n    api: \"{api}\"\n    transit_mount: {mount}\n    transit_key: {key}\n"
         )
     }
 
@@ -399,15 +422,15 @@ mod tests {
     #[test]
     fn an_app_whose_host_names_no_api_refuses_the_load() {
         let text = format!(
-            "vault:\n  approle_mount: m\n{X_API}github_apps:\n  a:\n    app_id: 1\n    installation_id: 2\n    host: y.example\n    api: https://x.example\n    transit_mount: t\n    transit_key: k\n"
+            "vault:\n  auth:\n    type: approle\n    mount: m\n{X_API}github_apps:\n  a:\n    app_id: 1\n    installation_id: 2\n    host: y.example\n    api: https://x.example\n    transit_mount: t\n    transit_key: k\n"
         );
         let e = parse_file(&text).unwrap_err().to_string();
         assert!(e.contains("github_apps.a.host"), "{e}");
         let missing = format!(
-            "vault:\n  approle_mount: m\n{X_API}github_apps:\n  a:\n    app_id: 1\n    installation_id: 2\n    api: https://x.example\n    transit_mount: t\n    transit_key: k\n"
+            "vault:\n  auth:\n    type: approle\n    mount: m\n{X_API}github_apps:\n  a:\n    app_id: 1\n    installation_id: 2\n    api: https://x.example\n    transit_mount: t\n    transit_key: k\n"
         );
         assert!(parse_file(&missing).is_err());
-        let gitlab = "vault:\n  approle_mount: m\napis:\n  x.example:\n    provider: gitlab\n    api: https://x.example\ngithub_apps:\n  a:\n    app_id: 1\n    installation_id: 2\n    host: x.example\n    api: https://x.example\n    transit_mount: t\n    transit_key: k\n";
+        let gitlab = "vault:\n  auth:\n    type: approle\n    mount: m\napis:\n  x.example:\n    provider: gitlab\n    api: https://x.example\ngithub_apps:\n  a:\n    app_id: 1\n    installation_id: 2\n    host: x.example\n    api: https://x.example\n    transit_mount: t\n    transit_key: k\n";
         assert!(parse_file(gitlab).is_err());
         for provider in ["gitea", "forgejo"] {
             let text = gitlab.replace("provider: gitlab", &format!("provider: {provider}"));
@@ -421,12 +444,12 @@ mod tests {
     #[test]
     fn an_app_whose_api_differs_from_its_host_api_refuses_the_load() {
         let text = format!(
-            "vault:\n  approle_mount: m\n{X_API}github_apps:\n  a:\n    app_id: 1\n    installation_id: 2\n    host: x.example\n    api: https://x.example:8443\n    transit_mount: t\n    transit_key: k\n"
+            "vault:\n  auth:\n    type: approle\n    mount: m\n{X_API}github_apps:\n  a:\n    app_id: 1\n    installation_id: 2\n    host: x.example\n    api: https://x.example:8443\n    transit_mount: t\n    transit_key: k\n"
         );
         let e = parse_file(&text).unwrap_err().to_string();
         assert!(e.contains("github_apps.a.api"), "{e}");
         let trailing = format!(
-            "vault:\n  approle_mount: m\n{X_API}github_apps:\n  a:\n    app_id: 1\n    installation_id: 2\n    host: x.example\n    api: https://x.example/\n    transit_mount: t\n    transit_key: k\n"
+            "vault:\n  auth:\n    type: approle\n    mount: m\n{X_API}github_apps:\n  a:\n    app_id: 1\n    installation_id: 2\n    host: x.example\n    api: https://x.example/\n    transit_mount: t\n    transit_key: k\n"
         );
         assert!(parse_file(&trailing).is_ok());
     }
@@ -443,22 +466,29 @@ mod tests {
         let e = parse_file(&apps_without_vault).unwrap_err().to_string();
         assert!(e.contains("vault"), "{e}");
         assert!(parse_file(&format!("{X_API}github_apps: {{}}\n")).is_err());
-        assert!(parse_file("vault:\n  approle_mount: m\n")
-            .unwrap()
-            .minting()
-            .is_none());
+        assert!(
+            parse_file("vault:\n  auth:\n    type: approle\n    mount: m\n")
+                .unwrap()
+                .minting()
+                .is_none()
+        );
     }
 
     #[test]
     fn a_vault_with_no_github_app_is_held_to_its_grammar_and_enables_no_minting() {
         for apps in ["", "github_apps: {}\n"] {
-            let f = parse_file(&format!("vault:\n  approle_mount: m\n{X_API}{apps}")).unwrap();
+            let f = parse_file(&format!(
+                "vault:\n  auth:\n    type: approle\n    mount: m\n{X_API}{apps}"
+            ))
+            .unwrap();
             assert!(f.minting().is_none(), "{apps:?}");
             assert!(f.clone().into_minting().is_none(), "{apps:?}");
             assert_eq!(f.api("x.example").unwrap().provider, ForgeProvider::Github);
         }
-        assert!(parse_file("vault:\n  approle_mount: \"a b\"\n").is_err());
-        assert!(parse_file("vault:\n  approle_mount: m\n  extra: 1\n").is_err());
+        assert!(parse_file("vault:\n  auth:\n    type: approle\n    mount: \"a b\"\n").is_err());
+        assert!(
+            parse_file("vault:\n  auth:\n    type: approle\n    mount: m\n  extra: 1\n").is_err()
+        );
         assert!(parse(&app("https://x.example", "t", "k")).is_ok());
     }
 
@@ -564,10 +594,11 @@ mod tests {
     #[test]
     fn unknown_keys_are_refused_at_every_level() {
         for (text, key) in [
-            ("vault:\n  approle_mount: m\nextra: 1\n", "extra"),
-            ("vault:\n  approle_mount: m\n  role_id: x\n", "role_id"),
+            ("vault:\n  auth:\n    type: approle\n    mount: m\nextra: 1\n", "extra"),
+            ("vault:\n  auth:\n    type: approle\n    mount: m\n    role_id: x\n", "role_id"),
+            ("vault:\n  auth:\n    type: approle\n    mount: m\n  role_id: x\n", "role_id"),
             (
-                "vault:\n  approle_mount: m\napis:\n  x.example:\n    provider: github\n    api: https://x.example\ngithub_apps:\n  a:\n    app_id: 1\n    installation_id: 2\n    host: x.example\n    api: https://x.example\n    transit_mount: t\n    transit_key: k\n    private_key: x\n",
+                "vault:\n  auth:\n    type: approle\n    mount: m\napis:\n  x.example:\n    provider: github\n    api: https://x.example\ngithub_apps:\n  a:\n    app_id: 1\n    installation_id: 2\n    host: x.example\n    api: https://x.example\n    transit_mount: t\n    transit_key: k\n    private_key: x\n",
                 "private_key",
             ),
         ] {
@@ -580,18 +611,74 @@ mod tests {
     }
 
     #[test]
+    fn an_old_spelling_is_refused_as_an_unknown_key() {
+        assert_eq!(
+            parse_file("vault:\n  approle_mount: m\n"),
+            Err(ConfigError::UnknownKey {
+                section: "minting.yaml/vault".into(),
+                key: "approle_mount".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn an_auth_type_other_than_approle_is_refused_by_name() {
+        for other in ["userpass", "AppRole", "kubernetes"] {
+            let e = parse_file(&format!(
+                "vault:\n  auth:\n    type: {other}\n    mount: m\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                e.contains(&format!("'vault.auth.type' {other:?} is not 'approle'")),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_auth_key_is_required_and_the_refusal_names_it() {
+        for (block, want) in [
+            ("vault: {}\n", "'vault.auth' is required"),
+            (
+                "vault:\n  auth: approle\n",
+                "'vault.auth' must be a mapping",
+            ),
+            (
+                "vault:\n  auth:\n    mount: m\n",
+                "'vault.auth.type' is required",
+            ),
+            (
+                "vault:\n  auth:\n    type: approle\n",
+                "'vault.auth.mount' is required",
+            ),
+            (
+                "vault:\n  auth:\n    type: 1\n    mount: m\n",
+                "'vault.auth.type' must be a string",
+            ),
+            (
+                "vault:\n  auth:\n    type: approle\n    mount: a/b\n",
+                "'vault.auth.mount' is outside its grammar",
+            ),
+        ] {
+            let e = parse_file(block).unwrap_err().to_string();
+            assert!(e.contains(want), "{block:?}: {e}");
+        }
+    }
+
+    #[test]
     fn required_keys_and_types_are_enforced() {
         let with_app = |fields: &str| {
-            format!("vault:\n  approle_mount: m\n{X_API}github_apps:\n  a:\n{fields}    host: x.example\n    api: https://x.example\n    transit_mount: t\n    transit_key: k\n")
+            format!("vault:\n  auth:\n    type: approle\n    mount: m\n{X_API}github_apps:\n  a:\n{fields}    host: x.example\n    api: https://x.example\n    transit_mount: t\n    transit_key: k\n")
         };
         for text in [
             "github_apps: {}\n".to_string(),
             "vault: {}\n".to_string(),
-            "vault:\n  approle_mount: 3\n".to_string(),
+            "vault:\n  auth:\n    type: approle\n    mount: 3\n".to_string(),
             "vault: x\n".to_string(),
             "- a\n".to_string(),
-            "vault:\n  approle_mount: m\ngithub_apps: x\n".to_string(),
-            "vault:\n  approle_mount: m\ngithub_apps:\n  a: x\n".to_string(),
+            "vault:\n  auth:\n    type: approle\n    mount: m\ngithub_apps: x\n".to_string(),
+            "vault:\n  auth:\n    type: approle\n    mount: m\ngithub_apps:\n  a: x\n".to_string(),
             with_app("    installation_id: 2\n"),
             with_app("    app_id: 0\n    installation_id: 2\n"),
             with_app("    app_id: -1\n    installation_id: 2\n"),
@@ -658,7 +745,7 @@ mod tests {
         let max = "a".repeat(64);
         let app_name = |n: &str| {
             format!(
-                "vault:\n  approle_mount: m\n{X_API}github_apps:\n  \"{n}\":\n    app_id: 1\n    installation_id: 2\n    host: x.example\n    api: https://x.example\n    transit_mount: t\n    transit_key: k\n"
+                "vault:\n  auth:\n    type: approle\n    mount: m\n{X_API}github_apps:\n  \"{n}\":\n    app_id: 1\n    installation_id: 2\n    host: x.example\n    api: https://x.example\n    transit_mount: t\n    transit_key: k\n"
             )
         };
         for n in ["", "Upper", "under_score", "a b", "a/b", "é", long.as_str()] {
@@ -677,7 +764,10 @@ mod tests {
                 "key {n:?}"
             );
             assert!(
-                parse(&format!("vault:\n  approle_mount: \"{n}\"\n")).is_err(),
+                parse(&format!(
+                    "vault:\n  auth:\n    type: approle\n    mount: \"{n}\"\n"
+                ))
+                .is_err(),
                 "approle {n:?}"
             );
         }
@@ -693,7 +783,7 @@ mod tests {
         }
         for n in ["-a", "a-"] {
             let text = format!(
-                "vault:\n  approle_mount: m\n{X_API}github_apps:\n  \"{n}\":\n    app_id: 1\n    installation_id: 2\n    host: x.example\n    api: https://x.example\n    transit_mount: t\n    transit_key: k\n"
+                "vault:\n  auth:\n    type: approle\n    mount: m\n{X_API}github_apps:\n  \"{n}\":\n    app_id: 1\n    installation_id: 2\n    host: x.example\n    api: https://x.example\n    transit_mount: t\n    transit_key: k\n"
             );
             assert!(parse(&text).is_ok(), "app {n:?}");
         }

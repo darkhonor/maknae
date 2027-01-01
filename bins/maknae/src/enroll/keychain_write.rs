@@ -43,6 +43,7 @@ fn item_shape_error(e: maknae_vault::VaultError, shape: EnrollError) -> EnrollEr
 
 pub(crate) fn validate_item_content(plane: KeychainPlane, s: &str) -> Result<(), EnrollError> {
     match plane {
+        KeychainPlane::Daemon => validate_secret_id(s),
         KeychainPlane::Egress => maknae_vault::seal_key_from_hex(s)
             .map(drop)
             .map_err(|e| item_shape_error(e, EnrollError::SealKeyShape)),
@@ -62,7 +63,9 @@ pub(crate) fn validate_item_content(plane: KeychainPlane, s: &str) -> Result<(),
 /// The signing identifier `verify_release` pins for an item's trusted binary.
 pub(crate) fn signing_identifier(item: KeychainPlane) -> &'static str {
     match item {
-        KeychainPlane::Graph | KeychainPlane::Issuer => DAEMON_SIGNING_IDENTIFIER,
+        KeychainPlane::Daemon | KeychainPlane::Graph | KeychainPlane::Issuer => {
+            DAEMON_SIGNING_IDENTIFIER
+        }
         KeychainPlane::Egress | KeychainPlane::EgressIdentity => KeychainPlane::Egress.service(),
         KeychainPlane::ProxyIdentity => PROXY_SIGNING_IDENTIFIER,
         KeychainPlane::RootCa | KeychainPlane::ClientIssuer => MAKNAE_SIGNING_IDENTIFIER,
@@ -74,7 +77,7 @@ pub(crate) fn signing_identifier(item: KeychainPlane) -> &'static str {
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn trusted_binary(item: KeychainPlane) -> &'static str {
     match item {
-        KeychainPlane::Graph | KeychainPlane::Issuer => DAEMON_BINARY,
+        KeychainPlane::Daemon | KeychainPlane::Graph | KeychainPlane::Issuer => DAEMON_BINARY,
         KeychainPlane::Egress | KeychainPlane::EgressIdentity => EGRESS_BINARY,
         KeychainPlane::ProxyIdentity => PROXY_BINARY,
         KeychainPlane::RootCa | KeychainPlane::ClientIssuer => MAKNAE_BINARY,
@@ -267,7 +270,8 @@ pub(crate) async fn add_plane_items(
 ) -> Result<(), EnrollError> {
     match plane {
         KeychainPlane::Egress => add_seal_key_items(items, secret).await,
-        KeychainPlane::Graph
+        KeychainPlane::Daemon
+        | KeychainPlane::Graph
         | KeychainPlane::EgressIdentity
         | KeychainPlane::ProxyIdentity
         | KeychainPlane::Issuer
@@ -286,6 +290,38 @@ pub(crate) async fn replace_plane_items(
         items.delete(account).await?;
     }
     add_plane_items(items, plane, secret).await
+}
+
+/// Adds `maknaed`'s SecretID as the item its pointer does not name, publishes a pointer naming
+/// it, then deletes the item the pointer named; a failed add or publish leaves that item and its
+/// pointer as they were.
+pub(crate) async fn swap_daemon_item(
+    items: &impl PlaneItems,
+    current: Option<&'static str>,
+    secret: &str,
+    publish: impl FnOnce(&'static str) -> Result<(), EnrollError>,
+) -> Result<(), EnrollError> {
+    validate_item_content(KeychainPlane::Daemon, secret)?;
+    let next = KeychainPlane::Daemon
+        .pointer_accounts()
+        .iter()
+        .copied()
+        .find(|a| Some(*a) != current)
+        .expect("maknaed's pointer may name two items");
+    items.delete(next).await?;
+    let added = match items.add(secret, next).await {
+        Ok(()) => publish(next),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = added {
+        let _ = items.delete(next).await;
+        return Err(e);
+    }
+    if let Some(old) = current {
+        // An item left here is deleted by the next swap before it adds.
+        let _ = items.delete(old).await;
+    }
+    Ok(())
 }
 
 /// A failed second add deletes both items: that add can create its item and then fail its
@@ -372,6 +408,32 @@ pub(crate) async fn seal_secret_macos(
 ) -> Result<(), EnrollError> {
     validate_item_content(plane, secret)?;
     replace_plane_items(&Security::of(plane, binary, team), plane, secret).await
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn seal_daemon_secret_macos(
+    secret: &str,
+    team: &str,
+    current: Option<&'static str>,
+    publish: impl FnOnce(&'static str) -> Result<(), EnrollError>,
+) -> Result<(), EnrollError> {
+    let plane = KeychainPlane::Daemon;
+    swap_daemon_item(
+        &Security::of(plane, DAEMON_BINARY, team),
+        current,
+        secret,
+        publish,
+    )
+    .await
+}
+
+/// Deletes every item the plane's pointer may name; an absent item is no error.
+#[cfg(target_os = "macos")]
+pub(crate) async fn delete_plane_items_macos(plane: KeychainPlane) -> Result<(), EnrollError> {
+    for account in plane.pointer_accounts() {
+        delete_item(plane.service(), account).await?;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -901,6 +963,80 @@ mod tests {
         assert!(!every_item_present(&[false]));
     }
 
+    const SECRET_ID: &str = "0b7e6f2a-1111-4222-8333-444455556666";
+    const ALT: &str = maknae_vault::DAEMON_ACCOUNT_ALTERNATE;
+
+    fn published() -> std::cell::RefCell<Vec<&'static str>> {
+        std::cell::RefCell::new(Vec::new())
+    }
+
+    #[tokio::test]
+    async fn maknaeds_new_item_is_added_beside_the_old_and_the_old_goes_after_the_pointer_names_it()
+    {
+        for (current, next) in [
+            (Some(KEYCHAIN_ACCOUNT), ALT),
+            (Some(ALT), KEYCHAIN_ACCOUNT),
+            (None, KEYCHAIN_ACCOUNT),
+        ] {
+            let items = FakeItems::holding(current.as_slice());
+            let pointer = published();
+            swap_daemon_item(&items, current, SECRET_ID, |a| {
+                pointer.borrow_mut().push(a);
+                Ok(())
+            })
+            .await
+            .unwrap();
+            let mut want = vec![format!("delete {next}"), format!("add {next}")];
+            want.extend(current.map(|c| format!("delete {c}")));
+            assert_eq!(items.calls(), want, "{current:?}");
+            assert_eq!(*pointer.borrow(), [next]);
+            assert_eq!(items.held(), [next]);
+            assert_eq!(*items.added.borrow(), SECRET_ID);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_add_or_pointer_leaves_maknaeds_old_item_and_pointer_as_they_were() {
+        let items = FakeItems {
+            fail_add: Some(ALT),
+            ..FakeItems::holding(&[KEYCHAIN_ACCOUNT])
+        };
+        let pointer = published();
+        let e = swap_daemon_item(&items, Some(KEYCHAIN_ACCOUNT), SECRET_ID, |a| {
+            pointer.borrow_mut().push(a);
+            Ok(())
+        })
+        .await;
+        assert!(e.is_err());
+        assert!(pointer.borrow().is_empty());
+        assert_eq!(items.held(), [KEYCHAIN_ACCOUNT]);
+
+        let items = FakeItems::holding(&[KEYCHAIN_ACCOUNT]);
+        let e = swap_daemon_item(&items, Some(KEYCHAIN_ACCOUNT), SECRET_ID, |_| {
+            Err(EnrollError::State("pointer".into()))
+        })
+        .await;
+        assert!(e.is_err());
+        assert_eq!(items.held(), [KEYCHAIN_ACCOUNT]);
+
+        let items = FakeItems {
+            fail_delete: Some(KEYCHAIN_ACCOUNT),
+            ..FakeItems::holding(&[KEYCHAIN_ACCOUNT])
+        };
+        swap_daemon_item(&items, Some(KEYCHAIN_ACCOUNT), SECRET_ID, |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(items.held(), [KEYCHAIN_ACCOUNT, ALT]);
+
+        let items = FakeItems::default();
+        assert!(
+            swap_daemon_item(&items, None, "not-a-secret-id", |_| Ok(()))
+                .await
+                .is_err()
+        );
+        assert!(items.calls().is_empty());
+    }
+
     #[tokio::test]
     async fn the_seal_key_is_added_as_its_two_halves() {
         let items = FakeItems::default();
@@ -1221,7 +1357,8 @@ mod tests {
         use maknae_vault::{KeychainPlane, KEYCHAIN_ACCOUNT};
         fn deleted(p: KeychainPlane) -> bool {
             match p {
-                KeychainPlane::Egress
+                KeychainPlane::Daemon
+                | KeychainPlane::Egress
                 | KeychainPlane::EgressIdentity
                 | KeychainPlane::ProxyIdentity
                 | KeychainPlane::Issuer
@@ -1231,6 +1368,7 @@ mod tests {
             }
         }
         let planes = [
+            KeychainPlane::Daemon,
             KeychainPlane::Egress,
             KeychainPlane::Graph,
             KeychainPlane::EgressIdentity,
@@ -1290,6 +1428,21 @@ mod tests {
             maknae_vault::agent_identity_keychain_item(&id).0,
         ];
         let smoke = read("smoke.sh");
+        let daemon = KeychainPlane::Daemon.service();
+        for account in &KeychainPlane::Daemon.pointer_accounts()[1..] {
+            assert!(
+                uninstall.contains(&format!(
+                    "security delete-generic-password -a {account} -s {daemon} /Library/Keychains/System.keychain"
+                )),
+                "{account}"
+            );
+            for call in ["add-generic-password -U", "find-generic-password"] {
+                assert!(
+                    smoke.contains(&format!("security {call} -a {account} -s {daemon} ")),
+                    "{call} {account}"
+                );
+            }
+        }
         assert_eq!(
             loops(&smoke, "for svc in "),
             [want.clone(), agents.clone(), want, agents]
@@ -1362,6 +1515,29 @@ mod tests {
                 "{plane:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn maknaeds_secret_id_is_one_item_trusted_to_maknaed_alone() {
+        let plane = KeychainPlane::Daemon;
+        assert_eq!(
+            (trusted_binary(plane), signing_identifier(plane)),
+            ("/usr/local/bin/maknaed", "io.maknae.maknaed")
+        );
+        validate_item_content(plane, UUID).unwrap();
+        for bad in ["", "abc", "4F3C2A10-9B7E-4D21-8C55-0A1B2C3D4E5F", "00ff"] {
+            assert!(
+                matches!(
+                    validate_item_content(plane, bad),
+                    Err(EnrollError::SecretIdShape)
+                ),
+                "{bad:?}"
+            );
+        }
+        let items = FakeItems::default();
+        replace_plane_items(&items, plane, UUID).await.unwrap();
+        assert_eq!(items.calls(), ["delete secret-id", "add secret-id"]);
+        assert_eq!(*items.added.borrow(), UUID);
     }
 
     #[test]

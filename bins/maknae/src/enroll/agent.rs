@@ -51,9 +51,10 @@ pub struct AgentArgs {
     /// An address or CIDR the SecretID may be used from (repeatable).
     #[arg(long = "bind-cidr", required_unless_present = "refresh_access")]
     pub bind_cidr: Vec<String>,
-    /// The AppRole auth mount the agent's role lives on.
-    #[arg(long, default_value = DEFAULT_AGENT_APPROLE_MOUNT)]
-    pub approle_mount: String,
+    /// The AppRole auth mount the agent's role lives on. Without the flag, `vault.auth.mount` in
+    /// the agent's `agent.yaml`, else `maknae-agent-approle`.
+    #[arg(long)]
+    pub approle_mount: Option<String>,
     /// Read the Vault token from this file instead of an interactive prompt.
     #[arg(long)]
     pub token_file: Option<PathBuf>,
@@ -72,12 +73,14 @@ pub struct AgentArgs {
     /// The model's context window, in tokens.
     #[arg(long, required_unless_present = "refresh_access")]
     pub context_tokens: Option<u64>,
-    /// The most tokens one answer may hold.
+    /// The most tokens one answer may hold. Without the flag, `provider.output_tokens` in the
+    /// agent's `agent.yaml`, else no limit of its own.
     #[arg(long)]
     pub output_tokens: Option<u64>,
     /// Who writes the agent's persona: `admin` (only `persona.md` beside `agent.yaml`) or `self`.
-    #[arg(long, value_enum, default_value_t = PersonaArg::Admin)]
-    pub persona: PersonaArg,
+    /// Without the flag, `persona` in the agent's `agent.yaml`, else `admin`.
+    #[arg(long, value_enum)]
+    pub persona: Option<PersonaArg>,
     /// Replace an enrolled agent's SecretID and destroy the earlier ones.
     #[arg(long)]
     pub rotate: bool,
@@ -130,23 +133,28 @@ pub(crate) fn record_path(agent: &AgentId) -> PathBuf {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HostEnrollment {
-    pub vault_addr: String,
+    pub vault_url: String,
     pub principal_uid: u32,
     pub trust_domain: String,
     pub agent_socket_path: PathBuf,
     pub prompt_max_bytes: usize,
 }
 
-/// The host facts an agent's enrollment copies: `maknae.yaml`'s, and the Vault address from
-/// `egress-bounds.yaml`.
+/// The host facts an agent's enrollment copies: `maknae.yaml`'s, with each section a `config.d/`
+/// member supplies taken from `config_d` instead, and the Vault address from `egress-bounds.yaml`.
 pub(crate) fn parse_host_enrollment(
     text: &str,
-    vault_addr: String,
+    config_d: &dyn Fn(&str) -> Result<Option<Value>, EnrollError>,
+    vault_url: String,
 ) -> Result<HostEnrollment, EnrollError> {
     let doc = maknae_config::load_str(text)
         .map_err(|e| EnrollError::State(format!("maknae.yaml: {e:?}")))?;
+    let section = |name: &str| -> Result<Option<Value>, EnrollError> {
+        Ok(config_d(name)?.or_else(|| field(&doc, name).cloned()))
+    };
     let missing = |key: &str| EnrollError::HostNotEnrolled(format!("maknae.yaml has no {key}"));
-    let principal = field(&doc, "principal").ok_or_else(|| missing("principal"))?;
+    let principal = section("principal")?;
+    let principal = principal.as_ref().ok_or_else(|| missing("principal"))?;
     let principal_uid = match field(principal, "uid") {
         Some(Value::Int(n)) => u32::try_from(*n).ok(),
         _ => None,
@@ -156,10 +164,10 @@ pub(crate) fn parse_host_enrollment(
         .and_then(|c| str_field(c, "deployment_id"))
         .ok_or_else(|| missing("core.deployment_id"))?;
     maknae_vault::validate_deployment_id(&trust_domain)?;
-    let transport = maknae_config::transport_from_section(field(&doc, "transport"))
+    let transport = maknae_config::transport_from_section(section("transport")?.as_ref())
         .map_err(|e| EnrollError::State(format!("maknae.yaml: {e}")))?;
     Ok(HostEnrollment {
-        vault_addr,
+        vault_url,
         principal_uid,
         trust_domain,
         agent_socket_path: transport.agent_socket_path,
@@ -178,11 +186,29 @@ pub(crate) struct ClientPlan {
 pub(crate) fn client_plan(
     bounds: &maknae_config::EgressBounds,
     args: &AgentArgs,
+    prior: Option<&AgentClientConfig>,
 ) -> Result<ClientPlan, EnrollError> {
     let agent_prefix = bounds
         .agent_prefix
         .clone()
         .ok_or(EnrollError::AgentPrefixMissing)?;
+    let context_tokens = given(&args.context_tokens, "--context-tokens")?;
+    let output_tokens = args
+        .output_tokens
+        .or(prior.and_then(|p| p.provider.output_tokens));
+    maknae_agent::budget::ContextBudget::new(context_tokens, output_tokens).map_err(|e| {
+        let kept = match (args.output_tokens, output_tokens) {
+            (None, Some(_)) => format!(
+                ", with the provider.output_tokens kept from {AGENTS_DIR}/{}/{} (remove it there to clear it)",
+                args.id,
+                maknae_config::AGENT_CLIENT_FILE
+            ),
+            _ => String::new(),
+        };
+        EnrollError::State(format!(
+            "--context-tokens and --output-tokens{kept}: {e}"
+        ))
+    })?;
     Ok(ClientPlan {
         kv_mount: bounds.kv_mount.clone(),
         agent_prefix,
@@ -191,11 +217,51 @@ pub(crate) fn client_plan(
             model: given(&args.model, "--model")?,
             key_subpath: given(&args.key_subpath, "--key-subpath")?,
             key_field: given(&args.key_field, "--key-field")?,
-            context_tokens: given(&args.context_tokens, "--context-tokens")?,
-            output_tokens: args.output_tokens,
+            context_tokens,
+            output_tokens,
         },
-        persona: args.persona.into(),
+        persona: args
+            .persona
+            .map(PersonaMode::from)
+            .or(prior.map(|p| p.persona))
+            .unwrap_or(PersonaMode::Admin),
     })
+}
+
+pub(crate) fn plan_mount(args: &AgentArgs, prior: Option<&AgentClientConfig>) -> String {
+    args.approle_mount
+        .clone()
+        .or(prior.map(|p| p.approle_mount.clone()))
+        .unwrap_or_else(|| DEFAULT_AGENT_APPROLE_MOUNT.to_string())
+}
+
+fn client_file(owner: u32) -> TargetRequired {
+    TargetRequired {
+        owner: Some(owner),
+        ..root_file(0o027, SMALL_FILE)
+    }
+}
+
+pub(crate) fn read_client(
+    agents: &maknae_io::Anchor,
+    agent: &AgentId,
+    owner: u32,
+) -> Result<Option<AgentClientConfig>, EnrollError> {
+    let rel = Path::new(agent.as_str()).join(maknae_config::AGENT_CLIENT_FILE);
+    let path = Path::new(AGENTS_DIR).join(&rel);
+    let bytes = match agents.read(&rel, None, client_file(owner)) {
+        Ok(out) => out.value,
+        Err(e) if is_not_found(&e) => return Ok(None),
+        Err(e) => return Err(io_error(&path, e)),
+    };
+    maknae_config::parse_agent_client(agent, &utf8(&path, &bytes)?)
+        .map(Some)
+        .map_err(|e| {
+            EnrollError::State(format!(
+                "{}: {e}; correct or remove it, then enroll again",
+                path.display()
+            ))
+        })
 }
 
 fn given<T: Clone>(v: &Option<T>, flag: &str) -> Result<T, EnrollError> {
@@ -229,14 +295,13 @@ pub(crate) fn agent_client_yaml(c: &AgentClientConfig) -> String {
         (
             "vault",
             yaml_map(vec![
-                ("addr", s(&c.vault_addr)),
-                ("approle_mount", s(&c.approle_mount)),
-                ("role_id", s(&c.role_id)),
+                ("url", s(&c.vault_url)),
+                ("auth", auth_yaml(&c.approle_mount, Some(&c.role_id))),
                 ("kv_mount", s(&c.kv_mount)),
                 ("agent_prefix", s(&c.agent_prefix)),
             ]),
         ),
-        ("trust_domain", s(&c.trust_domain)),
+        ("deployment_id", s(&c.trust_domain)),
         (
             "agent_socket_path",
             s(&c.agent_socket_path.to_string_lossy()),
@@ -277,7 +342,7 @@ pub(crate) struct AgentState {
 impl AgentState {
     pub(crate) fn to_yaml(&self) -> String {
         let mut pairs = vec![
-            ("approle_mount", Yaml::String(self.approle_mount.clone())),
+            ("auth", auth_yaml(&self.approle_mount, None)),
             ("role", Yaml::String(self.role.clone())),
             ("live", yaml_list(&self.live)),
             ("pending", yaml_list(&self.pending)),
@@ -304,7 +369,7 @@ impl AgentState {
         const WHAT: &str = "agent enroll state";
         let doc = load(text, WHAT)?;
         Ok(Self {
-            approle_mount: req_str(&doc, "approle_mount", WHAT)?,
+            approle_mount: approle_mount_of(&doc, WHAT)?,
             role: req_str(&doc, "role", WHAT)?,
             live: req_list(&doc, "live", WHAT)?,
             pending: req_list(&doc, "pending", WHAT)?,
@@ -373,9 +438,8 @@ impl AgentRecord {
             ("agent_id", Yaml::String(self.agent_id.clone())),
             ("account", Yaml::String(self.account.clone())),
             ("uid", Yaml::Integer(i64::from(self.uid))),
-            ("approle_mount", Yaml::String(self.approle_mount.clone())),
+            ("auth", auth_yaml(&self.approle_mount, Some(&self.role_id))),
             ("role_name", Yaml::String(self.role_name.clone())),
-            ("role_id", Yaml::String(self.role_id.clone())),
             ("bind_cidrs", yaml_list(&self.bind_cidrs)),
             ("role", Yaml::String(self.role.key().to_string())),
             ("source", Yaml::String(self.source.as_str().to_string())),
@@ -406,14 +470,43 @@ impl AgentRecord {
             agent_id: req_str(&doc, "agent_id", WHAT)?,
             account: req_str(&doc, "account", WHAT)?,
             uid,
-            approle_mount: req_str(&doc, "approle_mount", WHAT)?,
+            approle_mount: approle_mount_of(&doc, WHAT)?,
             role_name: req_str(&doc, "role_name", WHAT)?,
-            role_id: req_str(&doc, "role_id", WHAT)?,
+            role_id: auth_str(&doc, "role_id", WHAT)?,
             bind_cidrs: req_list(&doc, "bind_cidrs", WHAT)?,
             role,
             source,
         })
     }
+}
+
+fn auth_yaml(mount: &str, role_id: Option<&str>) -> Yaml {
+    let s = |v: &str| Yaml::String(v.to_string());
+    let mut pairs = vec![
+        ("type", s(maknae_config::APPROLE_AUTH_TYPE)),
+        ("mount", s(mount)),
+    ];
+    if let Some(role_id) = role_id {
+        pairs.push(("role_id", s(role_id)));
+    }
+    yaml_map(pairs)
+}
+
+fn auth_str(doc: &Value, key: &str, what: &str) -> Result<String, EnrollError> {
+    field(doc, "auth")
+        .and_then(|auth| str_field(auth, key))
+        .ok_or_else(|| EnrollError::State(format!("{what}: auth.{key} is missing")))
+}
+
+fn approle_mount_of(doc: &Value, what: &str) -> Result<String, EnrollError> {
+    let kind = auth_str(doc, "type", what)?;
+    if kind != maknae_config::APPROLE_AUTH_TYPE {
+        return Err(EnrollError::State(format!(
+            "{what}: auth.type {kind:?} is not {:?}",
+            maknae_config::APPROLE_AUTH_TYPE
+        )));
+    }
+    auth_str(doc, "mount", what)
 }
 
 fn yaml_list(items: &[String]) -> Yaml {
@@ -501,7 +594,7 @@ pub(crate) trait AgentOps: AgentVaultOps {
         agent: &AgentId,
         account: &str,
         uid: u32,
-        vault_addr: &str,
+        vault_url: &str,
     ) -> Result<agent_fence::Fence, EnrollError>;
     fn start_agent(
         &self,
@@ -563,12 +656,12 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
             return Err(refuse("account", &r.account, &plan.account));
         }
         if r.approle_mount != plan.mount {
-            return Err(refuse("approle_mount", &r.approle_mount, &plan.mount));
+            return Err(refuse("auth.mount", &r.approle_mount, &plan.mount));
         }
     }
     if !prior_state.approle_mount.is_empty() && prior_state.approle_mount != plan.mount {
         return Err(refuse(
-            "approle_mount",
+            "auth.mount",
             &prior_state.approle_mount,
             &plan.mount,
         ));
@@ -579,7 +672,7 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
     let role_id = ops.read_role_id(mount, &role).await?;
     let client = checked_client(AgentClientConfig {
         agent: plan.agent.clone(),
-        vault_addr: host.vault_addr.clone(),
+        vault_url: host.vault_url.clone(),
         approle_mount: plan.mount.clone(),
         role_id: role_id.clone(),
         kv_mount: plan.client.kv_mount.clone(),
@@ -619,7 +712,7 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
         retired_uids,
         ..prior_state
     };
-    let fence = ops.gather_fence(&plan.agent, &plan.account, plan.uid, &host.vault_addr)?;
+    let fence = ops.gather_fence(&plan.agent, &plan.account, plan.uid, &host.vault_url)?;
     ops.check_host(&plan.agent, plan.rotate_seal_key).await?;
     let slot = AgentSlot {
         ops,
@@ -818,6 +911,14 @@ pub(crate) fn io_error(path: &Path, e: IoError) -> EnrollError {
     EnrollError::Io {
         path: path.to_path_buf(),
         source: e.to_string(),
+    }
+}
+
+/// A publish whose directory sync failed has still put the new bytes in place.
+pub(crate) fn published(r: Result<maknae_io::Outcome<()>, IoError>) -> Result<(), IoError> {
+    match r {
+        Ok(_) | Err(IoError::PublishedNotDurable { .. }) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -1163,9 +1264,9 @@ impl AgentOps for RealAgentOps {
         agent: &AgentId,
         account: &str,
         uid: u32,
-        vault_addr: &str,
+        vault_url: &str,
     ) -> Result<agent_fence::Fence, EnrollError> {
-        agent_fence::gather(&*self.facts, agent, account, uid, vault_addr)
+        agent_fence::gather(&*self.facts, agent, account, uid, vault_url)
     }
 
     #[cfg(target_os = "macos")]
@@ -1174,7 +1275,7 @@ impl AgentOps for RealAgentOps {
         _agent: &AgentId,
         _account: &str,
         _uid: u32,
-        _vault_addr: &str,
+        _vault_url: &str,
     ) -> Result<agent_fence::Fence, EnrollError> {
         Ok(agent_fence::Fence)
     }
@@ -1647,7 +1748,7 @@ pub(crate) fn refresh_fence(
     account: &agent_access::Account,
     host: &HostEnrollment,
 ) -> Result<agent_fence::Fence, EnrollError> {
-    agent_fence::gather(facts, agent, &account.name, account.uid, &host.vault_addr)
+    agent_fence::gather(facts, agent, &account.name, account.uid, &host.vault_url)
 }
 
 #[cfg(target_os = "macos")]
@@ -1856,16 +1957,16 @@ pub(crate) fn write_state_file(
     agent: &AgentId,
     state: &AgentState,
 ) -> Result<(), EnrollError> {
-    private
-        .publish_owned(
-            Path::new(&state_file(agent)),
-            None,
-            state.to_yaml().as_bytes(),
-            Mode(0o600),
-            FileOwner { uid: 0, gid: 0 },
-        )
-        .map(|_| ())
-        .map_err(|e| io_error(&state_path(agent), e))
+    published(private.publish_owned(
+        Path::new(&state_file(agent)),
+        None,
+        state.to_yaml().as_bytes(),
+        Mode(0o600),
+        FileOwner { uid: 0, gid: 0 },
+    ))
+    .map_err(|e| io_error(&state_path(agent), e))?;
+    artifact_write::RELABEL.restorecon(&state_path(agent));
+    Ok(())
 }
 
 pub(crate) fn read_state(
@@ -2057,13 +2158,7 @@ pub(crate) fn read_host() -> Result<HostEnrollment, EnrollError> {
     let path = Path::new(HOST_CONFIG);
     let out = maknae_io::read_absolute(
         path,
-        TargetRequired {
-            owner: Some(0),
-            mode_mask: Some(0o022),
-            nlink_exactly_one: false,
-            regular_file: true,
-            max_bytes: Some(1 << 20),
-        },
+        crate::enroll::config_file_required(0),
         StrategyPref::Auto,
     )
     .map_err(|e| {
@@ -2075,7 +2170,11 @@ pub(crate) fn read_host() -> Result<HostEnrollment, EnrollError> {
     })?;
     let bounds = maknae_config::load_egress_bounds(Path::new(EGRESS_BOUNDS))
         .map_err(|e| EnrollError::State(format!("{EGRESS_BOUNDS}: {e}")))?;
-    parse_host_enrollment(&utf8(path, &out.value)?, bounds.vault_addr)
+    parse_host_enrollment(
+        &utf8(path, &out.value)?,
+        &|name| crate::enroll::config_d(Path::new(ETC_DIR), 0, name),
+        bounds.vault_url,
+    )
 }
 
 pub(crate) fn check_mount(what: &str, mount: &str) -> Result<(), EnrollError> {
@@ -2297,12 +2396,13 @@ pub(crate) async fn run_enroll_agent(
     }
     let account = given(&args.account, "--account")?;
     let cidrs = BindCidrs::parse(&args.bind_cidr)?;
-    check_mount("--approle-mount", &args.approle_mount)?;
+    if let Some(mount) = &args.approle_mount {
+        check_mount("--approle-mount", mount)?;
+    }
 
     let host = read_host()?;
     let bounds = maknae_config::load_egress_bounds(Path::new(EGRESS_BOUNDS))
         .map_err(|e| EnrollError::State(format!("{EGRESS_BOUNDS}: {e}")))?;
-    let client = client_plan(&bounds, args)?;
 
     let resolver = artifact_write::RealOwnerResolver {
         operator_uid: operator.uid,
@@ -2330,13 +2430,15 @@ pub(crate) async fn run_enroll_agent(
 
     let (prior_record, other_agents) = read_records(&agents, &agent)?;
     let prior_state = read_state(&private, &agent)?;
+    let prior_client = read_client(&agents, &agent, 0)?;
+    let client = client_plan(&bounds, args, prior_client.as_ref())?;
     let plan = AgentPlan {
         agent: agent.clone(),
         account: account.clone(),
         uid: 0,
         gid: 0,
         home: String::new(),
-        mount: args.approle_mount.clone(),
+        mount: plan_mount(args, prior_client.as_ref()),
         cidrs,
         role: AgentRole::User,
         rotate: args.rotate,
@@ -2353,7 +2455,7 @@ pub(crate) async fn run_enroll_agent(
 
             let token = super::intake_token_from(args.token_file.as_deref(), locale)?;
             let client =
-                maknae_vault::OperatorClient::new(&host.vault_addr, Path::new(VAULT_CA), token)?;
+                maknae_vault::OperatorClient::new(&host.vault_url, Path::new(VAULT_CA), token)?;
             println!(
                 "{}",
                 msg(locale, MsgId::EnrollAgentStarted).replace("{agent}", agent.as_str())
@@ -2439,6 +2541,31 @@ pub(crate) mod tests {
 
     const SENTINEL: &str = "5ec7e7aa-0000-4000-8000-5ec7e7aa0000";
     pub(crate) const ROLE_ID: &str = "role-uuid-1111-2222-3333-444455556666";
+
+    #[test]
+    fn a_publish_whose_directory_sync_failed_is_published() {
+        let path = PathBuf::from("/etc/maknae/private/x");
+        let kind = maknae_io::IoKind::Other { raw: 5 };
+        assert!(published(Err(IoError::PublishedNotDurable {
+            path: path.clone(),
+            kind: kind.clone()
+        }))
+        .is_ok());
+        assert!(published(Ok(maknae_io::Outcome {
+            value: (),
+            effective_strategy: maknae_io::Strategy::Portable,
+        }))
+        .is_ok());
+        for refused in [
+            IoError::Io {
+                path: path.clone(),
+                kind: kind.clone(),
+            },
+            IoError::RemovedNotDurable { path, kind },
+        ] {
+            assert!(published(Err(refused)).is_err());
+        }
+    }
 
     #[derive(Default)]
     pub(crate) struct Fake {
@@ -2667,10 +2794,10 @@ pub(crate) mod tests {
             agent: &AgentId,
             account: &str,
             uid: u32,
-            vault_addr: &str,
+            vault_url: &str,
         ) -> Result<agent_fence::Fence, EnrollError> {
             self.log.borrow_mut().push("fence".into());
-            let f = agent_fence::gather(&self.facts, agent, account, uid, vault_addr)?;
+            let f = agent_fence::gather(&self.facts, agent, account, uid, vault_url)?;
             self.fences.borrow_mut().push(f.clone());
             #[cfg(not(target_os = "macos"))]
             return Ok(f);
@@ -2772,7 +2899,7 @@ pub(crate) mod tests {
 
     fn host() -> HostEnrollment {
         HostEnrollment {
-            vault_addr: "https://vault.example:8200".into(),
+            vault_url: "https://vault.example:8200".into(),
             principal_uid: 1000,
             trust_domain: "dev-01".into(),
             agent_socket_path: PathBuf::from("/run/maknae-agent/maknaed.sock"),
@@ -2783,7 +2910,7 @@ pub(crate) mod tests {
     fn client_config() -> maknae_config::AgentClientConfig {
         maknae_config::AgentClientConfig {
             agent: AgentId::parse("hobi").unwrap(),
-            vault_addr: "https://vault.example:8200".into(),
+            vault_url: "https://vault.example:8200".into(),
             approle_mount: MOUNT.into(),
             role_id: ROLE_ID.into(),
             kv_mount: "maknae-kv".into(),
@@ -2994,7 +3121,7 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(
             matches!(&e, EnrollError::AgentRekeyRefused { field, recorded, given, .. }
-                if *field == "approle_mount" && recorded == "old-mount" && given == MOUNT),
+                if *field == "auth.mount" && recorded == "old-mount" && given == MOUNT),
             "{e:?}"
         );
         assert!(fake.log().is_empty());
@@ -3010,7 +3137,7 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(
             matches!(&e, EnrollError::AgentRekeyRefused { field, recorded, .. }
-                if *field == "approle_mount" && recorded == "old-mount"),
+                if *field == "auth.mount" && recorded == "old-mount"),
             "{e:?}"
         );
         assert!(fake.log().is_empty());
@@ -3187,7 +3314,7 @@ pub(crate) mod tests {
         assert_eq!(AgentState::parse(&s.to_yaml()).unwrap(), s);
         for bad in ["[-1]", "[\"610\"]", "610"] {
             let text = format!(
-                "approle_mount: m\nrole: r\nlive: []\npending: []\nretiring: []\nretired_uids: {bad}\n"
+                "auth:\n  type: approle\n  mount: m\nrole: r\nlive: []\npending: []\nretiring: []\nretired_uids: {bad}\n"
             );
             let e = AgentState::parse(&text).unwrap_err();
             assert!(e.to_string().contains("retired_uids"), "{bad}: {e}");
@@ -3621,11 +3748,11 @@ pub(crate) mod tests {
             kv_mount: "corp-kv".into(),
             user_prefix: "corp/users".into(),
             agent_prefix: Some("corp/agents".into()),
-            vault_addr: "https://v.example:8200".into(),
+            vault_url: "https://v.example:8200".into(),
         };
         let args = parse_args(&["--persona", "self", "--output-tokens", "16000"]).unwrap();
         assert_eq!(
-            client_plan(&bounds, &args).unwrap(),
+            client_plan(&bounds, &args, None).unwrap(),
             ClientPlan {
                 kv_mount: "corp-kv".into(),
                 agent_prefix: "corp/agents".into(),
@@ -3634,11 +3761,11 @@ pub(crate) mod tests {
             }
         );
         let plain = parse_args(&[]).unwrap();
-        let got = client_plan(&bounds, &plain).unwrap();
+        let got = client_plan(&bounds, &plain, None).unwrap();
         assert_eq!(got.persona, maknae_config::PersonaMode::Admin);
         assert_eq!(got.provider.output_tokens, None);
         bounds.agent_prefix = None;
-        let e = client_plan(&bounds, &args).unwrap_err();
+        let e = client_plan(&bounds, &args, None).unwrap_err();
         assert!(matches!(e, EnrollError::AgentPrefixMissing), "{e:?}");
         assert!(e.to_string().contains("agent_prefix"), "{e}");
     }
@@ -3883,6 +4010,44 @@ pub(crate) mod tests {
         }
     }
 
+    const OLD_STATE: &str = "approle_mount: m\nrole: r\nlive: []\npending: []\nretiring: []\n";
+    const OLD_RECORD: &str = "agent_id: hobi\naccount: hobi-svc\nuid: 990\napprole_mount: m\nrole_name: agent-hobi\nrole_id: r-1\nbind_cidrs: []\nrole: user\nsource: tpm2\n";
+
+    fn refused<T: std::fmt::Debug>(got: Result<T, EnrollError>) -> String {
+        match got {
+            Err(EnrollError::State(why)) => why,
+            other => panic!("expected a State refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_record_or_state_written_with_approle_mount_is_refused() {
+        assert_eq!(
+            refused(AgentState::parse(OLD_STATE)),
+            "agent enroll state: auth.type is missing"
+        );
+        assert_eq!(
+            refused(AgentRecord::parse(OLD_RECORD)),
+            "agent record: auth.type is missing"
+        );
+    }
+
+    #[test]
+    fn a_record_or_state_with_another_auth_type_is_refused() {
+        let state = state(&["a"], &[], &[]).to_yaml();
+        let record = record().to_yaml();
+        for (text, what) in [(&state, "agent enroll state"), (&record, "agent record")] {
+            let other = text.replace("type: approle", "type: userpass");
+            assert_ne!(&other, text, "{text}");
+            let want = format!("{what}: auth.type \"userpass\" is not \"approle\"");
+            let got = match what {
+                "agent record" => refused(AgentRecord::parse(&other)),
+                _ => refused(AgentState::parse(&other)),
+            };
+            assert_eq!(got, want);
+        }
+    }
+
     #[test]
     fn state_and_record_yaml_round_trip() {
         let s = state(&["a", "b"], &["p"], &["r1", "r2"]);
@@ -3900,10 +4065,10 @@ pub(crate) mod tests {
         for bad in [
             "",
             "- a\n",
-            "approle_mount: m\nrole: r\nlive: []\npending: []\n",
-            "approle_mount: m\nrole: r\nlive: x\npending: []\nretiring: []\n",
-            "approle_mount: m\nrole: r\nlive: [1]\npending: []\nretiring: []\n",
-            "approle_mount: [\n",
+            "auth:\n  type: approle\n  mount: m\nrole: r\nlive: []\npending: []\n",
+            "auth:\n  type: approle\n  mount: m\nrole: r\nlive: x\npending: []\nretiring: []\n",
+            "auth:\n  type: approle\n  mount: m\nrole: r\nlive: [1]\npending: []\nretiring: []\n",
+            "auth: [\n",
         ] {
             assert!(
                 matches!(AgentState::parse(bad), Err(EnrollError::State(_))),
@@ -3934,19 +4099,24 @@ pub(crate) mod tests {
             name: "ops".into(),
             home: std::path::PathBuf::from("/home/ops"),
         };
-        let text = crate::enroll::build_daemon_yaml(
-            "dev-01",
-            "/var/log/maknae/audit.jsonl",
-            false,
-            true,
-            None,
-            &op,
+        let text = crate::enroll::emit(
+            &crate::enroll::build_daemon_yaml(
+                None,
+                "dev-01",
+                "/var/log/maknae/audit.jsonl",
+                false,
+                true,
+                None,
+                &op,
+            )
+            .unwrap(),
         );
         let vault = || "https://v.example:8200".to_string();
+        let none = |_: &str| Ok(None);
         assert_eq!(
-            parse_host_enrollment(&text, vault()).unwrap(),
+            parse_host_enrollment(&text, &none, vault()).unwrap(),
             HostEnrollment {
-                vault_addr: "https://v.example:8200".into(),
+                vault_url: "https://v.example:8200".into(),
                 principal_uid: 1000,
                 trust_domain: "dev-01".into(),
                 agent_socket_path: PathBuf::from(if cfg!(target_os = "macos") {
@@ -3960,7 +4130,7 @@ pub(crate) mod tests {
         let moved = format!(
             "{text}transport:\n  agent_socket_path: /run/agents/a.sock\n  prompt_max_bytes: 262144\n"
         );
-        let got = parse_host_enrollment(&moved, vault()).unwrap();
+        let got = parse_host_enrollment(&moved, &none, vault()).unwrap();
         assert_eq!(
             (got.agent_socket_path, got.prompt_max_bytes),
             (PathBuf::from("/run/agents/a.sock"), 262_144)
@@ -3969,7 +4139,10 @@ pub(crate) mod tests {
             text.replace("deployment_id: dev-01", "deployment_id: Dev 01"),
             format!("{text}transport:\n  agent_socket_path: relative.sock\n"),
         ] {
-            assert!(parse_host_enrollment(&bad, vault()).is_err(), "{bad}");
+            assert!(
+                parse_host_enrollment(&bad, &none, vault()).is_err(),
+                "{bad}"
+            );
         }
         let no_principal = text.split("principal:").next().unwrap().to_string();
         assert!(!no_principal.contains("uid"));
@@ -3979,12 +4152,78 @@ pub(crate) mod tests {
         ] {
             assert!(
                 matches!(
-                    parse_host_enrollment(&missing, vault()),
+                    parse_host_enrollment(&missing, &none, vault()),
                     Err(EnrollError::HostNotEnrolled(_))
                 ),
                 "{missing}"
             );
         }
+    }
+
+    #[test]
+    fn an_agent_takes_the_hosts_transport_and_principal_as_maknaed_reads_them() {
+        let base = "core:\n  deployment_id: dev-01\nprincipal:\n  name: ops\n  uid: 1000\n\
+                    transport:\n  agent_socket_path: /run/base/a.sock\n  prompt_max_bytes: 262144\n";
+        let load = |t: &str| maknae_config::load_str(t).unwrap();
+        let config_d = |name: &str| -> Result<Option<Value>, EnrollError> {
+            Ok(match name {
+                "transport" => Some(load("agent_socket_path: /run/site/a.sock\n")),
+                "principal" => Some(load("name: site\nuid: 2000\n")),
+                _ => None,
+            })
+        };
+        let got = parse_host_enrollment(base, &config_d, "https://v.example:8200".into()).unwrap();
+        assert_eq!(got.agent_socket_path, PathBuf::from("/run/site/a.sock"));
+        assert_eq!(
+            got.prompt_max_bytes,
+            maknae_config::TransportConfig::default().prompt_max_bytes
+        );
+        assert_eq!(got.principal_uid, 2000);
+        let refused = |_: &str| -> Result<Option<Value>, EnrollError> {
+            Err(EnrollError::State("config.d refused".into()))
+        };
+        let e = parse_host_enrollment(base, &refused, "https://v.example:8200".into())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("config.d refused"), "{e}");
+    }
+
+    #[test]
+    fn a_kept_output_bound_the_new_window_cannot_hold_is_refused_naming_the_flag() {
+        let bounds = maknae_config::EgressBounds {
+            call_timeout_ms: maknae_config::DEFAULT_CALL_TIMEOUT_MS,
+            kv_mount: "maknae-kv".into(),
+            user_prefix: "maknae/users".into(),
+            agent_prefix: Some("maknae/agents".into()),
+            vault_url: "https://vault.example:8200".into(),
+        };
+        let mut prior = client_config();
+        prior.provider.output_tokens = Some(120_000);
+        let mut args = parse_args(&[]).unwrap();
+        args.context_tokens = Some(64_000);
+        let e = client_plan(&bounds, &args, Some(&prior))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("--output-tokens") && e.contains("agent.yaml"),
+            "{e}"
+        );
+        let args = parse_args(&["--output-tokens", "16000"]).unwrap();
+        assert_eq!(
+            client_plan(&bounds, &args, Some(&prior))
+                .unwrap()
+                .provider
+                .output_tokens,
+            Some(16_000)
+        );
+        let args = parse_args(&["--output-tokens", "125000"]).unwrap();
+        let e = client_plan(&bounds, &args, None).unwrap_err().to_string();
+        assert!(e.contains("--output-tokens"), "{e}");
+        let mut tiny = parse_args(&[]).unwrap();
+        tiny.context_tokens = Some(3_000);
+        assert!(client_plan(&bounds, &tiny, None).is_err());
+        prior.provider.output_tokens = Some(128_000 - 3_713);
+        assert!(client_plan(&bounds, &parse_args(&[]).unwrap(), Some(&prior)).is_ok());
     }
 
     #[cfg(target_os = "linux")]
@@ -6072,5 +6311,177 @@ pub(crate) mod tests {
             );
             assert!(loads(&agent).contains(&sealed(maknae_vault::AGENT_IDENTITY_KEY_CRED_NAME)));
         }
+    }
+
+    fn bounds_of_the_client() -> maknae_config::EgressBounds {
+        maknae_config::EgressBounds {
+            call_timeout_ms: maknae_config::DEFAULT_CALL_TIMEOUT_MS,
+            kv_mount: "maknae-kv".into(),
+            user_prefix: "maknae/users".into(),
+            agent_prefix: Some("maknae/agents".into()),
+            vault_url: "https://vault.example:8200".into(),
+        }
+    }
+
+    fn enrolled_as(
+        f: impl FnOnce(&mut maknae_config::AgentClientConfig),
+    ) -> maknae_config::AgentClientConfig {
+        let mut c = client_config();
+        f(&mut c);
+        c
+    }
+
+    #[test]
+    fn a_reenroll_without_persona_keeps_self() {
+        let prior = enrolled_as(|c| c.persona = maknae_config::PersonaMode::SelfAuthored);
+        let plan = client_plan(
+            &bounds_of_the_client(),
+            &parse_args(&[]).unwrap(),
+            Some(&prior),
+        );
+        assert_eq!(
+            plan.unwrap().persona,
+            maknae_config::PersonaMode::SelfAuthored
+        );
+    }
+
+    #[test]
+    fn a_given_flag_wins_over_the_agents_file() {
+        let prior = enrolled_as(|c| {
+            c.persona = maknae_config::PersonaMode::SelfAuthored;
+            c.provider.output_tokens = Some(32_000);
+            c.provider.context_tokens = 64_000;
+            c.provider.model = "gpt-old".into();
+            c.approle_mount = "site-approle".into();
+        });
+        let args = parse_args(&[
+            "--persona",
+            "admin",
+            "--output-tokens",
+            "8000",
+            "--approle-mount",
+            "flag-approle",
+        ])
+        .unwrap();
+        let plan = client_plan(&bounds_of_the_client(), &args, Some(&prior)).unwrap();
+        assert_eq!(plan.persona, maknae_config::PersonaMode::Admin);
+        assert_eq!(plan.provider.output_tokens, Some(8000));
+        assert_eq!(plan.provider.context_tokens, 128_000);
+        assert_eq!(plan.provider.model, "gpt-5.6");
+        assert_eq!(plan_mount(&args, Some(&prior)), "flag-approle");
+    }
+
+    #[test]
+    fn without_a_flag_the_agents_file_gives_output_tokens_and_the_mount() {
+        let prior = enrolled_as(|c| {
+            c.provider.output_tokens = Some(32_000);
+            c.approle_mount = "site-approle".into();
+        });
+        let args = parse_args(&[]).unwrap();
+        let plan = client_plan(&bounds_of_the_client(), &args, Some(&prior)).unwrap();
+        assert_eq!(plan.provider.output_tokens, Some(32_000));
+        assert_eq!(plan_mount(&args, Some(&prior)), "site-approle");
+    }
+
+    #[test]
+    fn a_removed_agent_enrolled_again_starts_from_defaults() {
+        let args = parse_args(&[]).unwrap();
+        let plan = client_plan(&bounds_of_the_client(), &args, None).unwrap();
+        assert_eq!(plan.persona, maknae_config::PersonaMode::Admin);
+        assert_eq!(plan.provider.output_tokens, None);
+        assert_eq!(plan_mount(&args, None), DEFAULT_AGENT_APPROLE_MOUNT);
+    }
+
+    #[test]
+    fn the_flags_that_fall_back_to_the_file_are_not_given_unless_given() {
+        let args = parse_args(&[]).unwrap();
+        assert!(args.persona.is_none() && args.output_tokens.is_none());
+        assert_eq!(args.approle_mount, None);
+    }
+
+    #[tokio::test]
+    async fn a_mount_from_the_agents_file_is_still_checked_against_the_record() {
+        let args = parse_args(&["--rotate"]).unwrap();
+        let on = |mount: &str| enrolled_as(|c| c.approle_mount = mount.into());
+        let fake = Fake::default();
+        let (r, s) = prior(&["a"], &[], &[]);
+        let mut p = plan(true);
+        p.mount = plan_mount(&args, Some(&on("site-approle")));
+        let e = enroll_agent(&fake, &p, &host(), Some(&r), s)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::AgentRekeyRefused { field, recorded, given, .. }
+                if *field == "auth.mount" && recorded == MOUNT && given == "site-approle"),
+            "{e:?}"
+        );
+        assert!(fake.log().is_empty());
+
+        let fake = Fake::default();
+        let (mut r, mut s) = prior(&["a"], &[], &[]);
+        r.approle_mount = "site-approle".into();
+        s.approle_mount = "site-approle".into();
+        p.mount = plan_mount(&args, Some(&on("site-approle")));
+        let got = enroll_agent(&fake, &p, &host(), Some(&r), s).await;
+        assert!(
+            !matches!(got, Err(EnrollError::AgentRekeyRefused { .. })),
+            "{got:?}"
+        );
+        assert_eq!(fake.scopes.borrow()[0].0, "site-approle");
+    }
+
+    #[tokio::test]
+    async fn every_key_of_agent_yaml_enroll_does_not_derive_is_kept() {
+        let kept = enrolled_as(|c| {
+            c.persona = maknae_config::PersonaMode::SelfAuthored;
+            c.provider.output_tokens = Some(32_000);
+        });
+        let args = parse_args(&["--rotate"]).unwrap();
+        let fake = Fake::default();
+        let (r, s) = prior(&["a"], &[], &[]);
+        let mut p = plan(true);
+        p.client = client_plan(&bounds_of_the_client(), &args, Some(&kept)).unwrap();
+        p.mount = plan_mount(&args, Some(&kept));
+        enroll_agent(&fake, &p, &host(), Some(&r), s).await.unwrap();
+        assert_eq!(fake.clients.borrow().as_slice(), [kept]);
+    }
+
+    #[test]
+    fn an_agent_yaml_that_does_not_parse_stops_enroll_by_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, anchor) = scratch_anchor("prior-client");
+        let id = AgentId::parse("hobi").unwrap();
+        let me = nix::unistd::geteuid().as_raw();
+        assert_eq!(read_client(&anchor, &id, me).unwrap(), None);
+        std::fs::create_dir(d.join("hobi")).unwrap();
+        let file = d.join("hobi").join(maknae_config::AGENT_CLIENT_FILE);
+        let put = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        };
+        put(&agent_client_yaml(&client_config()));
+        assert_eq!(
+            read_client(&anchor, &id, me).unwrap(),
+            Some(client_config())
+        );
+        let named = format!("{AGENTS_DIR}/hobi/{}", maknae_config::AGENT_CLIENT_FILE);
+        for bad in [
+            "agent_id: [unclosed\n".to_string(),
+            agent_client_yaml(&client_config()).replace("persona: admin", "persona: root"),
+            format!(
+                "{}approle_mount: old\n",
+                agent_client_yaml(&client_config())
+            ),
+        ] {
+            put(&bad);
+            let e = read_client(&anchor, &id, me).unwrap_err().to_string();
+            assert!(e.contains(&named), "{bad}: {e}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), bad);
+        }
+        put(&agent_client_yaml(&client_config()));
+        let e = read_client(&anchor, &id, me.wrapping_add(1))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(&named), "{e}");
     }
 }

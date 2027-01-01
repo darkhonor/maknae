@@ -406,9 +406,9 @@ fn whole(state: &State<Resource>) -> StandingDown {
     StandingDown::State(state.clone())
 }
 
-/// The CA's revocation list going out one part a turn.
+/// The kernel's revocation list going out one part a turn.
 pub(crate) struct Listing {
-    der: Arc<[u8]>,
+    bytes: Arc<[u8]>,
     next: u32,
 }
 
@@ -419,14 +419,14 @@ impl Listing {
         seen: &mut tokio::sync::watch::Receiver<u64>,
     ) -> Option<Self> {
         seen.borrow_and_update();
-        crl.der().map(|der| Self { der, next: 0 })
+        crl.bytes().map(|bytes| Self { bytes, next: 0 })
     }
 }
 
 /// The next part of the list going out; the list is done once its last part is taken.
 pub(crate) fn next_part(listing: &mut Option<Listing>) -> Option<CrlPart> {
     let going = listing.as_mut()?;
-    let part = CrlPart::of(&going.der, going.next);
+    let part = CrlPart::of(&going.bytes, going.next);
     going.next = going.next.saturating_add(1);
     if part.as_ref().is_none_or(|p| p.last) {
         *listing = None;

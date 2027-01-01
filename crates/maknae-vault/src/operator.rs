@@ -76,22 +76,53 @@ pub struct OperatorClient {
 }
 
 impl OperatorClient {
-    /// Build a token-authed client against `addr`, trusting `ca_path` as the Vault
+    /// Build a token-authed client against `url`, trusting `ca_path` as the Vault
     /// server's TLS CA. Mirrors `SecretsLogin`'s builder use
     /// (`secrets_login.rs`'s `VaultClientSettingsBuilder` block) minus the AppRole
     /// login step — the caller already holds a valid token (e.g. from their own
     /// `vault login`) and hands it straight in.
     pub fn new(
-        addr: &str,
+        url: &str,
         ca_path: &std::path::Path,
         token: MaknaeSecret,
     ) -> Result<Self, VaultError> {
+        Self::in_namespace(url, ca_path, &token, None)
+    }
+
+    /// As [`Self::new`], with every request carrying `X-Vault-Namespace` when `namespace` is
+    /// given.
+    pub fn in_namespace(
+        url: &str,
+        ca_path: &std::path::Path,
+        token: &MaknaeSecret,
+        namespace: Option<&str>,
+    ) -> Result<Self, VaultError> {
+        Self::preflight(url, namespace)?;
+        let pem = crate::read_storage(ca_path)?;
+        Self::trusting(url, ca_path, &pem, token, namespace)
+    }
+
+    fn preflight(url: &str, namespace: Option<&str>) -> Result<(), VaultError> {
+        if let Some(namespace) = namespace {
+            crate::transit::service_mount("Vault namespace", namespace)?;
+        }
         assert_fips_provider()?;
         // The same scheme guard as the two plane clients (self-review round 7
         // found this the one constructor without it): a plaintext address is
         // refused by NAME here, before the operator token and three SecretIDs
         // would ride it. vaultrs's `address()` setter unwraps a URL parse.
-        crate::config::validate_vault_addr(addr)?;
+        crate::config::validate_vault_url(url)
+    }
+
+    /// As [`Self::in_namespace`], trusting `pem`, the bytes read from `ca_path`.
+    pub fn trusting(
+        url: &str,
+        ca_path: &std::path::Path,
+        pem: &[u8],
+        token: &MaknaeSecret,
+        namespace: Option<&str>,
+    ) -> Result<Self, VaultError> {
+        Self::preflight(url, namespace)?;
         // A HARD per-request HTTP timeout on every Vault operation this client makes
         // during `maknae enroll` (role-id read, secret-id mint/destroy, CA-chain
         // fetch) — matches `secrets_login.rs`'s `login_settings` exactly (same
@@ -100,8 +131,8 @@ impl OperatorClient {
         // stalled LB) would otherwise wedge enroll indefinitely rather than
         // surfacing as an ordinary retryable/abortable error.
         let settings = VaultClientSettingsBuilder::default()
-            .address(addr)
-            .ca_certs(vec![ca_path.to_string_lossy().to_string()])
+            .address(url)
+            .ca_certs(Vec::new())
             .token(token.expose())
             // Stated, not defaulted (#240b self-review): vaultrs fills an unset
             // `verify` from VAULT_SKIP_VERIFY and turns verification OFF for
@@ -115,6 +146,7 @@ impl OperatorClient {
             // `secrets_login.rs`'s `login_settings` for why that one is a statement
             // against a feature change rather than a live control.
             .identity(None)
+            .namespace(namespace.map(str::to_string))
             .timeout(Some(std::time::Duration::from_secs(30)))
             .build()
             .map_err(|e| {
@@ -125,10 +157,11 @@ impl OperatorClient {
         })?;
         // #240b (codex review): same downgrade protection as the two planes'
         // clients — no redirects, HTTPS only, no proxy (`http.rs`).
-        crate::http::harden(
+        crate::http::harden_from(
             &mut inner,
-            addr,
+            url,
             ca_path,
+            pem,
             std::time::Duration::from_secs(30),
         )?;
         Ok(Self { inner })
@@ -324,6 +357,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     #[test]
@@ -486,6 +520,95 @@ mod tests {
               TTL expires, or until it is destroyed by that accessor"
             ]
         );
+    }
+
+    fn ca_file(stub: &crate::stub_vault::StubVault) -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &stub.ca_pem).unwrap();
+        file
+    }
+
+    #[tokio::test]
+    async fn every_request_names_the_namespace_when_one_is_given() {
+        let stub = crate::stub_vault::StubVault::start(|_, path| {
+            match path {
+            "/v1/auth/maknae-approle/role/maknaed/role-id" => {
+                (200, r#"{"request_id":"q","lease_id":"","renewable":false,"lease_duration":0,"data":{"role_id":"role-1"},"wrap_info":null,"warnings":null,"auth":null}"#.to_string())
+            }
+            _ => (404, "{}".to_string()),
+        }
+        });
+        let ca = ca_file(&stub);
+        let token = operator_token(Zeroizing::new("hvs.OP".into())).unwrap();
+        for namespace in [Some("team-a/maknae"), None] {
+            let client =
+                OperatorClient::in_namespace(&stub.url, ca.path(), &token, namespace).unwrap();
+            assert_eq!(
+                client
+                    .read_role_id("maknae-approle", "maknaed")
+                    .await
+                    .unwrap(),
+                "role-1"
+            );
+            let last = stub.received().pop().unwrap();
+            assert_eq!(
+                (last.path.as_str(), last.namespace.as_deref()),
+                ("/v1/auth/maknae-approle/role/maknaed/role-id", namespace)
+            );
+        }
+        assert_eq!(
+            stub.tokens_seen().last().map(|(_, t)| t.as_str()),
+            Some("hvs.OP")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_trusting_bytes_does_not_read_its_file_again() {
+        let stub = crate::stub_vault::StubVault::start(|_, path| {
+            match path {
+            "/v1/auth/maknae-approle/role/maknaed/role-id" => (200, r#"{"request_id":"q","lease_id":"","renewable":false,"lease_duration":0,"data":{"role_id":"role-1"},"wrap_info":null,"warnings":null,"auth":null}"#.to_string()),
+            _ => (404, "{}".to_string()),
+        }
+        });
+        let ca = ca_file(&stub);
+        let token = operator_token(Zeroizing::new("hvs.OP".into())).unwrap();
+        let junk = OperatorClient::trusting(&stub.url, ca.path(), b"SENTINEL", &token, None);
+        assert!(
+            matches!(&junk, Err(VaultError::Io { path, .. }) if path == ca.path()),
+            "{:?}",
+            junk.err()
+        );
+        std::fs::write(ca.path(), "SENTINEL").unwrap();
+        let client =
+            OperatorClient::trusting(&stub.url, ca.path(), stub.ca_pem.as_bytes(), &token, None)
+                .unwrap();
+        assert_eq!(
+            client
+                .read_role_id("maknae-approle", "maknaed")
+                .await
+                .unwrap(),
+            "role-1"
+        );
+    }
+
+    #[test]
+    fn a_namespace_that_is_not_a_vault_path_is_refused_before_any_request() {
+        maknae_crypto::init().unwrap();
+        let token = operator_token(Zeroizing::new("hvs.OP".into())).unwrap();
+        for bad in ["", "a b", "a\nb", "../x", "/lead"] {
+            assert!(
+                matches!(
+                    OperatorClient::in_namespace(
+                        "https://127.0.0.1:1",
+                        std::path::Path::new("/nonexistent/ca.pem"),
+                        &token,
+                        Some(bad),
+                    ),
+                    Err(VaultError::InvalidMount(_))
+                ),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

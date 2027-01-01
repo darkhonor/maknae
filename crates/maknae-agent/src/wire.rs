@@ -46,6 +46,7 @@ impl std::fmt::Debug for WireRead {
 /// `withheld` is set when the attempt failed before any write syscall and no
 /// stale result may be released.
 #[derive(Debug)]
+#[expect(clippy::large_enum_variant)]
 pub enum WireOutcome {
     Payload(Payload),
     WriteDone {

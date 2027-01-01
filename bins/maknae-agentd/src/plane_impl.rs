@@ -81,7 +81,7 @@ pub struct Assembly<'a> {
     pub client: Arc<PlaneClient>,
     pub login: Arc<SecretsLogin>,
     pub trust: Arc<ControlTrust>,
-    /// The CA's list the trust checks against, which the kernel's control session fills.
+    /// The kernel's revocation list the trust checks against, which its control session fills.
     pub crl: Arc<maknae_vault::Crl>,
     pub seal_key: maknae_seal::SealPublicKey,
     pub home: PathBuf,
@@ -343,11 +343,13 @@ pub fn issuer_trust(
     config_dir: &Path,
     owner: u32,
     from: &Path,
+    internal: maknae_crypto::Internal,
 ) -> Result<(Arc<ControlTrust>, Arc<maknae_vault::Crl>), String> {
     let ca = maknae_vault::load_owned_ca_pin_in(&config_dir.join("tls"), owner, from)
         .map_err(|e| e.to_string())?;
     let crl = maknae_vault::Crl::none();
-    let trust = ControlTrust::from_pin(&ca, Arc::clone(&crl)).map_err(|e| e.to_string())?;
+    let trust =
+        ControlTrust::from_pin(&ca, Arc::clone(&crl), internal).map_err(|e| e.to_string())?;
     Ok((trust, crl))
 }
 
@@ -369,7 +371,7 @@ mod tests {
     fn cfg() -> AgentClientConfig {
         AgentClientConfig {
             agent: AgentId::parse("hobi").unwrap(),
-            vault_addr: "https://vault.example:8200".into(),
+            vault_url: "https://vault.example:8200".into(),
             approle_mount: "maknae-agent-approle".into(),
             role_id: "role-uuid-1".into(),
             kv_mount: "maknae-kv".into(),
@@ -787,7 +789,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("tls")).unwrap();
         std::fs::write(dir.path().join("tls/vault-ca.crt"), &vault.ca_pem).unwrap();
         let mut cfg = cfg();
-        cfg.vault_addr = vault.addr.clone();
+        cfg.vault_url = vault.url.clone();
         let secret =
             maknae_io::MaknaeSecret::new(maknae_io::Zeroizing::new("sentinel-629-sid".into()))
                 .unwrap();
@@ -969,6 +971,38 @@ mod tests {
     }
 
     #[test]
+    fn the_agentd_anchors_under_the_setting_it_is_given() {
+        use std::os::unix::fs::PermissionsExt;
+        maknae_crypto::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tls = dir.path().join("tls");
+        std::fs::create_dir(&tls).unwrap();
+        std::fs::set_permissions(&tls, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let anchor =
+            maknae_vault::test_pki::TestCa::root_on(&maknae_crypto::rcgen::PKCS_ECDSA_P384_SHA384);
+        let pin = tls.join(maknae_vault::INT_CA_FILE);
+        std::fs::write(&pin, anchor.pem()).unwrap();
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let me = maknae_io::effective_uid();
+        let outside = maknae_crypto::Internal {
+            own_ca: false,
+            ..maknae_crypto::Internal::default()
+        };
+        assert!(issuer_trust(dir.path(), me, dir.path(), outside).is_ok());
+        assert_eq!(
+            issuer_trust(
+                dir.path(),
+                me,
+                dir.path(),
+                maknae_crypto::Internal::default()
+            )
+            .err()
+            .unwrap(),
+            maknae_vault::VaultError::ControlAnchor("ecdsa-p384-sha384".into()).to_string()
+        );
+    }
+
+    #[test]
     fn the_issuer_is_trusted_only_when_its_owners_from_the_root_given_down() {
         use std::os::unix::fs::PermissionsExt;
         maknae_crypto::init().unwrap();
@@ -981,8 +1015,11 @@ mod tests {
         std::fs::write(&pin, ca.pem()).unwrap();
         std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
         let me = maknae_io::effective_uid();
-        assert!(issuer_trust(dir.path(), me, dir.path()).is_ok());
-        let refused = issuer_trust(dir.path(), me + 1, dir.path()).err().unwrap();
+        let default = maknae_crypto::Internal::default();
+        assert!(issuer_trust(dir.path(), me, dir.path(), default).is_ok());
+        let refused = issuer_trust(dir.path(), me + 1, dir.path(), default)
+            .err()
+            .unwrap();
         assert!(
             refused.starts_with(&format!("the CA pin {} cannot be trusted", pin.display())),
             "{refused}"

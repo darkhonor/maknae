@@ -6,7 +6,7 @@ use maknae_loop::reconnect::{
     person_helper_socket, CommandStart, ReconnectingLauncher, StartHelper,
 };
 use maknae_vault::{
-    check_vault_addr, custody_for_store, custody_label, erase_user_token, observe_systemd_creds,
+    check_vault_url, custody_for_store, custody_label, erase_user_token, observe_systemd_creds,
     read_user_token, store_user_token, userpass_username_is_acceptable, vault_config_from_document,
     StoredToken, SystemdCreds, UserAuth, VaultApi, VaultConfig, VaultError, MAX_USERNAME_BYTES,
 };
@@ -60,7 +60,7 @@ fn session() -> Result<Session, String> {
 }
 
 fn vault_api(dir: &Path, vault: &VaultConfig) -> Result<VaultApi, String> {
-    VaultApi::new(&vault.addr, &dir.join("tls").join("vault-ca.crt")).map_err(|e| e.to_string())
+    VaultApi::new(&vault.url, &dir.join("tls").join("vault-ca.crt")).map_err(|e| e.to_string())
 }
 
 pub(crate) struct UserSession {
@@ -71,7 +71,7 @@ pub(crate) struct UserSession {
 
 pub(crate) fn usable_token(
     read: Result<StoredToken, VaultError>,
-    vault_addr: &str,
+    vault_url: &str,
     now: u64,
 ) -> Result<(MaknaeSecret, u64), String> {
     let stored = read.map_err(|e| match e {
@@ -80,7 +80,7 @@ pub(crate) fn usable_token(
     })?;
     let expires_at = stored.expires_at();
     let token = stored
-        .usable_at(vault_addr, now)
+        .usable_at(vault_url, now)
         .map_err(|e| e.to_string())?;
     Ok((token, expires_at))
 }
@@ -93,7 +93,7 @@ pub(crate) fn user_session(
     let api = vault_api(dir, &vault)?;
     let (token, expires_at) = usable_token(
         read_user_token(dir),
-        api.vault_addr(),
+        api.vault_url(),
         maknae_io::now_unix()?,
     )?;
     Ok(UserSession {
@@ -119,12 +119,12 @@ pub(crate) enum Previous {
 
 pub(crate) fn previous_token(
     read: Result<StoredToken, VaultError>,
-    vault_addr: &str,
+    vault_url: &str,
     now: u64,
 ) -> Previous {
     match read {
         Ok(old) if !old.revocable_at(now) => Previous::Nothing,
-        Ok(old) if !old.issued_by(vault_addr) => Previous::OtherVault(old.vault_addr().to_string()),
+        Ok(old) if !old.issued_by(vault_url) => Previous::OtherVault(old.vault_url().to_string()),
         Ok(old) => Previous::SameVault(old),
         Err(_) => Previous::Nothing,
     }
@@ -186,11 +186,11 @@ pub(crate) fn previous_note(
     let maybe = fate == PreviousFate::MaybeErased;
     match (previous, revoked) {
         (Previous::Nothing, _) => None,
-        (Previous::OtherVault(addr), _) if maybe => Some(format!(
-            "a token from a different Vault ({addr}) may have been erased here and was not revoked"
+        (Previous::OtherVault(url), _) if maybe => Some(format!(
+            "a token from a different Vault ({url}) may have been erased here and was not revoked"
         )),
-        (Previous::OtherVault(addr), _) => Some(format!(
-            "a token from a different Vault ({addr}) was erased here, not revoked"
+        (Previous::OtherVault(url), _) => Some(format!(
+            "a token from a different Vault ({url}) was erased here, not revoked"
         )),
         (Previous::SameVault(old), None) => Some(format!(
             "the previous token was not revoked{}; it expires on its own within {}",
@@ -479,7 +479,7 @@ async fn login() -> Result<String, Failure> {
     root_refusal(nix::unistd::geteuid().as_raw())?;
     let name = local_username()?;
     let s = session()?;
-    check_vault_addr(s.api.vault_addr()).map_err(|e| e.to_string())?;
+    check_vault_url(s.api.vault_url()).map_err(|e| e.to_string())?;
     let macos = cfg!(target_os = "macos");
     let creds = if macos {
         SystemdCreds::Absent
@@ -500,15 +500,14 @@ async fn login() -> Result<String, Failure> {
         .await
         .map_err(|e| e.to_string())?;
     drop(password);
-    let previous = previous_token(previous, s.api.vault_addr(), issued_before);
+    let previous = previous_token(previous, s.api.vault_url(), issued_before);
     let lease = login.lease.as_secs();
-    let stored =
-        StoredToken::from_login(login, issued_before, s.api.vault_addr()).map_err(|e| {
-            format!(
-                "{e}; the new token was not stored and stays valid at Vault for up to {}",
-                lifetime(lease)
-            )
-        })?;
+    let stored = StoredToken::from_login(login, issued_before, s.api.vault_url()).map_err(|e| {
+        format!(
+            "{e}; the new token was not stored and stays valid at Vault for up to {}",
+            lifetime(lease)
+        )
+    })?;
     let store = store_user_token(&custody, &stored);
     let steps = login_steps(store.is_ok(), &previous);
     let erased = if steps.erase_older {
@@ -593,8 +592,8 @@ pub(crate) fn logout_line(outcome: &LogoutOutcome) -> String {
             "maknae: logged out; the stored Vault token was unreadable ({why}), so it could not \
              be revoked; it was erased here and may stay valid at Vault until it expires"
         ),
-        LogoutOutcome::OtherVault(addr) => format!(
-            "maknae: logged out; the stored Vault token was issued by a different Vault ({addr}), \
+        LogoutOutcome::OtherVault(url) => format!(
+            "maknae: logged out; the stored Vault token was issued by a different Vault ({url}), \
              so it was erased here, not revoked; it may stay valid there until it expires"
         ),
         LogoutOutcome::Uncontacted { why, left_secs } => format!(
@@ -641,7 +640,7 @@ pub(crate) enum LogoutPlan {
 
 pub(crate) fn logout_plan(
     read: Result<StoredToken, VaultError>,
-    vault_addr: Result<&str, &str>,
+    vault_url: Result<&str, &str>,
     now: u64,
 ) -> LogoutPlan {
     match read {
@@ -654,8 +653,8 @@ pub(crate) fn logout_plan(
         Ok(stored) => {
             let lapsed = !stored.revocable_at(now);
             let left_secs = stored.expires_at().saturating_sub(now);
-            match vault_addr {
-                Ok(addr) if stored.issued_by(addr) => LogoutPlan::Revoke {
+            match vault_url {
+                Ok(url) if stored.issued_by(url) => LogoutPlan::Revoke {
                     stored,
                     left_secs,
                     lapsed,
@@ -665,7 +664,7 @@ pub(crate) fn logout_plan(
                     why: why.to_string(),
                     left_secs,
                 },
-                Ok(_) => LogoutPlan::OtherVault(stored.vault_addr().to_string()),
+                Ok(_) => LogoutPlan::OtherVault(stored.vault_url().to_string()),
             }
         }
     }
@@ -679,12 +678,12 @@ async fn logout() -> Result<LogoutOutcome, String> {
         Ok(_) => session(),
         Err(_) => Err(String::new()),
     };
-    let vault_addr = session.as_ref().map(|s| s.api.vault_addr());
-    let outcome = match logout_plan(read, vault_addr.map_err(String::as_str), now) {
+    let vault_url = session.as_ref().map(|s| s.api.vault_url());
+    let outcome = match logout_plan(read, vault_url.map_err(String::as_str), now) {
         LogoutPlan::NothingStored => LogoutOutcome::NothingStored,
         LogoutPlan::Expired => LogoutOutcome::Expired,
         LogoutPlan::Unreadable(why) => LogoutOutcome::Unreadable(why),
-        LogoutPlan::OtherVault(addr) => LogoutOutcome::OtherVault(addr),
+        LogoutPlan::OtherVault(url) => LogoutOutcome::OtherVault(url),
         LogoutPlan::Uncontacted { why, left_secs } => LogoutOutcome::Uncontacted { why, left_secs },
         LogoutPlan::Revoke {
             stored,
@@ -1084,7 +1083,7 @@ mod tests {
              so it could not be revoked; it was erased here and may stay valid at Vault until it expires"
         );
         assert_eq!(
-            logout_line(&LogoutOutcome::OtherVault(ADDR.into())),
+            logout_line(&LogoutOutcome::OtherVault(URL.into())),
             "maknae: logged out; the stored Vault token was issued by a different Vault \
              (https://vault.example:8200/v1/), so it was erased here, not revoked; it may stay \
              valid there until it expires"
@@ -1105,15 +1104,15 @@ mod tests {
             lease: std::time::Duration::from_secs(expires_at),
             renewable: true,
         };
-        StoredToken::from_login(login, 0, ADDR).unwrap()
+        StoredToken::from_login(login, 0, URL).unwrap()
     }
 
-    const ADDR: &str = "https://vault.example:8200/v1/";
+    const URL: &str = "https://vault.example:8200/v1/";
     const OTHER: &str = "https://vault.other:8200/v1/";
 
     #[test]
     fn logout_revokes_every_readable_token_and_says_whether_it_had_expired_locally() {
-        let here = Ok(ADDR);
+        let here = Ok(URL);
         assert!(matches!(
             logout_plan(Err(VaultError::TokenAbsent), here, 1_000),
             LogoutPlan::NothingStored
@@ -1227,7 +1226,7 @@ mod tests {
         for outcome in [
             LogoutOutcome::Expired,
             LogoutOutcome::Unreadable("x".into()),
-            LogoutOutcome::OtherVault(ADDR.into()),
+            LogoutOutcome::OtherVault(URL.into()),
             LogoutOutcome::NotRevoked {
                 why: "x".into(),
                 left_secs: 9,
@@ -1246,7 +1245,7 @@ mod tests {
     fn logout_never_sends_a_token_to_a_vault_that_did_not_issue_it() {
         assert!(matches!(
             logout_plan(Ok(stored(10_000)), Ok(OTHER), 1_000),
-            LogoutPlan::OtherVault(addr) if addr == ADDR
+            LogoutPlan::OtherVault(url) if url == URL
         ));
         assert!(matches!(
             logout_plan(Ok(stored(1_000)), Ok(OTHER), 1_000),
@@ -1265,15 +1264,15 @@ mod tests {
     #[test]
     fn login_revokes_only_a_live_previous_token_from_the_same_vault() {
         assert!(matches!(
-            previous_token(Ok(stored(10_000)), ADDR, 1_000),
+            previous_token(Ok(stored(10_000)), URL, 1_000),
             Previous::SameVault(old) if old.token().expose() == "hvs.plan"
         ));
         assert!(matches!(
             previous_token(Ok(stored(10_000)), OTHER, 1_000),
-            Previous::OtherVault(addr) if addr == ADDR
+            Previous::OtherVault(url) if url == URL
         ));
         assert!(matches!(
-            previous_token(Ok(stored(1_000)), ADDR, 1_000),
+            previous_token(Ok(stored(1_000)), URL, 1_000),
             Previous::Nothing
         ));
         assert!(matches!(
@@ -1286,7 +1285,7 @@ mod tests {
             VaultError::TokenUnreadable("x".into()),
         ] {
             assert!(matches!(
-                previous_token(Err(read), ADDR, 1_000),
+                previous_token(Err(read), URL, 1_000),
                 Previous::Nothing
             ));
         }
@@ -1294,30 +1293,30 @@ mod tests {
 
     #[test]
     fn a_cli_verb_uses_only_a_fresh_token_from_this_vault_and_otherwise_says_run_maknae_login() {
-        let (token, expires_at) = usable_token(Ok(stored(10_000)), ADDR, 1_000).unwrap();
+        let (token, expires_at) = usable_token(Ok(stored(10_000)), URL, 1_000).unwrap();
         assert!(token.expose() == "hvs.plan" && expires_at == 10_000);
         assert_eq!(
             usable_token(Ok(stored(10_000)), OTHER, 1_000).unwrap_err(),
-            VaultError::TokenOtherVault(ADDR.into()).to_string()
+            VaultError::TokenOtherVault(URL.into()).to_string()
         );
         assert_eq!(
-            usable_token(Ok(stored(1_030)), ADDR, 1_000).unwrap_err(),
+            usable_token(Ok(stored(1_030)), URL, 1_000).unwrap_err(),
             VaultError::TokenExpired.to_string()
         );
         let rows = [
-            (Err(VaultError::TokenAbsent), ADDR),
+            (Err(VaultError::TokenAbsent), URL),
             (
                 Err(VaultError::TokenUnreadable("keychain status -25293".into())),
-                ADDR,
+                URL,
             ),
-            (Err(VaultError::TokenRecord("no expiry")), ADDR),
+            (Err(VaultError::TokenRecord("no expiry")), URL),
             (
                 Err(VaultError::TokenStore(
                     "keychain open: status -25300".into(),
                 )),
-                ADDR,
+                URL,
             ),
-            (Ok(stored(1_030)), ADDR),
+            (Ok(stored(1_030)), URL),
             (Ok(stored(10_000)), OTHER),
         ];
         assert_eq!(
@@ -1325,14 +1324,14 @@ mod tests {
                 Err(VaultError::TokenStore(
                     "keychain open: status -25300".into()
                 )),
-                ADDR,
+                URL,
                 1_000
             )
             .unwrap_err(),
             "Vault token storage failed: keychain open: status -25300: run `maknae login`"
         );
-        for (read, addr) in rows {
-            let e = usable_token(read, addr, 1_000).unwrap_err();
+        for (read, url) in rows {
+            let e = usable_token(read, url, 1_000).unwrap_err();
             assert!(e.ends_with("run `maknae login`"), "{e}");
             assert!(!e.contains("hvs.plan"), "{e}");
         }
@@ -1398,7 +1397,7 @@ mod tests {
         for now in [1_000, 2_000] {
             assert!(
                 matches!(
-                    logout_plan(Ok(stored(1_000)), Ok(ADDR), now),
+                    logout_plan(Ok(stored(1_000)), Ok(URL), now),
                     LogoutPlan::Revoke {
                         left_secs: 0,
                         lapsed: true,
@@ -1429,7 +1428,7 @@ mod tests {
     fn each_login_note_says_what_happened_to_the_previous_and_new_tokens() {
         use PreviousFate::{Erased, MaybeErased};
         let same = Previous::SameVault(stored(6_399));
-        let other = Previous::OtherVault(ADDR.into());
+        let other = Previous::OtherVault(URL.into());
         let failed = || {
             Some(Revocation::Failed(
                 "Vault revoke-self failed: x".to_string(),

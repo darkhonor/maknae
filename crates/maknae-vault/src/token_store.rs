@@ -314,10 +314,10 @@ mod tests {
             lease: Duration::from_secs(expires_at),
             renewable: true,
         };
-        StoredToken::from_login(login, 0, ADDR).unwrap()
+        StoredToken::from_login(login, 0, URL).unwrap()
     }
 
-    const ADDR: &str = "https://vault.example:8200/v1/";
+    const URL: &str = "https://vault.example:8200/v1/";
 
     fn residual(d: &Path) -> TokenCustody {
         TokenCustody::Residual(d.join(TOKEN_RESIDUAL_FILE))
@@ -421,18 +421,18 @@ mod tests {
         store_user_token(&residual(d.path()), &stored("hvs.r", 10_000)).unwrap();
         assert!(
             read_user_token(d.path())
-                .and_then(|t| t.usable_at(ADDR, 0))
+                .and_then(|t| t.usable_at(URL, 0))
                 .unwrap()
                 .expose()
                 == "hvs.r"
         );
         assert!(matches!(
-            read_user_token(d.path()).and_then(|t| t.usable_at(ADDR, 10_000)),
+            read_user_token(d.path()).and_then(|t| t.usable_at(URL, 10_000)),
             Err(VaultError::TokenExpired)
         ));
         assert!(matches!(
             read_user_token(d.path()).and_then(|t| t.usable_at("https://vault.other:8200/v1/", 0)),
-            Err(VaultError::TokenOtherVault(a)) if a == ADDR
+            Err(VaultError::TokenOtherVault(a)) if a == URL
         ));
         assert!(!erase_user_token(d.path(), Some(&residual(d.path()))).unwrap());
         assert!(erase_user_token(d.path(), None).unwrap());

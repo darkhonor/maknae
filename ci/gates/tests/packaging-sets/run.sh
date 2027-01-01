@@ -133,7 +133,7 @@ for line in "Sockets=maknae-egress.socket maknae-egress-control.socket" \
 done
 grep -q 'secret-id' "$ct/maknae-egress.service" && bad "maknae-egress.service loads a SecretID: a host that does not mint has none" \
   || ok "maknae-egress.service loads no SecretID; enroll's drop-in adds it where minting is configured"
-for line in Type=oneshot RemainAfterExit=yes "ExecStart=/usr/bin/maknae first-start" After=tpm2.target; do
+for line in Type=oneshot RemainAfterExit=yes "ExecStart=/usr/bin/maknae first-start" SuccessExitStatus=10 After=tpm2.target; do
   key "$ct/maknae-first-start.service" "$line"
 done
 grep -q '^Wants=' "$ct/maknae-first-start.service" && bad "maknae-first-start.service pulls a unit in" || ok "maknae-first-start.service pulls in nothing, tpm2.target included"
@@ -223,7 +223,8 @@ requirements "$scratch/requirements.md" >/dev/null && bad "a requirements page w
 [ -e "$lt/deb/maknae-tool-run-crun.conf" ] && bad "deb/maknae-tool-run-crun.conf still exists" || ok "no Debian runner drop-in"
 px="$repo/packaging/deb/apparmor/usr.bin.maknae-proxy"
 for line in '@{PROC}/@{pid}/net/' '@{PROC}/@{pid}/net/tcp' '@{PROC}/@{pid}/net/tcp6' \
-    '/etc/maknae/proxy/' '/etc/maknae/proxy/**' '@{run}/credentials/maknae-proxy.service/' '@{run}/credentials/maknae-proxy.service/**'; do
+    '/etc/maknae/proxy/' '/etc/maknae/proxy/**' '/etc/maknae-external/' '/etc/maknae-external/external.yaml' \
+    '@{run}/credentials/maknae-proxy.service/' '@{run}/credentials/maknae-proxy.service/**'; do
   awk '{$1=$1};1' "$px" | grep -qxF "$line r," \
     && ok "the proxy's profile reads $line" || bad "$px does not grant '$line r'"
 done

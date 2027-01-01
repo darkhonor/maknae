@@ -10,7 +10,7 @@
 //! assurance" T1 line-drawing rule.
 
 pub use maknae_config::{PostureMarker, MECHANISM_KEYCHAIN, MECHANISM_TPM2};
-use maknae_vault::IssuerKeySource;
+use maknae_vault::{DaemonSecretSource, IssuerKeySource};
 use std::path::{Path, PathBuf};
 
 /// Where the issuer key comes from (named `CredentialSource`, NOT `Source` — `run.rs` already
@@ -26,6 +26,15 @@ impl From<&IssuerKeySource> for CredentialSource {
         match source {
             IssuerKeySource::CredentialsDirectory(_) => CredentialSource::CredentialsDirectory,
             IssuerKeySource::Keychain(_) => CredentialSource::Keychain,
+        }
+    }
+}
+
+impl From<&DaemonSecretSource> for CredentialSource {
+    fn from(source: &DaemonSecretSource) -> Self {
+        match source {
+            DaemonSecretSource::CredentialsDirectory(_) => CredentialSource::CredentialsDirectory,
+            DaemonSecretSource::Keychain(_) => CredentialSource::Keychain,
         }
     }
 }
@@ -65,6 +74,25 @@ pub fn boot_reason(plane_key: &str, source: CredentialSource) -> String {
         "internal issuer key custody recorded: {}; plane key: {plane_key}",
         source.as_str()
     )
+}
+
+/// [`boot_reason`] when Vault is the internal CA: what is held is `maknaed`'s Vault SecretID.
+pub fn secret_id_reason(plane_key: &str, source: CredentialSource) -> String {
+    format!(
+        "Vault SecretID custody recorded: {}; plane key: {plane_key}",
+        source.as_str()
+    )
+}
+
+/// The file a posture marker must name for `source`: the sealed SecretID `maknae enroll` writes,
+/// or the keychain pointer.
+pub fn expected_secret_id_target(source: &DaemonSecretSource, config_dir: &Path) -> PathBuf {
+    match source {
+        DaemonSecretSource::CredentialsDirectory(_) => {
+            maknae_vault::daemon_sealed_credential(config_dir)
+        }
+        DaemonSecretSource::Keychain(pointer) => pointer.clone(),
+    }
 }
 
 /// The file a posture marker must name for `source`: the sealed issuer key first start writes,
@@ -350,6 +378,67 @@ mod tests {
                 &target.to_string_lossy()
             ),
             Posture::HrotSealed
+        );
+    }
+
+    #[test]
+    fn with_vault_the_custody_is_maknaeds_secret_id_its_credential_or_its_pointer() {
+        let etc = Path::new("/etc/maknae");
+        assert_eq!(
+            secret_id_reason("ml-dsa-87", CredentialSource::CredentialsDirectory),
+            "Vault SecretID custody recorded: systemd credential; plane key: ml-dsa-87"
+        );
+        assert_eq!(
+            secret_id_reason("ml-dsa-87", CredentialSource::Keychain),
+            "Vault SecretID custody recorded: keychain item; plane key: ml-dsa-87"
+        );
+        let sealed =
+            maknae_vault::resolve_daemon_secret_source(Some(Path::new("/run/c")), etc).unwrap();
+        assert_eq!(
+            CredentialSource::from(&sealed),
+            CredentialSource::CredentialsDirectory
+        );
+        assert_eq!(
+            expected_secret_id_target(&sealed, etc),
+            Path::new("/etc/maknae/private/maknaed-secret-id.cred")
+        );
+        let keychain =
+            maknae_vault::DaemonSecretSource::Keychain(maknae_vault::daemon_keychain_pointer(etc));
+        assert_eq!(
+            CredentialSource::from(&keychain),
+            CredentialSource::Keychain
+        );
+        assert_eq!(
+            expected_secret_id_target(&keychain, etc),
+            Path::new("/etc/maknae/private/maknaed-secret-id.keychain")
+        );
+        let marker = PostureMarker {
+            mechanism: MECHANISM_TPM2.into(),
+            target: "/etc/maknae/private/maknaed-secret-id.cred".into(),
+            timestamp: "2026-08-12T00:00:00.000Z".into(),
+        };
+        let target = expected_secret_id_target(&sealed, etc);
+        assert_eq!(
+            determine(
+                CredentialSource::from(&sealed),
+                Some(&marker),
+                &target.to_string_lossy()
+            ),
+            Posture::HrotSealed
+        );
+        assert_eq!(
+            determine(
+                CredentialSource::from(&sealed),
+                Some(&marker),
+                &expected_target(
+                    &maknae_vault::resolve_issuer_key_source(Some(Path::new("/run/c")), etc)
+                        .unwrap(),
+                    etc
+                )
+                .to_string_lossy()
+            ),
+            Posture::Unverified,
+            "a marker naming the SecretID does not vouch for the issuer key"
         );
     }
 }

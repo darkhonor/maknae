@@ -12,7 +12,7 @@ The single-user path passed on Rocky 10.2 and on macOS 26.6.2 with a Developer I
 - **Or a Mac on Apple Silicon** with the **Developer ID-signed** Maknae `.pkg` installed (`sudo installer -pkg Maknae-<version>-arm64.pkg -target /`). The release workflow's package is ad-hoc signed. The repository documents no signed-build procedure, and no signed release exists yet; [packaging/macos/README.md](../packaging/macos/README.md#building-a-signed-package) *Building a signed package* states what such a build requires.
   - **What enroll checks.** Enroll refuses unless `maknae`, `maknaed` and `maknae-egress` are root-installed and signed with Developer ID by one team, with Hardened Runtime and no entitlements (ADR-0018 decision 6).
   - **The development-build refusals.** A `maknae` built with `cargo` and run from your own `target/` directory is refused first, at the root-install check: enroll prints `Enrollment preflight check failed`, then `Enrollment failed: <path> could be replaced by a non-root user (…); the keychain item would trust whatever sits there`. An installed ad-hoc package passes that check and is refused at the Developer ID check, on `maknae` itself: enroll prints `Enrollment preflight check failed`, then `Enrollment failed: /usr/local/bin/maknae is not a Developer ID release build of this team (no team identifier); the keychain item would trust it (ADR-0018 decision 6)`.
-- **A Vault holding Maknae's objects** (the userpass mount, the KV v2 mount, the `maknae-user` policy, and a userpass user and entity per person; `deploy/vault-pki` is one way to create them), and an administrator Vault token that may set user passwords. Vault issues no certificate: the host's own certificate authority, made by `maknae first-start` when the package is installed or the host boots, signs every component's ([runbook Chapter 1](runbook.md#chapter-1--the-hosts-certificate-authority-maknae-first-start)). The defaults this walkthrough uses are `deploy/vault-pki`'s: the userpass mount `maknae-userpass`, the KV v2 mount `maknae-kv`, and each user's keys under `maknae/users/<username>/`. If your Vault uses other names, use yours everywhere below.
+- **A Vault holding Maknae's objects** (the userpass mount, the KV v2 mount, the `maknae-user` policy, and a userpass user and entity per person; `deploy/vault-pki` is one way to create them), and an administrator Vault token that may set user passwords. Vault issues no certificate unless the site chooses it as the internal CA ([configuration, 6.10](configuration.md#610-the-tls-section)): by default the host's own certificate authority, made by `maknae first-start` when the package is installed or the host boots, signs every component's ([runbook Chapter 1](runbook.md#chapter-1--the-hosts-certificate-authority-maknae-first-start)). The defaults this walkthrough uses are `deploy/vault-pki`'s: the userpass mount `maknae-userpass`, the KV v2 mount `maknae-kv`, and each user's keys under `maknae/users/<username>/`. If your Vault uses other names, use yours everywhere below.
 - **The `vault` CLI** on the host, for the administrator's step 1 and each user's step U2.
 - **An API key** for an OpenAI-compatible endpoint. Each user stores their own.
 
@@ -57,7 +57,7 @@ To check the password without replacing your administrator token: `vault login -
 ```bash
 sudo maknae enroll \
   --deployment-id <id> \
-  --vault-addr https://<vault-host>:8200 \
+  --vault-url https://<vault-host>:8200 \
   --vault-ca /path/to/vault-ca.pem
 ```
 
@@ -71,7 +71,7 @@ Three flags name the Vault layout, and each **must equal** what your Vault holds
 | `--kv-mount` | `maknae-kv` | the KV v2 mount (`kv_mount_path`) |
 | `--user-prefix` | `maknae/users` | the prefix of the users' key paths (`user_prefix`) |
 
-Enroll writes `--kv-mount` and `--user-prefix` into `/etc/maknae/egress-bounds.yaml` (`root:root 0644`), and all three into the `vault` block of your own `~/.maknae/maknae.yaml`. You do not write `egress-bounds.yaml` by hand, except to add the optional `call_timeout_ms` for a slow self-hosted model (`docs/configuration.md` §6.1.3); the next enroll drops it again (#525).
+Enroll writes `--kv-mount` and `--user-prefix` into `/etc/maknae/egress-bounds.yaml` (`root:root 0644`), and all three into the `vault` block of your own `~/.maknae/maknae.yaml`. A later enroll without a flag keeps the value those files hold, and uses the default only where they hold none. You do not write `egress-bounds.yaml` by hand, except to add the optional `call_timeout_ms` for a slow self-hosted model (`docs/configuration.md` §6.1.3), which a re-enroll keeps.
 
 First start generated the Egress Daemon's sealing key pair and published the public key, `seal.pub`, where every user's CLI reads it: `/etc/pki/maknae/seal.pub` on the Red Hat family, `/etc/ssl/maknae/seal.pub` on the Debian family, and `/Library/Application Support/Maknae/pki/seal.pub` on macOS. Enroll keeps the pair. With `--rotate-seal-key` it replaces it and prints:
 
@@ -112,7 +112,7 @@ sudo chmod 0640 /etc/maknae/config.d/10-provider.yaml
 - **`reasoning_effort`** is optional. Some models need it: `gpt-5.6-luna` refuses the agent's tools unless it is `none`. Leave it out if your model does not need it.
 - **No key goes in this file.** A field named like a key (`api_key`, `token`, `secret` and others) refuses boot. Each user's key lives in Vault under their own login (step U2).
 - **Root owns this file** on purpose. The agent runs as the user, so a user cannot redirect where their content goes by editing their own files.
-- **The daemon's prompt cap**, `transport.prompt_max_bytes` in `/etc/maknae/maknae.yaml`, defaults to 1 MiB. That carries a context window of up to about 174,000 tokens. For a larger window, raise it to `context_tokens × 6` (at most 16 MiB), where `context_tokens` is what users declare in step U3. `sudo maknae enroll` rewrites this file, so after any re-enroll, set it again.
+- **The daemon's prompt cap**, `transport.prompt_max_bytes` in `/etc/maknae/maknae.yaml`, defaults to 1 MiB. That carries a context window of up to about 174,000 tokens. For a larger window, raise it to `context_tokens × 6` (at most 16 MiB), where `context_tokens` is what users declare in step U3. A re-enroll keeps it.
 - **On macOS, `/etc/maknae/maknae.yaml` already has a `transport:` block:** enroll writes `transport.socket_path` there. If you raise `transport.prompt_max_bytes` here, add it under that existing block, not as a second `transport:` key — a repeated top-level key refuses the whole file to load with `duplicate config key 'transport' at LINE:COL`, and `maknaed` restarts every 5 s without starting.
 
 ### 4. Allow the prompt
@@ -360,7 +360,7 @@ The token lasts as long as the userpass user's `token_ttl` (8 hours, with a 24-h
 You store two secrets here: your provider's API key and, if you will task an agent on a GitHub forge, your forge token. You store your own key, with your own Vault login. In the shell you will use, point the `vault` CLI at the same Vault and CA your Maknae configuration uses; without these it talks to `https://127.0.0.1:8200` and trusts the system store:
 
 ```bash
-export VAULT_ADDR=https://<vault-host>:8200        # vault.addr from ~/.maknae/maknae.yaml
+export VAULT_ADDR=https://<vault-host>:8200        # vault.url from ~/.maknae/maknae.yaml
 export VAULT_CACERT=~/.maknae/tls/vault-ca.crt
 ```
 
@@ -613,12 +613,12 @@ A connection that fails without any answer from the provider is not in this tabl
 ```bash
 sudo maknae enroll \
   --deployment-id <id> \
-  --vault-addr https://<vault-host>:8200 \
+  --vault-url https://<vault-host>:8200 \
   --vault-ca /path/to/vault-ca.pem \
   --rotate-seal-key
 ```
 
-Then restart the Egress Daemon with the command enroll prints; until then every turn is refused with `OpenFailed(Seal)`. A re-enroll also rewrites the root `maknae.yaml` (set any raised `transport.prompt_max_bytes` again) and rewrites the `vault` block of your own `~/.maknae/maknae.yaml`. It does not touch `providers.yaml` or any other user's files.
+Then restart the Egress Daemon with the command enroll prints; until then every turn is refused with `OpenFailed(Seal)`. A re-enroll keeps the settings in the root `maknae.yaml`, `egress-bounds.yaml` and your own `~/.maknae/maknae.yaml`, but not their comments ([runbook step 3](runbook.md#3-enroll)). It does not touch `providers.yaml` or any other user's files.
 
 ## On macOS
 

@@ -101,8 +101,8 @@ pub const BOARD_UNSEEN_REPLY_STAGES: u64 = 1;
 /// was open.
 pub const NOTICE_ACKNOWLEDGE_REPLY_STAGES: u64 = 2;
 /// The bounded stages `admin.cert.revoke` passes through beyond a control frame's: the save of
-/// the revocation, the record of the kernel's new leaf when the serial was its own, its
-/// `cert.revoke` record, and the record that a step did not complete.
+/// the revocation, its `cert.revoke` record, the wait for the kernel's new leaf when the serial
+/// was its own, and the record that a step did not complete.
 pub const CERT_REVOKE_REPLY_STAGES: u64 = 4;
 /// The bounded stages `admin.baseline.accept` passes through in sequence.
 pub const BASELINE_ACCEPT_REPLY_STAGES: u64 = 11;

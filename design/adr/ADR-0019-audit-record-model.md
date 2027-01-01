@@ -463,7 +463,7 @@ Dated as-built amendment; rides [#775](https://github.com/darkhonor/maknae/issue
 Dated as-built amendment. Four statements.
 
 **1. `cert.issue`.** Event `cert`, action `cert.issue`, one record for every leaf the kernel issues and for every request on the issue socket refused after the handshake. The kernel's own leaf, at start and at each rotation, has one too.
-- A permit: reason `issued: serial <hex>, not after <unix>`, the identity name as the object, the leaf's SAN in `plane_uri_san`, posture `authorized`.
+- A permit: reason `issued: serial <hex>, not after <unix>`, the identity name as the object, the leaf's SAN in `plane_uri_san`, posture `authorized`. *(Corrected 2027-01-01: the reason is `issued: serial <hex>, not after <unix>, by <CA>`, the CA `maknae` or, with Vault on the internal side, `vault <url>/<pki_mount>`.)*
 - A deny: reason `refused: <refusal>; peer context <context>`, or `; no peer context` where the socket reported none, the claimed name as the object when the request named one, posture `unauthorized`. The refusals are `request`, `unknown-name`, `not-enrolled`, `not-registered`, `peer`, `proof`, `leaf-limit` and `issuer`.
 - A leaf whose record cannot be appended is not issued and not held.
 
@@ -474,4 +474,4 @@ Dated as-built amendment. Four statements.
 - By an administrator: `revoked: serial <hex>, until <unix>; by admin uid <uid>; it is listed`. A save that is not confirmed adds `; its save is not confirmed: <why>` before it, and a list that is not installed puts `; no list naming it is installed: <why>` in place of `; it is listed`. When the serial was the kernel's own leaf it adds `; it was the kernel's own leaf, and the kernel made itself a new one`, or `, and no new one could be made: <why>`. The administrator's own `admin.cert.revoke` request is a request record like any admin verb's, `deny` when a step did not complete.
 - A revocation record that cannot be appended is kept, journalled, and tried again after each policy reload or live change and at stop.
 
-**4. The boot posture record.** Its reason is `internal issuer key custody recorded: <systemd credential|keychain item>; plane key: ml-dsa-87`. The postures are `hrot_sealed`, `code_bound` and `unverified`; `plaintext_degraded` is removed.
+**4. The boot posture record.** Its reason is `internal issuer key custody recorded: <systemd credential|keychain item>; plane key: ml-dsa-87`. The postures are `hrot_sealed`, `code_bound` and `unverified`; `plaintext_degraded` is removed. *(Corrected 2027-01-01: with Vault on the internal side, the reason is `Vault SecretID custody recorded: <systemd credential|keychain item>; plane key: ml-dsa-87`, and the posture marker it is compared with names `maknaed`'s sealed SecretID or its keychain pointer.)*

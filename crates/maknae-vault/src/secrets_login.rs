@@ -2,7 +2,7 @@
 //! renewal and re-login, and its revoke. It holds no certificate; the agent's leaf is its
 //! `PlaneClient`'s, so either can be lost without the other.
 use crate::auth::{AppRoleAuth, LoginRefusal};
-use crate::{validate_vault_addr, VaultApi, VaultError, WrappedSecret};
+use crate::{validate_vault_url, VaultApi, VaultError, WrappedSecret};
 use maknae_crypto::assert_fips_provider;
 use maknae_io::MaknaeSecret;
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ pub const PLANE_SHUTDOWN_BOUND: std::time::Duration = PLANE_HTTP_TIMEOUT.saturat
 pub struct AgentLogin {
     /// Holds `tls/vault-ca.crt`.
     pub config_dir: PathBuf,
-    pub addr: String,
+    pub url: String,
     pub approle_mount: String,
     pub role_id: String,
 }
@@ -37,7 +37,7 @@ impl AgentLogin {
     pub fn from_client(config_dir: &Path, cfg: &maknae_config::AgentClientConfig) -> AgentLogin {
         AgentLogin {
             config_dir: config_dir.to_path_buf(),
-            addr: cfg.vault_addr.clone(),
+            url: cfg.vault_url.clone(),
             approle_mount: cfg.approle_mount.clone(),
             role_id: cfg.role_id.clone(),
         }
@@ -76,7 +76,7 @@ impl Superseded {
     /// Revokes each held token by its own value; only Vault's confirmation or the token's
     /// own tracked expiry releases it. Any refusal, a 403 included (a bound CIDR or a policy
     /// change answers 403 to a live token), keeps it. Returns the last failure, journalled.
-    async fn revoke(&self, addr: &str, vault_ca: &Path) -> Result<(), String> {
+    async fn revoke(&self, url: &str, vault_ca: &Path) -> Result<(), String> {
         let held: Vec<MaknaeSecret> = {
             let mut tokens = self.tokens();
             tokens.retain(|h| !h.lapsed());
@@ -90,7 +90,7 @@ impl Superseded {
             return Ok(());
         }
         let mut failed = Ok(());
-        let api = match VaultApi::new(addr, vault_ca) {
+        let api = match VaultApi::new(url, vault_ca) {
             Ok(api) => api,
             Err(e) => {
                 eprintln!(
@@ -252,9 +252,9 @@ impl TokenSlot {
     }
 }
 
-fn login_settings(addr: &str, vault_ca: &Path) -> Result<VaultClientSettings, VaultError> {
+fn login_settings(url: &str, vault_ca: &Path) -> Result<VaultClientSettings, VaultError> {
     VaultClientSettingsBuilder::default()
-        .address(addr)
+        .address(url)
         .ca_certs(vec![vault_ca.to_string_lossy().to_string()])
         // Stated, not defaulted: vaultrs fills an unset `verify` from VAULT_SKIP_VERIFY,
         // and `harden()` keeps vaultrs's token middleware. The env defaults are `env.rs`'s.
@@ -271,7 +271,7 @@ fn login_settings(addr: &str, vault_ca: &Path) -> Result<VaultClientSettings, Va
 pub struct SecretsLogin {
     auth: AppRoleAuth,
     client: Mutex<VaultClient>,
-    vault_addr: String,
+    vault_url: String,
     vault_ca: PathBuf,
     token: TokenSlot,
     superseded: Superseded,
@@ -283,17 +283,17 @@ impl SecretsLogin {
     /// The agent's login on its own AppRole mount, trusting `tls/vault-ca.crt` alone.
     pub fn for_agent(login: &AgentLogin, secret_id: MaknaeSecret) -> Result<Self, VaultError> {
         assert_fips_provider()?;
-        validate_vault_addr(&login.addr)?;
+        validate_vault_url(&login.url)?;
         maknae_config::mount_path_is_acceptable(&login.approle_mount)
-            .map_err(|why| VaultError::InvalidMount(format!("agent approle_mount {why}")))?;
+            .map_err(|why| VaultError::InvalidMount(format!("agent vault.auth.mount {why}")))?;
         if login.role_id.trim().is_empty() {
             return Err(VaultError::ConfigShape {
-                key: "role_id",
+                key: "vault.auth.role_id",
                 want: "a non-empty AppRole RoleID",
             });
         }
         let vault_ca = login.config_dir.join("tls").join("vault-ca.crt");
-        let settings = login_settings(&login.addr, &vault_ca)?;
+        let settings = login_settings(&login.url, &vault_ca)?;
         let mut client = VaultClient::new(settings).map_err(|e| {
             VaultError::Auth(format!("vault client: {}", crate::vault_error_text(&e)))
         })?;
@@ -307,7 +307,7 @@ impl SecretsLogin {
                 approle_mount: login.approle_mount.clone(),
             },
             client: Mutex::new(client),
-            vault_addr: login.addr.clone(),
+            vault_url: login.url.clone(),
             vault_ca,
             token: TokenSlot::default(),
             superseded: Superseded::default(),
@@ -356,7 +356,7 @@ impl SecretsLogin {
             let held = client.settings.token.as_str();
             crate::user_token(crate::secret_source::exact_text(held))?
         };
-        VaultApi::new(&self.vault_addr, &self.vault_ca)?
+        VaultApi::new(&self.vault_url, &self.vault_ca)?
             .read_wrapped(&token, kv_mount, secret_path, wrap_ttl)
             .await
     }
@@ -372,7 +372,7 @@ impl SecretsLogin {
         let revokes = async {
             tokio::join!(
                 self.revoke_current(),
-                self.superseded.revoke(&self.vault_addr, &self.vault_ca)
+                self.superseded.revoke(&self.vault_url, &self.vault_ca)
             )
         };
         let Ok((current, _)) = tokio::time::timeout(bound, revokes).await else {
@@ -459,7 +459,7 @@ impl SecretsLogin {
     /// True once no token a login replaced is left unrevoked.
     pub(crate) async fn revoke_superseded(&self) -> bool {
         self.superseded
-            .revoke(&self.vault_addr, &self.vault_ca)
+            .revoke(&self.vault_url, &self.vault_ca)
             .await
             .is_ok()
     }
@@ -516,10 +516,10 @@ mod tests {
         dir
     }
 
-    fn agent_login(dir: &Path, addr: &str) -> AgentLogin {
+    fn agent_login(dir: &Path, url: &str) -> AgentLogin {
         AgentLogin {
             config_dir: dir.to_path_buf(),
-            addr: addr.to_string(),
+            url: url.to_string(),
             approle_mount: "agents-approle-sentinel".to_string(),
             role_id: "agent-role-id-sentinel".to_string(),
         }
@@ -663,12 +663,12 @@ mod tests {
 
     #[test]
     fn an_agent_login_is_its_client_files_vault_fields() {
-        let text = "agent_id: hobi\nvault:\n  addr: https://vault.example:8200\n  approle_mount: maknae-agent-approle\n  role_id: role-uuid-1\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ntrust_domain: maknae.example\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 262144\nprovider:\n  provider: openai\n  model: gpt-5.6\n  key:\n    subpath: openai/hobi\n    field: api_key\n  context_tokens: 128000\n";
+        let text = "agent_id: hobi\nvault:\n  url: https://vault.example:8200\n  auth:\n    type: approle\n    mount: maknae-agent-approle\n    role_id: role-uuid-1\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ndeployment_id: maknae.example\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 262144\nprovider:\n  provider: openai\n  model: gpt-5.6\n  key:\n    subpath: openai/hobi\n    field: api_key\n  context_tokens: 128000\n";
         let hobi = maknae_config::AgentId::parse("hobi").unwrap();
         let cfg = maknae_config::parse_agent_client(&hobi, text).unwrap();
         let login = AgentLogin::from_client(Path::new("/etc/maknae"), &cfg);
         assert_eq!(login.config_dir, Path::new("/etc/maknae"));
-        assert_eq!(login.addr, "https://vault.example:8200");
+        assert_eq!(login.url, "https://vault.example:8200");
         assert_eq!(login.approle_mount, "maknae-agent-approle");
         assert_eq!(login.role_id, "role-uuid-1");
     }
@@ -684,7 +684,7 @@ mod tests {
         assert_eq!(login.auth.approle_mount, "agents-approle-sentinel");
         assert_eq!(login.auth.role_id, "agent-role-id-sentinel");
         assert_eq!(login.auth.secret_id.expose(), "agent-secret-sentinel");
-        assert_eq!(login.vault_addr, DEAD_VAULT);
+        assert_eq!(login.vault_url, DEAD_VAULT);
         assert_eq!(login.vault_ca, dir.path().join("tls/vault-ca.crt"));
         let rt = current_thread(false);
         assert!(matches!(
@@ -735,11 +735,10 @@ mod tests {
         let listener = rt
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .unwrap();
-        let addr = format!("https://{}", listener.local_addr().unwrap());
+        let url = format!("https://{}", listener.local_addr().unwrap());
         let dir = config_dir(&self_signed_pem());
-        let login = Arc::new(
-            SecretsLogin::for_agent(&agent_login(dir.path(), &addr), secret("s")).unwrap(),
-        );
+        let login =
+            Arc::new(SecretsLogin::for_agent(&agent_login(dir.path(), &url), secret("s")).unwrap());
         rt.block_on(async {
             login.client.lock().await.set_token("hvs.sentinel-629");
             let reader = Arc::clone(&login);
@@ -767,14 +766,14 @@ mod tests {
         let refused = |login: AgentLogin| SecretsLogin::for_agent(&login, secret("s")).err();
         assert!(matches!(
             refused(agent_login(dir.path(), "http://127.0.0.1:1")),
-            Some(VaultError::InvalidAddr(_))
+            Some(VaultError::InvalidUrl(_))
         ));
         assert!(matches!(
             refused(AgentLogin {
                 approle_mount: "auth/maknae-agent-approle".into(),
                 ..agent_login(dir.path(), DEAD_VAULT)
             }),
-            Some(VaultError::InvalidMount(m)) if m.starts_with("agent approle_mount")
+            Some(VaultError::InvalidMount(m)) if m.starts_with("agent vault.auth.mount")
         ));
         for role_id in ["", "  "] {
             assert!(matches!(
@@ -782,7 +781,10 @@ mod tests {
                     role_id: role_id.into(),
                     ..agent_login(dir.path(), DEAD_VAULT)
                 }),
-                Some(VaultError::ConfigShape { key: "role_id", .. })
+                Some(VaultError::ConfigShape {
+                    key: "vault.auth.role_id",
+                    ..
+                })
             ));
         }
     }
@@ -796,11 +798,11 @@ mod tests {
         let rt = current_thread(false);
         let own = config_dir(&vault.ca_pem);
         let login =
-            SecretsLogin::for_agent(&agent_login(own.path(), &vault.addr), secret("s")).unwrap();
+            SecretsLogin::for_agent(&agent_login(own.path(), &vault.url), secret("s")).unwrap();
         rt.block_on(login.log_in()).unwrap();
         let other = config_dir(&self_signed_pem());
         let login =
-            SecretsLogin::for_agent(&agent_login(other.path(), &vault.addr), secret("s")).unwrap();
+            SecretsLogin::for_agent(&agent_login(other.path(), &vault.url), secret("s")).unwrap();
         assert!(matches!(
             rt.block_on(login.log_in()),
             Err(VaultError::Auth(_))
@@ -843,7 +845,7 @@ mod tests {
     ) {
         let dir = config_dir(&vault.ca_pem);
         let login = SecretsLogin::for_agent(
-            &agent_login(dir.path(), &vault.addr),
+            &agent_login(dir.path(), &vault.url),
             secret("secret-id-sentinel"),
         )
         .unwrap();

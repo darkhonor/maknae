@@ -156,6 +156,50 @@ run "malformed_bind_cidr_refused" {
   expect_failures = [var.egress_bind_cidrs]
 }
 
+run "an_egress_bind_cidr_with_an_out_of_range_prefix_is_refused" {
+  command = plan
+  variables {
+    egress_bind_cidrs = ["10.0.0.5/33"]
+  }
+  expect_failures = [var.egress_bind_cidrs]
+}
+
+run "an_egress_bind_cidr_of_every_ipv4_address_is_refused" {
+  command = plan
+  variables {
+    egress_bind_cidrs = ["0.0.0.0/0"]
+  }
+  expect_failures = [var.egress_bind_cidrs]
+}
+
+run "an_egress_bind_cidr_of_every_ipv6_address_is_refused" {
+  command = plan
+  variables {
+    egress_bind_cidrs = ["::/0"]
+  }
+  expect_failures = [var.egress_bind_cidrs]
+}
+
+run "a_zero_egress_prefix_beside_a_host_address_is_refused" {
+  command = plan
+  variables {
+    egress_bind_cidrs = ["10.0.0.5/32", "10.0.0.5/00"]
+  }
+  expect_failures = [var.egress_bind_cidrs]
+}
+
+run "an_egress_bind_cidr_of_a_one_bit_prefix_is_accepted" {
+  command = plan
+  variables {
+    egress_bind_cidrs = ["128.0.0.0/1"]
+  }
+
+  assert {
+    condition     = vault_approle_auth_backend_role.egress.token_bound_cidrs == toset(["128.0.0.0/1"])
+    error_message = "only a zero-length prefix is refused"
+  }
+}
+
 run "egress_ttl_above_max_refused" {
   command = plan
   variables {

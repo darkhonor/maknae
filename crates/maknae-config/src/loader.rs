@@ -24,7 +24,7 @@ pub(crate) fn io_err(e: impl std::fmt::Display) -> ConfigError {
 /// with NO other-class access (`mode & 0o007 == 0`). [`load_config_root_owned`] then
 /// holds every source and both directories to [`ROOT_ARTIFACT`].
 #[cfg(unix)]
-pub(crate) const CONFIG_ARTIFACT: maknae_io::TargetRequired = maknae_io::TargetRequired {
+pub const CONFIG_ARTIFACT: maknae_io::TargetRequired = maknae_io::TargetRequired {
     owner: None,
     mode_mask: Some(0o007),
     nlink_exactly_one: false,
@@ -35,7 +35,7 @@ pub(crate) const CONFIG_ARTIFACT: maknae_io::TargetRequired = maknae_io::TargetR
 /// The requirement a root-controlled host artifact carries ([`crate::load_root_file`]):
 /// root-owned, regular, and not writable by group or other.
 #[cfg(unix)]
-pub(crate) const ROOT_ARTIFACT: maknae_io::TargetRequired = maknae_io::TargetRequired {
+pub const ROOT_ARTIFACT: maknae_io::TargetRequired = maknae_io::TargetRequired {
     owner: Some(0),
     mode_mask: Some(0o022),
     nlink_exactly_one: false,
@@ -198,6 +198,32 @@ fn decode_all(raw: Vec<(Source, RawSource)>) -> Result<Vec<(Source, String)>, Co
 /// The scan's bytes, undecoded, so a source can be judged before anything is made of them.
 #[cfg(unix)]
 fn scan_dir_raw(dir: &Path) -> Result<(maknae_io::Anchor, Vec<(Source, RawSource)>), ConfigError> {
+    let (anchor, root) = open_root(dir)?;
+    let cd_files = config_d_files(&anchor, &root)?;
+
+    // Now read contents in one buffer-before-parse pass: base (required — missing
+    // → Io) first, then each config.d file in lexical order. First violation aborts.
+    let mut out: Vec<(Source, RawSource)> = Vec::new();
+    out.push((
+        Source::Base,
+        read_from_anchor(&anchor, Path::new("maknae.yaml"), None)?,
+    ));
+    for p in cd_files {
+        let rel = p.strip_prefix(&root).map_err(io_err)?;
+        let body = read_from_anchor(&anchor, rel, Some(CONFIG_D_MEMBER))?;
+        out.push((Source::ConfigD(p), body));
+    }
+    Ok((anchor, out))
+}
+
+#[cfg(unix)]
+const CONFIG_D_MEMBER: maknae_io::DescendantRequired = maknae_io::DescendantRequired {
+    owner: None,
+    mode_mask: Some(0o007),
+};
+
+#[cfg(unix)]
+fn open_root(dir: &Path) -> Result<(maknae_io::Anchor, std::path::PathBuf), ConfigError> {
     let root = std::path::absolute(dir).map_err(io_err)?;
     let anchor = maknae_io::open_anchor_resolved(
         &root,
@@ -208,10 +234,17 @@ fn scan_dir_raw(dir: &Path) -> Result<(maknae_io::Anchor, Vec<(Source, RawSource
         maknae_io::StrategyPref::Auto,
     )
     .map_err(map_io)?;
+    Ok((anchor, root))
+}
 
+/// The `config.d/` members the scan reads, in the order it reads them.
+#[cfg(unix)]
+fn config_d_files(
+    anchor: &maknae_io::Anchor,
+    root: &Path,
+) -> Result<Vec<std::path::PathBuf>, ConfigError> {
     // config.d/ (optional): permission/symlink-check the subdir and enumerate its
-    // candidate files BEFORE any file content is read (spec §4(1)). Contents are
-    // read below (base first), so the buffer order stays base-then-config.d.
+    // candidate files BEFORE any file content is read (spec §4(1)).
     let cd = root.join("config.d");
     let mut cd_files: Vec<std::path::PathBuf> = Vec::new();
 
@@ -243,12 +276,8 @@ fn scan_dir_raw(dir: &Path) -> Result<(maknae_io::Anchor, Vec<(Source, RawSource
             )));
         }
         // Enumerate immediate entries; classify by the §2 ordered sequence.
-        let desc_req = maknae_io::DescendantRequired {
-            owner: None,
-            mode_mask: Some(0o007),
-        };
         let rd = anchor
-            .enumerate(Path::new("config.d"), Some(desc_req.clone()))
+            .enumerate(Path::new("config.d"), Some(CONFIG_D_MEMBER))
             .map_err(map_io)?
             .value;
         for ent in rd {
@@ -276,27 +305,55 @@ fn scan_dir_raw(dir: &Path) -> Result<(maknae_io::Anchor, Vec<(Source, RawSource
         }
         cd_files.sort(); // lexical by full path (same parent → by filename)
     }
+    Ok(cd_files)
+}
 
-    // Now read contents in one buffer-before-parse pass: base (required — missing
-    // → Io) first, then each config.d file in lexical order. First violation aborts.
-    let mut out: Vec<(Source, RawSource)> = Vec::new();
-    out.push((
-        Source::Base,
-        read_from_anchor(&anchor, Path::new("maknae.yaml"), None)?,
-    ));
-    for p in cd_files {
+/// The `section` a `config.d/` member supplies, which replaces the one in `maknae.yaml`,
+/// selected, read and held to `requirement` as [`load_config_root_owned`] does with
+/// [`ROOT_ARTIFACT`]. `None` when no member supplies it.
+#[cfg(unix)]
+pub fn config_d_section(
+    dir: &Path,
+    section: &str,
+    requirement: &maknae_io::TargetRequired,
+) -> Result<Option<Value>, ConfigError> {
+    let (anchor, root) = open_root(dir)?;
+    let files = config_d_files(&anchor, &root)?;
+    verify_selection_dirs(&anchor, &root, requirement).map_err(|failed| {
+        ConfigError::SourceNotRootOwned {
+            path: failed.display().to_string(),
+        }
+    })?;
+    let mut found = None;
+    for p in files {
         let rel = p.strip_prefix(&root).map_err(io_err)?;
-        let body = read_from_anchor(
-            &anchor,
-            rel,
-            Some(maknae_io::DescendantRequired {
-                owner: None,
-                mode_mask: Some(0o007),
-            }),
-        )?;
-        out.push((Source::ConfigD(p), body));
+        let raw = read_from_anchor(&anchor, rel, Some(CONFIG_D_MEMBER))?;
+        let source = Source::ConfigD(p.clone());
+        verify_root_source(&anchor, &root, &source, &raw, requirement).map_err(|()| {
+            ConfigError::SourceNotRootOwned {
+                path: source_label(&source),
+            }
+        })?;
+        let body = decode_utf8(&raw)?;
+        let map = match load_str(&body)? {
+            Value::Null => continue,
+            Value::Map(m) => m,
+            _ => {
+                return Err(ConfigError::NotAMap {
+                    source_path: p.display().to_string(),
+                })
+            }
+        };
+        for (key, value) in map {
+            if key == section {
+                if found.is_some() {
+                    return Err(ConfigError::DuplicateSection { section: key });
+                }
+                found = Some(value);
+            }
+        }
     }
-    Ok((anchor, out))
+    Ok(found)
 }
 
 /// Parse each buffer and merge into a `Document` (spec §4 precedence): base
@@ -1592,6 +1649,80 @@ mod tests {
         assert!(load_config_root_owned_with_requirement(&d.0, &[], me()).is_ok());
         assert!(matches!(
             load_config_root_owned_with_requirement(&d.0, &[], not_me()),
+            Err(ConfigError::SourceNotRootOwned { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_config_d_section_is_the_one_the_scan_would_let_win() {
+        let d = new_dir("cd-section");
+        assert_eq!(config_d_section(&d.0, "transport", &me()), Ok(None));
+        let cd = d.0.join("config.d");
+        std::fs::create_dir(&cd).unwrap();
+        std::fs::set_permissions(&cd, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(matches!(
+            config_d_section(&d.0, "transport", &me()),
+            Err(ConfigError::SourceNotRootOwned { .. })
+        ));
+        std::fs::set_permissions(&cd, std::fs::Permissions::from_mode(0o750)).unwrap();
+        put(&cd, "a.yaml", "", 0o640);
+        put(&cd, "b.yml", "proxy:\n  address: x\n", 0o640);
+        put(&cd, ".c.yaml", "transport:\n  socket_path: /dot\n", 0o640);
+        put(&cd, "d.md", "transport:\n  socket_path: /md\n", 0o640);
+        assert_eq!(config_d_section(&d.0, "transport", &me()), Ok(None));
+        put(
+            &cd,
+            "e.yaml",
+            "transport:\n  socket_path: /run/site.sock\n",
+            0o640,
+        );
+        assert_eq!(
+            config_d_section(&d.0, "transport", &me()),
+            Ok(Some(Value::Map(vec![(
+                "socket_path".into(),
+                Value::Str("/run/site.sock".into())
+            )])))
+        );
+        put(&cd, "f.yaml", "transport: {}\n", 0o640);
+        assert_eq!(
+            config_d_section(&d.0, "transport", &me()),
+            Err(ConfigError::DuplicateSection {
+                section: "transport".into()
+            })
+        );
+        put(&cd, "f.yaml", "- a list\n", 0o640);
+        assert!(matches!(
+            config_d_section(&d.0, "transport", &me()),
+            Err(ConfigError::NotAMap { source_path }) if source_path.ends_with("f.yaml")
+        ));
+        put(&cd, "f.yaml", "{}\n", 0o646);
+        assert!(matches!(
+            config_d_section(&d.0, "transport", &me()),
+            Err(ConfigError::InsecurePermissions { .. })
+        ));
+        put(&cd, "f.yaml", "{}\n", 0o640);
+        assert_eq!(
+            config_d_section(&d.0, "transport", &me()),
+            Ok(Some(Value::Map(vec![(
+                "socket_path".into(),
+                Value::Str("/run/site.sock".into())
+            )])))
+        );
+        for (path, mode) in [(&cd.join("f.yaml"), 0o660), (&cd, 0o770), (&d.0, 0o770)] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                matches!(
+                    config_d_section(&d.0, "transport", &me()),
+                    Err(ConfigError::SourceNotRootOwned { .. })
+                ),
+                "{path:?} {mode:o}"
+            );
+            let back = if path.is_dir() { 0o750 } else { 0o640 };
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(back)).unwrap();
+        }
+        assert!(matches!(
+            config_d_section(&d.0, "transport", &not_me()),
             Err(ConfigError::SourceNotRootOwned { .. })
         ));
     }

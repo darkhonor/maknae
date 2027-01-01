@@ -50,6 +50,7 @@ pub fn plane(
     owner: u32,
     from: &Path,
     credentials_dir: Option<&str>,
+    internal: maknae_crypto::Internal,
 ) -> Result<Plane, String> {
     let pin = maknae_vault::load_owned_ca_pin_in(ca_dir, owner, from)
         .map_err(|e| format!("the plane issuer pin: {e}"))?;
@@ -60,6 +61,7 @@ pub fn plane(
         trust_domain,
         &pin,
         key,
+        internal,
     )
 }
 
@@ -68,9 +70,10 @@ fn plane_over(
     trust_domain: &str,
     pin: &CaBundle,
     key: IdentityKey,
+    internal: maknae_crypto::Internal,
 ) -> Result<Plane, String> {
     let crl = maknae_vault::Crl::none();
-    let trust = ControlTrust::from_pin(pin, Arc::clone(&crl))
+    let trust = ControlTrust::from_pin(pin, Arc::clone(&crl), internal)
         .map_err(|e| format!("the plane issuer pin: {e}"))?;
     let issuer = SocketIssuer::new(issue_socket, SUBJECT, key, Arc::clone(&trust), trust_domain);
     let client = PlaneClient::with_source(SUBJECT, trust_domain, Arc::new(issuer))

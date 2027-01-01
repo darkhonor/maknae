@@ -3,11 +3,15 @@ use crate::plane::{Audience, Plane};
 use crate::verify::{
     leaf_not_after, leaf_serial, verify_san, verify_uri_san, VerifiedSan, VerifyError,
 };
+use crate::Crl;
+use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rustls::pki_types::CertificateDer;
 use maknae_crypto::tls::{PeerIdentity, PeerLeaf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 pub(crate) const PLANE_URI_SAN_PREFIX: &str = "plane URI-SAN";
+pub(crate) const PLANE_LEAF_KEY_PREFIX: &str = "plane leaf key";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SanRule {
@@ -26,11 +30,43 @@ impl SanRule {
 }
 
 #[derive(Debug)]
-pub(crate) struct SanIdentity(pub(crate) SanRule);
+pub(crate) struct SanIdentity {
+    pub(crate) rule: SanRule,
+    pub(crate) crl: Arc<Crl>,
+}
 
 impl PeerIdentity for SanIdentity {
     fn check(&self, leaf: &PeerLeaf<'_>) -> Result<(), maknae_crypto::rustls::Error> {
-        identity_holds(&self.0, leaf.der(), leaf.uri_names())
+        leaf_key_holds(leaf.der())?;
+        unlisted(&self.crl, leaf.der())?;
+        identity_holds(&self.rule, leaf.der(), leaf.uri_names())
+    }
+}
+
+fn unlisted(crl: &Crl, der: &[u8]) -> Result<(), maknae_crypto::rustls::Error> {
+    use maknae_crypto::rustls::{CertificateError, Error};
+    match leaf_serial(der) {
+        Ok(serial) if crl.lists(&serial) => {
+            Err(Error::InvalidCertificate(CertificateError::Revoked))
+        }
+        Ok(_) => Ok(()),
+        Err(_) => Err(Error::InvalidCertificate(CertificateError::BadEncoding)),
+    }
+}
+
+fn leaf_key_holds(der: &[u8]) -> Result<(), maknae_crypto::rustls::Error> {
+    let refuse = |why: String| {
+        maknae_crypto::rustls::Error::General(format!("{PLANE_LEAF_KEY_PREFIX}: {why}"))
+    };
+    let cert = crate::verify::whole_certificate(der)
+        .ok_or_else(|| refuse("the leaf is not one X.509 certificate".into()))?;
+    let spki = &cert.tbs_certificate.subject_pki;
+    match crate::csr::spki_is(spki, PlaneKey::MlDsa87) {
+        true => Ok(()),
+        false => Err(refuse(format!(
+            "the leaf's key is {}; Maknae's components accept only ml-dsa-87",
+            crate::csr::spki_name(spki)
+        ))),
     }
 }
 
@@ -212,6 +248,29 @@ mod tests {
                 other => panic!("expected a {PLANE_URI_SAN_PREFIX} refusal, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_listed_leaf_or_one_with_no_serial_is_refused_and_another_passes() {
+        use maknae_crypto::rustls::{CertificateError, Error};
+        let serialled = |serial: &[u8]| {
+            let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+            params.serial_number = Some(rcgen::SerialNumber::from_slice(serial));
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+            params.self_signed(&key).unwrap().der().to_vec()
+        };
+        let crl = Crl::none();
+        crl.install(&crate::encode_list([&[0xc3, 0x01][..]]))
+            .unwrap();
+        assert_eq!(
+            unlisted(&crl, &serialled(&[0xc3, 0x01])),
+            Err(Error::InvalidCertificate(CertificateError::Revoked))
+        );
+        assert_eq!(unlisted(&crl, &serialled(&[0x43, 0x01])), Ok(()));
+        assert_eq!(
+            unlisted(&crl, &serialled(&[0x00])),
+            Err(Error::InvalidCertificate(CertificateError::BadEncoding))
+        );
     }
 
     #[test]

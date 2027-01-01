@@ -50,6 +50,7 @@ pub fn plane(
     owner: u32,
     from: &Path,
     credentials_dir: Option<&str>,
+    internal: maknae_crypto::Internal,
 ) -> Result<Plane, String> {
     let pin = maknae_vault::load_owned_ca_pin_in(ca_dir, owner, from)
         .map_err(|e| format!("the plane issuer pin: {e}"))?;
@@ -60,6 +61,7 @@ pub fn plane(
         trust_domain,
         &pin,
         key,
+        internal,
     )
 }
 
@@ -68,9 +70,10 @@ fn plane_over(
     trust_domain: &str,
     pin: &CaBundle,
     key: IdentityKey,
+    internal: maknae_crypto::Internal,
 ) -> Result<Plane, String> {
     let crl = maknae_vault::Crl::none();
-    let trust = ControlTrust::from_pin(pin, Arc::clone(&crl))
+    let trust = ControlTrust::from_pin(pin, Arc::clone(&crl), internal)
         .map_err(|e| format!("the plane issuer pin: {e}"))?;
     let issuer = SocketIssuer::new(issue_socket, SUBJECT, key, Arc::clone(&trust), trust_domain);
     let client = PlaneClient::with_source(SUBJECT, trust_domain, Arc::new(issuer))
@@ -739,6 +742,7 @@ mod tests {
                 me,
                 dir.path(),
                 creds.path().to_str(),
+                maknae_crypto::Internal::default(),
             )
             .err()
             .expect("no start")
@@ -767,7 +771,15 @@ mod tests {
         {
             let why = refused("not a trust domain");
             assert!(why.starts_with("the plane client: "), "{why}");
-            let plane = plane(DOMAIN, dir.path(), me, dir.path(), creds.path().to_str()).unwrap();
+            let plane = plane(
+                DOMAIN,
+                dir.path(),
+                me,
+                dir.path(),
+                creds.path().to_str(),
+                maknae_crypto::Internal::default(),
+            )
+            .unwrap();
             assert_eq!(
                 plane.kernel,
                 SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN)
@@ -797,11 +809,47 @@ mod tests {
         );
         for (owner, mode) in [(me + 1, 0o644), (me, 0o664)] {
             std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(mode)).unwrap();
-            let why = plane(DOMAIN, dir.path(), owner, dir.path(), None)
-                .err()
-                .expect("no start");
+            let why = plane(
+                DOMAIN,
+                dir.path(),
+                owner,
+                dir.path(),
+                None,
+                maknae_crypto::Internal::default(),
+            )
+            .err()
+            .expect("no start");
             assert!(why.starts_with(&named), "{why}");
         }
+    }
+
+    #[test]
+    fn the_egress_anchors_under_the_setting_it_is_given() {
+        maknae_crypto::init().unwrap();
+        let anchor = TestCa::root_on(&maknae_crypto::rcgen::PKCS_ECDSA_P384_SHA384);
+        let over = |internal| {
+            plane_over(
+                PathBuf::from("/nonexistent/issue.sock"),
+                TRUST_DOMAIN,
+                &anchor.pin(),
+                IdentityKey::generate().unwrap(),
+                internal,
+            )
+        };
+        let outside = maknae_crypto::Internal {
+            own_ca: false,
+            ..maknae_crypto::Internal::default()
+        };
+        assert!(over(outside).is_ok());
+        assert_eq!(
+            over(maknae_crypto::Internal::default())
+                .err()
+                .expect("no start"),
+            format!(
+                "the plane issuer pin: {}",
+                maknae_vault::VaultError::ControlAnchor("ecdsa-p384-sha384".into())
+            )
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -820,6 +868,7 @@ mod tests {
             TRUST_DOMAIN,
             &ca.pin(),
             IdentityKey::generate().unwrap(),
+            maknae_crypto::Internal::default(),
         )
         .unwrap();
         let (say, said) = said();
@@ -887,6 +936,7 @@ mod tests {
             TRUST_DOMAIN,
             &ca.pin(),
             IdentityKey::generate().unwrap(),
+            maknae_crypto::Internal::default(),
         )
         .unwrap();
         let (say, said) = said();
@@ -931,7 +981,12 @@ mod tests {
             ));
             Plane {
                 client,
-                trust: ControlTrust::from_pin(&rig.int.pin(), maknae_vault::Crl::none()).unwrap(),
+                trust: ControlTrust::from_pin(
+                    &rig.int.pin(),
+                    maknae_vault::Crl::none(),
+                    maknae_crypto::Internal::default(),
+                )
+                .unwrap(),
                 kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN),
                 crl: maknae_vault::Crl::none(),
             }
@@ -1151,7 +1206,12 @@ mod tests {
             std::path::PathBuf::from("/nonexistent/issue.sock"),
             subject.clone(),
             IdentityKey::generate().unwrap(),
-            ControlTrust::from_pin(&rig.int.pin(), maknae_vault::Crl::none()).unwrap(),
+            ControlTrust::from_pin(
+                &rig.int.pin(),
+                maknae_vault::Crl::none(),
+                maknae_crypto::Internal::default(),
+            )
+            .unwrap(),
             DOMAIN,
         );
         Arc::new(PlaneClient::with_source(subject, DOMAIN, Arc::new(issuer)).unwrap())
@@ -1288,7 +1348,12 @@ mod tests {
         let journal = Arc::clone(&said);
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let bound = std::os::unix::net::UnixListener::bind(dir.path().join("c.sock")).unwrap();
-        let trust = ControlTrust::from_pin(&rig.int.pin(), maknae_vault::Crl::none()).unwrap();
+        let trust = ControlTrust::from_pin(
+            &rig.int.pin(),
+            maknae_vault::Crl::none(),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap();
         let (chain, key) = rig.as_plane(maknae_vault::Plane::Egress);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1371,7 +1436,12 @@ mod tests {
             PlaneKey::MlDsa87,
             None,
         ));
-        let trust = ControlTrust::from_pin(&rig.int.pin(), maknae_vault::Crl::none()).unwrap();
+        let trust = ControlTrust::from_pin(
+            &rig.int.pin(),
+            maknae_vault::Crl::none(),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap();
         let sockets = tempfile::tempdir_in("/tmp").unwrap();
         let path = sockets.path().join("control.sock");
         let me = maknae_io::effective_uid();
@@ -1427,14 +1497,20 @@ mod tests {
             PlaneKey::MlDsa87,
             None,
         );
-        let listed = rig
-            .int
-            .crl(&[&maknae_vault::test_pki::identity_serial(&leaf)]);
+        let listed =
+            maknae_vault::encode_list([maknae_vault::test_pki::identity_serial(&leaf).as_slice()]);
         kernel.install_identity_for_test(leaf);
         let pin = rig.int.pin();
-        let dialer = ControlTrust::from_pin(&pin, maknae_vault::Crl::none()).unwrap();
+        let dialer = ControlTrust::from_pin(
+            &pin,
+            maknae_vault::Crl::none(),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap();
         let crl = maknae_vault::Crl::none();
-        let trust = ControlTrust::from_pin(&pin, Arc::clone(&crl)).unwrap();
+        let trust =
+            ControlTrust::from_pin(&pin, Arc::clone(&crl), maknae_crypto::Internal::default())
+                .unwrap();
         let sockets = tempfile::tempdir_in("/tmp").unwrap();
         let path = sockets.path().join("control.sock");
         let me = maknae_io::effective_uid();

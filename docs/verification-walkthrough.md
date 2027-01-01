@@ -41,7 +41,7 @@ Below, `<A>` and `<B>` are their account names. `<kv>` is the KV v2 mount and `<
 **The `vault` CLI, in every shell that runs a `vault` command.** Point it at the Vault and CA your Maknae configuration uses:
 
 ```bash
-export VAULT_ADDR=https://<vault-host>:8200        # vault.addr from ~/.maknae/maknae.yaml
+export VAULT_ADDR=https://<vault-host>:8200        # vault.url from ~/.maknae/maknae.yaml
 export VAULT_CACERT=~/.maknae/tls/vault-ca.crt
 ```
 
@@ -321,12 +321,12 @@ maknae: no model access: no providers are defined in <B's home>/.maknae/provider
 
 **Command.**
 
-1. The administrator runs the full enroll from [runbook](runbook.md) Chapter 4, step 3, with `--rotate-seal-key` added. It needs no Vault token unless the Egress Daemon mints GitHub App tokens. It also rewrites the root `maknae.yaml`, so set any raised `transport.prompt_max_bytes` again afterwards:
+1. The administrator runs the full enroll from [runbook](runbook.md) Chapter 4, step 3, with `--rotate-seal-key` added. It needs no Vault token unless the Egress Daemon mints GitHub App tokens. It keeps the settings in the root `maknae.yaml`, a raised `transport.prompt_max_bytes` among them:
 
    ```bash
    sudo maknae enroll \
      --deployment-id <id> \
-     --vault-addr https://<vault-host>:8200 \
+     --vault-url https://<vault-host>:8200 \
      --vault-ca /path/to/vault-ca.pem \
      --rotate-seal-key
    ```

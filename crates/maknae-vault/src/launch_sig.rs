@@ -285,14 +285,22 @@ mod tests {
         let root = TestCa::new(KEY);
         let int = root.intermediate("int", KEY.rcgen_algorithm());
         let crl = crate::Crl::none();
-        let trust = ControlTrust::from_pin(&int.pin(), std::sync::Arc::clone(&crl)).unwrap();
+        let trust = ControlTrust::from_pin(
+            &int.pin(),
+            std::sync::Arc::clone(&crl),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap();
         let (listed, unlisted) = (int.kernel(KEY, None), int.kernel(KEY, None));
         let check = |identity: &PlaneIdentity| {
             let signed = sign_launch(identity, launch()).unwrap();
             verify_launch(&trust, TRUST_DOMAIN, &signed, now())
         };
         assert_eq!(check(&listed), Ok(()));
-        crl.install(&int.crl(&[&crate::test_pki::identity_serial(&listed)]))
+        crl.install(&crate::encode_list([crate::test_pki::identity_serial(
+            &listed,
+        )
+        .as_slice()]))
             .unwrap();
         assert_eq!(check(&listed), Err(LaunchSignatureError::NotKernel));
         assert_eq!(check(&unlisted), Ok(()));

@@ -29,12 +29,14 @@ mod http;
 #[cfg(unix)]
 mod issue;
 mod issuer_key_io;
+mod issuing;
 mod keychain;
 mod keychain_policy;
 pub mod launch_sig;
 mod operator;
 mod password_line;
 mod peer_auth;
+mod pki_sign;
 mod plane;
 mod refusal;
 mod resolver;
@@ -59,6 +61,7 @@ pub mod task_sig;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_pki;
 mod tls;
+mod tls_config;
 #[cfg(unix)]
 mod token_record;
 #[cfg(unix)]
@@ -77,22 +80,24 @@ pub use api_request::{vault_host_port, VaultHost};
 pub use api_shape::{WrapMismatch, MAX_TOKEN_BYTES, MAX_VAULT_BODY_BYTES};
 pub use auth::{AppRoleAuth, AuthMethod, VaultToken};
 pub use ca::{
-    certificate_der_from_pem, certificate_pem, load_owned_ca_pin_in, CaBundle, CLIENT_CA_FILE,
-    INT_CA_FILE, ROOT_CA_FILE,
+    certificate_der_from_pem, certificate_pem, certificate_public_key, load_owned_bundle,
+    load_owned_ca_pin_in, load_owned_certificate, CaBundle, CLIENT_CA_FILE, INT_CA_FILE,
+    OWN_ISSUER_FILE, ROOT_CA_FILE,
 };
 pub use client::{PlaneClient, PlaneIdentity};
 pub use config::{
     deployment_id_of, error_chain, user_auth_from_value, validate_deployment_id,
-    validate_vault_addr, vault_config_from_document, vault_error_text, UserAuth, UserAuthConfig,
+    validate_vault_url, vault_config_from_document, vault_error_text, UserAuth, UserAuthConfig,
     UserAuthMethod, VaultConfig, DEFAULT_USERPASS_MOUNT, EGRESS_VAULT_CA_FILE, VAULT_SECTION,
 };
-pub use crl::{Crl, CrlParts, CRL_MAX_BYTES};
+pub use crl::{encode_list, Crl, CrlParts, CRL_MAX_BYTES};
 pub use csr_gen::generate_plane_csr;
 pub use env::{scrub_with, NEVER_SCRUB_ENV, SCRUBBED_ENV};
 pub use error::VaultError;
 pub use external::{
-    external_from_document, external_status, init_crypto, load_external, ExternalError,
-    HOST_EXTERNAL_PATH,
+    init_crypto, init_crypto_holding, init_holding, load_settings, render_settings,
+    settings_from_document, settings_from_loaded, settings_of, side_status, ExternalError,
+    Settings, HOST_EXTERNAL_PATH, REWRITE_THE_COPY,
 };
 pub use graph_key_io::read_graph_key;
 #[cfg(unix)]
@@ -103,14 +108,16 @@ pub use issue::{
     SocketIssuer, BINDING_LEN, IDENTITY_REGISTRY_DIR, ISSUE_WITHIN, LEAF_WAIT_FIRST, LEAF_WAIT_MAX,
 };
 pub use issuer_key_io::read_issuer_key;
+pub use issuing::{distinct_issuing_cas, issuing_cas, outside_issuing_ca, IssuingCas};
 #[cfg(target_os = "macos")]
 pub use keychain::read_plane_key;
 pub use keychain_policy::{
-    agent_identity_keychain_item, agent_keychain_item, gate, graph_keychain_pointer,
-    issuer_keychain_pointer, parse_pointer, pointer_document, read_agent_gated,
-    read_agent_identity_gated, read_egress_seal_key_gated, read_gated, KeychainDelete,
-    KeychainItem, KeychainPlane, AGENT_IDENTITY_KEYCHAIN_SERVICE, CLI_TOKEN_KEYCHAIN_ITEM,
-    KEYCHAIN_ACCOUNT, KEYCHAIN_ACCOUNT_REST, SYSTEM_KEYCHAIN,
+    agent_identity_keychain_item, agent_keychain_item, daemon_keychain_pointer, gate,
+    graph_keychain_pointer, issuer_keychain_pointer, parse_pointer, pointer_document,
+    pointer_document_for, read_agent_gated, read_agent_identity_gated, read_egress_seal_key_gated,
+    read_gated, KeychainDelete, KeychainItem, KeychainPlane, AGENT_IDENTITY_KEYCHAIN_SERVICE,
+    CLI_TOKEN_KEYCHAIN_ITEM, DAEMON_ACCOUNT_ALTERNATE, KEYCHAIN_ACCOUNT, KEYCHAIN_ACCOUNT_REST,
+    SYSTEM_KEYCHAIN,
 };
 pub use maknae_io::peer_identity::{
     creds_match_listener_uid, creds_match_uid, listener_uid_is, peer_uid_is,
@@ -121,9 +128,10 @@ pub use maknae_plane::SenderVerdict;
 pub use operator::{operator_token, EntityAlias, EntityFacts, OperatorClient};
 pub use password_line::{PasswordFeed, PasswordLine};
 pub use peer_auth::{ChannelPeer, PeerAuth, Role, SanRule};
+pub use pki_sign::{check_returned, Asked, Clock, Returned, VaultCa, VAULT_CLOCK_ALLOWANCE};
 pub use plane::{agent_uri_san, helper_uri_san, Audience, Plane, PlaneSubject, HELPER_ROLE_PREFIX};
 pub use refusal::crypto_refusal_message;
-pub use seal_key_io::{read_egress_seal_key, read_egress_secret_id};
+pub use seal_key_io::{read_daemon_secret_id, read_egress_seal_key, read_egress_secret_id};
 #[cfg(unix)]
 pub use seal_pub_io::{read_public_issuer, read_seal_pub};
 #[cfg(unix)]
@@ -133,11 +141,12 @@ pub use seal_pub_store::{
 };
 pub use secret_io::read_agent_secret;
 pub use secret_source::{
-    credentials_directory_env, generate_graph_key, graph_key_from_bytes, graph_key_from_hex,
-    issuer_key_from_hex, issuer_sealed_credential, resolve_agent_secret_source,
-    resolve_egress_seal_key_source, resolve_graph_key_source, resolve_issuer_key_source,
-    seal_key_from_hex, seal_key_to_hex, EgressSealKeySource, GraphKeySource, IssuerKeySource,
-    SecretSourceError, AGENT_IDENTITY_KEY_CRED_NAME, CLIENT_ISSUER_KEY_CRED_NAME,
+    credentials_directory_env, daemon_sealed_credential, generate_graph_key, graph_key_from_bytes,
+    graph_key_from_hex, issuer_key_from_hex, issuer_sealed_credential, resolve_agent_secret_source,
+    resolve_daemon_secret_source, resolve_egress_seal_key_source, resolve_graph_key_source,
+    resolve_issuer_key_source, seal_key_from_hex, seal_key_to_hex, DaemonSecretSource,
+    EgressSealKeySource, GraphKeySource, IssuerKeySource, SecretSourceError,
+    AGENT_IDENTITY_KEY_CRED_NAME, CLIENT_ISSUER_KEY_CRED_NAME, DAEMON_SECRET_ID_CRED_NAME,
     EGRESS_IDENTITY_KEY_CRED_NAME, EGRESS_SEAL_KEY_CRED_NAME, EGRESS_SECRET_ID_CRED_NAME,
     GRAPH_KEY_BYTES, GRAPH_KEY_CRED_NAME, HELPER_IDENTITY_KEY_CRED_NAME, ISSUER_KEY_CRED_NAME,
     MAX_AGENT_SECRET_BYTES, MAX_ISSUER_KEY_BYTES, PROXY_IDENTITY_KEY_CRED_NAME,
@@ -157,10 +166,14 @@ pub use stream::{
     AcceptRejection, AuthenticatedStream, PlaneConnector, PlaneListener, RawAcceptError,
     RawPlaneConn, RejectReason, ServerIdentity,
 };
+pub use tls_config::{
+    tls_from_section, unsupported_ca, CaChoice, CertManagerAuth, CertManagerConfig, IssuerRef,
+    TlsConfig, TlsSide, VaultCaAuth, VaultCaConfig,
+};
 #[cfg(unix)]
 pub use token_record::{
-    check_vault_addr, custody_for_store, custody_label, StoredToken, SystemdCreds, TokenCustody,
-    MAX_TOKEN_RECORD_BYTES, MAX_VAULT_ADDR_BYTES, TOKEN_CREDS_FILE, TOKEN_EXPIRY_MARGIN,
+    check_vault_url, custody_for_store, custody_label, StoredToken, SystemdCreds, TokenCustody,
+    MAX_TOKEN_RECORD_BYTES, MAX_VAULT_URL_BYTES, TOKEN_CREDS_FILE, TOKEN_EXPIRY_MARGIN,
     TOKEN_RESIDUAL_FILE, USER_CREDS_MIN_SYSTEMD,
 };
 #[cfg(unix)]
@@ -172,7 +185,7 @@ pub use user_login::{
     MAX_USERNAME_BYTES,
 };
 pub use vault_api::{VaultApi, VAULT_API_TIMEOUT};
-pub use verify::{leaf_not_after, verify_uri_san, VerifyError};
+pub use verify::{leaf_not_after, leaf_serial, verify_uri_san, VerifyError};
 pub use wrap::{
     aad_parts, forge_token_subpath, kv_data_path, kv_metadata_path, kv_secret, AadParts,
     ForgeTokenSubpath, KvDataPath, KvMetadataPath, WrapExpectation, WrapLookup, WrappedSecret,

@@ -266,9 +266,69 @@ const SURFACE: &[Field] = &[
     Field::Nested("deployment", Decision::Mask, crate::Deployment::FIELDS),
     Field::Nested("board", Decision::Mask, crate::BoardSite::FIELDS),
     Field::Nested("web", Decision::Mask, crate::WebConfig::FIELDS),
+    Field::Nested(crate::TLS_SECTION, Decision::Mask, TLS_FIELDS),
     // Registered but inert (docs/configuration.md §5): keys and shape unvalidated,
     // deployer-authored, unenumerable, the same condition as audit.au3_1.
     Field::Leaf("lake", Decision::Omit),
+];
+
+/// The `tls` section, which `maknae-vault` parses.
+const TLS_FIELDS: &[Field] = &[
+    Field::Nested("internal", Decision::Mask, TLS_SIDE_FIELDS),
+    Field::Nested("external", Decision::Mask, TLS_SIDE_FIELDS),
+];
+
+const TLS_SIDE_FIELDS: &[Field] = &[
+    Field::Leaf("ca", Decision::Disclose),
+    Field::Leaf("profile", Decision::Disclose),
+    Field::Leaf("refuse_256_bit_curves", Decision::Disclose),
+    Field::Leaf("issuing_ca_file", Decision::Mask),
+    Field::Nested(
+        "vault",
+        Decision::Mask,
+        &[
+            Field::Leaf("url", Decision::Disclose),
+            Field::Leaf("ca_file", Decision::Mask),
+            Field::Leaf("namespace", Decision::Disclose),
+            Field::Nested(
+                "auth",
+                Decision::Mask,
+                &[
+                    Field::Leaf("type", Decision::Disclose),
+                    Field::Leaf("mount", Decision::Disclose),
+                    Field::Leaf("role_id", Decision::Mask),
+                ],
+            ),
+            Field::Leaf("pki_mount", Decision::Disclose),
+            Field::Leaf("pki_role", Decision::Disclose),
+        ],
+    ),
+    Field::Nested(
+        "cert_manager",
+        Decision::Mask,
+        &[
+            Field::Leaf("url", Decision::Disclose),
+            Field::Leaf("ca_file", Decision::Mask),
+            Field::Leaf("namespace", Decision::Disclose),
+            Field::Nested(
+                "auth",
+                Decision::Mask,
+                &[
+                    Field::Leaf("type", Decision::Disclose),
+                    Field::Leaf("token_file", Decision::Mask),
+                ],
+            ),
+            Field::Nested(
+                "issuer",
+                Decision::Mask,
+                &[
+                    Field::Leaf("name", Decision::Disclose),
+                    Field::Leaf("kind", Decision::Disclose),
+                    Field::Leaf("group", Decision::Disclose),
+                ],
+            ),
+        ],
+    ),
 ];
 
 /// The `core` section, which no config struct holds: its keys are carried as-is for their
@@ -788,7 +848,7 @@ mod tests {
             (
                 "vault",
                 map(vec![
-                    ("addr", Value::Str("https://v:8200".into())),
+                    ("url", Value::Str("https://v:8200".into())),
                     ("nested", map(vec![("deep", Value::Int(1))])),
                 ]),
             ),
@@ -797,7 +857,7 @@ mod tests {
         assert!(v.contains_key("core"), "{v:?}");
         assert!(v.contains_key("vault"), "{v:?}");
         let vault = v.get("vault").expect("vault section");
-        assert!(vault.contains_key("addr"), "{vault:?}");
+        assert!(vault.contains_key("url"), "{vault:?}");
         assert!(
             vault.contains_key("nested.deep"),
             "nesting must be walked: {vault:?}"
@@ -868,9 +928,9 @@ mod tests {
     /// for the case it exists to serve.
     #[test]
     fn absent_is_distinguishable_from_masked() {
-        let d = doc(vec![("vault", map(vec![("addr", Value::Null)]))]);
+        let d = doc(vec![("vault", map(vec![("url", Value::Null)]))]);
         let v = d.disclosable_view();
-        assert_eq!(v["vault"]["addr"], NOT_SET);
+        assert_eq!(v["vault"]["url"], NOT_SET);
     }
     /// Every `Value` shape, against a test allowlist. The real [`DISCLOSABLE`]
     /// holds one string field, so these arms are otherwise unreachable -- and
@@ -1626,6 +1686,70 @@ mod tests {
         assert_eq!(f["1.name"], "lab");
         assert_eq!(f["1.host"], "gitlab.lab.local:8443");
         assert_eq!(f["1.provider"], "gitlab");
+    }
+
+    #[test]
+    fn the_tls_role_id_and_files_are_masked() {
+        let side = r#"
+    ca: vault
+    profile: preferred
+    refuse_256_bit_curves: true
+    issuing_ca_file: /etc/maknae/tls/SENTINEL-issuing.crt
+    vault:
+      url: https://vault.example:8200
+      ca_file: /etc/maknae/tls/SENTINEL-vault.crt
+      namespace: maknae
+      auth:
+        type: approle
+        mount: maknae-approle
+        role_id: SENTINEL-role
+      pki_mount: maknae-pki-int
+      pki_role: maknae-plane
+    cert_manager:
+      url: https://kubernetes.default.svc
+      ca_file: /run/SENTINEL-ca.crt
+      namespace: maknae
+      auth:
+        type: service_account
+        token_file: /run/SENTINEL-token
+      issuer:
+        name: site-issuer
+        kind: ClusterIssuer
+        group: cert-manager.io
+"#;
+        let section = crate::load_str(&format!("internal:{side}external:{side}")).unwrap();
+        let v = doc(vec![("tls", section)]).disclosable_view();
+        let shown: Vec<(&str, &str)> = vec![
+            ("ca", "vault"),
+            ("profile", "preferred"),
+            ("refuse_256_bit_curves", "true"),
+            ("issuing_ca_file", MASK),
+            ("vault.url", "https://vault.example:8200"),
+            ("vault.ca_file", MASK),
+            ("vault.namespace", "maknae"),
+            ("vault.auth.type", "approle"),
+            ("vault.auth.mount", "maknae-approle"),
+            ("vault.auth.role_id", MASK),
+            ("vault.pki_mount", "maknae-pki-int"),
+            ("vault.pki_role", "maknae-plane"),
+            ("cert_manager.url", "https://kubernetes.default.svc"),
+            ("cert_manager.ca_file", MASK),
+            ("cert_manager.namespace", "maknae"),
+            ("cert_manager.auth.type", "service_account"),
+            ("cert_manager.auth.token_file", MASK),
+            ("cert_manager.issuer.name", "site-issuer"),
+            ("cert_manager.issuer.kind", "ClusterIssuer"),
+            ("cert_manager.issuer.group", "cert-manager.io"),
+        ];
+        let want: BTreeMap<String, String> = ["internal", "external"]
+            .iter()
+            .flat_map(|s| {
+                shown
+                    .iter()
+                    .map(move |(k, v)| (format!("{s}.{k}"), v.to_string()))
+            })
+            .collect();
+        assert_eq!(v["tls"], want);
     }
 
     #[test]

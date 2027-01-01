@@ -176,9 +176,15 @@ fn pki() -> Pki {
 }
 
 fn pki_over(int: TestCa, pin: &maknae_vault::CaBundle) -> Pki {
-    let trust = ControlTrust::from_pin(pin, maknae_vault::Crl::none()).unwrap();
+    let trust = ControlTrust::from_pin(
+        pin,
+        maknae_vault::Crl::none(),
+        maknae_crypto::Internal::default(),
+    )
+    .unwrap();
     let crl = maknae_vault::Crl::none();
-    let member = ControlTrust::from_pin(pin, Arc::clone(&crl)).unwrap();
+    let member =
+        ControlTrust::from_pin(pin, Arc::clone(&crl), maknae_crypto::Internal::default()).unwrap();
     Pki {
         int,
         trust,
@@ -2826,8 +2832,8 @@ async fn a_member_given_a_crl_refuses_a_listed_kernel_leaf_at_its_next_handshake
         .await
         .unwrap();
     applied(&mut control, 1).await;
-    let der = h.pki.int.crl(&[&serial]);
-    for part in (0..).map_while(|i| maknae_proto::desired::CrlPart::of(&der, i)) {
+    let list = maknae_vault::encode_list([serial.as_slice()]);
+    for part in (0..).map_while(|i| maknae_proto::desired::CrlPart::of(&list, i)) {
         write_framed(&mut control, &StandingDown::CrlPart(part))
             .await
             .unwrap();

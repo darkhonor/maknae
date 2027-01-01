@@ -57,7 +57,7 @@ impl FakeEnv {
                 kv_mount: "kv".into(),
                 user_prefix: "users".into(),
                 agent_prefix: None,
-                vault_addr: "https://v:8200".into(),
+                vault_url: "https://v:8200".into(),
             }),
             ..FakeEnv::default()
         }
@@ -103,6 +103,9 @@ impl Env for FakeEnv {
             .unwrap()
             .push(format!("bind {}", path.display()));
         self.bindable.clone()
+    }
+    fn listener_gid(&self, _: crate::baseline_check::ListenerGroup) -> Result<u32, String> {
+        Ok(970)
     }
     fn deputy_reachable(&self, path: &Path) -> Result<(), String> {
         self.probed
@@ -903,8 +906,16 @@ pub(crate) fn other_issuer_material() -> (&'static [u8], &'static [u8]) {
     (cert, key)
 }
 
-/// `config_dir/tls/maknae-int-ca.crt` and the key's credential under `config_dir/credentials`,
-/// as first start leaves them; the key's source.
+/// A client issuer of Maknae's own CA, beside the internal one [`write_issuer`] writes.
+pub(crate) fn client_issuer() -> &'static maknae_vault::test_pki::TestCa {
+    static CA: std::sync::OnceLock<maknae_vault::test_pki::TestCa> = std::sync::OnceLock::new();
+    CA.get_or_init(|| {
+        maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87)
+    })
+}
+
+/// `config_dir/tls/maknae-internal-issuer.crt`, its anchor copy, a client issuer, and the key's
+/// credential under `config_dir/credentials`, as first start leaves them; the key's source.
 pub(crate) fn write_issuer(
     config_dir: &Path,
     (cert, key): (&[u8], &[u8]),
@@ -915,9 +926,12 @@ pub(crate) fn write_issuer(
     for dir in [&tls, &creds] {
         std::fs::create_dir_all(dir).unwrap();
     }
+    let pem = maknae_vault::test_pki::certificate_pem(cert);
+    std::fs::write(tls.join(maknae_vault::OWN_ISSUER_FILE), &pem).unwrap();
+    std::fs::write(tls.join(maknae_vault::INT_CA_FILE), &pem).unwrap();
     std::fs::write(
-        tls.join(maknae_vault::INT_CA_FILE),
-        maknae_vault::test_pki::certificate_pem(cert),
+        tls.join(maknae_vault::CLIENT_CA_FILE),
+        client_issuer().pem(),
     )
     .unwrap();
     let key_file = creds.join(maknae_vault::ISSUER_KEY_CRED_NAME);

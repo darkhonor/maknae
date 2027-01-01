@@ -22,6 +22,13 @@ pub const REPORT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const UNDECODABLE: [u8; 5] = [0, 0, 0, 1, 0xff];
 
 pub type Say = Arc<dyn Fn(&str) + Send + Sync>;
+/// Whether the component socket a connection reached is served by the kernel's account.
+pub type Serves = Arc<dyn Fn(&UnixStream) -> std::io::Result<bool> + Send + Sync>;
+
+/// A listener made by `uid`, or by root for it.
+pub fn served_by(uid: u32) -> Serves {
+    Arc::new(move |stream| maknae_io::peer_identity::listener_uid_is(stream, uid))
+}
 
 pub struct Standing {
     _task: crate::AbortOnDrop,
@@ -30,31 +37,48 @@ pub struct Standing {
 impl Standing {
     /// Connects to the component socket at `path` at once and holds the connection, applying
     /// the stop state the kernel sends on it through `apply`; must be called within a Tokio
-    /// runtime.
-    /// Each list of the CA's the kernel sends is installed in `crl`.
-    pub fn connect(path: PathBuf, say: Say, apply: Arc<dyn Apply>, crl: Arc<Crl>) -> Self {
+    /// runtime. Each revocation list the kernel sends is installed in `crl`. A connection
+    /// whose listener `serves` does not vouch for is closed before anything on it is read.
+    pub fn connect(
+        path: PathBuf,
+        say: Say,
+        apply: Arc<dyn Apply>,
+        crl: Arc<Crl>,
+        serves: Serves,
+    ) -> Self {
         Self {
-            _task: crate::AbortOnDrop::spawn(hold_forever(path, say, apply, crl)),
+            _task: crate::AbortOnDrop::spawn(hold_forever(path, say, apply, crl, serves)),
         }
     }
 }
 
 /// Journals the first connect failure after each connection the kernel spoke on, not every
 /// retry.
-async fn hold_forever(path: PathBuf, say: Say, apply: Arc<dyn Apply>, crl: Arc<Crl>) {
+async fn hold_forever(
+    path: PathBuf,
+    say: Say,
+    apply: Arc<dyn Apply>,
+    crl: Arc<Crl>,
+    serves: Serves,
+) {
     let seat = Arc::new(Seat::new());
     let mut backoff = BACKOFF_MIN;
     let mut journaled = false;
     loop {
-        let heard = match tokio::time::timeout(REPORT_IO_TIMEOUT, UnixStream::connect(&path)).await
-        {
-            Ok(Ok(stream)) => hold(stream, &seat, &apply, &crl).await,
-            Ok(Err(e)) => {
-                unconnected(&mut journaled, &say, &path, &e.to_string());
-                false
-            }
-            Err(_) => {
-                unconnected(&mut journaled, &say, &path, "timed out");
+        let connected = tokio::time::timeout(REPORT_IO_TIMEOUT, UnixStream::connect(&path)).await;
+        let reached = match connected {
+            Ok(Ok(stream)) => match serves(&stream) {
+                Ok(true) => Ok(stream),
+                Ok(false) => Err("another account serves it".to_string()),
+                Err(e) => Err(format!("its server cannot be identified ({e})")),
+            },
+            Ok(Err(e)) => Err(format!("it cannot be connected to ({e})")),
+            Err(_) => Err("it cannot be connected to (timed out)".to_string()),
+        };
+        let heard = match reached {
+            Ok(stream) => hold(stream, &seat, &apply, &crl).await,
+            Err(why) => {
+                unconnected(&mut journaled, &say, &path, &why);
                 false
             }
         };
@@ -72,7 +96,7 @@ async fn hold_forever(path: PathBuf, say: Say, apply: Arc<dyn Apply>, crl: Arc<C
 fn unconnected(journaled: &mut bool, say: &Say, path: &std::path::Path, why: &str) {
     if !std::mem::replace(journaled, true) {
         say(&format!(
-            "the stop state on {} cannot be received: it cannot be connected to ({why}); retrying",
+            "the stop state on {} cannot be received: {why}; retrying",
             path.display()
         ));
     }
@@ -253,8 +277,16 @@ mod tests {
         Arc::default()
     }
 
+    fn mine() -> Serves {
+        served_by(maknae_io::effective_uid())
+    }
+
+    fn vouched() -> Serves {
+        Arc::new(|_| Ok(true))
+    }
+
     fn standing(path: PathBuf, say: Say) -> Standing {
-        Standing::connect(path, say, fake(), Crl::none())
+        Standing::connect(path, say, fake(), Crl::none(), vouched())
     }
 
     fn stop_state(generation: u64) -> State<desired::Resource> {
@@ -399,7 +431,7 @@ mod tests {
         let path = dir.path().join("component.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let (say, lines) = recording();
-        let _standing = Standing::connect(path, say, fake(), Arc::clone(&crl));
+        let _standing = Standing::connect(path, say, fake(), Arc::clone(&crl), mine());
         let mut conn = accepted(&listener).await;
         applied(&mut conn, 1).await;
         let signed = rig.signed(1, None);
@@ -420,8 +452,8 @@ mod tests {
             "the kernel's signature holds before the list names it"
         );
         let mut changed = crl.changed();
-        let der = rig.listing_the_kernel();
-        for part in (0..).map_while(|i| maknae_proto::desired::CrlPart::of(&der, i)) {
+        let list = rig.listing_the_kernel();
+        for part in (0..).map_while(|i| maknae_proto::desired::CrlPart::of(&list, i)) {
             send_down(&mut conn, &ComponentReply::CrlPart(part)).await;
         }
         tokio::time::timeout(REPORT_IO_TIMEOUT, changed.changed())
@@ -433,14 +465,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_listener_made_by_the_uid_or_root_is_served_by_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("component.sock");
+        let _listener = UnixListener::bind(&path).unwrap();
+        let stream = UnixStream::connect(&path).await.unwrap();
+        let me = maknae_io::effective_uid();
+        assert!(served_by(me)(&stream).unwrap());
+        assert_eq!(served_by(me + 1)(&stream).unwrap(), me == 0);
+    }
+
+    #[tokio::test]
+    async fn a_component_socket_another_account_serves_is_closed_unheard() {
+        let rig = crate::suite::rig();
+        let list = rig.listing_the_kernel();
+        for (serves, why) in [
+            (
+                Arc::new(|_: &UnixStream| Ok(false)) as Serves,
+                "another account serves it",
+            ),
+            (
+                Arc::new(|_: &UnixStream| Err(std::io::Error::other("sentinel-913"))),
+                "its server cannot be identified (sentinel-913)",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("component.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let (say, lines) = recording();
+            let (apply, crl) = (fake(), Crl::none());
+            let _standing = Standing::connect(
+                path.clone(),
+                say,
+                Arc::clone(&apply) as Arc<dyn Apply>,
+                Arc::clone(&crl),
+                serves,
+            );
+            let mut conn = accepted(&listener).await;
+            let _ = conn
+                .write_all(&encode_frame(&ComponentReply::State(stop_state(1))).unwrap())
+                .await;
+            for part in (0..).map_while(|i| maknae_proto::desired::CrlPart::of(&list, i)) {
+                let _ = conn
+                    .write_all(&encode_frame(&ComponentReply::CrlPart(part)).unwrap())
+                    .await;
+            }
+            let mut rest = Vec::new();
+            let closed = tokio::time::timeout(REPORT_IO_TIMEOUT, conn.read_to_end(&mut rest));
+            assert!(
+                closed.await.is_ok(),
+                "{why}: the helper closes the connection"
+            );
+            assert!(rest.is_empty(), "{why}: and answers nothing");
+            said_within(&lines, 1).await;
+            assert!(apply.applied.lock().unwrap().is_empty(), "{why}");
+            assert_eq!(crl.entries(), None, "{why}");
+            assert_eq!(
+                lines.lock().unwrap()[0],
+                format!(
+                    "the stop state on {} cannot be received: {why}; retrying",
+                    path.display()
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_dropped_standing_session_reconnects_and_applies_the_next_state() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("component.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let (say, lines) = recording();
         let apply = fake();
-        let _standing =
-            Standing::connect(path, say, Arc::clone(&apply) as Arc<dyn Apply>, Crl::none());
+        let _standing = Standing::connect(
+            path,
+            say,
+            Arc::clone(&apply) as Arc<dyn Apply>,
+            Crl::none(),
+            mine(),
+        );
         let mut conn = accepted(&listener).await;
         applied(&mut conn, 1).await;
         drop(conn);
@@ -484,8 +587,13 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let (say, _) = recording();
         let apply = fake();
-        let _standing =
-            Standing::connect(path, say, Arc::clone(&apply) as Arc<dyn Apply>, Crl::none());
+        let _standing = Standing::connect(
+            path,
+            say,
+            Arc::clone(&apply) as Arc<dyn Apply>,
+            Crl::none(),
+            mine(),
+        );
         for garbage in [
             vec![0, 0, 0, 2, 0xff, 0xff],
             u32::try_from(maknae_proto::component::COMPONENT_REPLY_MAX + 1)
@@ -526,8 +634,13 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let (say, _) = recording();
         let apply = fake();
-        let _standing =
-            Standing::connect(path, say, Arc::clone(&apply) as Arc<dyn Apply>, Crl::none());
+        let _standing = Standing::connect(
+            path,
+            say,
+            Arc::clone(&apply) as Arc<dyn Apply>,
+            Crl::none(),
+            mine(),
+        );
         let mut conn = accepted(&listener).await;
         send_down(&mut conn, &ComponentReply::State(stop_state(1))).await;
         let mut last = read_ack(&mut conn).await;

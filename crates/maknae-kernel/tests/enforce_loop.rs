@@ -2678,7 +2678,7 @@ async fn a_granted_config_show_discloses_the_redacted_view_and_nothing_else() {
         "vault".to_string(),
         maknae_config::Value::Map(vec![
             (
-                "addr".to_string(),
+                "url".to_string(),
                 maknae_config::Value::Str("https://vault.example:8200".into()),
             ),
             (
@@ -2719,7 +2719,7 @@ async fn a_granted_config_show_discloses_the_redacted_view_and_nothing_else() {
     match maknae_proto::decode_response(&frame).unwrap().result {
         RespResult::Ok(maknae_proto::Payload::ConfigView(v)) => {
             assert_eq!(v["vault"]["root_token"], maknae_config::MASK);
-            assert!(v["vault"].contains_key("addr"), "shape is disclosed: {v:?}");
+            assert!(v["vault"].contains_key("url"), "shape is disclosed: {v:?}");
         }
         other => panic!("expected a ConfigView payload, got {other:?}"),
     }
@@ -2741,7 +2741,7 @@ async fn config_show_without_a_grant_discloses_nothing() {
     fx.write_policy(EMPTY_AUTHZ);
     fx.write_bindings(BINDINGS_ROOT_ADMIN); // admin binding, no `roles:` key
     let mut vault = std::collections::BTreeMap::new();
-    vault.insert("addr".to_string(), maknae_config::MASK.to_string());
+    vault.insert("url".to_string(), maknae_config::MASK.to_string());
     let mut view = maknae_kernel::ConfigView::new();
     view.insert("vault".to_string(), vault);
 
