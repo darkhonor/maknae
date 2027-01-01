@@ -874,12 +874,13 @@ theme: light
 
 `NO_COLOR`, set to anything but the empty string, starts a session in `mono`. A palette you name, here or with `/theme`, wins over it.
 
-There is no setting for a single colour or for a width: a session uses the window's whole width. The operator's banner keeps its own colours under every palette and under `NO_COLOR` ([2.7](#27-banneryaml-630)). A terminal that announces 24-bit colour (`COLORTERM` is `truecolor` or `24bit`) gets the palette's exact colours, and any other gets the nearest of the 256.
+There is no setting for a single colour or for a width: a session uses the window's whole width. The operator's banner keeps its own colours under every palette and under `NO_COLOR` ([2.7](#27-banneryaml-630)), with one exception on a bare Linux console, below. A terminal that announces 24-bit colour (`COLORTERM` is `truecolor` or `24bit`) gets the palette's exact colours, and any other gets the nearest of the 256.
 
-**A bare Linux console** (`TERM` is `linux`) has 16 colours, so a session loads its palette into them. It puts the console's standard colours back and clears the screen when it ends, is suspended, or is stopped by a signal it handles or a crash. `system` and `mono` load nothing and change nothing. Two limits:
+**A bare Linux console** (`TERM` is `linux`) has 16 colours, so a session loads its palette into them. It puts the console's standard colours back when it ends, is suspended, or is stopped by a signal it handles or a crash. `system` and `mono` load nothing. Three limits:
 
-- What cannot run cannot restore. After `kill -9`, after a `SIGSTOP` from outside until the session is resumed, or when you leave while the console holds its output (Scroll Lock), the palette stays loaded. `printf '\033]R'; clear` puts the standard colours back.
+- What cannot run cannot restore. After `kill -9`, after a `SIGSTOP` from outside until the session is resumed, or when you leave while the console is still taking a screen update (it is held by Scroll Lock, or very slow), the palette stays loaded. `printf '\033]R'; clear` puts the standard colours back.
 - The console's standard colours come back, not ones you had loaded yourself: a console does not say what it holds. Use `system` if you load your own.
+- Under `system` and `mono`, a banner colour given as `#rrggbb` is shown in the nearest of the console's eight background colours, because nothing is loaded to hold the exact one. `#007a33` is shown as the standard green.
 
 The file is read once, when a full-screen session opens. A session without a terminal has no colours and does not read it. **A file that cannot be used never stops a session:** it opens in `dark`, and its first line names the file and the reason, for example `~/.maknae/ui.yaml: no palette is named lilac; there are dark, light, contrast, seoul-night, catppuccin, gruvbox, system, mono. Using the dark palette.` Under `NO_COLOR` it opens in `mono` instead. That covers a name there is no palette for, any key but `theme`, YAML that does not parse, and a file other accounts can read (§2.2).
 

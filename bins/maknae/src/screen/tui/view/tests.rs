@@ -591,13 +591,17 @@ fn parts_that_do_not_fit_end_in_the_cut_mark_inside_their_columns() {
 
 #[test]
 fn a_banner_fills_its_rows_in_its_colour() {
-    for color in [
+    let colours = [
         Some(BannerColor::Green),
         Some(BannerColor::Rgb(0, 0, 128)),
         None,
-    ] {
-        let mut f = Fixture::said(TRUE).with_banner("UNCLASSIFIED", color);
-        let style = TRUE.banner(color);
+    ];
+    let looks = [TRUE, CONSOLE]
+        .into_iter()
+        .flat_map(|look| [look.ink, Ink::System, Ink::Plain].map(|ink| Look { ink, ..look }));
+    for (look, color) in looks.flat_map(|look| colours.map(|color| (look, color))) {
+        let mut f = Fixture::said(look).with_banner("UNCLASSIFIED", color);
+        let style = look.banner(color);
         let (buf, _) = f.draw(80, 24);
         for y in [0, 23] {
             for x in 0..80 {
@@ -605,7 +609,7 @@ fn a_banner_fills_its_rows_in_its_colour() {
                 assert_eq!(
                     (Some(cell.fg), Some(cell.bg), cell.modifier),
                     (style.fg, style.bg, style.add_modifier),
-                    "{color:?} {x},{y}"
+                    "{look:?} {color:?} {x},{y}"
                 );
             }
         }

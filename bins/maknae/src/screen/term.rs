@@ -17,8 +17,9 @@ pub(crate) const ENTER: &[u8] = b"\x1b[?1049h\x1b[?7l\x1b[?2004h\x1b[?1007h\x1b[
 pub(crate) const LEAVE: &[u8] = b"\x1b[?2026l\x1b[?1007l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l";
 /// Puts a console's standard colours back.
 pub(crate) const UNLOAD: &[u8] = b"\x1b[0m\x1b]R";
-/// Follows [`UNLOAD`]: cells left on a console would take the standard colours
-/// later, the operator's banner among them.
+const RESET: &[u8] = b"\x1b[0m";
+/// Follows [`RESET`] or [`UNLOAD`], so it clears to the terminal's own
+/// background. A terminal with no second screen would keep the conversation.
 const CLEAR: &[u8] = b"\x1b[H\x1b[2J";
 const HOOK_TRIES: usize = 1000;
 /// How long the modes' reset waits for the terminal to take output.
@@ -77,10 +78,11 @@ struct Status {
 
 impl Status {
     fn leaving(&self) -> Vec<u8> {
-        match self.loaded.load(Ordering::SeqCst) {
-            true => [UNLOAD, CLEAR, LEAVE].concat(),
-            false => LEAVE.to_vec(),
-        }
+        let colours = match self.loaded.load(Ordering::SeqCst) {
+            true => UNLOAD,
+            false => RESET,
+        };
+        [colours, CLEAR, LEAVE].concat()
     }
 
     /// For a terminal the panic hook already put back: no clear, which would
@@ -551,6 +553,7 @@ mod tests {
             pty.out.seen,
             [
                 &b"\x1b[?1049h\x1b[?7l\x1b[?2004h\x1b[?1007h\x1b[?25l"[..],
+                &b"\x1b[0m\x1b[H\x1b[2J"[..],
                 &leave[..]
             ]
             .concat()

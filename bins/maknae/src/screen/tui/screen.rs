@@ -543,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn a_terminal_given_no_palette_is_sent_nothing_about_colour() {
+    fn a_terminal_given_no_palette_is_left_wiped_and_sent_no_colour() {
         let _one = one_session();
         let mut open = opened();
         open.screen.wear(None);
@@ -559,7 +559,8 @@ mod tests {
         assert!(pty.out.wait_for(LEAVE));
         pty.out.arriving_within(Duration::from_millis(100));
         assert_eq!(count(&pty.out.seen, b"\x1b]"), 0);
-        assert!(pty.out.seen.ends_with(&[FRAME_END, LEAVE].concat()));
+        let wiped = b"\x1b[0m\x1b[H\x1b[2J";
+        assert!(pty.out.seen.ends_with(&[FRAME_END, wiped, LEAVE].concat()));
     }
 
     #[test]

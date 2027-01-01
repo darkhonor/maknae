@@ -155,6 +155,38 @@ fn standard(color: BannerColor) -> u32 {
     }
 }
 
+fn console_contrast(color: BannerColor) -> Contrast {
+    let [_, r, g, b] = standard(color).to_be_bytes();
+    BannerColor::Rgb(r, g, b).contrast()
+}
+
+/// The nearest background a console has with no palette loaded: of a 24-bit
+/// colour it keeps one bit a channel, so a dark one turns black.
+fn console_ground(color: BannerColor) -> BannerColor {
+    let BannerColor::Rgb(..) = color else {
+        return color;
+    };
+    let far = |named: &BannerColor| {
+        let (a, b) = (
+            standard(*named).to_be_bytes(),
+            standard(color).to_be_bytes(),
+        );
+        let apart = |(a, b): (u8, u8)| u32::from(a.abs_diff(b)).pow(2);
+        a.into_iter().zip(b).map(apart).sum::<u32>()
+    };
+    let named = [
+        BannerColor::Black,
+        BannerColor::Red,
+        BannerColor::Green,
+        BannerColor::Yellow,
+        BannerColor::Blue,
+        BannerColor::Magenta,
+        BannerColor::Cyan,
+        BannerColor::White,
+    ];
+    named.into_iter().min_by_key(far).unwrap_or(color)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Role {
     Text,
@@ -206,7 +238,7 @@ impl Look {
     pub(crate) fn console_load(self, banner: Option<&BannerSpec>) -> Option<Vec<u8>> {
         let colours = self.loaded()?;
         let (ground, ink) = match banner.and_then(|spec| spec.color) {
-            Some(color) => match color.contrast() {
+            Some(color) => match console_contrast(color) {
                 Contrast::BlackText => (standard(color), 0x000000),
                 Contrast::WhiteText => (standard(color), 0xffffff),
             },
@@ -304,6 +336,13 @@ impl Look {
                 .bg(Color::Reset)
                 .add_modifier(Modifier::REVERSED);
         };
+        let (color, contrast) = match self.console {
+            true => {
+                let ground = console_ground(color);
+                (ground, console_contrast(ground))
+            }
+            false => (color, color.contrast()),
+        };
         let background = match color {
             BannerColor::Black => Color::Black,
             BannerColor::Red => Color::Red,
@@ -316,7 +355,7 @@ impl Look {
             BannerColor::White => Color::Gray,
             BannerColor::Rgb(r, g, b) => Color::Rgb(r, g, b),
         };
-        let text = match color.contrast() {
+        let text = match contrast {
             Contrast::BlackText => Color::Black,
             Contrast::WhiteText => Color::White,
         };
@@ -575,7 +614,7 @@ mod tests {
                 Color::White,
             ),
         ] {
-            for look in off_a_loaded_console() {
+            for look in off_a_loaded_console().into_iter().filter(|l| !l.console) {
                 let style = look.banner(Some(color));
                 assert_eq!((style.bg, style.fg), (Some(bg), Some(fg)), "{color:?}");
                 assert!(style.add_modifier.is_empty(), "{color:?}");
@@ -768,7 +807,7 @@ mod tests {
             (Some(BannerColor::Black), 0x000000, 0xffffff),
             (Some(BannerColor::Red), 0xaa0000, 0xffffff),
             (Some(BannerColor::Green), 0x00aa00, 0x000000),
-            (Some(BannerColor::Yellow), 0xaa5500, 0x000000),
+            (Some(BannerColor::Yellow), 0xaa5500, 0xffffff),
             (Some(BannerColor::Blue), 0x0000aa, 0xffffff),
             (Some(BannerColor::Magenta), 0xaa00aa, 0xffffff),
             (Some(BannerColor::Cyan), 0x00aaaa, 0x000000),
@@ -786,6 +825,37 @@ mod tests {
             assert_eq!(shown(&load, style.fg), ink, "{color:?}");
             assert!(SLOTS[..8].iter().any(|(slot, _)| Some(*slot) == style.bg));
             assert!(style.add_modifier.is_empty(), "{color:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_console_shows_a_banner_in_its_nearest_colour_and_the_text_stays_readable() {
+        let bare: Vec<Look> = off_a_loaded_console()
+            .into_iter()
+            .filter(|look| look.console)
+            .collect();
+        assert_eq!(bare.len(), 2);
+        let of = |hex| {
+            let [_, r, g, b] = u32::to_be_bytes(hex);
+            BannerColor::Rgb(r, g, b)
+        };
+        for (color, bg, fg) in [
+            (BannerColor::Green, Color::Green, Color::Black),
+            (BannerColor::Yellow, Color::Yellow, Color::White),
+            (of(0x007a33), Color::Green, Color::Black),
+            (of(0x7f7f7f), Color::Gray, Color::Black),
+            (of(0x0078d7), Color::Cyan, Color::Black),
+            (of(0xc8102e), Color::Red, Color::White),
+            (of(0x502b85), Color::Blue, Color::White),
+            (of(0xff8c00), Color::Yellow, Color::White),
+            (of(0xaa00b0), Color::Magenta, Color::White),
+            (of(0x0a0a0a), Color::Black, Color::White),
+        ] {
+            for look in &bare {
+                let style = look.banner(Some(color));
+                assert_eq!((style.bg, style.fg), (Some(bg), Some(fg)), "{color:?}");
+                assert!(style.add_modifier.is_empty(), "{color:?}");
+            }
         }
     }
 
