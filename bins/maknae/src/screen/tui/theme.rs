@@ -1,4 +1,5 @@
 //! What each role is drawn in, from the interface graph's colours (#913), and the glyph table.
+use crate::screen::markdown::{Face, Marks, Tone};
 use crate::tasking::text::SPINNER;
 use maknae_client::ui::{Colours, Ink};
 use maknae_proto::{BannerColor, BannerSpec, Contrast};
@@ -296,6 +297,52 @@ impl Look {
             Role::Glint => pill(Hue::Logo(5)),
             Role::Logo(at) => fg(Hue::Logo(at)),
         }
+    }
+
+    /// What a report's formatting must leave as typed on this terminal.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the session gives the page its marks with it from #888's next change"
+        )
+    )]
+    pub(crate) fn marks(self) -> Marks {
+        Marks {
+            console: self.console,
+            surface: matches!(self.ink, Ink::Fixed(_)),
+            plain: self.ink == Ink::Plain,
+        }
+    }
+
+    /// A report's `face` over the role `base` its row is drawn in.
+    pub(crate) fn face(self, face: Face, base: Role) -> Style {
+        let mut style = self.style(base);
+        let tone = match face.tone {
+            Tone::Text => None,
+            Tone::Dim => Some(Role::Dim),
+            Tone::Line => Some(Role::Line),
+            Tone::Code | Tone::Added => Some(Role::Good),
+            Tone::Removed => Some(Role::Bad),
+        };
+        if let Some(role) = tone {
+            let toned = self.style(role);
+            style.fg = toned.fg;
+            style = style.add_modifier(toned.add_modifier);
+        }
+        if face.code {
+            style.bg = self.style(Role::Surface).bg;
+        }
+        for (on, modifier) in [
+            (face.bold, Modifier::BOLD),
+            (face.italic, Modifier::ITALIC),
+            (face.underline, Modifier::UNDERLINED),
+        ] {
+            if on && !self.console {
+                style = style.add_modifier(modifier);
+            }
+        }
+        style
     }
 
     pub(crate) fn glyph(self, glyph: Glyph) -> &'static str {
@@ -750,6 +797,102 @@ mod tests {
                 assert!(look(ink).style(role).add_modifier.is_empty());
             }
         }
+    }
+
+    /// Every palette, on a terminal and on a console.
+    fn every_look() -> Vec<Look> {
+        let on = |console| {
+            PALETTES.map(|(_, ink)| Look {
+                console,
+                ink,
+                ..TRUE
+            })
+        };
+        on(false).into_iter().chain(on(true)).collect()
+    }
+
+    #[test]
+    fn a_face_takes_its_tone_from_the_roles_and_its_marks_off_a_console() {
+        for look in every_look() {
+            for base in [Role::Text, Role::AgentStrong] {
+                let under = look.style(base);
+                let plain = Face::default();
+                assert_eq!(look.face(plain, base), under, "{look:?} {base:?}");
+                for (tone, role) in [
+                    (Tone::Dim, Role::Dim),
+                    (Tone::Line, Role::Line),
+                    (Tone::Code, Role::Good),
+                    (Tone::Added, Role::Good),
+                    (Tone::Removed, Role::Bad),
+                ] {
+                    let toned = look.face(Face { tone, ..plain }, base);
+                    let of = look.style(role);
+                    assert_eq!(
+                        (toned.fg, toned.bg, toned.add_modifier),
+                        (of.fg, under.bg, under.add_modifier | of.add_modifier),
+                        "{look:?} {base:?} {tone:?}"
+                    );
+                }
+                let code = look.face(
+                    Face {
+                        code: true,
+                        ..plain
+                    },
+                    base,
+                );
+                let surface = look.style(Role::Surface).bg;
+                assert_eq!(
+                    (code.fg, code.bg, code.add_modifier),
+                    (under.fg, surface, under.add_modifier),
+                    "{look:?} {base:?}"
+                );
+                for (face, modifier) in [
+                    (
+                        Face {
+                            bold: true,
+                            ..plain
+                        },
+                        Modifier::BOLD,
+                    ),
+                    (
+                        Face {
+                            italic: true,
+                            ..plain
+                        },
+                        Modifier::ITALIC,
+                    ),
+                    (
+                        Face {
+                            underline: true,
+                            ..plain
+                        },
+                        Modifier::UNDERLINED,
+                    ),
+                ] {
+                    let marked = look.face(face, base);
+                    let want = match look.console {
+                        true => under.add_modifier,
+                        false => under.add_modifier | modifier,
+                    };
+                    assert_eq!(marked.add_modifier, want, "{look:?} {base:?} {face:?}");
+                    assert_eq!((marked.fg, marked.bg), (under.fg, under.bg));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_report_keeps_the_marks_its_terminal_cannot_show() {
+        let mut shown = Vec::new();
+        for look in every_look() {
+            let marks = look.marks();
+            assert_eq!(marks.console, look.console, "{look:?}");
+            assert_eq!(marks.surface, matches!(look.ink, Ink::Fixed(_)), "{look:?}");
+            assert_eq!(marks.plain, look.ink == Ink::Plain, "{look:?}");
+            shown.push(marks);
+        }
+        assert!(shown.iter().any(|m| m.console && m.surface));
+        assert!(shown.iter().any(|m| !m.surface && !m.plain));
     }
 
     /// What a console shows a colour in once `load` is written to it.

@@ -703,13 +703,6 @@ impl Page {
     }
 
     /// Changes whenever the rows do, so rows drawn before do not count after.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the view checks its marks with it from #888's next change"
-        )
-    )]
     pub(crate) fn view(&self) -> u32 {
         self.view
     }
@@ -923,13 +916,6 @@ impl Page {
 
     /// Hands the prefix of `row` of `id` to `put` with its faces, until it
     /// says stop; the columns it takes.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the view draws prefixes with it from #888's next change"
-        )
-    )]
     pub(crate) fn prefix(
         &mut self,
         id: EntryId,
@@ -965,13 +951,6 @@ impl Page {
     }
 
     /// Whether `row` of `id` is drawn on the surface colour: a line of a code block.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the view draws code blocks with it from #888's next change"
-        )
-    )]
     pub(crate) fn ground(&mut self, id: EntryId, row: &Row) -> bool {
         self.text(id)
             .and_then(|text| text.line(row))

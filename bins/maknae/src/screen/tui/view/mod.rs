@@ -4,6 +4,7 @@ use super::theme::{Glyph, Look, Role};
 use super::{CELL_BYTES, MAX_COLS};
 use crate::screen::editor::Editor;
 use crate::screen::escape::{display_piece, DISPLAY_PIECE_MAX};
+use crate::screen::markdown::Face;
 use crate::screen::rows::{draw_text, text_rows, Page, Row};
 use crate::screen::viewport::{Pos, Viewport};
 use crate::screen::{Aimed, HeaderState, Listing, MenuItem, RowMark, Summary};
@@ -98,13 +99,15 @@ pub(crate) struct Scene<'a> {
 pub(crate) struct View {
     look: Look,
     line: FixedText,
-    rows: Vec<Row>,
+    drawing: Drawing,
     input: Vec<Row>,
     /// The editor's revision and the width `input` was made for.
     input_of: Option<(u64, u16)>,
-    /// The rows of each entry the last frame placed whole, at text width `width`.
+    /// The rows of each entry the last frame placed whole, at text width
+    /// `width`, in the page's view `view`.
     runs: Runs,
     width: u16,
+    view: u32,
     #[cfg(test)]
     wraps: usize,
 }
@@ -114,11 +117,12 @@ impl View {
         View {
             look,
             line: FixedText::with_capacity(LINE_BYTES),
-            rows: Vec::new(),
+            drawing: Drawing::default(),
             input: Vec::new(),
             input_of: None,
             runs: Runs::default(),
             width: 0,
+            view: 0,
             #[cfg(test)]
             wraps: 0,
         }
@@ -130,6 +134,9 @@ impl View {
 
     /// Records in `page` the rows the last frame placed whole, once it is written.
     pub(crate) fn mark(&self, page: &mut Page) {
+        if page.view() != self.view {
+            return;
+        }
         for (id, rows) in &self.runs.0 {
             page.mark_rows(*id, self.width, rows.clone());
         }
@@ -285,8 +292,15 @@ impl View {
         let area = Rect::new(0, region, w, region_end - region);
         if let Some(top) = viewport.top(page) {
             self.width = text_cols;
-            let ended =
-                paint.conversation(page, top, area, text_cols, &mut self.rows, &mut self.runs);
+            self.view = page.view();
+            let ended = paint.conversation(
+                page,
+                top,
+                area,
+                text_cols,
+                &mut self.drawing,
+                &mut self.runs,
+            );
             let new = new_below(page, viewport, Some(top), text_cols, area.height);
             if tag_row && new > 0 {
                 paint.new_below(0, region_end, w, new);
@@ -360,6 +374,14 @@ fn new_below(
         }
     }
     last.map_or(0, |id| page.unseen_after(id))
+}
+
+/// An entry's rows in the frame, and the byte in the row buffer at which each
+/// face of the row being drawn ends.
+#[derive(Default)]
+struct Drawing {
+    rows: Vec<Row>,
+    faces: Vec<(usize, Face)>,
 }
 
 /// The rows of each entry placed whole, as runs of rows one after another.
@@ -1109,9 +1131,10 @@ impl Paint<'_, '_> {
         mut pos: Pos,
         area: Rect,
         width: u16,
-        rows: &mut Vec<Row>,
+        drawing: &mut Drawing,
         runs: &mut Runs,
     ) -> bool {
+        let Drawing { rows, faces } = drawing;
         let mark_x = area.x + 1;
         let x = mark_x + GUTTER;
         let end = area.y + area.height;
@@ -1149,18 +1172,26 @@ impl Paint<'_, '_> {
             for (k, row) in (from..).zip(rows.iter()) {
                 let (glyph, mark, role) = self.mark(body.as_ref(), k);
                 self.put(mark_x, y, GUTTER, glyph.chars(), mark);
-                page.draw(item, row, &mut |_, c| push(self.line, c, &mut piece, width));
-                let placed = place_row(
-                    self.buf,
-                    x,
-                    y,
-                    width,
-                    self.line.as_str(),
-                    self.look.style(role),
-                );
-                self.line.clear();
+                let cols = page.prefix(item, row, &mut |face, c| {
+                    push_faced(self.line, faces, c, face, &mut piece, width)
+                });
+                let prefix = self.faced(x, y, cols, faces, role);
+                let (text_x, text_cols) = (x + cols, width.saturating_sub(cols));
+                page.draw(item, row, &mut |face, c| {
+                    push_faced(self.line, faces, c, face, &mut piece, text_cols)
+                });
+                let placed = self.faced(text_x, y, text_cols, faces, role);
+                if page.ground(item, row) {
+                    let surface = self.look.style(Role::Surface).bg;
+                    let ground = Style {
+                        bg: surface,
+                        ..Style::new()
+                    };
+                    self.buf
+                        .set_style(Rect::new(text_x, y, text_cols, 1), ground);
+                }
                 if item != EntryId::DROPPED_NOTICE {
-                    runs.push(item, k, placed.whole);
+                    runs.push(item, k, prefix.whole && placed.whole);
                 }
                 y += 1;
             }
@@ -1172,6 +1203,37 @@ impl Paint<'_, '_> {
                 None => return true,
             }
         }
+    }
+
+    /// Places the row buffer from (`x`, `y`) in `width` columns in `role`,
+    /// each run of `faces` in its face over it, and empties both.
+    fn faced(
+        &mut self,
+        x: u16,
+        y: u16,
+        width: u16,
+        faces: &mut Vec<(usize, Face)>,
+        role: Role,
+    ) -> Placed {
+        let text = self.line.as_str();
+        let placed = place_row(self.buf, x, y, width, text, self.look.style(role));
+        let edge = self.buf.area.right().saturating_sub(x);
+        let (mut fill, mut at, mut start) = (Fill::default(), 0, 0);
+        for &(end, face) in faces.iter() {
+            while let Some(unit) = first_unit(&text[at..]) {
+                if at + unit.text.len() > end || !fill.take(&unit, width, edge) {
+                    break;
+                }
+                at += unit.text.len();
+            }
+            let cols = fill.cols();
+            let area = Rect::new(x + start, y, cols - start, 1);
+            self.buf.set_style(area, self.look.face(face, role));
+            start = cols;
+        }
+        self.line.clear();
+        faces.clear();
+        placed
     }
 
     /// The mark row `row` of an entry carries in the gutter, its role, and the role of its text.
@@ -1330,6 +1392,25 @@ fn push(line: &mut FixedText, c: char, piece: &mut [u8; DISPLAY_PIECE_MAX], widt
         return Flow::Stop;
     }
     Flow::More
+}
+
+/// Pushes what `c` shows as [`push`] does, noting that it ends a run of `face`.
+fn push_faced(
+    line: &mut FixedText,
+    faces: &mut Vec<(usize, Face)>,
+    c: char,
+    face: Face,
+    piece: &mut [u8; DISPLAY_PIECE_MAX],
+    width: u16,
+) -> Flow {
+    let flow = push(line, c, piece, width);
+    if flow == Flow::More {
+        match faces.last_mut() {
+            Some((end, last)) if *last == face => *end = line.len(),
+            _ => faces.push((line.len(), face)),
+        }
+    }
+    flow
 }
 
 /// The columns `text` takes placed whole in `width` columns, if it is.
