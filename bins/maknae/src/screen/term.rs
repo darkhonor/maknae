@@ -6,6 +6,7 @@ use nix::sys::termios::{tcflush, tcgetattr, tcsetattr, FlushArg, LocalFlags, Set
 use std::io::IsTerminal;
 use std::os::fd::{AsFd, OwnedFd};
 use std::panic::PanicHookInfo;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
@@ -14,6 +15,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) const ENTER: &[u8] = b"\x1b[?1049h\x1b[?7l\x1b[?2004h\x1b[?1007h\x1b[?25l";
 pub(crate) const LEAVE: &[u8] = b"\x1b[?2026l\x1b[?1007l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l";
+/// Puts a console's standard colours back.
+pub(crate) const UNLOAD: &[u8] = b"\x1b[0m\x1b]R";
+/// Follows [`UNLOAD`]: cells left on a console would take the standard colours
+/// later, the operator's banner among them.
+const CLEAR: &[u8] = b"\x1b[H\x1b[2J";
 const HOOK_TRIES: usize = 1000;
 /// How long the modes' reset waits for the terminal to take output.
 pub(crate) const LEAVE_WAIT: Duration = Duration::from_millis(100);
@@ -59,23 +65,69 @@ impl std::fmt::Display for TermError {
 
 type Hook = Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>;
 
+/// What the session, its writer and its panic hook tell one another.
+#[derive(Default)]
+struct Status {
+    /// A palette was handed to a console at least once.
+    loaded: AtomicBool,
+    /// The panic hook has the restorer, and has used it.
+    panicked: AtomicBool,
+    restored: AtomicBool,
+}
+
+impl Status {
+    fn leaving(&self) -> Vec<u8> {
+        match self.loaded.load(Ordering::SeqCst) {
+            true => [UNLOAD, CLEAR, LEAVE].concat(),
+            false => LEAVE.to_vec(),
+        }
+    }
+
+    /// For a terminal the panic hook already put back: no clear, which would
+    /// take the panic's message.
+    fn leaving_again(&self) -> Vec<u8> {
+        match self.loaded.load(Ordering::SeqCst) {
+            true => [UNLOAD, LEAVE].concat(),
+            false => LEAVE.to_vec(),
+        }
+    }
+
+    /// Takes back a palette that a frame begun before a panic loaded after it.
+    fn undo_late(&self, output: &OwnedFd) {
+        if !self.panicked.load(Ordering::SeqCst) || !self.loaded.load(Ordering::SeqCst) {
+            return;
+        }
+        let deadline = Instant::now() + 2 * LEAVE_WAIT;
+        while !self.restored.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = write_bounded(output, &self.leaving_again(), LEAVE_WAIT);
+    }
+}
+
 struct Restorer {
     input: OwnedFd,
     output: OwnedFd,
     saved: Termios,
+    status: Arc<Status>,
 }
 
 impl Restorer {
     fn leave(&self) {
-        put_back(&self.input, &self.saved, &self.output);
+        put_back(
+            &self.input,
+            &self.saved,
+            &self.output,
+            &self.status.leaving(),
+        );
     }
 }
 
-/// The saved termios at once, then the modes' reset if the terminal takes it
-/// within [`LEAVE_WAIT`].
-fn put_back(input: &OwnedFd, saved: &Termios, output: &OwnedFd) {
+/// The saved termios at once, then `leaving` if the terminal takes it within
+/// [`LEAVE_WAIT`].
+fn put_back(input: &OwnedFd, saved: &Termios, output: &OwnedFd, leaving: &[u8]) {
     restore_termios(input, saved);
-    let _ = write_bounded(output, LEAVE, LEAVE_WAIT);
+    let _ = write_bounded(output, leaving, LEAVE_WAIT);
 }
 
 fn restore_termios(input: &OwnedFd, saved: &Termios) {
@@ -97,6 +149,7 @@ pub(crate) struct Session {
     saved: Termios,
     raw: Termios,
     restorer: Shared,
+    status: Arc<Status>,
     ended: Arc<Notify>,
     previous_hook: Option<Arc<Hook>>,
 }
@@ -114,10 +167,12 @@ impl Session {
         let saved = tcgetattr(&input).map_err(TermError::Terminal)?;
         let raw = tty::raw(&saved);
         let dup = |fd: &OwnedFd| super::dup(fd.as_fd(), TermError::Terminal);
+        let status = Arc::new(Status::default());
         let restorer = Restorer {
             input: dup(&input)?,
             output: dup(&output)?,
             saved: saved.clone(),
+            status: Arc::clone(&status),
         };
         if let Err(e) = set_raw(&input, &raw, SetArg::TCSAFLUSH) {
             restore_termios(&restorer.input, &restorer.saved);
@@ -136,6 +191,7 @@ impl Session {
             saved,
             raw,
             restorer,
+            status,
             ended,
             previous_hook,
         })
@@ -155,7 +211,8 @@ impl Session {
 
     /// A writer of frames to this session's terminal.
     pub(crate) fn writer(&self) -> Result<Writer, TermError> {
-        Writer::new(super::dup(self.output.as_fd(), TermError::Write)?)
+        let output = super::dup(self.output.as_fd(), TermError::Write)?;
+        Writer::new(output, Arc::clone(&self.status))
     }
 
     /// Puts the saved termios back without the modes' reset, which a write still
@@ -189,7 +246,7 @@ impl Session {
         if self.is_ended() {
             return Err(TermError::Ended);
         }
-        self.put_back();
+        self.put_back(&self.status.leaving());
         raise(Signal::SIGSTOP).map_err(TermError::Stop)?;
         self.reenter()?;
         Ok(true)
@@ -203,14 +260,14 @@ impl Session {
         }
         set_raw(&self.input, &self.raw, SetArg::TCSANOW)?;
         if self.is_ended() {
-            self.put_back();
+            self.put_back(&self.status.leaving_again());
             return Err(TermError::Ended);
         }
         Ok(())
     }
 
-    fn put_back(&self) {
-        put_back(&self.input, &self.saved, &self.output);
+    fn put_back(&self, leaving: &[u8]) {
+        put_back(&self.input, &self.saved, &self.output, leaving);
     }
 }
 
@@ -256,7 +313,9 @@ fn install_hook(restorer: &Shared, ended: &Arc<Notify>) -> Arc<Hook> {
     );
     std::panic::set_hook(Box::new(move |info| {
         if let Some(restorer) = take_for_hook(&shared) {
+            restorer.status.panicked.store(true, Ordering::SeqCst);
             restorer.leave();
+            restorer.status.restored.store(true, Ordering::SeqCst);
             ended.notify_one();
         }
         chained(info);
@@ -332,7 +391,7 @@ pub(crate) struct Written {
 }
 
 struct Job {
-    enter: bool,
+    enter: Option<Vec<u8>>,
     frame: Zeroizing<Vec<u8>>,
 }
 
@@ -341,19 +400,25 @@ struct Job {
 pub(crate) struct Writer {
     jobs: std::sync::mpsc::SyncSender<Job>,
     written: mpsc::UnboundedReceiver<Written>,
+    status: Arc<Status>,
 }
 
 impl Writer {
-    fn new(output: OwnedFd) -> Result<Writer, TermError> {
+    fn new(output: OwnedFd, status: Arc<Status>) -> Result<Writer, TermError> {
         let (jobs, todo) = std::sync::mpsc::sync_channel::<Job>(1);
         let (done, written) = mpsc::unbounded_channel();
+        let shared = Arc::clone(&status);
         std::thread::Builder::new()
             .name("maknae-screen-writer".into())
             .spawn(move || {
                 for Job { enter, mut frame } in todo {
-                    let enter = if enter { ENTER } else { &[] };
-                    let result =
-                        write_all(&output, enter).and_then(|()| write_all(&output, &frame));
+                    let mut result = Ok(());
+                    if !shared.panicked.load(Ordering::SeqCst) {
+                        let enter = enter.map_or_else(Vec::new, |load| [ENTER, &load].concat());
+                        result =
+                            write_all(&output, &enter).and_then(|()| write_all(&output, &frame));
+                        shared.undo_late(&output);
+                    }
                     frame.zeroize();
                     if done.send(Written { frame, result }).is_err() {
                         return;
@@ -361,12 +426,23 @@ impl Writer {
                 }
             })
             .map_err(|e| TermError::Write(Errno::from_raw(e.raw_os_error().unwrap_or(0))))?;
-        Ok(Writer { jobs, written })
+        Ok(Writer {
+            jobs,
+            written,
+            status,
+        })
     }
 
-    /// Hands `frame` over, after [`ENTER`] when `enter`. Called only once the
-    /// previous frame is [`Writer::written`].
-    pub(crate) fn send(&self, enter: bool, frame: Zeroizing<Vec<u8>>) -> Result<(), TermError> {
+    /// Hands `frame` over, after [`ENTER`] and the console's colours in `enter`.
+    /// Called only once the previous frame is [`Writer::written`].
+    pub(crate) fn send(
+        &self,
+        enter: Option<Vec<u8>>,
+        frame: Zeroizing<Vec<u8>>,
+    ) -> Result<(), TermError> {
+        if enter.as_ref().is_some_and(|colours| !colours.is_empty()) {
+            self.status.loaded.store(true, Ordering::SeqCst);
+        }
         self.jobs
             .try_send(Job { enter, frame })
             .map_err(|_| TermError::Write(Errno::EIO))

@@ -35,6 +35,7 @@ pub enum Command {
     Tasks,
     Inbox,
     Agents,
+    Theme,
 }
 
 /// Why a request was not sent.
@@ -127,6 +128,9 @@ pub enum Notice {
     ReadElsewhere(u32),
     /// The agent's waiting reports could not be read.
     InboxFailed(Failure),
+    /// The session wears this palette now.
+    Wearing(&'static str),
+    UnknownPalette,
     /// The entry's agent is addressed now.
     Addressing,
     /// Not sent: nobody is addressed. `None` for plain text, else the command that needed an agent.
@@ -201,6 +205,8 @@ impl Notice {
             | Notice::ReadFailed(_)
             | Notice::ReadElsewhere(_)
             | Notice::InboxFailed(_)
+            | Notice::Wearing(_)
+            | Notice::UnknownPalette
             | Notice::Addressing
             | Notice::NobodyAddressed(_)
             | Notice::NotAnAgent

@@ -4,14 +4,14 @@ use crate::agent_session::{ms, Ask, End, Enter, Event, Hints, Kernel, Left, Task
 use crate::screen::rows::Page;
 use crate::screen::run::{Caller, Driver, Exit, Pace, Step};
 use crate::screen::tui::screen::ScreenError;
-use crate::screen::tui::theme::Look;
+use crate::screen::tui::theme::{Env, Look};
 use crate::screen::tui::view::Facts;
 use crate::screen::{Aimed, Commands, Listing, MenuItem, Summary};
 use crate::stderr::errln;
 use crate::tasking::desk;
 use crate::tasking::text::{self, Words};
 use maknae_agent::hints::{choose, ChooseBound};
-use maknae_client::ui::{compile, Colours, UiSettings, PALETTES};
+use maknae_client::ui::{compile, Palette, UiSettings};
 use maknae_client::{Call, Conversation, Desk, Failure, Untrusted, Went, Who};
 use maknae_config::{AgentId, ConfigError};
 use maknae_loop::tasker::AgentRoster;
@@ -27,6 +27,7 @@ const UNNAMED: &str = "the kernel takes no agent of this name";
 enum List {
     Tasks,
     Agents,
+    Themes,
 }
 
 /// The screen's caller: the desk, where its calls go, and which list is open.
@@ -37,16 +38,26 @@ pub(crate) struct Screen {
     agents: Vec<Option<AgentId>>,
     start: Instant,
     list: Option<List>,
+    env: Env,
+    palette: Palette,
 }
 
 impl Screen {
-    fn new(desk: Desk, asks: mpsc::UnboundedSender<Ask>, start: Instant) -> Screen {
+    fn new(
+        desk: Desk,
+        asks: mpsc::UnboundedSender<Ask>,
+        start: Instant,
+        env: Env,
+        palette: Palette,
+    ) -> Screen {
         Screen {
             desk,
             asks,
             agents: Vec::new(),
             start,
             list: None,
+            env,
+            palette,
         }
     }
 
@@ -90,6 +101,14 @@ impl Screen {
             Went::Stay => {}
             Went::Tasks => self.list = Some(List::Tasks),
             Went::Agents => self.list = Some(List::Agents),
+            Went::Themes => self.list = Some(List::Themes),
+            Went::Theme(name) => {
+                let settings = UiSettings {
+                    theme: Some(name.into()),
+                    no_colour: self.env.no_colour,
+                };
+                self.palette = compile(&settings).palette().clone();
+            }
         }
         Step::Changed
     }
@@ -109,7 +128,11 @@ impl Commands for Screen {
         match self.list? {
             List::Tasks => Some(desk::task_listing(&self.desk, ms(self.start))),
             List::Agents => Some(desk::agent_listing(&self.desk)),
+            List::Themes => Some(desk::theme_listing(&self.palette.name)),
         }
+    }
+    fn look(&self) -> Look {
+        self.env.look(self.palette.ink)
     }
     fn waiting(&self) -> Vec<(String, u32)> {
         desk::waiting(&self.desk)
@@ -211,14 +234,9 @@ pub(crate) async fn full_screen<T: Tasker, S: TokenSupply>(
         errln!("{}", text::past_the_list(name));
         return (End::Failed, Left::default());
     }
-    let mut screen = Screen::new(desk, ask_tx, start);
+    let mut screen = Screen::new(desk, ask_tx, start, skin.env, skin.palette);
     screen.pump(0, &mut conversation);
     let page = Page::new(conversation, Words::desk(screen.desk.names()));
-    let look = Look::from_env(
-        std::env::var_os("COLORTERM").as_deref(),
-        std::env::var_os("TERM").as_deref(),
-        skin.colours,
-    );
     let driver = match Driver::new(
         enter,
         screen,
@@ -227,7 +245,6 @@ pub(crate) async fn full_screen<T: Tasker, S: TokenSupply>(
         page,
         input_cap,
         facts,
-        look,
     ) {
         Ok(driver) => driver,
         Err(e) => {
@@ -262,29 +279,35 @@ pub(crate) fn screen_end(result: Result<Exit, ScreenError>, stopped: bool) -> En
     }
 }
 
-/// The session's colours, and what to say when the person's settings could not be used.
+/// The session's palette at its start, and what to say when the person's settings could not be used.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Skin {
-    colours: Colours,
+    env: Env,
+    palette: Palette,
     note: Option<String>,
 }
 
 /// Reads `ui.yaml` in `dir`. A file that cannot be used leaves the default and a note.
-pub(crate) fn skin(dir: &Path, home: Option<&str>) -> Skin {
-    let (settings, refused) = match maknae_config::load_ui(dir) {
-        Ok(file) => (UiSettings { theme: file.theme }, None),
-        Err(ConfigError::InvalidUi(why)) => (UiSettings::default(), Some(why)),
-        Err(e) => (UiSettings::default(), Some(e.to_string())),
+pub(crate) fn skin(dir: &Path, home: Option<&str>, env: Env) -> Skin {
+    let (theme, refused) = match maknae_config::load_ui(dir) {
+        Ok(file) => (file.theme, None),
+        Err(ConfigError::InvalidUi(why)) => (None, Some(why)),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    let settings = UiSettings {
+        theme,
+        no_colour: env.no_colour,
     };
     let interface = compile(&settings);
     let unknown = settings.theme.filter(|_| interface.unknown_theme());
     let why = refused.or_else(|| {
-        let names = PALETTES.map(|(name, _)| name).join(" and ");
+        let names = text::palettes();
         unknown.map(|theme| format!("no palette is named {theme}; there are {names}"))
     });
     let palette = interface.palette();
     Skin {
-        colours: palette.colours,
+        env,
+        palette: palette.clone(),
         note: why.map(|why| {
             let file = crate::agent::shown(&dir.join(maknae_config::UI_FILE), home);
             format!("{file}: {why}. Using the {} palette.", palette.name)
@@ -322,10 +345,17 @@ pub(crate) fn facts(cwd: Option<&Path>, home: Option<&Path>, hints: &Hints) -> F
 #[cfg(test)]
 pub(crate) mod testing {
     #![allow(clippy::disallowed_methods)]
-    use super::{skin, Skin};
+    use super::{skin, Env, Skin};
+    use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A terminal of 24-bit colour, with these values of `TERM` and `NO_COLOR`.
+    pub(crate) fn env(term: &str, no_color: Option<&str>) -> Env {
+        let truecolor = Some(OsStr::new("truecolor"));
+        Env::of(truecolor, Some(OsStr::new(term)), no_color.map(OsStr::new))
+    }
 
     /// A home of its own, with `.maknae/ui.yaml` in it.
     pub(crate) struct Home(PathBuf);
@@ -352,8 +382,12 @@ pub(crate) mod testing {
             self.skin_at(self.0.to_str().unwrap())
         }
 
+        pub(crate) fn skin_on(&self, env: Env) -> Skin {
+            skin(&self.0.join(".maknae"), self.0.to_str(), env)
+        }
+
         pub(crate) fn skin_at(&self, home: &str) -> Skin {
-            skin(&self.0.join(".maknae"), Some(home))
+            skin(&self.0.join(".maknae"), Some(home), env("xterm", None))
         }
     }
 
@@ -366,9 +400,9 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::Home;
+    use super::testing::{env, Home};
     use super::*;
-    use maknae_client::ui::{DARK, LIGHT};
+    use maknae_client::ui::{find, Ink, DARK, LIGHT, PALETTES};
     use maknae_client::{Answer, Body, Notice, Op};
     use maknae_proto::{
         AgentEntry, AgentStanding, TaskCursor, TaskId, TaskRef, TaskState, TaskView,
@@ -404,7 +438,17 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let desk = Desk::new(&entries, 0, names.first().copied());
         let conv = Conversation::new(1 << 20, 4096);
-        (Screen::new(desk, tx, Instant::now()), rx, conv)
+        let (env, palette) = (env("xterm", None), wearing("dark"));
+        let screen = Screen::new(desk, tx, Instant::now(), env, palette);
+        (screen, rx, conv)
+    }
+
+    fn wearing(name: &str) -> Palette {
+        let (name, ink) = find(name).unwrap();
+        Palette {
+            name: name.into(),
+            ink,
+        }
     }
 
     #[tokio::test]
@@ -520,7 +564,7 @@ mod tests {
     #[tokio::test]
     async fn every_menu_command_typed_into_the_session_is_known() {
         let menu = text::menu("/");
-        assert_eq!(menu.len(), 10);
+        assert_eq!(menu.len(), 11);
         for item in menu {
             let (mut screen, _asks, mut conv) = screen(&["hobi"]);
             screen.submit(Zeroizing::new(item.name.clone()), &mut conv);
@@ -545,19 +589,56 @@ mod tests {
 
     #[test]
     fn a_named_palette_is_worn_and_nothing_is_said() {
-        let worn = |colours| Skin {
-            colours,
-            note: None,
-        };
-        for (yaml, colours) in [
-            ("", DARK),
-            ("theme: dark\n", DARK),
-            ("theme: light\n", LIGHT),
+        let (plain, no_colour) = (env("xterm", None), env("xterm", Some("1")));
+        for (yaml, env, name) in [
+            ("", plain, "dark"),
+            ("theme: dark\n", plain, "dark"),
+            ("theme: light\n", plain, "light"),
+            ("", no_colour, "mono"),
+            ("theme: light\n", no_colour, "light"),
         ] {
-            assert_eq!(Home::with_ui(yaml).skin(), worn(colours), "{yaml:?}");
+            let worn = Skin {
+                env,
+                palette: wearing(name),
+                note: None,
+            };
+            assert_eq!(Home::with_ui(yaml).skin_on(env), worn, "{yaml:?}");
         }
-        let absent = skin(Path::new("/nonexistent/sentinel-913"), None);
-        assert_eq!(absent, worn(DARK));
+        let absent = skin(Path::new("/nonexistent/sentinel-913"), None, plain);
+        assert_eq!((absent.palette, absent.note), (wearing("dark"), None));
+        assert_eq!(wearing("light").ink, Ink::Fixed(LIGHT));
+    }
+
+    #[tokio::test]
+    async fn theme_opens_the_list_and_a_name_changes_what_the_next_frame_wears() {
+        let (mut screen, mut asks, mut conv) = screen(&["hobi"]);
+        let mut enter = |screen: &mut Screen, line: &str| {
+            assert_eq!(
+                screen.submit(Zeroizing::new(line.into()), &mut conv),
+                Step::Changed,
+                "{line}"
+            );
+        };
+        enter(&mut screen, "/theme");
+        let using = |screen: &Screen| {
+            let rows = screen.listing().unwrap().rows;
+            let mut used = rows.into_iter().filter(|row| row.text.ends_with("in use"));
+            let one = used.next().unwrap().text;
+            assert!(used.next().is_none());
+            one.split(' ').next().unwrap().to_owned()
+        };
+        assert_eq!(using(&screen), "dark");
+        for (name, ink) in PALETTES {
+            enter(&mut screen, &format!("/theme {name}"));
+            assert_eq!(screen.look(), screen.env.look(ink), "{name}");
+            assert_eq!(using(&screen), name);
+        }
+        let worn = screen.look();
+        enter(&mut screen, "/theme sentinel-889");
+        assert_eq!(screen.look(), worn, "an unknown name changed the palette");
+        while let Ok(ask) = asks.try_recv() {
+            assert!(matches!(ask, Ask::Agent(_, Op::ListAll)), "{ask:?}");
+        }
     }
 
     #[test]
@@ -565,7 +646,7 @@ mod tests {
         for (yaml, why) in [
             (
                 "theme: sentinel-913\n",
-                "no palette is named sentinel-913; there are dark and light",
+                "no palette is named sentinel-913; there are dark, light, contrast, seoul-night, catppuccin, gruvbox, system, mono",
             ),
             (
                 "theme: 7\n",
@@ -574,7 +655,7 @@ mod tests {
         ] {
             let home = Home::with_ui(yaml);
             let skin = home.skin();
-            assert_eq!(skin.colours, DARK, "{yaml:?}");
+            assert_eq!(skin.palette.ink, Ink::Fixed(DARK), "{yaml:?}");
             let want = format!("~/.maknae/ui.yaml: {why}. Using the dark palette.");
             assert_eq!(skin.note, Some(want));
             let note = home.skin_at("/home/sentinel-913").note.unwrap();
@@ -582,7 +663,9 @@ mod tests {
             assert!(note.contains("/.maknae/ui.yaml: "), "{note}");
         }
         let policy = Home::with_ui("theme: light\npolicy: {}\n").skin();
-        assert_eq!(policy.colours, DARK);
+        assert_eq!(policy.palette, wearing("dark"));
         assert!(policy.note.unwrap().contains("unknown key 'policy'"));
+        let no_colour = Home::with_ui("theme: 7\n").skin_on(env("xterm", Some("1")));
+        assert!(no_colour.note.unwrap().ends_with("Using the mono palette."));
     }
 }

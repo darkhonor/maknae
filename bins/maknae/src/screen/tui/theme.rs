@@ -1,7 +1,7 @@
 //! What each role is drawn in, from the interface graph's colours (#913), and the glyph table.
 use crate::tasking::text::SPINNER;
-use maknae_client::ui::Colours;
-use maknae_proto::{BannerColor, Contrast};
+use maknae_client::ui::{Colours, Ink};
+use maknae_proto::{BannerColor, BannerSpec, Contrast};
 use ratatui::style::{Color, Modifier, Style};
 use std::ffi::OsStr;
 
@@ -18,7 +18,141 @@ pub(crate) enum Depth {
 pub(crate) struct Look {
     pub depth: Depth,
     pub console: bool,
-    pub colours: Colours,
+    pub ink: Ink,
+}
+
+/// What the environment says of the terminal and of colour.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Env {
+    depth: Depth,
+    console: bool,
+    pub no_colour: bool,
+}
+
+impl Env {
+    pub(crate) fn read() -> Env {
+        let var = |name| std::env::var_os(name);
+        Env::of(
+            var("COLORTERM").as_deref(),
+            var("TERM").as_deref(),
+            var("NO_COLOR").as_deref(),
+        )
+    }
+
+    pub(crate) fn of(
+        colorterm: Option<&OsStr>,
+        term: Option<&OsStr>,
+        no_color: Option<&OsStr>,
+    ) -> Env {
+        let depth = match colorterm.and_then(OsStr::to_str) {
+            Some("truecolor" | "24bit") => Depth::True,
+            _ => Depth::Indexed,
+        };
+        Env {
+            depth,
+            console: term.is_some_and(|t| t == "linux"),
+            no_colour: no_color.is_some_and(|v| !v.is_empty()),
+        }
+    }
+
+    pub(crate) fn look(self, ink: Ink) -> Look {
+        Look {
+            depth: self.depth,
+            console: self.console,
+            ink,
+        }
+    }
+}
+
+/// A palette's colours by name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hue {
+    Background,
+    Surface,
+    Text,
+    Dim,
+    Line,
+    Accent,
+    Agent,
+    Good,
+    Warn,
+    Bad,
+    PillText,
+    Logo(u8),
+}
+
+/// One of a console's 16 colours once Maknae has loaded them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Slot {
+    Of(Hue),
+    Banner,
+    BannerText,
+}
+
+/// A console draws a background only from the first eight.
+const SLOTS: [(Color, Slot); 16] = [
+    (Color::Black, Slot::Of(Hue::Background)),
+    (Color::Red, Slot::Banner),
+    (Color::Green, Slot::Of(Hue::Good)),
+    (Color::Yellow, Slot::Of(Hue::Agent)),
+    (Color::Blue, Slot::Of(Hue::Surface)),
+    (Color::Magenta, Slot::Of(Hue::Accent)),
+    (Color::Cyan, Slot::Of(Hue::Warn)),
+    (Color::Gray, Slot::Of(Hue::Text)),
+    (Color::DarkGray, Slot::Of(Hue::Line)),
+    (Color::LightRed, Slot::Of(Hue::Bad)),
+    (Color::LightGreen, Slot::Of(Hue::Dim)),
+    (Color::LightYellow, Slot::Of(Hue::Logo(1))),
+    (Color::LightBlue, Slot::Of(Hue::Logo(2))),
+    (Color::LightMagenta, Slot::Of(Hue::Logo(3))),
+    (Color::LightCyan, Slot::BannerText),
+    (Color::White, Slot::Of(Hue::PillText)),
+];
+
+fn slot(hue: Hue) -> Color {
+    let held = match hue {
+        Hue::Logo(0) => Hue::Accent,
+        Hue::Logo(4..) => Hue::Agent,
+        hue => hue,
+    };
+    drawn_in(Slot::Of(held))
+}
+
+fn drawn_in(slot: Slot) -> Color {
+    let found = SLOTS.iter().find(|(_, holds)| *holds == slot);
+    found.map_or(Color::Reset, |(colour, _)| *colour)
+}
+
+fn rgb(c: Colours, hue: Hue) -> u32 {
+    match hue {
+        Hue::Background => c.background,
+        Hue::Surface => c.surface,
+        Hue::Text => c.text,
+        Hue::Dim => c.dim,
+        Hue::Line => c.line,
+        Hue::Accent => c.accent,
+        Hue::Agent => c.agent,
+        Hue::Good => c.good,
+        Hue::Warn => c.warn,
+        Hue::Bad => c.bad,
+        Hue::PillText => c.pill_text,
+        Hue::Logo(at) => c.logo[usize::from(at).min(c.logo.len() - 1)],
+    }
+}
+
+/// What a console shows a banner colour in before anything is loaded.
+fn standard(color: BannerColor) -> u32 {
+    match color {
+        BannerColor::Black => 0x000000,
+        BannerColor::Red => 0xaa0000,
+        BannerColor::Green => 0x00aa00,
+        BannerColor::Yellow => 0xaa5500,
+        BannerColor::Blue => 0x0000aa,
+        BannerColor::Magenta => 0xaa00aa,
+        BannerColor::Cyan => 0x00aaaa,
+        BannerColor::White => 0xaaaaaa,
+        BannerColor::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -59,50 +193,71 @@ pub(crate) enum Glyph {
 }
 
 impl Look {
-    pub(crate) fn from_env(
-        colorterm: Option<&OsStr>,
-        term: Option<&OsStr>,
-        colours: Colours,
-    ) -> Look {
-        let depth = match colorterm.and_then(OsStr::to_str) {
-            Some("truecolor" | "24bit") => Depth::True,
-            _ => Depth::Indexed,
-        };
-        Look {
-            depth,
-            console: term.is_some_and(|t| t == "linux"),
-            colours,
+    /// The palette a console has to be given first, when this look is one.
+    fn loaded(self) -> Option<Colours> {
+        match self.ink {
+            Ink::Fixed(colours) if self.console => Some(colours),
+            Ink::Fixed(_) | Ink::System | Ink::Plain => None,
         }
     }
 
+    /// What loads this look's colours into a console, the operator's banner
+    /// keeping its own; `None` when it needs none.
+    pub(crate) fn console_load(self, banner: Option<&BannerSpec>) -> Option<Vec<u8>> {
+        let colours = self.loaded()?;
+        let (ground, ink) = match banner.and_then(|spec| spec.color) {
+            Some(color) => match color.contrast() {
+                Contrast::BlackText => (standard(color), 0x000000),
+                Contrast::WhiteText => (standard(color), 0xffffff),
+            },
+            None => (standard(BannerColor::White), 0x000000),
+        };
+        let mut load = String::new();
+        for (at, (_, slot)) in SLOTS.into_iter().enumerate() {
+            let rgb = match slot {
+                Slot::Of(hue) => rgb(colours, hue),
+                Slot::Banner => ground,
+                Slot::BannerText => ink,
+            };
+            load.push_str(&format!("\x1b]P{at:x}{rgb:06x}"));
+        }
+        Some(load.into_bytes())
+    }
+
     pub(crate) fn style(self, role: Role) -> Style {
-        let c = self.colours;
-        let fg = |rgb| Style::new().fg(self.colour(rgb));
-        let pill = |rgb| {
-            let style = fg(c.pill_text).bg(self.colour(rgb));
-            if self.console {
-                style
-            } else {
-                style.add_modifier(Modifier::BOLD)
-            }
+        let fg = |hue| Style::new().fg(self.hue(hue));
+        let on = |ground| fg(Hue::Text).bg(self.hue(ground));
+        let fixed = matches!(self.ink, Ink::Fixed(_));
+        let quiet = |hue| match fixed {
+            true => fg(hue),
+            false => fg(hue).add_modifier(Modifier::DIM),
+        };
+        let strong = |style: Style| match self.console {
+            true => style,
+            false => style.add_modifier(Modifier::BOLD),
+        };
+        let pill = |hue| {
+            strong(match fixed {
+                true => fg(Hue::PillText).bg(self.hue(hue)),
+                false => fg(hue).add_modifier(Modifier::REVERSED),
+            })
         };
         match role {
-            Role::Text => fg(c.text).bg(self.colour(c.background)),
-            Role::Dim => fg(c.dim),
-            Role::Line => fg(c.line),
-            Role::Accent => fg(c.accent),
-            Role::AccentPill => pill(c.accent),
-            Role::Agent => fg(c.agent),
-            Role::AgentStrong if self.console => fg(c.agent),
-            Role::AgentStrong => fg(c.agent).add_modifier(Modifier::BOLD),
-            Role::AgentPill => pill(c.agent),
-            Role::Good => fg(c.good),
-            Role::Warn => fg(c.warn),
-            Role::WarnPill => pill(c.warn),
-            Role::Bad => fg(c.bad),
-            Role::Surface => fg(c.text).bg(self.colour(c.surface)),
-            Role::Glint => pill(c.logo[5]),
-            Role::Logo(at) => fg(c.logo[usize::from(at).min(c.logo.len() - 1)]),
+            Role::Text => on(Hue::Background),
+            Role::Dim => quiet(Hue::Dim),
+            Role::Line => quiet(Hue::Line),
+            Role::Accent => fg(Hue::Accent),
+            Role::AccentPill => pill(Hue::Accent),
+            Role::Agent => fg(Hue::Agent),
+            Role::AgentStrong => strong(fg(Hue::Agent)),
+            Role::AgentPill => pill(Hue::Agent),
+            Role::Good => fg(Hue::Good),
+            Role::Warn => fg(Hue::Warn),
+            Role::WarnPill => pill(Hue::Warn),
+            Role::Bad => fg(Hue::Bad),
+            Role::Surface => on(Hue::Surface),
+            Role::Glint => pill(Hue::Logo(5)),
+            Role::Logo(at) => fg(Hue::Logo(at)),
         }
     }
 
@@ -138,6 +293,11 @@ impl Look {
 
     /// The operator's banner in the operator's colour, or reverse video.
     pub(crate) fn banner(self, color: Option<BannerColor>) -> Style {
+        if self.loaded().is_some() {
+            return Style::new()
+                .fg(drawn_in(Slot::BannerText))
+                .bg(drawn_in(Slot::Banner));
+        }
         let Some(color) = color else {
             return Style::new()
                 .fg(Color::Reset)
@@ -163,10 +323,27 @@ impl Look {
         Style::new().fg(text).bg(background)
     }
 
-    fn colour(self, rgb: u32) -> Color {
-        match self.depth {
-            Depth::True => Color::from_u32(rgb),
-            Depth::Indexed => Color::Indexed(nearest(rgb)),
+    fn hue(self, hue: Hue) -> Color {
+        match self.ink {
+            Ink::Fixed(_) if self.console => slot(hue),
+            Ink::Fixed(colours) => match self.depth {
+                Depth::True => Color::from_u32(rgb(colours, hue)),
+                Depth::Indexed => Color::Indexed(nearest(rgb(colours, hue))),
+            },
+            Ink::System => match hue {
+                Hue::Accent | Hue::Logo(..=2) => Color::Magenta,
+                Hue::Agent | Hue::Logo(3..) => Color::Cyan,
+                Hue::Good => Color::Green,
+                Hue::Warn => Color::Yellow,
+                Hue::Bad => Color::Red,
+                Hue::Background
+                | Hue::Surface
+                | Hue::Text
+                | Hue::Dim
+                | Hue::Line
+                | Hue::PillText => Color::Reset,
+            },
+            Ink::Plain => Color::Reset,
         }
     }
 }
@@ -203,12 +380,12 @@ mod tests {
     const TRUE: Look = Look {
         depth: Depth::True,
         console: false,
-        colours: DARK,
+        ink: Ink::Fixed(DARK),
     };
     const CONSOLE: Look = Look {
         depth: Depth::Indexed,
         console: true,
-        colours: DARK,
+        ink: Ink::Fixed(DARK),
     };
 
     const ROLES: [Role; 20] = [
@@ -250,7 +427,7 @@ mod tests {
     ];
 
     fn look(colorterm: Option<&str>, term: Option<&str>) -> Look {
-        Look::from_env(colorterm.map(OsStr::new), term.map(OsStr::new), DARK)
+        Env::of(colorterm.map(OsStr::new), term.map(OsStr::new), None).look(Ink::Fixed(DARK))
     }
 
     fn rgb(value: u32) -> Option<Color> {
@@ -398,13 +575,13 @@ mod tests {
                 Color::White,
             ),
         ] {
-            for look in [TRUE, CONSOLE] {
+            for look in off_a_loaded_console() {
                 let style = look.banner(Some(color));
                 assert_eq!((style.bg, style.fg), (Some(bg), Some(fg)), "{color:?}");
                 assert!(style.add_modifier.is_empty(), "{color:?}");
             }
         }
-        for look in [TRUE, CONSOLE] {
+        for look in off_a_loaded_console() {
             let style = look.banner(None);
             assert_eq!(
                 (style.bg, style.fg),
@@ -434,10 +611,13 @@ mod tests {
     /// The 256 colours move each colour, so they are measured as drawn.
     #[test]
     fn every_palette_can_still_be_read_and_told_apart_in_256_colours() {
-        for (name, colours) in PALETTES {
+        for (name, ink) in PALETTES
+            .into_iter()
+            .filter(|(_, ink)| matches!(ink, Ink::Fixed(_)))
+        {
             let look = Look {
                 depth: Depth::Indexed,
-                colours,
+                ink,
                 ..TRUE
             };
             let drawn = |colour: Option<Color>| match colour {
@@ -475,10 +655,144 @@ mod tests {
         }
     }
 
+    /// Every palette on a terminal, and those a console is not given.
+    fn off_a_loaded_console() -> Vec<Look> {
+        let on = |console| {
+            PALETTES.map(|(_, ink)| Look {
+                console,
+                ink,
+                ..TRUE
+            })
+        };
+        let bare = on(true).into_iter().filter(|look| look.loaded().is_none());
+        on(false).into_iter().chain(bare).collect()
+    }
+
+    #[test]
+    fn no_color_counts_only_when_it_is_set_to_something() {
+        for (value, no_colour) in [(None, false), (Some(""), false), (Some("1"), true)] {
+            let env = Env::of(None, None, value.map(OsStr::new));
+            assert_eq!(env.no_colour, no_colour, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn mono_sets_no_colour_and_system_only_the_terminals_own() {
+        let look = |ink| Look { ink, ..TRUE };
+        for role in ROLES {
+            let plain = look(Ink::Plain).style(role);
+            for colour in [plain.fg, plain.bg].into_iter().flatten() {
+                assert_eq!(colour, Color::Reset, "{role:?}");
+            }
+            let system = look(Ink::System).style(role);
+            for colour in [system.fg, system.bg].into_iter().flatten() {
+                let own = !matches!(colour, Color::Rgb(..) | Color::Indexed(_));
+                assert!(own, "{role:?}: {colour:?}");
+            }
+        }
+        let marks = [Role::Accent, Role::Agent, Role::Good, Role::Warn, Role::Bad];
+        let system = marks.map(|role| look(Ink::System).style(role).fg);
+        use Color::{Cyan, Green, Magenta, Red, Yellow};
+        assert_eq!(system, [Magenta, Cyan, Green, Yellow, Red].map(Some));
+        let logo = (0..6).map(|at| look(Ink::System).style(Role::Logo(at)).fg);
+        let want = [Magenta, Magenta, Magenta, Cyan, Cyan, Cyan].map(Some);
+        assert!(logo.eq(want));
+        for ink in [Ink::System, Ink::Plain] {
+            for role in [Role::AccentPill, Role::AgentPill, Role::WarnPill] {
+                let pill = look(ink).style(role).add_modifier;
+                assert_eq!(pill, Modifier::REVERSED | Modifier::BOLD, "{role:?}");
+            }
+            for role in [Role::Dim, Role::Line] {
+                assert_eq!(look(ink).style(role).add_modifier, Modifier::DIM);
+            }
+            for role in [Role::Text, Role::Surface] {
+                assert!(look(ink).style(role).add_modifier.is_empty());
+            }
+        }
+    }
+
+    /// What a console shows a colour in once `load` is written to it.
+    fn shown(load: &[u8], colour: Option<Color>) -> u32 {
+        let at = SLOTS.iter().position(|(slot, _)| Some(*slot) == colour);
+        let at = at.unwrap_or_else(|| panic!("{colour:?} is not one of the 16"));
+        let load = std::str::from_utf8(load).unwrap();
+        let slots: Vec<&str> = load.split("\x1b]P").skip(1).collect();
+        assert_eq!(slots.len(), 16);
+        let (slot, rgb) = slots[at].split_at(1);
+        assert_eq!(usize::from_str_radix(slot, 16).unwrap(), at);
+        assert_eq!(rgb.len(), 6);
+        u32::from_str_radix(rgb, 16).unwrap()
+    }
+
+    #[test]
+    fn a_console_shows_each_fixed_palette_in_its_own_colours() {
+        let mut loaded = 0;
+        for (name, ink) in PALETTES {
+            let on = |console| Look {
+                console,
+                ink,
+                ..TRUE
+            };
+            assert_eq!(on(false).console_load(None), None, "{name}");
+            let Some(load) = on(true).console_load(None) else {
+                assert!(matches!(ink, Ink::System | Ink::Plain), "{name}");
+                continue;
+            };
+            loaded += 1;
+            for role in ROLES {
+                let (console, exact) = (on(true).style(role), on(false).style(role));
+                // The logo's ends are the accent and the agent there.
+                let ends = [
+                    (Role::Logo(0), Role::Accent),
+                    (Role::Logo(4), Role::Agent),
+                    (Role::Logo(5), Role::Agent),
+                    (Role::Glint, Role::AgentPill),
+                ];
+                let end = ends.iter().find(|(logo, _)| *logo == role);
+                let exact = end.map_or(exact, |(_, as_role)| on(false).style(*as_role));
+                assert_eq!(rgb(shown(&load, console.fg)), exact.fg, "{name} {role:?}");
+                let ground = console.bg.map(|bg| {
+                    let first_eight = SLOTS[..8].iter().any(|(slot, _)| *slot == bg);
+                    assert!(first_eight, "{name} {role:?}: {bg:?}");
+                    rgb(shown(&load, Some(bg))).unwrap()
+                });
+                assert_eq!(ground, exact.bg, "{name} {role:?}");
+            }
+        }
+        assert_eq!(loaded, 6);
+    }
+
+    #[test]
+    fn a_console_given_a_palette_keeps_the_operators_banner_colours() {
+        for (color, ground, ink) in [
+            (Some(BannerColor::Black), 0x000000, 0xffffff),
+            (Some(BannerColor::Red), 0xaa0000, 0xffffff),
+            (Some(BannerColor::Green), 0x00aa00, 0x000000),
+            (Some(BannerColor::Yellow), 0xaa5500, 0x000000),
+            (Some(BannerColor::Blue), 0x0000aa, 0xffffff),
+            (Some(BannerColor::Magenta), 0xaa00aa, 0xffffff),
+            (Some(BannerColor::Cyan), 0x00aaaa, 0x000000),
+            (Some(BannerColor::White), 0xaaaaaa, 0x000000),
+            (Some(BannerColor::Rgb(0, 0, 128)), 0x000080, 0xffffff),
+            (None, 0xaaaaaa, 0x000000),
+        ] {
+            let spec = BannerSpec {
+                text: "TEST BANNER 889".into(),
+                color,
+            };
+            let load = CONSOLE.console_load(Some(&spec)).unwrap();
+            let style = CONSOLE.banner(color);
+            assert_eq!(shown(&load, style.bg), ground, "{color:?}");
+            assert_eq!(shown(&load, style.fg), ink, "{color:?}");
+            assert!(SLOTS[..8].iter().any(|(slot, _)| Some(*slot) == style.bg));
+            assert!(style.add_modifier.is_empty(), "{color:?}");
+        }
+    }
+
     #[test]
     fn a_palette_changes_every_role_and_never_the_banner() {
         let light = Look {
-            colours: LIGHT,
+            ink: Ink::Fixed(LIGHT),
             ..TRUE
         };
         for role in ROLES {

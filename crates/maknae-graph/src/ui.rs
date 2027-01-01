@@ -39,7 +39,42 @@ pub static SCHEMA: Schema = Schema {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Palette {
     pub name: String,
-    pub colours: Colours,
+    pub ink: Ink,
+}
+
+/// What a palette draws in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ink {
+    Fixed(Colours),
+    /// The colours the person's own system gives a program.
+    System,
+    /// No colour at all.
+    Plain,
+}
+
+const INK: &str = "ink";
+const INK_SYSTEM: &str = "system";
+const INK_PLAIN: &str = "plain";
+
+impl Ink {
+    fn attrs(self) -> Attrs {
+        let word = match self {
+            Ink::Fixed(colours) => return colours.attrs(),
+            Ink::System => INK_SYSTEM,
+            Ink::Plain => INK_PLAIN,
+        };
+        Attrs::from([(INK.to_owned(), AttrValue::Str(word.to_owned()))])
+    }
+
+    fn of(attrs: &Attrs) -> Option<Self> {
+        match attrs.get(INK) {
+            None => Colours::of(attrs).map(Ink::Fixed),
+            Some(_) if attrs.len() != 1 => None,
+            Some(AttrValue::Str(word)) if word == INK_SYSTEM => Some(Ink::System),
+            Some(AttrValue::Str(word)) if word == INK_PLAIN => Some(Ink::Plain),
+            Some(_) => None,
+        }
+    }
 }
 
 /// Each `0xRRGGBB`.
@@ -145,7 +180,7 @@ fn builder(palette: &Palette) -> GraphBuilder {
             PALETTE,
             &palette.name,
             "Palette",
-            palette.colours.attrs(),
+            palette.ink.attrs(),
         ))
         .edge(EdgeRecord {
             id: EdgeId(1),
@@ -191,7 +226,7 @@ pub fn palette(g: &Graph) -> Option<Palette> {
     match worn.next() {
         None => Some(Palette {
             name: palette.key.clone(),
-            colours: Colours::of(&palette.attrs)?,
+            ink: Ink::of(&palette.attrs)?,
         }),
         Some(_) => None,
     }
@@ -204,7 +239,7 @@ mod tests {
     fn sample() -> Palette {
         Palette {
             name: "sentinel-913".into(),
-            colours: Colours {
+            ink: Ink::Fixed(Colours {
                 background: 1,
                 surface: 2,
                 text: 3,
@@ -217,8 +252,12 @@ mod tests {
                 bad: 10,
                 pill_text: 11,
                 logo: [12, 13, 14, 15, 16, RGB_MAX],
-            },
+            }),
         }
+    }
+
+    fn inked(ink: Ink) -> Palette {
+        Palette { ink, ..sample() }
     }
 
     /// The sample's graph with its palette's attributes changed, encoded without `encode`.
@@ -251,9 +290,53 @@ mod tests {
     #[test]
     fn one_palette_has_one_encoding_and_another_a_different_one() {
         assert_eq!(encode(&sample()).unwrap(), encode(&sample()).unwrap());
-        let mut other = sample();
-        other.colours.bad += 1;
-        assert_ne!(encode(&sample()).unwrap(), encode(&other).unwrap());
+        let Ink::Fixed(mut colours) = sample().ink else {
+            panic!("the sample has no colours");
+        };
+        colours.bad += 1;
+        let inks = [sample().ink, Ink::Fixed(colours), Ink::System, Ink::Plain];
+        let bytes = inks.map(|ink| encode(&inked(ink)).unwrap());
+        for (at, one) in bytes.iter().enumerate() {
+            assert!(!bytes[at + 1..].contains(one), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_palette_of_no_fixed_colours_comes_back_and_holds_nothing_else() {
+        for (ink, word) in [(Ink::System, "system"), (Ink::Plain, "plain")] {
+            let bytes = encode(&inked(ink)).unwrap();
+            assert_eq!(palette(&decode(&bytes).unwrap()), Some(inked(ink)));
+            let word = || AttrValue::Str(word.into());
+            let alone = with_attrs(|a| *a = Attrs::from([("ink".into(), word())]));
+            assert_eq!(alone, bytes);
+            let beside_colours = with_attrs(|a| {
+                a.insert("ink".into(), word());
+            });
+            let more = with_attrs(|a| {
+                *a = Attrs::from([("ink".into(), word()), ("may".into(), word())]);
+            });
+            for bytes in [beside_colours, more] {
+                assert_eq!(decode(&bytes).unwrap_err(), FormatError::NonCanonical);
+            }
+        }
+        // `decode` refuses these again by their bytes; a graph in memory has only this check.
+        let held = |attrs: &[(&str, AttrValue)]| {
+            Ink::of(
+                &attrs
+                    .iter()
+                    .map(|(k, v)| ((*k).into(), v.clone()))
+                    .collect(),
+            )
+        };
+        let word = |word: &str| AttrValue::Str(word.into());
+        assert_eq!(held(&[("ink", word("plain"))]), Some(Ink::Plain));
+        let more = [("ink", word("plain")), ("may", word("plain"))];
+        assert_eq!(held(&more), None);
+        assert_eq!(held(&[("ink", word("sentinel-889"))]), None);
+        for ink in [AttrValue::Str("sentinel-889".into()), AttrValue::U64(1)] {
+            let bytes = with_attrs(|a| *a = Attrs::from([("ink".into(), ink)]));
+            assert_eq!(decode(&bytes).unwrap_err(), FormatError::NonCanonical);
+        }
     }
 
     #[test]
@@ -289,7 +372,7 @@ mod tests {
             label: label.into(),
             provenance: PROVENANCE,
             revision: REVISION,
-            attrs: sample().colours.attrs(),
+            attrs: sample().ink.attrs(),
         };
         let wears_it = EdgeRecord {
             id: EdgeId(2),

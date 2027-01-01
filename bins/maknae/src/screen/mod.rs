@@ -16,6 +16,7 @@ pub(crate) mod wrap;
 use nix::errno::Errno;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use term::TermError;
+use tui::theme::Look;
 
 /// A descriptor of the session's own for `fd`; a failure is reported as `err`.
 pub(crate) fn dup(fd: BorrowedFd<'_>, err: fn(Errno) -> TermError) -> Result<OwnedFd, TermError> {
@@ -110,6 +111,8 @@ pub(crate) trait Commands {
     fn menu(&self, prefix: &str) -> Vec<MenuItem>;
     fn aim(&self, line: &str) -> Aimed;
     fn listing(&self) -> Option<Listing>;
+    /// What the next frame is drawn in.
+    fn look(&self) -> Look;
     /// The agents with reports behind `/inbox`, in list order.
     fn waiting(&self) -> Vec<(String, u32)>;
     fn complete(&self, line: &str) -> Option<String>;
@@ -214,6 +217,8 @@ pub(crate) mod testing {
         last_cell: Option<(usize, usize)>,
         at_end: bool,
         pending: Vec<u8>,
+        /// A palette is loaded, as on a console.
+        pub(crate) loaded: bool,
     }
 
     const HEAD: u8 = 1;
@@ -235,6 +240,7 @@ pub(crate) mod testing {
                 last_cell: None,
                 at_end: false,
                 pending: Vec::new(),
+                loaded: false,
             }
         }
 
@@ -253,6 +259,18 @@ pub(crate) mod testing {
 
         pub(crate) fn row(&self, r: usize) -> String {
             self.cells[r].concat().trim_end().to_string()
+        }
+
+        /// The row as a person reads it: a cell nothing was drawn in is blank.
+        fn read(&self, r: usize) -> String {
+            let drawn = self.cells[r].iter().zip(&self.spans[r]);
+            let row: String = drawn
+                .map(|(cell, span)| match (cell.as_str(), *span) {
+                    ("", HEAD | WIDE) => " ",
+                    (cell, _) => cell,
+                })
+                .collect();
+            row.trim_end().to_string()
         }
 
         pub(crate) fn rows(&self) -> Vec<String> {
@@ -299,6 +317,17 @@ pub(crate) mod testing {
                 if bytes.len() < 2 {
                     return None;
                 }
+                if bytes[1] == b']' {
+                    let end = match bytes.get(2)? {
+                        b'R' => 3,
+                        b'P' => 10,
+                        other => panic!("foreign ESC]{other}"),
+                    };
+                    let digits = bytes.get(3..end)?;
+                    assert!(digits.iter().all(u8::is_ascii_hexdigit), "{digits:?}");
+                    self.loaded = end == 10;
+                    return Some(end);
+                }
                 assert_eq!(bytes[1], b'[', "foreign escape");
                 let end = bytes[2..].iter().position(|b| (0x40..=0x7e).contains(b))? + 2;
                 let seq = std::str::from_utf8(&bytes[2..=end]).expect("utf-8 sequence");
@@ -334,6 +363,7 @@ pub(crate) mod testing {
                     self.style.push_str(&s[2..]);
                     self.style.push('|');
                 }
+                "H" => self.sequence("1;1H"),
                 s if s.ends_with('H') => {
                     let (r, c) = s[..s.len() - 1].split_once(';').unwrap();
                     let (r, c): (usize, usize) = (r.parse().unwrap(), c.parse().unwrap());
@@ -356,6 +386,7 @@ pub(crate) mod testing {
                 in_frame: self.in_frame,
                 style: std::mem::take(&mut self.style),
                 pending: std::mem::take(&mut self.pending),
+                loaded: self.loaded,
                 ..Term::new(rows, cols)
             };
         }
@@ -470,7 +501,7 @@ pub(crate) mod testing {
 
     /// Whether any row of `term` holds `text`.
     pub(crate) fn showing(text: &str) -> impl Fn(&Term) -> bool + '_ {
-        move |term| term.rows().iter().any(|row| row.contains(text))
+        move |term| (0..term.cells.len()).any(|r| term.read(r).contains(text))
     }
 
     static ONE_SESSION: Mutex<()> = Mutex::new(());

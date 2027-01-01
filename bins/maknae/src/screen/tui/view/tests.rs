@@ -9,6 +9,7 @@ use crate::screen::viewport::{Scroll, Viewport};
 use crate::screen::{Aimed, HeaderState, ListRow, Listing, MenuItem, RowMark, Summary};
 use crate::tasking::session::Session;
 use crate::tasking::text::{header_state, Words, CLOCK};
+use maknae_client::ui::Ink;
 use maknae_client::{Answer, Conversation, Failure, Op, Standing};
 use maknae_proto::{BannerColor, BannerSpec, TaskReportPage};
 use ratatui::buffer::{Buffer, CellWidth};
@@ -19,12 +20,12 @@ use zeroize::Zeroizing;
 const TRUE: Look = Look {
     depth: Depth::True,
     console: false,
-    colours: maknae_client::ui::DARK,
+    ink: Ink::Fixed(maknae_client::ui::DARK),
 };
 const CONSOLE: Look = Look {
     depth: Depth::Indexed,
     console: true,
-    colours: maknae_client::ui::DARK,
+    ink: Ink::Fixed(maknae_client::ui::DARK),
 };
 const STATES: [HeaderState; 6] = [
     HeaderState::LoginEnded,
@@ -1174,7 +1175,7 @@ fn every_command_help_fits_the_menu_and_a_short_menu_says_how_many_more() {
     let (buf, _) = f.draw(80, 40);
     let (top, _) = input_top(&buf);
     let n = f.menu.len();
-    assert_eq!(n, 10);
+    assert_eq!(n, 11);
     assert!(n <= MENU_ROWS_MAX);
     let names = f.menu.iter().map(|i| i.name.chars().count()).max().unwrap();
     let room = usize::from(MENU_COLS) - 4 - names - 2;
@@ -1200,11 +1201,11 @@ fn every_command_help_fits_the_menu_and_a_short_menu_says_how_many_more() {
     let (top, _) = input_top(&buf);
     let bottom = row(&buf, top - 1);
     assert_eq!(
-        &bottom[bottom.len() - " 7 more ─╯".len()..],
-        " 7 more ─╯",
+        &bottom[bottom.len() - " 8 more ─╯".len()..],
+        " 8 more ─╯",
         "{bottom}"
     );
-    let x = u16::try_from(bottom.chars().count()).unwrap() - 2 - " 7 more ".len() as u16;
+    let x = u16::try_from(bottom.chars().count()).unwrap() - 2 - " 8 more ".len() as u16;
     for at in x..x + 8 {
         assert_eq!(
             Some(buf[(at, top - 1)].fg),
@@ -2926,7 +2927,7 @@ fn hostile_names_in_the_pill_the_list_and_a_head_row_are_escaped() {
 }
 
 #[test]
-fn the_menu_holds_all_ten_commands() {
+fn the_menu_holds_every_command() {
     let mut f = Fixture::said(TRUE);
     f.menu = crate::tasking::text::menu("/");
     f.typed("/");
@@ -2941,8 +2942,8 @@ fn the_menu_holds_all_ten_commands() {
     assert_eq!(
         shown,
         [
-            "/tasks", "/inbox", "/agents", "/add", "/stop", "/drop", "/status", "/list", "/help",
-            "/bye"
+            "/tasks", "/inbox", "/agents", "/add", "/stop", "/drop", "/status", "/list", "/theme",
+            "/help", "/bye"
         ]
     );
     assert!(!all(&buf).contains(" more "), "{}", all(&buf));
@@ -3228,7 +3229,7 @@ fn a_cut_message_at_full_width_keeps_the_directory_and_the_binds_off_it() {
 #[test]
 fn a_light_screen_has_no_cell_in_the_terminals_own_background() {
     let light = Look {
-        colours: maknae_client::ui::LIGHT,
+        ink: Ink::Fixed(maknae_client::ui::LIGHT),
         ..TRUE
     };
     let roles = [

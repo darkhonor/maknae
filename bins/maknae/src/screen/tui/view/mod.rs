@@ -25,7 +25,7 @@ pub(crate) const MIN_ROWS: u16 = 10;
 /// The columns of an entry's mark, between the frame's edge and the text.
 const GUTTER: u16 = 2;
 const INPUT_ROWS_MAX: usize = 3;
-const MENU_ROWS_MAX: usize = 10;
+const MENU_ROWS_MAX: usize = 11;
 const LIST_ROWS_MAX: usize = 12;
 const MENU_COLS: u16 = 62;
 /// From this width the header, the bottom row and the first screen show in full.
@@ -122,6 +122,10 @@ impl View {
             #[cfg(test)]
             wraps: 0,
         }
+    }
+
+    pub(crate) fn wear(&mut self, look: Look) {
+        self.look = look;
     }
 
     /// Records in `page` the rows the last frame placed whole, once it is written.

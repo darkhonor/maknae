@@ -85,6 +85,10 @@ pub enum Went {
     Tasks,
     /// Open the agent list.
     Agents,
+    /// Open the palette list.
+    Themes,
+    /// Wear the palette of this name.
+    Theme(&'static str),
 }
 
 /// Where Enter would send the line as it stands.
@@ -239,6 +243,8 @@ impl Desk {
             | Typed::Tasks
             | Typed::Inbox
             | Typed::Agents
+            | Typed::Themes
+            | Typed::Theme(_)
             | Typed::Usage(_) => Aim::Command,
         }
     }
@@ -298,7 +304,9 @@ impl Desk {
         if self.stopped
             && !matches!(
                 typed,
-                Typed::Line(Parsed::Empty | Parsed::Bye | Parsed::Help)
+                Typed::Themes
+                    | Typed::Theme(_)
+                    | Typed::Line(Parsed::Empty | Parsed::Bye | Parsed::Help)
             )
         {
             let steering = matches!(
@@ -388,6 +396,14 @@ impl Desk {
                 self.roster_soon = true;
                 return Went::Agents;
             }
+            Typed::Themes => return Went::Themes,
+            Typed::Theme(at) => match crate::ui::find(&line[at]) {
+                Some((name, _)) => {
+                    self.say(conv, None, Notice::Wearing(name));
+                    return Went::Theme(name);
+                }
+                None => self.say(conv, None, Notice::UnknownPalette),
+            },
             Typed::Inbox => self.turns.push_back(Turn::Inbox),
             Typed::Line(Parsed::Bye) => return self.leave(conv),
             Typed::Line(Parsed::Help) => self.say(conv, None, Notice::Help),
@@ -1603,6 +1619,9 @@ mod tests {
             "/tasks",
             "/inbox",
             "/agents",
+            "/theme",
+            "/theme light",
+            "/theme 9x",
             "/help",
             "/bye",
             "/",
@@ -1959,6 +1978,34 @@ mod tests {
         ] {
             assert_eq!(run.enter(line), Went::Stay);
             assert_eq!(run.notices().last(), Some(&(None, Notice::Usage(usage))));
+        }
+        assert!(run.requests().is_empty());
+        assert_eq!(run.desk.not_taken(), 0);
+    }
+
+    #[test]
+    fn theme_lists_or_wears_a_palette_and_asks_the_kernel_nothing_even_signed_out() {
+        let mut run = Run::open(&["hobi"], Some("hobi"));
+        for signed_out in [false, true] {
+            if signed_out {
+                run.desk.signed_out(&mut run.conv);
+            }
+            let before = run.notices().len();
+            assert_eq!(run.enter("/theme"), Went::Themes);
+            assert_eq!(run.notices().len(), before);
+            for (line, went, said) in [
+                (
+                    "/theme light",
+                    Went::Theme("light"),
+                    Notice::Wearing("light"),
+                ),
+                ("/theme Light", Went::Stay, Notice::UnknownPalette),
+                ("/theme sentinel-889", Went::Stay, Notice::UnknownPalette),
+            ] {
+                assert_eq!(run.enter(line), went, "{line}");
+                assert_eq!(run.notices().last(), Some(&(None, said)), "{line}");
+            }
+            assert_eq!(run.next(), None);
         }
         assert!(run.requests().is_empty());
         assert_eq!(run.desk.not_taken(), 0);

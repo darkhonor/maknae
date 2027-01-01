@@ -4,6 +4,7 @@
 use super::text::{self, agent_words, elapsed, safe};
 use crate::screen::tui::measure::first_unit;
 use crate::screen::{Aimed, HeaderState, ListRow, Listing, RowMark, Summary};
+use maknae_client::ui::PALETTES;
 use maknae_client::{AgentRow, Aim, Desk, Link, Standing};
 use maknae_config::AgentId;
 use maknae_proto::{AgentEntry, AgentStanding, TaskState};
@@ -179,6 +180,24 @@ pub(crate) fn agent_listing(desk: &Desk) -> Listing {
     }
 }
 
+/// `/theme`: every palette, the one worn named so.
+pub(crate) fn theme_listing(worn: &str) -> Listing {
+    let width = PALETTES.iter().map(|(name, _)| cols(name)).max();
+    let rows = PALETTES.iter().map(|(name, _)| {
+        let using = if *name == worn { " · in use" } else { "" };
+        let name = pad(name, width.unwrap_or(0));
+        ListRow {
+            mark: None,
+            text: format!("{name}  {}{using}", text::palette_words(name.trim_end())),
+        }
+    });
+    Listing {
+        title: "Palettes · /theme <name>".into(),
+        rows: rows.collect(),
+        more: "",
+    }
+}
+
 fn name<'d>(desk: &'d Desk, row: &AgentRow) -> &'d str {
     &desk.names()[usize::from(row.who.0)]
 }
@@ -248,6 +267,27 @@ mod tests {
             waiting,
             board: false,
         }
+    }
+
+    #[test]
+    fn the_palette_list_says_what_each_one_is_and_which_is_worn() {
+        for (worn, _) in PALETTES {
+            let listing = theme_listing(worn);
+            assert_eq!(listing.rows.len(), PALETTES.len());
+            for (row, (name, _)) in listing.rows.iter().zip(PALETTES) {
+                let words = row.text.strip_prefix(name).unwrap().trim_start();
+                let (words, using) = match words.strip_suffix(" · in use") {
+                    Some(words) => (words, true),
+                    None => (words, false),
+                };
+                assert!(!words.is_empty(), "{name} has no words");
+                assert_eq!(using, name == worn, "{name}");
+            }
+        }
+        assert_eq!(
+            theme_listing("dark").rows[0].text,
+            "dark         Maknae's purple and gold · in use"
+        );
     }
 
     fn enrolled(name: &str) -> AgentEntry {

@@ -94,6 +94,8 @@ pub(crate) struct Driver<C: Caller> {
     editor: Editor,
     screen: Screen,
     view: View,
+    /// What the last frame was drawn in.
+    worn: Option<Look>,
     suspend_owed: bool,
     dirty: bool,
     full_shown: bool,
@@ -129,7 +131,6 @@ impl<C: Caller> Driver<C> {
         conversation: Page,
         input_cap: usize,
         facts: Facts,
-        look: Look,
     ) -> Result<Self, ScreenError> {
         let signals = Signals::register()?;
         let session = enter()?;
@@ -139,19 +140,20 @@ impl<C: Caller> Driver<C> {
             screen: Screen::open(&session)?,
             session,
             input: Input::new(),
-            caller,
             events: Some(events),
             banner,
             facts,
             conversation,
             viewport: Viewport::new(),
             editor: Editor::new(input_cap),
-            view: View::new(look),
+            view: View::new(caller.look()),
+            worn: None,
             suspend_owed: false,
             dirty: true,
             full_shown: false,
             leave_until: None,
             tick: None,
+            caller,
         })
     }
 
@@ -407,6 +409,12 @@ impl<C: Caller> Driver<C> {
     /// is drawn once that one is written.
     fn draw(&mut self) -> Result<(), ScreenError> {
         self.conversation.learn(self.caller.names());
+        let look = self.caller.look();
+        if self.worn != Some(look) {
+            self.worn = Some(look);
+            self.view.wear(look);
+            self.screen.wear(look.console_load(self.banner.as_ref()));
+        }
         let summary = self.caller.summary();
         let menu = self
             .editor
@@ -613,7 +621,7 @@ mod tests {
     const LOOK: Look = Look {
         depth: Depth::True,
         console: false,
-        colours: maknae_client::ui::DARK,
+        ink: maknae_client::ui::Ink::Fixed(maknae_client::ui::DARK),
     };
 
     #[derive(Default)]
@@ -694,6 +702,10 @@ mod tests {
                 }],
                 more: "",
             })
+        }
+
+        fn look(&self) -> Look {
+            LOOK
         }
 
         fn waiting(&self) -> Vec<(String, u32)> {
@@ -784,7 +796,7 @@ mod tests {
         banner: Option<BannerSpec>,
         page: Page,
     ) -> Result<Driver<Fake>, ScreenError> {
-        Driver::new(enter, caller, events, banner, page, 4096, facts(), LOOK)
+        Driver::new(enter, caller, events, banner, page, 4096, facts())
     }
 
     fn run_on(
