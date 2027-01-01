@@ -214,7 +214,8 @@ impl Rig {
 
     /// A gate whose trust checks the kernel's signature against `crl`.
     pub fn open_gate_revoking(&self, crl: Arc<maknae_vault::Crl>) -> Result<Gate, GateError> {
-        let trust = ControlTrust::from_pin(&self.pin(), crl).expect("the rig's pin");
+        let trust = ControlTrust::from_pin(&self.pin(), crl, maknae_crypto::Internal::default())
+            .expect("the rig's pin");
         Gate::open(
             &self.state_dir(),
             trust,
@@ -224,10 +225,11 @@ impl Rig {
         )
     }
 
-    /// The CA's list naming the leaf the rig signs as the kernel with.
+    /// The kernel's list naming the leaf the rig signs as the kernel with.
     pub fn listing_the_kernel(&self) -> Vec<u8> {
-        self.ca
-            .crl(&[&maknae_vault::test_pki::identity_serial(&self.kernel)])
+        maknae_vault::encode_list(
+            [maknae_vault::test_pki::identity_serial(&self.kernel).as_slice()],
+        )
     }
 
     pub fn open_fed_gate(&self) -> Result<(Arc<Gate>, crate::StopFeed), GateError> {
@@ -414,6 +416,7 @@ impl FakeKernel {
             Arc::new(|_: &str| {}),
             Arc::new(stops),
             maknae_vault::Crl::none(),
+            crate::report::served_by(maknae_io::effective_uid()),
         );
         let link = tokio::spawn(async move {
             let (mut link, _) = tokio::time::timeout(WAIT, listener.accept())

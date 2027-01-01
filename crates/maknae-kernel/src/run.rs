@@ -73,7 +73,6 @@ use crate::blocking_guard::{
 use crate::boot_gate::authz_boot_gate;
 use crate::conversation::answer::{EffectFailure, StepFailure};
 use crate::conversation::store::{ConversationStore, StoreError as ConversationError};
-use crate::groupres::maknae_gid;
 use crate::handler::{
     build_authz_request, build_whoami, discharge_plan, dispatch_verb, lexical_pregate, may_respond,
     peer_san, verb_to_action, ChannelClass, ChannelPlane, Dispatch, Drain, Exempt, ServeOutcome,
@@ -211,6 +210,9 @@ const ACCEPT_UNAVAILABLE: &str = "baseline accept unavailable";
 const ACCEPT_INVALID: &str = "baseline accept refused: invalid (cause in the journal)";
 const ACCEPTED_CANNOT_START_RECORDED: &str =
     "accepted baseline cannot start (cause in the journal)";
+const TLS_FELL_BACK_RECORDED: &str =
+    "the tls section last accepted cannot start, and maknae.yaml or its config.d was refused \
+     (cause in the journal)";
 
 fn accept_unavailable(reply: &'static str, why: String) -> AcceptAnswer {
     eprintln!("maknaed: {why}");
@@ -354,7 +356,8 @@ pub struct RevokeAnswer {
     pub unsaved: Option<String>,
     /// No list naming the serial is installed.
     pub unlisted: Option<String>,
-    /// The serial was the kernel's own leaf, and no new one could be made.
+    /// The serial was the kernel's own leaf, and its new one was not made by the answer; the
+    /// kernel keeps trying.
     pub unrenewed: Option<String>,
     /// Its `cert.revoke` record is not on the trail yet; it stays queued for the next settle.
     pub unrecorded: Option<String>,
@@ -377,7 +380,7 @@ impl RevokeAnswer {
         }
         if let Some(w) = &self.unrenewed {
             why.push(format!(
-                "it was the kernel's own leaf, and no new one could be made: {w}"
+                "it was the kernel's own leaf, and its new one is still being made: {w}; the kernel keeps trying"
             ));
         }
         if let Some(w) = &self.unrecorded {
@@ -402,7 +405,7 @@ impl RevokeAnswer {
         }
         if self.unrenewed.is_some() {
             reply.push_str(
-                "; it was the kernel's own leaf and no new one could be made, so components refuse the kernel until it has one",
+                "; it was the kernel's own leaf and its new one is still being made; the kernel keeps trying, and components refuse the kernel until it has one",
             );
         }
         Some((
@@ -2911,7 +2914,8 @@ async fn serve_connection<S, E, P>(
                     liveness: agents.liveness.view(),
                     incidents: agents.desired.open_incidents(),
                     notices: agents.desired.open_notices(),
-                    external: (*agents.external).clone(),
+                    external: agents.tls.external.clone(),
+                    internal: agents.tls.internal.clone(),
                 }),
                 // The current snapshot, via the seam. `None` means the backend cannot
                 // enumerate, and that is reported as unavailable below --
@@ -7958,11 +7962,11 @@ pub struct AgentAdmission {
     pub launches: Arc<crate::launch_ledger::LaunchLedger>,
     pub launching: crate::launch_order::Launching,
     pub desired: Arc<crate::desired::Desired>,
-    /// The CA's revocation list every leaf this listener admits is checked against.
+    /// The kernel's revocation list every leaf this listener admits is checked against.
     pub crl: Arc<maknae_vault::Crl>,
     pub liveness: Arc<crate::liveness::Liveness>,
-    /// `admin.status`'s outgoing-connection lines, as read at start.
-    pub external: Arc<Vec<String>>,
+    /// `admin.status`'s lines for each side of `tls`, as the kernel started under it.
+    pub tls: Arc<crate::tls_start::Lines>,
 }
 
 /// The operator's banner: loaded at start, replaced by each applied reload.
@@ -8041,7 +8045,7 @@ impl AgentAdmission {
             desired,
             crl: maknae_vault::Crl::none(),
             liveness: Default::default(),
-            external: Default::default(),
+            tls: Default::default(),
         }
     }
 }
@@ -8855,7 +8859,11 @@ pub fn run(config_dir: &Path) -> ExitCode {
         },
         external: ExternalSeam {
             path: |_| PathBuf::from(maknae_vault::HOST_EXTERNAL_PATH),
-            load: maknae_vault::load_external,
+            init: maknae_vault::init_crypto_holding,
+        },
+        vault: VaultSeam {
+            secret_id: production_secret_id,
+            open: production_vault,
         },
     };
     let code = runtime.block_on(async move {
@@ -9922,11 +9930,11 @@ struct Reloader<B: maknae_authz_basic::Baseline, E> {
     web: Option<Arc<maknae_config::WebConfig>>,
     revocation: Arc<Revocation>,
     liveness: Arc<crate::liveness::Liveness>,
-    external: Arc<Vec<String>>,
+    tls: Arc<crate::tls_start::Lines>,
 }
 
-/// The kernel's revocation list, which every trust it builds checks leaves against: signed by
-/// its issuer over the serials the control layer keeps, at boot and after each revocation.
+/// The kernel's revocation list, which every trust it builds checks leaves against: the serials
+/// the control layer keeps, installed at boot and after each revocation.
 pub(crate) struct Revocation {
     pub(crate) crl: Arc<maknae_vault::Crl>,
     pub(crate) issuer: Arc<crate::issuer::KernelIssuer>,
@@ -10055,6 +10063,22 @@ impl Revocation {
         any
     }
 
+    /// Revokes an outside CA's leaf for `name` that was signed and not issued, until its end,
+    /// and publishes the list.
+    pub(crate) fn revoke_unissued(&self, name: &str, leaf: &crate::issuer::Dropped, why: &str) {
+        let reason = format!(
+            "revoked: serial {}, until {}; {why}",
+            lower_hex(&leaf.serial),
+            leaf.not_after,
+        );
+        self.desired.revoke(
+            leaf.serial.clone(),
+            leaf.not_after,
+            crate::desired::Initiator::Kernel,
+        );
+        self.list_withdrawn(vec![(name.to_string(), reason)]);
+    }
+
     fn withdraw_replaced(&self, name: &str) -> Vec<(String, String)> {
         use crate::issue_socket::Registered;
         match self.registry.registered(name) {
@@ -10105,9 +10129,9 @@ impl Revocation {
             return;
         }
         self.desired.leaves_changed();
-        if let Err(e) = self.publish(unix_now()) {
+        if let Err(e) = self.publish() {
             journal(format!(
-                "maknaed: crl: a removed agent's leaves are revoked but the list was not published: {e}"
+                "maknaed: crl: withdrawn leaves are revoked but the list was not published: {e}"
             ));
         }
         for (name, reason) in gone {
@@ -10147,16 +10171,16 @@ impl Revocation {
 
     /// Stores `serial` as revoked by the admin `by` until its leaf's end when the kernel holds
     /// it, else the longest a leaf lives, saves it, publishes the list whether or not the save
-    /// is confirmed, makes the kernel a new leaf when the listed serial is its own, and records
-    /// what happened. A record its handler did not write is left on the queue in its last
-    /// wording.
+    /// is confirmed, records what happened, and then, when the listed serial is the kernel's
+    /// own, has it make a new leaf, waiting `renewal` for it. A record its handler did not write
+    /// is left on the queue in its last wording.
     pub(crate) async fn revoke_by_admin<E: AuditEmit>(
         &self,
         serial: &[u8],
         by: u32,
         sink: &E,
         ctx: &BootCtx<'_>,
-        bound: Duration,
+        (bound, renewal): (Duration, Duration),
     ) -> RevokeAnswer {
         let now = unix_now();
         let (name, ends) = match self.issuer.held_as(serial) {
@@ -10196,7 +10220,7 @@ impl Revocation {
             .into_iter()
             .find(|(listed, _)| listed == serial)
             .map_or(ends, |(_, revoked)| revoked.until);
-        let unlisted = self.publish(now).err().map(|e| e.to_string());
+        let unlisted = self.publish().err().map(|e| e.to_string());
         let mut reason = revoked(until);
         if let Some(why) = &unsaved {
             reason.push_str(&format!("; its save is not confirmed: {why}"));
@@ -10213,24 +10237,49 @@ impl Revocation {
             reason.push_str("; it was the kernel's own leaf");
         }
         self.reword(id, &reason);
-        let renewed = if own {
-            let renewed = self.presented.renew().await;
-            match &renewed {
-                Ok(()) => reason.push_str(", and the kernel made itself a new one"),
-                Err(why) => reason.push_str(&format!(", and no new one could be made: {why}")),
-            }
-            self.reword(id, &reason);
-            Some(renewed)
-        } else {
-            None
-        };
         let unrecorded = self.write(claim, sink, ctx, bound).await.err();
+        let unrenewed = match own {
+            true => self.renew_own(serial, renewal).await,
+            false => None,
+        };
         RevokeAnswer {
             until,
             unsaved,
             unlisted,
-            unrenewed: renewed.and_then(Result::err),
+            unrenewed,
             unrecorded,
+        }
+    }
+
+    /// Has the kernel make a new leaf in place of its revoked `serial`, trying again until it
+    /// presents another; why none was made within `wait`, if none was.
+    async fn renew_own(&self, serial: &[u8], wait: Duration) -> Option<String> {
+        let presented = Arc::clone(&self.presented);
+        let revoked = serial.to_vec();
+        let (told, first) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut told = Some(told);
+            let mut again = maknae_vault::LEAF_WAIT_FIRST;
+            loop {
+                let renewed = presented.renew().await;
+                let done = presented
+                    .serial()
+                    .is_some_and(|presenting| presenting != revoked);
+                if let Some(told) = told.take() {
+                    let _ = told.send(renewed);
+                }
+                if done {
+                    return;
+                }
+                tokio::time::sleep(again).await;
+                again = maknae_vault::next_leaf_wait(again);
+            }
+        });
+        match tokio::time::timeout(wait, first).await {
+            Ok(Ok(Ok(()))) => None,
+            Ok(Ok(Err(why))) => Some(why),
+            Ok(Err(_)) => Some("the renewal ended without an answer".to_string()),
+            Err(_) => Some(format!("none was made within {} ms", wait.as_millis())),
         }
     }
 
@@ -10314,7 +10363,7 @@ impl Revocation {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The next publish signals `entered` once its list is signed, then waits for `release`.
+    /// The next publish signals `entered` once its list is encoded, then waits for `release`.
     #[cfg(test)]
     pub(crate) fn park_before_install(
         &self,
@@ -10324,21 +10373,21 @@ impl Revocation {
         *self.parked.lock().unwrap() = Some((entered, release));
     }
 
-    /// Signs and installs a list of every stored revocation, at `now`; one publish at a time,
-    /// so a list read earlier is never installed over one read later.
-    pub(crate) fn publish(&self, now: u64) -> Result<(), maknae_crypto::ca::CaError> {
+    /// Installs a list of every stored revocation; one publish at a time, so a list read earlier
+    /// is never installed over one read later.
+    pub(crate) fn publish(&self) -> Result<(), maknae_vault::VaultError> {
         // Guards no data: a panic mid-publish leaves the last installed list in place.
         let _one = self
             .publishing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let revoked: Vec<(Vec<u8>, u64)> = self
+        let revoked: Vec<Vec<u8>> = self
             .desired
             .revoked()
             .into_iter()
-            .map(|(serial, revoked)| (serial, revoked.at))
+            .map(|(serial, _)| serial)
             .collect();
-        let der = self.issuer.list(&revoked, now)?;
+        let list = maknae_vault::encode_list(revoked.iter().map(Vec::as_slice));
         #[cfg(test)]
         if let Some((entered, release)) = self.parked.lock().unwrap().take() {
             let _ = entered.send(());
@@ -10346,16 +10395,14 @@ impl Revocation {
         }
         #[cfg(test)]
         if self.refusing.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(maknae_crypto::ca::CaError::Encode(
-                "the test refuses the list".into(),
+            return Err(maknae_vault::VaultError::RevocationList(
+                "the test refuses the list",
             ));
         }
-        self.crl
-            .install(&der)
-            .map_err(|e| maknae_crypto::ca::CaError::Encode(e.to_string()))?;
+        self.crl.install(&list)?;
         journal(format!(
             "maknaed: crl: a new revocation list is installed: {} entries",
-            revoked.len()
+            self.crl.entries().unwrap_or_default()
         ));
         if self
             .presented
@@ -10512,7 +10559,7 @@ where
             desired: Arc::clone(&self.desired),
             crl: Arc::clone(&self.revocation.crl),
             liveness: Arc::clone(&self.liveness),
-            external: Arc::clone(&self.external),
+            tls: Arc::clone(&self.tls),
         }
     }
 
@@ -12091,6 +12138,10 @@ fn held_agent(agent: &str) -> Result<HeldWho, ContainAnswer> {
         })
 }
 
+/// How long an admin's revocation of the kernel's own leaf waits for its new one before it
+/// answers: one stage of `CERT_REVOKE_REPLY_STAGES`.
+const OWN_RENEWAL_WAIT: Duration = crate::blocking_guard::BLOCKING_OPERATION_TIMEOUT;
+
 const HELD_TASK_WRITE_BOUND: Duration =
     Duration::from_millis(maknae_config::BLOCKING_STAGE_TIMEOUT_MS);
 
@@ -12112,7 +12163,13 @@ where
                 au3_1: &self.au3_1,
             };
             self.revocation
-                .revoke_by_admin(serial, by, self.sink.as_ref(), &ctx, self.append_bound)
+                .revoke_by_admin(
+                    serial,
+                    by,
+                    self.sink.as_ref(),
+                    &ctx,
+                    (self.append_bound, OWN_RENEWAL_WAIT),
+                )
                 .await
         })
     }
@@ -12751,6 +12808,7 @@ struct BootSeams {
     banner_load: BannerLoader,
     launch: LaunchSeam,
     external: ExternalSeam,
+    vault: VaultSeam,
 }
 
 type BannerLoader =
@@ -12780,26 +12838,72 @@ impl LaunchSeam {
     }
 }
 
-/// `path` maps the config dir to the outgoing-connection settings file.
+/// `path` maps the config dir to the settings copy; `init` reads it and installs its external
+/// profile.
 #[derive(Clone, Copy)]
 struct ExternalSeam {
     path: fn(&Path) -> PathBuf,
-    load: fn(&Path) -> Result<maknae_crypto::External, maknae_vault::ExternalError>,
+    init: fn(&Path) -> Result<Result<maknae_vault::Settings, String>, String>,
 }
 
-impl ExternalSeam {
-    /// The setting's `admin.status` lines, or the refusal that names the file.
-    fn read_at_start(&self, config_dir: &Path) -> Result<Vec<String>, String> {
-        let path = (self.path)(config_dir);
-        (self.load)(&path)
-            .map(maknae_vault::external_status)
-            .map_err(|e| {
-                format!(
-                    "the outgoing-connection settings file {} was refused: {e}",
-                    path.display()
-                )
-            })
-    }
+type OutsideOpener = fn(
+    maknae_vault::VaultCaConfig,
+    Vec<u8>,
+    maknae_io::MaknaeSecret,
+) -> maknae_vault::standing::BoxFuture<
+    'static,
+    Result<Arc<dyn crate::issuer::OutsideCa>, String>,
+>;
+
+/// Where `maknaed`'s Vault SecretID comes from, and the login that opens the internal side's
+/// Vault with it.
+#[derive(Clone, Copy)]
+struct VaultSeam {
+    secret_id: fn(&Path) -> Result<maknae_vault::DaemonSecretSource, maknae_vault::VaultError>,
+    open: OutsideOpener,
+}
+
+fn production_secret_id(
+    config_dir: &Path,
+) -> Result<maknae_vault::DaemonSecretSource, maknae_vault::VaultError> {
+    let creds = maknae_vault::credentials_directory_env()?;
+    maknae_vault::resolve_daemon_secret_source(creds.as_deref().map(Path::new), config_dir)
+}
+
+fn production_vault(
+    config: maknae_vault::VaultCaConfig,
+    ca_pem: Vec<u8>,
+    secret_id: maknae_io::MaknaeSecret,
+) -> maknae_vault::standing::BoxFuture<'static, Result<Arc<dyn crate::issuer::OutsideCa>, String>> {
+    Box::pin(async move {
+        let ca = maknae_vault::VaultCa::new(
+            &config,
+            &ca_pem,
+            secret_id,
+            Box::new(std::time::Instant::now),
+        )
+        .map_err(|e| {
+            format!(
+                "maknaed cannot reach the internal side's CA, Vault at {}, from its settings: \
+                     {e}; correct tls.internal.vault, then start maknaed",
+                config.url
+            )
+        })?;
+        ca.log_in()
+            .await
+            .map_err(|e| vault_unreached(&config, &e))?;
+        Ok(Arc::new(ca) as Arc<dyn crate::issuer::OutsideCa>)
+    })
+}
+
+/// The refusal of a start whose internal side's Vault did not log `maknaed` in.
+fn vault_unreached(vault: &maknae_vault::VaultCaConfig, e: &maknae_vault::VaultError) -> String {
+    format!(
+        "the internal side's CA, Vault at {}, did not log maknaed in: {e}; maknaed does not start \
+         without it: check that this Vault is reachable and unsealed and that `sudo maknae \
+         enroll` placed maknaed's login, then start maknaed",
+        vault.url
+    )
 }
 
 type ConversationsOpener =
@@ -12879,10 +12983,14 @@ fn member_dials(
     members: &crate::desired::link::Members,
     launching: &crate::launch_order::Launching,
     client: &Arc<maknae_vault::PlaneClient>,
-    (ca, crl): (&maknae_vault::CaBundle, &Arc<maknae_vault::Crl>),
+    (ca, crl, internal): (
+        &maknae_vault::CaBundle,
+        &Arc<maknae_vault::Crl>,
+        maknae_crypto::Internal,
+    ),
 ) -> Result<crate::desired::link::Dials, String> {
-    let trust =
-        maknae_vault::ControlTrust::from_pin(ca, Arc::clone(crl)).map_err(|e| e.to_string())?;
+    let trust = maknae_vault::ControlTrust::from_pin(ca, Arc::clone(crl), internal)
+        .map_err(|e| e.to_string())?;
     Ok(crate::desired::link::Dials {
         launching: launching.clone(),
         egress: members.egress.map(|uid| {
@@ -13749,7 +13857,10 @@ async fn run_inner(
     // is buffered until the reload task drains it after mint.
     let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|e| RunError::Other(format!("cannot install SIGHUP handler: {e}")))?;
-    maknae_crypto::init().map_err(|e| RunError::Other(maknae_vault::crypto_refusal_message(&e)))?;
+    let copy_path = (seams.external.path)(config_dir);
+    let copy = (seams.external.init)(&copy_path)
+        .map_err(RunError::Other)?
+        .map_err(|why| format!("the settings copy {why}"));
 
     let env = &*seams.env;
     let euid = nix::unistd::geteuid().as_raw();
@@ -13809,6 +13920,23 @@ async fn run_inner(
         euid,
     };
 
+    if let Some(cause) = file_sections
+        .as_ref()
+        .and_then(|sections| refused_tls(sections, config_dir))
+    {
+        let (sections, trail) = (file_sections.as_ref(), prior_trail.as_deref());
+        return Err(refuse_start(
+            Invalid::Document(cause.clone()),
+            cause,
+            None,
+            sections,
+            trail,
+            create,
+            config_dir,
+            &ids,
+        )
+        .await);
+    }
     let first_refusal = candidate.as_ref().err().cloned();
     let file = candidate.map_err(|e| e.into_file(file_sections.clone()));
     let start = crate::baseline::at_boot(accepted_sections.as_ref(), file, |mix| {
@@ -13832,6 +13960,10 @@ async fn run_inner(
             )
             .await);
         }
+    };
+    let fell_back = match start.pending.as_ref().map(|p| &p.state) {
+        Some(crate::baseline::PendingState::Invalid { cause, .. }) => Some(cause.clone()),
+        Some(crate::baseline::PendingState::Valid { .. }) | None => None,
     };
     let run_doc = maknae_config::Document::from_baseline(&start.run)
         .map_err(|e| RunError::Other(e.to_string()))?;
@@ -13912,6 +14044,11 @@ async fn run_inner(
     }
     let started = Started {
         validated,
+        copy: SettingsCopy {
+            path: copy_path,
+            read: copy,
+            fell_back,
+        },
         run: start.run,
         pending: start.pending,
         accepted_seen: accepted.map(|b| b.sha384),
@@ -13949,9 +14086,89 @@ async fn run_inner(
     result
 }
 
+/// The settings copy as start read it, and the cause when the configuration was refused and the
+/// accepted sections run.
+struct SettingsCopy {
+    path: PathBuf,
+    read: Result<maknae_vault::Settings, String>,
+    fell_back: Option<String>,
+}
+
+/// The gids that own the listeners `deployment.mode` binds.
+struct ListenerGroups {
+    maknae: nix::unistd::Gid,
+    agents: Option<nix::unistd::Gid>,
+}
+
+/// [`ListenerGroups`], once each listener's directory takes a socket; `None` when the mode binds
+/// none.
+fn listener_groups(
+    deployment: &maknae_config::Deployment,
+    transport: &maknae_config::TransportConfig,
+    env: &dyn crate::baseline_check::Env,
+) -> Result<Option<ListenerGroups>, String> {
+    use crate::baseline_check::ListenerGroup;
+    if !crate::deployment::client_listener_wanted(deployment.mode) {
+        return Ok(None);
+    }
+    let gid = |group, what: &str| {
+        env.listener_gid(group)
+            .map(nix::unistd::Gid::from_raw)
+            .map_err(|e| format!("resolving {what}: {e}"))
+    };
+    let bindable = |path: &Path| {
+        env.listener_bindable(path)
+            .map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let maknae = gid(ListenerGroup::Maknae, "`maknae` group for the socket")?;
+    bindable(&transport.socket_path)?;
+    let agents = match crate::deployment::agent_listener_wanted(deployment.mode) {
+        false => None,
+        true => {
+            let agents = gid(
+                ListenerGroup::Agents,
+                "`maknae-agents` group for the agent socket",
+            )?;
+            bindable(&transport.agent_socket_path)?;
+            Some(agents)
+        }
+    };
+    Ok(Some(ListenerGroups { maknae, agents }))
+}
+
+/// With the configuration refused and its accepted sections running, the refusal goes to the
+/// journal and the start records that it is there.
+fn tls_refused(refusal: crate::tls_start::Refusal, fell_back: Option<&str>) -> RunError {
+    let why = refusal.said(fell_back);
+    match fell_back {
+        None => RunError::Other(why),
+        Some(_) => {
+            journal(format!("maknaed: {why}"));
+            RunError::Other(TLS_FELL_BACK_RECORDED.into())
+        }
+    }
+}
+
+/// What lets the kernel sign: the internal issuer's key, or its login to the internal side's Vault.
+enum Custody<'a> {
+    IssuerKey(maknae_vault::IssuerKeySource),
+    VaultSecretId(
+        maknae_vault::DaemonSecretSource,
+        &'a maknae_vault::VaultCaConfig,
+        Vec<u8>,
+    ),
+}
+
+/// The file's `tls` section's refusal, when its sections parsed.
+fn refused_tls(sections: &maknae_config::BaselineSections, config_dir: &Path) -> Option<String> {
+    let doc = maknae_config::Document::from_baseline(sections).ok()?;
+    maknae_vault::tls_from_section(doc.section(maknae_config::TLS_SECTION), config_dir).err()
+}
+
 /// What the boot decided before the sink opened, for the steps after it.
 struct Started {
     validated: crate::baseline_check::Validated,
+    copy: SettingsCopy,
     run: maknae_config::BaselineSections,
     pending: Option<crate::baseline::PendingSet>,
     accepted_seen: Option<[u8; 48]>,
@@ -14233,6 +14450,7 @@ async fn boot_after_sink(
     let live = crate::live::LiveConfig::of(&started.validated);
     let Started {
         validated,
+        copy,
         run,
         pending,
         accepted_seen,
@@ -14251,8 +14469,17 @@ async fn boot_after_sink(
         principal,
         deployment,
         trust_domain,
+        tls,
         ..
     } = validated;
+    let held = copy.read.map_err(RunError::Other)?;
+    let fell_back = copy.fell_back.as_deref();
+    let refused = |r: crate::tls_start::Refusal| tls_refused(r, fell_back);
+    maknae_vault::unsupported_ca(&tls).map_err(|e| refused(e.into()))?;
+    crate::tls_start::copy_matches(&tls, &held, &copy.path).map_err(refused)?;
+    if let Some(warning) = crate::tls_start::warning(&tls) {
+        journal(format!("maknaed: tls: {warning}"));
+    }
     if let Some(line) = account_source_diag(&deployment, || {
         matches!(
             maknae_io::presence(Path::new(crate::session_facts::USERDB_MULTIPLEXER)),
@@ -14279,12 +14506,6 @@ async fn boot_after_sink(
         .launch
         .gate(config_dir)
         .map_err(|e| RunError::Other(e.to_string()))?;
-    let external = Arc::new(
-        seams
-            .external
-            .read_at_start(config_dir)
-            .map_err(RunError::Other)?,
-    );
 
     // --- AUTHZ GATE (#77, spec D1): the daemon constructs its PDP at boot or
     // refuses to start, after the validator passed the principal. Any PDP
@@ -14547,18 +14768,68 @@ async fn boot_after_sink(
     let containment_status = Arc::clone(&booted.status.containment);
     let kernel_graph = Arc::new(Some(booted.status));
 
-    let issuer_source =
-        (seams.issuer_source)(config_dir).map_err(|e| RunError::Other(e.to_string()))?;
+    let (owner, from) = (seams.issuer_owner)(config_dir);
+    let cas =
+        maknae_vault::issuing_cas(&tls, config_dir, owner, &from).map_err(|e| refused(e.into()))?;
+    crate::tls_start::anchor_copy_matches(&cas, config_dir, owner, &from).map_err(refused)?;
+    maknae_vault::distinct_issuing_cas(&cas.internal, &cas.external)
+        .map_err(|e| refused(e.into()))?;
+    let listeners =
+        listener_groups(&deployment, &transport, &*seams.env).map_err(RunError::Other)?;
+    let custody = match (tls.internal.ca, &tls.internal.vault) {
+        (maknae_vault::CaChoice::Maknae, _) => Custody::IssuerKey(
+            (seams.issuer_source)(config_dir).map_err(|e| RunError::Other(e.to_string()))?,
+        ),
+        (maknae_vault::CaChoice::Vault, Some(vault)) => {
+            let ca_pem =
+                maknae_vault::load_owned_bundle(&vault.ca_file, owner, &from).map_err(|e| {
+                    refused(
+                        format!(
+                            "tls.internal.vault.ca_file {}: {e}",
+                            vault.ca_file.display()
+                        )
+                        .into(),
+                    )
+                })?;
+            Custody::VaultSecretId(
+                (seams.vault.secret_id)(config_dir).map_err(|e| RunError::Other(e.to_string()))?,
+                vault,
+                ca_pem,
+            )
+        }
+        (maknae_vault::CaChoice::Vault, None) | (maknae_vault::CaChoice::CertManager, _) => {
+            return Err(RunError::Other(format!(
+                "tls.internal.ca: {} cannot sign maknaed's leaves",
+                tls.internal.ca.as_str()
+            )))
+        }
+    };
 
-    // The boot posture record states the issuer key's custody before the key is read; an
-    // append failure refuses boot (#265 C2).
-    let custody = crate::posture::CredentialSource::from(&issuer_source);
+    // The boot posture record states the custody of what lets the kernel sign before it is read;
+    // an append failure refuses boot (#265 C2).
+    let plane_key = maknae_crypto::plane_key::PlaneKey::MlDsa87.as_str();
+    let (source, target, reason) = match &custody {
+        Custody::IssuerKey(key) => {
+            let source = crate::posture::CredentialSource::from(key);
+            let target = crate::posture::expected_target(key, config_dir);
+            (
+                source,
+                target,
+                crate::posture::boot_reason(plane_key, source),
+            )
+        }
+        Custody::VaultSecretId(secret_id, _, _) => {
+            let source = crate::posture::CredentialSource::from(secret_id);
+            let target = crate::posture::expected_secret_id_target(secret_id, config_dir);
+            (
+                source,
+                target,
+                crate::posture::secret_id_reason(plane_key, source),
+            )
+        }
+    };
     let marker = read_posture_marker(config_dir);
-    let posture = crate::posture::determine(
-        custody,
-        marker.as_ref(),
-        &crate::posture::expected_target(&issuer_source, config_dir).to_string_lossy(),
-    );
+    let posture = crate::posture::determine(source, marker.as_ref(), &target.to_string_lossy());
     let posture_rec = make_record(
         "boot",
         host,
@@ -14572,10 +14843,7 @@ async fn boot_after_sink(
         "posture",
         None,
         "permit",
-        &crate::posture::boot_reason(
-            maknae_crypto::plane_key::PlaneKey::MlDsa87.as_str(),
-            custody,
-        ),
+        &reason,
         posture.as_str(),
         &audit_cfg.au3_1,
     );
@@ -14592,21 +14860,36 @@ async fn boot_after_sink(
         );
     }
 
-    let (owner, from) = (seams.issuer_owner)(config_dir);
-    let issuer = crate::issuer::KernelIssuer::open(
-        &issuer_source,
-        config_dir,
-        owner,
-        &from,
-        &trust_domain,
-        desired.leaves(),
-    )
-    .map_err(RunError::Other)?;
+    let internal = maknae_vault::settings_of(&tls).internal;
     let ca = maknae_vault::CaBundle {
-        int_der: issuer.certificate_der().to_vec(),
+        int_der: cas.internal,
     };
-    let trust = maknae_vault::ControlTrust::from_pin(&ca, Arc::clone(&crl))
+    let trust = maknae_vault::ControlTrust::from_pin(&ca, Arc::clone(&crl), internal)
         .map_err(|e| RunError::Other(e.to_string()))?;
+    let issuer = match custody {
+        Custody::IssuerKey(key) => crate::issuer::KernelIssuer::open(
+            &key,
+            config_dir,
+            owner,
+            &from,
+            &trust_domain,
+            desired.leaves(),
+        )
+        .map_err(RunError::Other)?,
+        Custody::VaultSecretId(secret_id, vault, ca_pem) => {
+            let secret_id = maknae_vault::read_daemon_secret_id(&secret_id)
+                .map_err(|e| RunError::Other(e.to_string()))?;
+            let outside = (seams.vault.open)(vault.clone(), ca_pem, secret_id)
+                .await
+                .map_err(RunError::Other)?;
+            crate::issuer::KernelIssuer::outside(
+                outside,
+                Arc::clone(&trust),
+                &trust_domain,
+                desired.leaves(),
+            )
+        }
+    };
     let leaves = crate::issuer::KernelLeaves::new(
         Arc::clone(&issuer),
         crate::issuer::IssueTrail {
@@ -14630,7 +14913,7 @@ async fn boot_after_sink(
     client
         .mint()
         .await
-        .map_err(|e| RunError::Other(e.to_string()))?;
+        .map_err(|e| RunError::Other(format!("maknaed's own leaf: {e}")))?;
     let presenting = Arc::clone(&client);
     let registry: Arc<dyn crate::issue_socket::Registry> =
         Arc::new(crate::issue_socket::FileRegistry::host(config_dir));
@@ -14640,7 +14923,7 @@ async fn boot_after_sink(
         .record_revocations(sink.as_ref(), &graph_ctx, AUDIT_APPEND_TIMEOUT)
         .await;
     revocation
-        .publish(unix_now())
+        .publish()
         .map_err(|e| RunError::Other(format!("the revocation list: {e}")))?;
     // Retained (not `let _`, codex round-5 P1): the serve loop selects on this handle
     // alongside the accept path and shutdown, so a supervisor exit (rotation retry window
@@ -14720,12 +15003,12 @@ async fn boot_after_sink(
         web: boot.web().cloned().map(Arc::new),
         revocation: Arc::clone(&revocation),
         liveness: Default::default(),
-        external,
+        tls: Arc::new(crate::tls_start::lines(&tls)),
     };
     let outcome = serve_after_mint(
         &client,
         &trust,
-        &ca,
+        (&ca, internal),
         sink,
         transport,
         audit_cfg,
@@ -14744,6 +15027,7 @@ async fn boot_after_sink(
         &trust_domain,
         (proxy_cfg, proxy_account),
         members,
+        listeners,
     )
     .await;
 
@@ -14759,7 +15043,7 @@ async fn boot_after_sink(
 async fn serve_after_mint<B>(
     client: &Arc<maknae_vault::PlaneClient>,
     trust: &Arc<maknae_vault::ControlTrust>,
-    ca: &maknae_vault::CaBundle,
+    (ca, internal): (&maknae_vault::CaBundle, maknae_crypto::Internal),
     sink: &Arc<maknae_audit_append::AuditSink>,
     transport: maknae_config::TransportConfig,
     audit_cfg: &maknae_config::AuditConfig,
@@ -14790,11 +15074,16 @@ async fn serve_after_mint<B>(
         Result<maknae_config::ReaderAccount, String>,
     ),
     members: Arc<crate::desired::link::Members>,
+    listeners: Option<ListenerGroups>,
 ) -> Result<ServeOutcome, String>
 where
     B: maknae_authz_basic::Baseline,
 {
-    if !crate::deployment::client_listener_wanted(deployment.mode) {
+    let Some(ListenerGroups {
+        maknae: gid,
+        agents: agents_gid,
+    }) = listeners
+    else {
         eprintln!(
             "maknaed: deployment.mode is {}; no client listener is bound",
             deployment.mode.as_str()
@@ -14805,21 +15094,7 @@ where
         ));
         let signalled = install_shutdown_signal()?;
         return Ok(serve_unbound(signalled, supervisor, committer).await);
-    }
-    // Resolve the `maknae` gid BEFORE bind (codex round-7 P1) and fail closed if it can't:
-    // under the normal service-account setup `maknaed`'s PRIMARY group is NOT `maknae`
-    // (it's a supplementary member), so a bare bind would group-own the 0660 socket by the
-    // wrong group and block authorized `maknae`-group peers at the socket layer, before
-    // the TLS handshake or `uid_in_maknae_group` ever runs. This `?` propagates through the SAME post-mint
-    // failure path as a bind error.
-    let gid =
-        maknae_gid().map_err(|e| format!("resolving `maknae` group for the socket: {e:?}"))?;
-    let agents_gid = crate::deployment::agent_listener_wanted(deployment.mode)
-        .then(|| {
-            crate::groupres::maknae_agents_gid()
-                .map_err(|e| format!("resolving `maknae-agents` group for the agent socket: {e:?}"))
-        })
-        .transpose()?;
+    };
     let class = crate::handler::client_class(&transport);
     let identity = maknae_vault::ServerIdentity::attach(client).map_err(|e| e.to_string())?;
     let listener = PlaneListener::bind(
@@ -14903,8 +15178,8 @@ where
     );
     let crl = &reloader.revocation.crl;
     agents.launching = crate::launch_order::Launching::at_boot(
-        crate::launch_order::Launching::member_runner(client, ca, crl),
-        crate::launch_order::Launching::member_helper(client, ca, crl)?,
+        crate::launch_order::Launching::member_runner(client, ca, crl, internal),
+        crate::launch_order::Launching::member_helper(client, ca, crl, internal)?,
         trust,
         trust_domain,
         &transport,
@@ -14913,7 +15188,7 @@ where
         &members,
         &agents.launching,
         client,
-        (ca, crl),
+        (ca, crl, internal),
     )?));
     let launches = transport.relay_max_launches;
     let needed = agents.launching.locks.pinned_bound(launches);
@@ -15139,6 +15414,7 @@ fn serve_issue_socket<B: maknae_authz_basic::Baseline, E>(
         os_peer: crate::issue_socket::os_peer_of,
         handshake: Duration::from_millis(transport.handshake_timeout_ms),
         io: Duration::from_millis(transport.read_timeout_ms),
+        answer_within: maknae_vault::ISSUE_WITHIN,
     };
     let stop = Arc::new(tokio::sync::Notify::new());
     Some((
@@ -18771,6 +19047,8 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             let _ = std::fs::remove_dir_all(&p);
             std::fs::create_dir_all(p.join("tls")).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o750)).unwrap();
+            let copy = maknae_vault::render_settings(&maknae_vault::TlsConfig::default());
+            std::fs::write(p.join("external.yaml"), copy).unwrap();
             Dir(p)
         }
     }
@@ -21555,6 +21833,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         pub(super) prepared: Result<(), String>,
         pub(super) bounds: Option<maknae_config::EgressBounds>,
         pub(super) bindable: Result<(), String>,
+        pub(super) groups: Result<u32, String>,
         /// Answers every reader name with an unprivileged account instead of asking NSS.
         pub(super) any_reader: bool,
         pub(super) counts: Arc<Counts>,
@@ -21566,6 +21845,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 prepared: Ok(()),
                 bounds: None,
                 bindable: Ok(()),
+                groups: Ok(nix::unistd::getegid().as_raw()),
                 any_reader: false,
                 counts: Arc::default(),
             }
@@ -21586,7 +21866,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                     kv_mount: "kv".into(),
                     user_prefix: "users".into(),
                     agent_prefix: None,
-                    vault_addr: "https://v.example:8200".into(),
+                    vault_url: "https://v.example:8200".into(),
                 }),
                 ..TestEnv::default()
             }
@@ -21657,6 +21937,9 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.bindable.clone()
         }
+        fn listener_gid(&self, _: crate::baseline_check::ListenerGroup) -> Result<u32, String> {
+            self.groups.clone()
+        }
         fn deputy_reachable(&self, _: &Path) -> Result<(), String> {
             self.counts
                 .connects
@@ -21692,9 +21975,47 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             },
             external: ExternalSeam {
                 path: test_external_path,
-                load: owned_external,
+                init: owned_init,
+            },
+            vault: VaultSeam {
+                secret_id: secret_id_in_credentials,
+                open: no_vault,
             },
         }
+    }
+
+    /// [`maknae_vault::init_crypto_holding`] over a copy the test owns, installing the default
+    /// external profile whatever the copy holds: the provider is process-wide and other tests share
+    /// it.
+    pub(super) fn owned_init(
+        path: &Path,
+    ) -> Result<Result<maknae_vault::Settings, String>, String> {
+        maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
+        Ok(owned_external(path).map_err(|e| {
+            format!(
+                "{}: {e}; {}",
+                path.display(),
+                maknae_vault::REWRITE_THE_COPY
+            )
+        }))
+    }
+
+    pub(super) fn secret_id_in_credentials(
+        config_dir: &Path,
+    ) -> Result<maknae_vault::DaemonSecretSource, maknae_vault::VaultError> {
+        maknae_vault::resolve_daemon_secret_source(
+            Some(&config_dir.join("credentials")),
+            config_dir,
+        )
+    }
+
+    pub(super) fn no_vault(
+        _: maknae_vault::VaultCaConfig,
+        _: Vec<u8>,
+        _: maknae_io::MaknaeSecret,
+    ) -> maknae_vault::standing::BoxFuture<'static, Result<Arc<dyn crate::issuer::OutsideCa>, String>>
+    {
+        panic!("this test reaches no Vault")
     }
 
     pub(super) fn test_external_path(config_dir: &Path) -> PathBuf {
@@ -21704,16 +22025,17 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     /// Reads `external.yaml` from a directory the test owns.
     pub(super) fn owned_external(
         path: &Path,
-    ) -> Result<maknae_crypto::External, maknae_vault::ExternalError> {
-        match std::fs::read_to_string(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
-            Err(e) => Err(maknae_vault::ExternalError::Read(
-                maknae_config::ConfigError::Io(e.to_string()),
-            )),
-            Ok(text) => maknae_vault::external_from_document(
-                &maknae_config::load_str(&text).map_err(maknae_vault::ExternalError::Read)?,
-            ),
-        }
+    ) -> Result<maknae_vault::Settings, maknae_vault::ExternalError> {
+        let loaded = match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(maknae_config::ConfigError::NotFound {
+                    path: path.display().to_string(),
+                })
+            }
+            Err(e) => Err(maknae_config::ConfigError::Io(e.to_string())),
+            Ok(text) => maknae_config::load_str(&text),
+        };
+        maknae_vault::settings_from_loaded(loaded)
     }
 
     pub(super) fn test_launch_paths(config_dir: &Path) -> LaunchPaths {
@@ -22008,7 +22330,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 ..seams_with(TestEnv::default())
             },
         );
-        let pin = d.0.join("tls").join(maknae_vault::INT_CA_FILE);
+        let pin = d.0.join("tls").join(maknae_vault::OWN_ISSUER_FILE);
         assert!(
             matches!(&r, Err(RunError::Other(m)) if m.starts_with(&format!(
                 "the internal issuer certificate: the CA pin {} cannot be trusted",
@@ -22019,6 +22341,756 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         assert!(trail_of(&d, "audit.jsonl")
             .iter()
             .all(|r| r.action != crate::issuer::ISSUE_ACTION));
+    }
+
+    fn with_appended(d: &Dir, tail: &str) {
+        let yaml = std::fs::read_to_string(d.0.join("maknae.yaml")).unwrap();
+        put(&d.0, "maknae.yaml", &format!("{yaml}{tail}"), 0o640);
+    }
+
+    /// The tls section of `yaml`, as `tls_from_section` reads it under `d`.
+    fn tls_in(d: &Dir, yaml: &str) -> maknae_vault::TlsConfig {
+        let doc = maknae_config::load_str(yaml).unwrap();
+        let section = match &doc {
+            maknae_config::Value::Map(top) => top.iter().find(|(k, _)| k == "tls").map(|(_, v)| v),
+            _ => None,
+        };
+        maknae_vault::tls_from_section(section, &d.0).unwrap()
+    }
+
+    /// The settings copy first start writes from the tls section of `yaml`.
+    fn write_copy(d: &Dir, yaml: &str) {
+        let text = maknae_vault::render_settings(&tls_in(d, yaml));
+        put(&d.0, "external.yaml", &text, 0o644);
+    }
+
+    fn unbound_start(r: &Result<ServeOutcome, RunError>) -> bool {
+        matches!(r, Err(RunError::Other(m)) if m.contains("absent") || m.contains("group"))
+    }
+
+    fn issued_in(d: &Dir) -> usize {
+        trail_of(d, "audit.jsonl")
+            .iter()
+            .filter(|r| r.action == crate::issuer::ISSUE_ACTION)
+            .count()
+    }
+
+    const SECRET_ID: &str = "0f1e2d3c-SECRETID";
+    const SITE_VAULT: &str = "vault https://vault.site.test:8200/pki-int";
+
+    /// The site's internal issuing CA, which its Vault signs under.
+    fn site_ca() -> &'static maknae_vault::test_pki::TestCa {
+        static CA: std::sync::OnceLock<maknae_vault::test_pki::TestCa> = std::sync::OnceLock::new();
+        CA.get_or_init(|| {
+            maknae_vault::test_pki::TestCa::root_on(&maknae_crypto::rcgen::PKCS_ECDSA_P384_SHA384)
+        })
+    }
+
+    /// The site's Vault: signs each request under [`site_ca`], or for `misnamed` another name.
+    struct SiteVault {
+        misnamed: bool,
+    }
+
+    impl crate::issuer::OutsideCa for SiteVault {
+        fn sign<'a>(
+            &'a self,
+            csr_der: &'a [u8],
+            san: &'a str,
+            lifetime: Duration,
+        ) -> maknae_vault::standing::BoxFuture<'a, Result<Vec<u8>, maknae_vault::VaultError>>
+        {
+            Box::pin(async move {
+                let key = maknae_crypto::ca::csr_public_key(csr_der).unwrap();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                let name = if self.misnamed {
+                    format!("{san}-other")
+                } else {
+                    san.to_string()
+                };
+                let to = now + lifetime.as_secs();
+                Ok(site_ca().vault_leaf_for_key(&key, &name, (now - 60, to)))
+            })
+        }
+
+        fn name(&self) -> String {
+            SITE_VAULT.to_string()
+        }
+    }
+
+    fn site_vault(
+        _: maknae_vault::VaultCaConfig,
+        _: Vec<u8>,
+        _: maknae_io::MaknaeSecret,
+    ) -> maknae_vault::standing::BoxFuture<'static, Result<Arc<dyn crate::issuer::OutsideCa>, String>>
+    {
+        Box::pin(async { Ok(Arc::new(SiteVault { misnamed: false }) as Arc<_>) })
+    }
+
+    fn misnaming_vault(
+        _: maknae_vault::VaultCaConfig,
+        _: Vec<u8>,
+        _: maknae_io::MaknaeSecret,
+    ) -> maknae_vault::standing::BoxFuture<'static, Result<Arc<dyn crate::issuer::OutsideCa>, String>>
+    {
+        Box::pin(async { Ok(Arc::new(SiteVault { misnamed: true }) as Arc<_>) })
+    }
+
+    fn vault_seams(open: OutsideOpener) -> BootSeams {
+        BootSeams {
+            issuer_source: issuer_in_credentials,
+            vault: VaultSeam {
+                secret_id: secret_id_in_credentials,
+                open,
+            },
+            ..seams_with(TestEnv::default())
+        }
+    }
+
+    /// [`issuing_fixture`] with Vault at `url` as the internal CA under [`site_ca`], its copies
+    /// written as first start writes them, and `maknaed`'s SecretID placed.
+    fn vault_fixture(tag: &str, url: &str, vault_ca_pem: &str) -> Dir {
+        vault_fixture_with(tag, url, vault_ca_pem, "")
+    }
+
+    /// [`vault_fixture`] with `external` after the internal side.
+    fn vault_fixture_with(tag: &str, url: &str, vault_ca_pem: &str, external: &str) -> Dir {
+        let d = issuing_fixture(tag);
+        let tls = d.0.join("tls");
+        put(&tls, "site-int.crt", site_ca().pem(), 0o644);
+        put(&tls, maknae_vault::INT_CA_FILE, site_ca().pem(), 0o644);
+        put(&tls, "vault-ca.crt", vault_ca_pem, 0o644);
+        let section = format!(
+            "tls:\n  internal:\n    ca: vault\n    issuing_ca_file: {}\n    vault:\n      url: {url}\n      ca_file: {}\n      auth:\n        type: approle\n        mount: approle\n        role_id: role-1\n      pki_mount: pki-int\n      pki_role: maknae\n{external}",
+            tls.join("site-int.crt").display(),
+            tls.join("vault-ca.crt").display(),
+        );
+        with_appended(&d, &section);
+        write_copy(&d, &section);
+        put(
+            &d.0.join("credentials"),
+            maknae_vault::DAEMON_SECRET_ID_CRED_NAME,
+            SECRET_ID,
+            0o600,
+        );
+        d
+    }
+
+    fn denied_start(d: &Dir) -> String {
+        let last = trail_of(d, "audit.jsonl").pop().unwrap();
+        assert_eq!(
+            (last.action.as_str(), last.outcome.result.as_str()),
+            ("start", "deny")
+        );
+        last.outcome.reason
+    }
+
+    #[test]
+    fn with_vault_chosen_maknaed_serves_under_a_leaf_vault_signed() {
+        let _g = env_lock();
+        let d = vault_fixture("vault-serves", "https://vault.site.test:8200", "unused");
+        let r = block_on_run_inner_with(&d.0, vault_seams(site_vault));
+        assert!(unbound_start(&r), "{r:?}");
+        let recs = trail_of(&d, "audit.jsonl");
+        let issued: Vec<_> = recs
+            .iter()
+            .filter(|r| r.action == crate::issuer::ISSUE_ACTION)
+            .collect();
+        assert_eq!(issued.len(), 1, "{recs:?}");
+        assert_eq!(issued[0].outcome.result, "permit");
+        assert!(
+            issued[0]
+                .outcome
+                .reason
+                .ends_with(&format!(", by {SITE_VAULT}")),
+            "{:?}",
+            issued[0].outcome
+        );
+        assert_eq!(
+            posture_of(&recs).1,
+            "Vault SecretID custody recorded: systemd credential; plane key: ml-dsa-87"
+        );
+    }
+
+    fn copy_read_as_maknaed_reads_it(
+        path: &Path,
+    ) -> Result<Result<maknae_vault::Settings, String>, String> {
+        maknae_vault::init_holding(path, owned_external)
+    }
+
+    const PROFILE_CHILD_ENV: &str = "MAKNAE_TEST_PROFILE_CHILD";
+
+    /// Runs the test `name` in a process of its own: the installed profile is the process's.
+    fn alone(name: &str) {
+        let name = name.split_once("::").map_or(name, |(_, rest)| rest);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .env(PROFILE_CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn a_start_whose_sides_differ_runs_on_the_copy_through_the_real_init() {
+        if std::env::var_os(PROFILE_CHILD_ENV).is_none() {
+            let name = concat!(
+                module_path!(),
+                "::a_start_whose_sides_differ_runs_on_the_copy_through_the_real_init"
+            );
+            return alone(name);
+        }
+        let _g = env_lock();
+        let d = vault_fixture_with(
+            "real-init",
+            "https://vault.site.test:8200",
+            "unused",
+            "  external:\n    profile: fips1403\n    refuse_256_bit_curves: true\n",
+        );
+        let seams = BootSeams {
+            external: ExternalSeam {
+                path: test_external_path,
+                init: copy_read_as_maknaed_reads_it,
+            },
+            ..vault_seams(site_vault)
+        };
+        let r = block_on_run_inner_with(&d.0, seams);
+        assert!(unbound_start(&r), "{r:?}");
+        assert_eq!(issued_in(&d), 1);
+        assert_eq!(
+            maknae_crypto::init_with(maknae_crypto::External {
+                profile: maknae_crypto::ExternalProfile::Fips1403,
+                refuse_256_bit_curves: true,
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            maknae_crypto::init_with(maknae_crypto::External::default()),
+            Err(maknae_crypto::CryptoError::PolicyDrift)
+        );
+    }
+
+    #[test]
+    fn with_vault_chosen_maknaed_does_not_start_when_its_own_leaf_fails_the_check() {
+        let _g = env_lock();
+        let d = vault_fixture("vault-misnames", "https://vault.site.test:8200", "unused");
+        let r = block_on_run_inner_with(&d.0, vault_seams(misnaming_vault));
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with("maknaed's own leaf: ")),
+            "{r:?}"
+        );
+        assert!(trail_of(&d, "audit.jsonl")
+            .iter()
+            .all(|r| r.action != crate::issuer::ISSUE_ACTION || r.outcome.result != "permit"));
+        assert!(denied_start(&d).starts_with("maknaed's own leaf: "));
+    }
+
+    #[test]
+    fn with_vault_chosen_maknaed_does_not_start_without_vault() {
+        let _g = env_lock();
+        let stub = maknae_vault::stub_vault::StubVault::start(|_, _| {
+            (503, r#"{"errors":["sealed"]}"#.into())
+        });
+        let d = vault_fixture("vault-away", &stub.url, &stub.ca_pem);
+        let r = block_on_run_inner_with(&d.0, vault_seams(production_vault));
+        let said = format!(
+            "the internal side's CA, Vault at {}, did not log maknaed in: ",
+            stub.url
+        );
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with(&said)
+                && m.contains("maknaed does not start without it")),
+            "{r:?}"
+        );
+        assert!(stub
+            .seen()
+            .iter()
+            .any(|(_, path)| path == "/v1/auth/approle/login"));
+        assert!(denied_start(&d).starts_with(&said));
+        let recs = trail_of(&d, "audit.jsonl");
+        assert!(recs.iter().all(|r| r.action != crate::issuer::ISSUE_ACTION));
+        assert!(posture_of(&recs)
+            .1
+            .starts_with("Vault SecretID custody recorded: "));
+    }
+
+    #[test]
+    fn a_vault_ca_file_that_cannot_be_used_is_named_and_not_a_failed_login() {
+        let _g = env_lock();
+        let stub = maknae_vault::stub_vault::StubVault::start(|_, _| (200, "{}".into()));
+        let d = vault_fixture("vault-ca-unusable", &stub.url, "SENTINEL not a certificate");
+        let r = block_on_run_inner_with(&d.0, vault_seams(production_vault));
+        let said = format!(
+            "maknaed cannot reach the internal side's CA, Vault at {}, from its settings: ",
+            stub.url
+        );
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with(&said)
+                && m.ends_with("; correct tls.internal.vault, then start maknaed")
+                && !m.contains("log maknaed in")
+                && !m.contains("SENTINEL")),
+            "{r:?}"
+        );
+        assert!(stub.seen().is_empty(), "{:?}", stub.seen());
+        assert!(denied_start(&d).starts_with(&said));
+    }
+
+    #[test]
+    fn a_listener_that_cannot_be_made_stops_maknaed_before_vault_is_reached() {
+        let _g = env_lock();
+        type Said = fn(&Dir) -> String;
+        let cases: [(&str, TestEnv, Said); 2] = [
+            (
+                "listen-group",
+                TestEnv {
+                    groups: Err("SENTINEL no group".into()),
+                    ..TestEnv::default()
+                },
+                |_| "resolving `maknae` group for the socket: SENTINEL no group".into(),
+            ),
+            (
+                "listen-dir",
+                TestEnv {
+                    bindable: Err("SENTINEL cannot bind".into()),
+                    ..TestEnv::default()
+                },
+                |d| {
+                    let client = d.0.join("absent").join("maknaed.sock");
+                    format!("{}: SENTINEL cannot bind", client.display())
+                },
+            ),
+        ];
+        for (tag, env, said) in cases {
+            let stub = maknae_vault::stub_vault::StubVault::start(|_, _| (200, "{}".into()));
+            let d = vault_fixture(tag, &stub.url, &stub.ca_pem);
+            let seams = BootSeams {
+                env: Arc::new(env),
+                ..vault_seams(production_vault)
+            };
+            let r = block_on_run_inner_with(&d.0, seams);
+            let said = said(&d);
+            assert!(
+                matches!(&r, Err(RunError::Other(m)) if *m == said),
+                "{tag}: {r:?}"
+            );
+            assert!(stub.seen().is_empty(), "{tag}: {:?}", stub.seen());
+            assert_eq!(denied_start(&d), said, "{tag}");
+        }
+    }
+
+    fn unread_secret_id(
+        _: &Path,
+    ) -> Result<maknae_vault::DaemonSecretSource, maknae_vault::VaultError> {
+        panic!("the SecretID is not reached")
+    }
+
+    #[test]
+    fn a_vault_ca_file_writable_by_others_stops_maknaed_before_its_secret_id() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = env_lock();
+        let d = vault_fixture(
+            "vault-ca-owner",
+            "https://vault.site.test:8200",
+            site_ca().pem(),
+        );
+        let file = d.0.join("tls").join("vault-ca.crt");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let seams = BootSeams {
+            vault: VaultSeam {
+                secret_id: unread_secret_id,
+                open: no_vault,
+            },
+            ..vault_seams(no_vault)
+        };
+        let r = block_on_run_inner_with(&d.0, seams);
+        let said = format!(
+            "tls.internal.vault.ca_file {}: the CA pin {} cannot be trusted",
+            file.display(),
+            file.display()
+        );
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with(&said)),
+            "{r:?}"
+        );
+        assert!(denied_start(&d).starts_with(&said));
+        assert!(trail_of(&d, "audit.jsonl")
+            .iter()
+            .all(|r| r.action != "posture"));
+    }
+
+    fn vault_given_the_file(
+        config: maknae_vault::VaultCaConfig,
+        ca_pem: Vec<u8>,
+        _: maknae_io::MaknaeSecret,
+    ) -> maknae_vault::standing::BoxFuture<'static, Result<Arc<dyn crate::issuer::OutsideCa>, String>>
+    {
+        assert_eq!(ca_pem, site_ca().pem().as_bytes());
+        assert_eq!(std::fs::read(&config.ca_file).unwrap(), ca_pem);
+        site_vault(
+            config,
+            ca_pem,
+            maknae_io::MaknaeSecret::new(maknae_io::Zeroizing::new("x".into())).unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_vault_client_is_given_the_bytes_of_the_file_that_was_checked() {
+        let _g = env_lock();
+        let d = vault_fixture(
+            "vault-ca-bytes",
+            "https://vault.site.test:8200",
+            site_ca().pem(),
+        );
+        let r = block_on_run_inner_with(&d.0, vault_seams(vault_given_the_file));
+        assert!(unbound_start(&r), "{r:?}");
+        assert_eq!(issued_in(&d), 1);
+    }
+
+    #[test]
+    fn with_vault_chosen_maknaed_does_not_start_without_its_secret_id() {
+        let _g = env_lock();
+        let d = vault_fixture("vault-no-secret", "https://vault.site.test:8200", "unused");
+        std::fs::remove_file(
+            d.0.join("credentials")
+                .join(maknae_vault::DAEMON_SECRET_ID_CRED_NAME),
+        )
+        .unwrap();
+        let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        assert!(
+            matches!(&r, Err(RunError::Other(m))
+                if m.ends_with("maknaed has no Vault login; run sudo maknae enroll")),
+            "{r:?}"
+        );
+    }
+
+    fn refusing_provider(_: &Path) -> Result<Result<maknae_vault::Settings, String>, String> {
+        Err("SENTINEL-provider refused".into())
+    }
+
+    #[test]
+    fn a_provider_that_fails_its_own_check_ends_the_start_at_once() {
+        let _g = env_lock();
+        let d = issuing_fixture("provider-refused");
+        let before = trail_of(&d, "audit.jsonl").len();
+        let r = block_on_run_inner_with(
+            &d.0,
+            BootSeams {
+                external: ExternalSeam {
+                    path: test_external_path,
+                    init: refusing_provider,
+                },
+                ..seams_with(TestEnv::default())
+            },
+        );
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m == "SENTINEL-provider refused"),
+            "{r:?}"
+        );
+        assert_eq!(trail_of(&d, "audit.jsonl").len(), before);
+    }
+
+    #[test]
+    fn a_copy_that_is_refused_stops_maknaed_before_vault_is_reached() {
+        let _g = env_lock();
+        let d = vault_fixture(
+            "vault-copy-differs",
+            "https://vault.site.test:8200",
+            "unused",
+        );
+        write_copy(&d, "");
+        let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        let copy = test_external_path(&d.0);
+        let said = format!(
+            "the settings copy {} does not hold the tls section maknaed runs: tls.internal.ca is \
+             maknae there; {}, then start maknaed",
+            copy.display(),
+            maknae_vault::REWRITE_THE_COPY
+        );
+        assert!(matches!(&r, Err(RunError::Other(m)) if *m == said), "{r:?}");
+        assert_eq!(denied_start(&d), said);
+        assert!(trail_of(&d, "audit.jsonl")
+            .iter()
+            .all(|r| r.action != "posture"));
+    }
+
+    #[test]
+    fn an_anchor_copy_that_is_not_vaults_issuing_ca_stops_maknaed_before_vault_is_reached() {
+        let _g = env_lock();
+        let d = vault_fixture(
+            "vault-anchor-differs",
+            "https://vault.site.test:8200",
+            "unused",
+        );
+        let (own, _) = crate::test_fixtures::issuer_material();
+        put(
+            &d.0.join("tls"),
+            maknae_vault::INT_CA_FILE,
+            &maknae_vault::test_pki::certificate_pem(own),
+            0o644,
+        );
+        let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        let anchor = d.0.join("tls").join(maknae_vault::INT_CA_FILE);
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with(&format!(
+                "the anchor copy {} is not the internal side's issuing CA",
+                anchor.display()
+            ))),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn one_issuing_ca_on_both_sides_stops_maknaed_before_vault_is_reached() {
+        let _g = env_lock();
+        let d = vault_fixture("vault-one-ca", "https://vault.site.test:8200", "unused");
+        put(
+            &d.0.join("tls"),
+            maknae_vault::CLIENT_CA_FILE,
+            site_ca().pem(),
+            0o644,
+        );
+        let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with("tls.internal and tls.external have one issuing CA")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn cert_manager_on_either_side_stops_the_start() {
+        let _g = env_lock();
+        for side in ["internal", "external"] {
+            let d = issuing_fixture(&format!("cert-manager-{side}"));
+            let section = format!(
+                "tls:\n  {side}:\n    ca: cert_manager\n    issuing_ca_file: {}\n    cert_manager:\n      url: https://kubernetes.default.svc\n      ca_file: {}\n      namespace: maknae\n      auth:\n        type: service_account\n        token_file: {}\n      issuer:\n        name: site-issuer\n        kind: ClusterIssuer\n        group: cert-manager.io\n",
+                d.0.join("tls/site-int.crt").display(),
+                d.0.join("tls/k8s-ca.crt").display(),
+                d.0.join("token").display(),
+            );
+            with_appended(&d, &section);
+            write_copy(&d, &section);
+            let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+            let said = format!("tls.{side}.ca: cert_manager is not supported yet");
+            assert!(matches!(&r, Err(RunError::Other(m)) if *m == said), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn an_absent_copy_stops_the_start_naming_first_start() {
+        let _g = env_lock();
+        let d = issuing_fixture("copy-absent");
+        std::fs::remove_file(test_external_path(&d.0)).unwrap();
+        let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        let said = format!(
+            "the settings copy {}: it does not exist; {}",
+            test_external_path(&d.0).display(),
+            maknae_vault::REWRITE_THE_COPY
+        );
+        assert!(matches!(&r, Err(RunError::Other(m)) if *m == said), "{r:?}");
+        assert_eq!(denied_start(&d), said);
+        assert_eq!(issued_in(&d), 0);
+    }
+
+    #[test]
+    fn the_default_start_is_unchanged_with_no_tls_section() {
+        let _g = env_lock();
+        let d = issuing_fixture("tls-absent");
+        assert_eq!(
+            std::fs::read_to_string(test_external_path(&d.0)).unwrap(),
+            maknae_vault::render_settings(&maknae_vault::TlsConfig::default())
+        );
+        let from = journal_capture::since(0, "").1;
+        let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        assert!(unbound_start(&r), "{r:?}");
+        assert!(journal_capture::on_this_thread(from, "maknaed: tls: ").is_empty());
+        let recs = trail_of(&d, "audit.jsonl");
+        assert_eq!(
+            posture_of(&recs).1,
+            "internal issuer key custody recorded: systemd credential; plane key: ml-dsa-87"
+        );
+        let issued = recs
+            .iter()
+            .find(|r| r.action == crate::issuer::ISSUE_ACTION)
+            .unwrap();
+        assert!(issued.outcome.reason.ends_with(", by maknae"), "{issued:?}");
+    }
+
+    #[test]
+    fn a_weaker_internal_profile_starts_and_says_so_in_the_journal() {
+        let _g = env_lock();
+        let d = issuing_fixture("weaker-internal");
+        let section = "tls:\n  internal:\n    profile: fips1403\n";
+        with_appended(&d, section);
+        write_copy(&d, section);
+        let from = journal_capture::since(0, "").1;
+        let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        assert!(unbound_start(&r), "{r:?}");
+        assert_eq!(
+            journal_capture::on_this_thread(from, "maknaed: tls: "),
+            ["maknaed: tls: the internal profile is fips1403, weaker than cnsa2"]
+        );
+    }
+
+    #[test]
+    fn a_value_of_a_refused_tls_is_shown_nowhere() {
+        let _g = env_lock();
+        let d = issuing_fixture("tls-sentinel");
+        let first = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        assert!(unbound_start(&first), "{first:?}");
+        with_appended(
+            &d,
+            "tls:\n  internal:\n    ca: vault\n    vault:\n      url: https://user:sentinel-t14@vault.site.test:8200\n",
+        );
+        let from = journal_capture::since(0, "").1;
+        let r = block_on_run_inner_with(&d.0, vault_seams(no_vault));
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with("tls.internal.vault.url")),
+            "{r:?}"
+        );
+        assert!(!format!("{r:?}").contains("sentinel-t14"));
+        assert!(denied_start(&d).starts_with("tls.internal.vault.url"));
+        let trail = std::fs::read_to_string(d.0.join("audit.jsonl")).unwrap();
+        assert!(!trail.contains("sentinel-t14"));
+        assert!(journal_capture::on_this_thread(from, "sentinel-t14").is_empty());
+    }
+
+    #[test]
+    fn a_refused_tls_stops_the_start_with_a_baseline_accepted() {
+        let _g = env_lock();
+        let d = issuing_fixture("tls-refused-accepted");
+        let seams = || BootSeams {
+            issuer_source: issuer_in_credentials,
+            ..seams_with(TestEnv::default())
+        };
+        let first = block_on_run_inner_with(&d.0, seams());
+        assert!(unbound_start(&first), "{first:?}");
+        assert_eq!(issued_in(&d), 1);
+        with_appended(&d, "tls:\n  internal:\n    sentinel_key: 1\n");
+        let r = block_on_run_inner_with(&d.0, seams());
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.contains("tls.internal.sentinel_key: unknown key")),
+            "{r:?}"
+        );
+        assert_eq!(
+            issued_in(&d),
+            1,
+            "it does not start on the accepted tls section"
+        );
+        let recs = trail_of(&d, "audit.jsonl");
+        let last = recs.last().unwrap();
+        assert_eq!(
+            (last.action.as_str(), last.outcome.result.as_str()),
+            ("start", "deny")
+        );
+        assert!(
+            last.outcome
+                .reason
+                .contains("tls.internal.sentinel_key: unknown key"),
+            "{last:?}"
+        );
+    }
+
+    #[test]
+    fn with_another_section_refused_a_copy_that_differs_names_the_refused_file() {
+        let _g = env_lock();
+        let d = issuing_fixture("tls-fell-back");
+        let seams = || BootSeams {
+            issuer_source: issuer_in_credentials,
+            ..seams_with(TestEnv::default())
+        };
+        let first = block_on_run_inner_with(&d.0, seams());
+        assert!(unbound_start(&first), "{first:?}");
+        let tls = "tls:\n  internal:\n    profile: preferred\n";
+        with_appended(&d, &format!("{tls}providers:\n  - name: openai\n"));
+        write_copy(&d, tls);
+        let from = journal_capture::since(0, "").1;
+        let r = block_on_run_inner_with(&d.0, seams());
+        let said = journal_capture::on_this_thread(from, "does not hold the tls section");
+        assert_eq!(said.len(), 1, "{said:?}");
+        let copy = test_external_path(&d.0);
+        assert!(
+            said[0].contains(&format!(
+                "the settings copy {} does not hold the tls section maknaed runs: \
+                 tls.internal.profile is preferred there; maknaed runs the tls section last \
+                 accepted, because maknae.yaml and its config.d were refused: ",
+                copy.display()
+            )) && said[0].contains("providers"),
+            "{said:?}"
+        );
+        assert!(!said[0].contains("first-start"), "{said:?}");
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m == TLS_FELL_BACK_RECORDED),
+            "{r:?}"
+        );
+        let last = trail_of(&d, "audit.jsonl").pop().unwrap();
+        assert_eq!(
+            (last.action.as_str(), last.outcome.reason.as_str()),
+            ("start", TLS_FELL_BACK_RECORDED)
+        );
+    }
+
+    #[test]
+    fn with_another_section_refused_every_tls_refusal_names_the_refused_file() {
+        let _g = env_lock();
+        type Spoil = fn(&Dir);
+        let cases: [(&str, Spoil, &str); 2] = [
+            (
+                "fell-back-anchor",
+                |d| {
+                    put(
+                        &d.0.join("tls"),
+                        maknae_vault::INT_CA_FILE,
+                        site_ca().pem(),
+                        0o644,
+                    )
+                },
+                "the anchor copy ",
+            ),
+            (
+                "fell-back-issuer",
+                |d| {
+                    std::fs::remove_file(d.0.join("tls").join(maknae_vault::OWN_ISSUER_FILE))
+                        .unwrap()
+                },
+                "the internal issuer certificate: ",
+            ),
+        ];
+        for (tag, spoil, refused) in cases {
+            let d = issuing_fixture(tag);
+            let seams = || BootSeams {
+                issuer_source: issuer_in_credentials,
+                ..seams_with(TestEnv::default())
+            };
+            let first = block_on_run_inner_with(&d.0, seams());
+            assert!(unbound_start(&first), "{first:?}");
+            with_appended(&d, "providers:\n  - name: openai\n");
+            spoil(&d);
+            let from = journal_capture::since(0, "").1;
+            let r = block_on_run_inner_with(&d.0, seams());
+            let said = journal_capture::on_this_thread(from, refused);
+            assert_eq!(said.len(), 1, "{tag}: {said:?}");
+            assert!(
+                said[0].contains(
+                    "; maknaed runs the tls section last accepted, because maknae.yaml and its \
+                     config.d were refused: "
+                ) && said[0].contains("providers")
+                    && said[0].ends_with("; correct them, then start maknaed"),
+                "{tag}: {said:?}"
+            );
+            assert!(!said[0].contains("first-start"), "{tag}: {said:?}");
+            assert!(
+                matches!(&r, Err(RunError::Other(m)) if m == TLS_FELL_BACK_RECORDED),
+                "{tag}: {r:?}"
+            );
+            assert_eq!(denied_start(&d), TLS_FELL_BACK_RECORDED, "{tag}");
+        }
     }
 
     #[test]
@@ -22095,7 +23167,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             .unwrap();
             let jin =
                 maknae_vault::PlaneSubject::Agent(maknae_config::AgentId::parse("jin").unwrap());
-            let leaf = issuer.sign_for(&jin, Some([7; 48]), &public, unix_now());
+            let leaf = issuer.sign_as(&jin, Some([7; 48]), &public, unix_now());
             let revocation = &fx.reloader.revocation;
             revocation
                 .save_leaves(Duration::from_secs(30))
@@ -24020,7 +25092,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         put(
             &d.0,
             "external.yaml",
-            "external:\n  profile: cnsa2\n",
+            "tls:\n  external:\n    profile: cnsa2\n",
             0o644,
         );
         let r = boot(&d);
@@ -24028,7 +25100,9 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             panic!("expected the start refusal, got {r:?}");
         };
         assert!(
-            m.contains(&path.display().to_string()) && m.contains("unknown profile `cnsa2`"),
+            m.contains(&path.display().to_string())
+                && m.contains("tls.external.profile: not one of")
+                && m.ends_with("; run `sudo maknae first-start`, which writes it again from the tls section of maknae.yaml"),
             "{m}"
         );
         assert_eq!(refusal_exit_code(e), 1);
@@ -24052,7 +25126,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 kv_mount: "kv".into(),
                 user_prefix: "users".into(),
                 agent_prefix: None,
-                vault_addr: "https://v.example:8200".into(),
+                vault_url: "https://v.example:8200".into(),
             }),
             ..TestEnv::default()
         };
@@ -25417,6 +26491,7 @@ mod reload_fixture {
         pub(super) fail_identity: std::sync::atomic::AtomicBool,
         pub(super) fail_baseline: std::sync::atomic::AtomicBool,
         pub(super) stall: std::sync::Mutex<fn(&AuditRecord) -> bool>,
+        pub(super) fail: std::sync::Mutex<fn(&AuditRecord) -> bool>,
         pub(super) stalled: std::sync::atomic::AtomicUsize,
         store: PathBuf,
         seen: std::sync::Mutex<Vec<Seen>>,
@@ -25498,7 +26573,8 @@ mod reload_fixture {
                 && self.fail_identity.load(std::sync::atomic::Ordering::SeqCst))
                 || (rec.action == GRAPH_BASELINE_ACTION
                     && self.fail_baseline.load(std::sync::atomic::Ordering::SeqCst))
-                || *self.refuse.lock().unwrap() == Some(rec.action.as_str());
+                || *self.refuse.lock().unwrap() == Some(rec.action.as_str())
+                || (*self.fail.lock().unwrap())(rec);
             let stall = (*self.stall.lock().unwrap())(rec);
             if stall {
                 self.stalled
@@ -26534,6 +27610,7 @@ mod reload_fixture {
             fail_identity: std::sync::atomic::AtomicBool::new(false),
             fail_baseline: std::sync::atomic::AtomicBool::new(false),
             stall: std::sync::Mutex::new(never),
+            fail: std::sync::Mutex::new(never),
             stalled: std::sync::atomic::AtomicUsize::new(0),
             store: dir.join("state").join(STORE_FILE),
             seen: std::sync::Mutex::default(),
@@ -26654,7 +27731,10 @@ mod reload_fixture {
             web: None,
             revocation: Arc::clone(&revocation),
             liveness: Default::default(),
-            external: Arc::new(vec!["profile=sentinel-574".into()]),
+            tls: Arc::new(crate::tls_start::Lines {
+                external: vec!["profile=sentinel-574".into()],
+                internal: vec!["profile=sentinel-internal".into()],
+            }),
         });
         boot_control(
             &reloader.links,
@@ -28804,6 +29884,32 @@ mod reload_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_shows_no_value_of_a_refused_tls() {
+        let fx = Fx::with_baseline("tls-sentinel-reload").await;
+        let from = journal_capture::since(0, "").1;
+        fx.write_yaml(
+            "",
+            "tls:\n  internal:\n    ca: vault\n    vault:\n      url: https://user:sentinel-t14@vault.site.test:8200\n",
+        );
+        bounded(fx.reloader.run()).await.unwrap();
+        let state = fx.reloader.baseline.current();
+        let pending = state.pending.clone().unwrap();
+        assert!(
+            matches!(&pending.state, crate::baseline::PendingState::Invalid { cause, .. }
+                if cause.contains("tls.internal.vault.url") && !cause.contains("sentinel-t14")),
+            "{pending:?}"
+        );
+        let shown = crate::baseline::show_view(Some(&pending), &state.accepted).unwrap();
+        assert!(!format!("{shown:?}").contains("sentinel-t14"), "{shown:?}");
+        assert!(!format!("{:?}", fx.status_lines()).contains("sentinel-t14"));
+        assert!(fx
+            .seen()
+            .iter()
+            .all(|s| !format!("{s:?}").contains("sentinel-t14")));
+        assert!(journal_capture::since(from, "sentinel-t14").0.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn every_edit_of_an_invalid_file_that_parses_is_a_new_set() {
         let fx = Fx::with_baseline("invalid-edits").await;
         let providers = |model: &str| {
@@ -29256,7 +30362,7 @@ mod reload_tests {
     }
 
     #[tokio::test]
-    async fn what_the_kernel_read_of_the_external_setting_reaches_every_admission() {
+    async fn what_the_kernel_read_of_each_tls_side_reaches_every_admission() {
         let fx = fixture("external_reaches", AUTHZ, Some(ROOT_ADMIN)).await;
         let agents = fx.reloader.agent_admission(
             Arc::new(crate::task::UnverifiedSigner),
@@ -29268,7 +30374,8 @@ mod reload_tests {
                 max_identities_per_subject: 64,
             },
         );
-        assert_eq!(*agents.external, ["profile=sentinel-574"]);
+        assert_eq!(agents.tls.external, ["profile=sentinel-574"]);
+        assert_eq!(agents.tls.internal, ["profile=sentinel-internal"]);
     }
 
     #[tokio::test]
@@ -32262,7 +33369,6 @@ mod reload_tests {
             "held-post-later",
             Opts {
                 authz: CONTAIN_AND_RELEASE_TO_ADMIN,
-                bound: STALL_BOUND,
                 ..Opts::default()
             },
         )
@@ -32275,7 +33381,7 @@ mod reload_tests {
             answer_code(&fx.release(ContainTarget::Uid(HOBI_UID), 0).await),
             ContainmentOutcome::Released
         );
-        *fx.reloader.sink.stall.lock().unwrap() =
+        *fx.reloader.sink.fail.lock().unwrap() =
             |r| r.action == "admin.release" && r.board.as_ref().and_then(|b| b.seq) == Some(2);
         let target = HeldTarget::Agent("hobi".into());
         let first = release_page(
@@ -32290,7 +33396,7 @@ mod reload_tests {
         );
         assert_eq!(counts(&first), (1, 1, Some(TaskCursor::from_seq(0))));
         assert!(live(&fx, &posts[0]) && !live(&fx, &posts[1]));
-        *fx.reloader.sink.stall.lock().unwrap() = never;
+        *fx.reloader.sink.fail.lock().unwrap() = never;
         let second = release_page(
             fx.held(
                 HeldOp::Release {
@@ -32312,7 +33418,6 @@ mod reload_tests {
             "held-post-both",
             Opts {
                 authz: CONTAIN_AND_RELEASE_TO_ADMIN,
-                bound: STALL_BOUND,
                 ..Opts::default()
             },
         )
@@ -32325,7 +33430,7 @@ mod reload_tests {
             answer_code(&fx.release(ContainTarget::Uid(HOBI_UID), 0).await),
             ContainmentOutcome::Released
         );
-        *fx.reloader.sink.stall.lock().unwrap() =
+        *fx.reloader.sink.fail.lock().unwrap() =
             |r| r.outcome.reason.starts_with("post released (person)");
         let target = HeldTarget::User(ContainTarget::Uid(HOBI_UID));
         let first = release_page(
@@ -32340,7 +33445,7 @@ mod reload_tests {
         );
         assert_eq!(counts(&first), (1, 1, Some(TaskCursor::from_seq(0))));
         assert!(!live(&fx, &post), "the second hold still withholds it");
-        *fx.reloader.sink.stall.lock().unwrap() = never;
+        *fx.reloader.sink.fail.lock().unwrap() = never;
         let second = release_page(
             fx.held(
                 HeldOp::Release {
@@ -34903,7 +36008,6 @@ pub(crate) mod journal_capture {
 mod revocation_tests {
     use super::*;
     use crate::desired::{Desired, Initiator, MemControl};
-    use maknae_vault::test_pki::listed;
 
     impl<F: Fn() -> Option<Vec<u8>> + Send + Sync> Presenting for F {
         fn serial(&self) -> Option<Vec<u8>> {
@@ -34932,15 +36036,14 @@ mod revocation_tests {
     const OWN_LEAF: &str = "maknaed: crl: the revocation list names the kernel's own leaf";
 
     #[test]
-    fn a_boot_installs_a_list_of_the_stored_revocations() {
+    fn publish_lists_every_stored_revocation_in_order() {
         let mem = MemControl::default();
         let until = unix_now() + 3_600;
         let earlier = Desired::over(&mem, 1).unwrap();
-        earlier.revoke(vec![0x0a; 16], until, Initiator::Person);
+        earlier.revoke(vec![0x0b; 16], until, Initiator::Person);
         earlier.save().unwrap();
-        earlier.revoke(vec![0x0b; 16], until, Initiator::Kernel);
+        earlier.revoke(vec![0x0a; 16], until, Initiator::Kernel);
         earlier.save().unwrap();
-        let stored = earlier.revoked();
         let r = Revocation::new(
             maknae_vault::Crl::none(),
             issuer(),
@@ -34949,17 +36052,11 @@ mod revocation_tests {
             Arc::new(crate::issue_socket::NoKeys),
         );
         let from = mark();
-        let now = unix_now();
-        r.publish(now).unwrap();
-        let der = r.crl.der().expect("a list is installed");
-        let got = listed(&der);
-        assert_eq!(got.this_update, now as i64);
+        r.publish().unwrap();
         assert_eq!(
-            got.revoked,
-            stored
-                .iter()
-                .map(|(serial, at)| (serial.clone(), at.at as i64))
-                .collect::<Vec<_>>()
+            r.crl.bytes().as_deref(),
+            Some(&[&[0, 0, 0, 2, 16][..], &[0x0a; 16], &[16], &[0x0b; 16]].concat()[..]),
+            "the stored serials, in order, and nothing signed"
         );
         assert!(r.crl.lists(&[0x0a; 16]) && r.crl.lists(&[0x0b; 16]));
         assert_eq!(
@@ -34995,11 +36092,11 @@ mod revocation_tests {
         );
         desired.revoke(vec![0x0c; 16], now + 3_600, Initiator::Person);
         let from = mark();
-        r.publish(now).unwrap();
+        r.publish().unwrap();
         assert!(journaled(from, OWN_LEAF).is_empty(), "another serial");
         desired.revoke(newer.serial.clone(), now + 3_600, Initiator::Person);
         let from = mark();
-        r.publish(now).unwrap();
+        r.publish().unwrap();
         assert!(r.crl.lists(&newer.serial));
         assert!(
             journaled(from, OWN_LEAF).is_empty(),
@@ -35007,7 +36104,7 @@ mod revocation_tests {
         );
         desired.revoke(presented.serial.clone(), now + 3_600, Initiator::Person);
         let from = mark();
-        r.publish(now).unwrap();
+        r.publish().unwrap();
         assert!(r.crl.lists(&presented.serial));
         assert_eq!(
             journaled(from, OWN_LEAF),
@@ -35024,7 +36121,7 @@ mod revocation_tests {
             Arc::new(crate::issue_socket::NoKeys),
         );
         let from = mark();
-        none.publish(now).unwrap();
+        none.publish().unwrap();
         assert!(journaled(from, OWN_LEAF).is_empty(), "no leaf is presented");
     }
 
@@ -35140,7 +36237,7 @@ mod revocation_tests {
         )
         .unwrap();
         let identity = Some(maknae_crypto::sha384(registered));
-        let leaf = r.issuer.sign_for(&subject, identity, &key, unix_now());
+        let leaf = r.issuer.sign_as(&subject, identity, &key, unix_now());
         desired.leaves_changed();
         desired.save().unwrap();
         leaf.unwrap().serial
@@ -35168,7 +36265,7 @@ mod revocation_tests {
         let third = started(&control, key(b"second"));
         let new = stored_leaf(&third, PlaneSubject::Agent(hobi), b"second");
         third.1.revoke_departed(&enrolled);
-        third.1.publish(unix_now()).unwrap();
+        third.1.publish().unwrap();
         assert!(old.iter().all(|serial| third.1.crl.lists(serial)));
         assert!(!third.1.crl.lists(&new));
     }
@@ -35343,7 +36440,7 @@ mod revocation_tests {
             ..Kept::default()
         };
         tokio::select! {
-            _ = r.revoke_by_admin(&serial, 0, &stalled, &ctx, Duration::from_secs(60)) => {
+            _ = r.revoke_by_admin(&serial, 0, &stalled, &ctx, (Duration::from_secs(60), Duration::from_secs(60))) => {
                 unreachable!("the append never finishes")
             }
             () = stalled.entered.notified() => {}
@@ -35401,7 +36498,13 @@ mod revocation_tests {
             ..Kept::default()
         };
         let answer = r
-            .revoke_by_admin(&[0x2f; 8], 0, &failing, &ctx, Duration::from_secs(60))
+            .revoke_by_admin(
+                &[0x2f; 8],
+                0,
+                &failing,
+                &ctx,
+                (Duration::from_secs(60), Duration::from_secs(60)),
+            )
             .await;
         assert_eq!(
             answer.unrecorded.as_deref(),
@@ -35547,8 +36650,14 @@ mod revocation_tests {
         std::thread::scope(|scope| {
             let revoking = scope.spawn(|| {
                 block_on(Box::pin(async {
-                    r.revoke_by_admin(&serial, 0, &handler, &ctx, Duration::from_secs(60))
-                        .await;
+                    r.revoke_by_admin(
+                        &serial,
+                        0,
+                        &handler,
+                        &ctx,
+                        (Duration::from_secs(60), Duration::from_secs(60)),
+                    )
+                    .await;
                 }));
             });
             entered.recv().unwrap();
@@ -35588,7 +36697,7 @@ mod revocation_tests {
         let now = unix_now();
         let first = {
             let r = Arc::clone(&r);
-            std::thread::spawn(move || r.publish(now).unwrap())
+            std::thread::spawn(move || r.publish().unwrap())
         };
         entered.recv().unwrap();
         assert!(
@@ -35596,14 +36705,14 @@ mod revocation_tests {
                 r.publishing.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             ),
-            "a signed list is installed before another publish reads the serials"
+            "a list is installed before another publish reads the serials"
         );
         let serial = vec![0x5a; 16];
         desired.revoke(serial.clone(), now + 3_600, Initiator::Kernel);
         release.send(()).unwrap();
         first.join().unwrap();
         assert!(!r.crl.lists(&serial), "the first list was read before it");
-        r.publish(now).unwrap();
+        r.publish().unwrap();
         assert!(r.crl.lists(&serial));
     }
 
@@ -38266,9 +39375,14 @@ mod agent_listener_tests {
         *serial = [0x5e; 20].to_vec();
         let mut hobi = knock.with(peer, HOBI_UID, 1 << 16);
         assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
-        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
-        agents.crl.install(&ca.crl(&[&[0x5f; 20]])).unwrap();
-        agents.crl.install(&ca.crl(&[&[0x5e; 20]])).unwrap();
+        agents
+            .crl
+            .install(&maknae_vault::encode_list([&[0x5f; 20][..]]))
+            .unwrap();
+        agents
+            .crl
+            .install(&maknae_vault::encode_list([&[0x5e; 20][..]]))
+            .unwrap();
         loop {
             match next_down(&mut hobi).await {
                 Some(maknae_proto::ControlDown::CrlPart(_)) => {}
@@ -38837,7 +39951,7 @@ mod agent_listener_tests {
                         )
                     })
                     .collect();
-            let revoked = |name: &str, leaf: &maknae_crypto::ca::Signed| {
+            let revoked = |name: &str, leaf: &crate::issuer::IssuedLeaf| {
                 (
                     "cert".to_string(),
                     "permit".to_string(),
@@ -39848,8 +40962,6 @@ mod agent_listener_tests {
             let agents = admission(&fx);
             let state = fx.reloader.desired.agent(&hobi(), HOBI_UID).unwrap();
             let session = crate::session::SessionRecord::for_test(HOBI_UID, None);
-            let ca =
-                maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
             let serials: Vec<[u8; 20]> = (0u16..600)
                 .map(|n| {
                     let mut s = [0x40; 20];
@@ -39857,7 +40969,7 @@ mod agent_listener_tests {
                     s
                 })
                 .collect();
-            let der = ca.crl(&serials.iter().map(|s| s.as_slice()).collect::<Vec<_>>());
+            let der = maknae_vault::encode_list(serials.iter().map(|s| s.as_slice()));
             session.revocation.install(&der).unwrap();
             let gate = agent_gate(Arc::default());
             let cfg = maknae_config::transport_from_section(None).unwrap();
@@ -42509,19 +43621,19 @@ mod task_sweep_tests {
             unix_now() + 3_600,
             crate::desired::Initiator::Person,
         );
-        r.publish(unix_now()).unwrap();
+        r.publish().unwrap();
         let mut parts = maknae_vault::CrlParts::default();
         let sent = loop {
             match down::<StandingDown>(&mut egress).await {
                 StandingDown::CrlPart(p) => {
-                    if let Some(der) = parts.push(p.index, p.last, &p.bytes.0) {
-                        break der;
+                    if let Some(list) = parts.push(p.index, p.last, &p.bytes.0) {
+                        break list;
                     }
                 }
                 StandingDown::State(_) | StandingDown::Beat { .. } => {}
             }
         };
-        assert_eq!(r.crl.der().as_deref(), Some(sent.as_slice()));
+        assert_eq!(r.crl.bytes().as_deref(), Some(sent.as_slice()));
         let held = maknae_vault::Crl::none();
         held.install(&sent).unwrap();
         assert!(held.lists(&serial));
@@ -43232,37 +44344,62 @@ mod notice_verb_tests {
         matches!(result, RespResult::Err(e) if e.code == maknae_proto::ProtoErrCode::Unauthorized)
     }
 
-    async fn external_at_start(tag: &str, file: Option<&str>) -> Vec<String> {
-        let dir = tempfile::tempdir().unwrap();
-        if let Some(text) = file {
-            std::fs::write(dir.path().join("external.yaml"), text).unwrap();
-        }
-        let seam = ExternalSeam {
-            path: super::boot_gate_tests::test_external_path,
-            load: super::boot_gate_tests::owned_external,
-        };
+    async fn status_under(tag: &str, tls: &maknae_vault::TlsConfig) -> (Vec<String>, Vec<String>) {
         let mut k = kernel(tag, &["admin.status"]);
-        k.agents.external = Arc::new(seam.read_at_start(dir.path()).unwrap());
+        k.agents.tls = Arc::new(crate::tls_start::lines(tls));
         match k.ask(ROOT, Verb::AdminStatus).await.0 {
-            RespResult::Ok(Payload::Status(s)) => s.external,
+            RespResult::Ok(Payload::Status(s)) => (s.internal, s.external),
             other => panic!("not a status: {other:?}"),
         }
     }
 
     #[tokio::test]
-    async fn status_reports_the_external_setting_as_read_at_start() {
+    async fn status_names_each_sides_ca_profile_and_curve_setting() {
         assert_eq!(
-            external_at_start("external-none", None).await,
-            ["profile=preferred", "refuse_256_bit_curves=false"]
+            status_under("tls-default", &maknae_vault::TlsConfig::default()).await,
+            (
+                vec![
+                    "ca=maknae".to_string(),
+                    "profile=cnsa2".into(),
+                    "refuse_256_bit_curves=true".into()
+                ],
+                vec![
+                    "ca=maknae".to_string(),
+                    "profile=preferred".into(),
+                    "refuse_256_bit_curves=false".into()
+                ]
+            )
+        );
+        let mut tls = maknae_vault::TlsConfig::default();
+        tls.internal.ca = maknae_vault::CaChoice::Vault;
+        tls.internal.refuse_256_bit_curves = false;
+        tls.external.profile = maknae_crypto::ExternalProfile::Fips1403;
+        tls.external.refuse_256_bit_curves = true;
+        assert_eq!(
+            status_under("tls-vault", &tls).await,
+            (
+                vec![
+                    "ca=vault".to_string(),
+                    "profile=cnsa2".into(),
+                    "refuse_256_bit_curves=false".into()
+                ],
+                vec![
+                    "ca=maknae".to_string(),
+                    "profile=fips1403".into(),
+                    "refuse_256_bit_curves=true".into()
+                ]
+            )
         );
     }
 
     #[tokio::test]
-    async fn status_reports_the_file_the_kernel_read() {
-        let file = "external:\n  profile: fips1403\n  refuse_256_bit_curves: true\n";
+    async fn a_weaker_internal_profile_warns_in_status() {
+        let mut tls = maknae_vault::TlsConfig::default();
+        tls.internal.profile = maknae_crypto::InternalProfile::Fips1403;
+        let (internal, _) = status_under("tls-weaker", &tls).await;
         assert_eq!(
-            external_at_start("external-file", Some(file)).await,
-            ["profile=fips1403", "refuse_256_bit_curves=true"]
+            internal.last().map(String::as_str),
+            Some("warning=the internal profile is fips1403, weaker than cnsa2")
         );
     }
 
@@ -43817,6 +44954,7 @@ mod cert_tests {
                 int_der: crate::test_fixtures::issuer_material().0.to_vec(),
             },
             crl,
+            maknae_crypto::Internal::default(),
         )
         .unwrap()
     }
@@ -44077,6 +45215,53 @@ mod cert_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leaf_whose_der_serial_begins_00_is_refused_once_revoked() {
+        use maknae_vault::task_sig::{sign_task, verify_task, TaskSignatureError};
+        let fx = revoking("cert-revoke-high-bit").await;
+        let printed = "c35a0102030405060708090a0b0c0d0e";
+        let serial: Vec<u8> = (0..printed.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&printed[at..at + 2], 16).unwrap())
+            .collect();
+        let key = maknae_crypto::plane_key::PlaneKey::MlDsa87;
+        let int =
+            maknae_vault::test_pki::TestCa::new(key).intermediate("int", key.rcgen_algorithm());
+        let domain = maknae_vault::test_pki::TRUST_DOMAIN;
+        let kernel = int.leaf_with_serial(&maknae_vault::Plane::Kernel.uri_san(domain), &serial);
+        let leaf = maknae_vault::test_pki::identity_leaf_der(&kernel);
+        assert_eq!(&leaf[15..17], &[0x00, 0xc3], "its DER serial begins 00 c3");
+        let trust = maknae_vault::ControlTrust::from_pin(
+            &int.pin(),
+            Arc::clone(&fx.reloader.revocation.crl),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap();
+        let task = |to: &str| maknae_proto::TaskObject {
+            schema: maknae_proto::TASK_SCHEMA.into(),
+            version: maknae_proto::TASK_VERSION,
+            task_id: maknae_proto::TaskId([9; 16]),
+            tasker: maknae_proto::Tasker::Uid(1000),
+            parent: None,
+            agent: to.into(),
+            ask: maknae_proto::Ask::Prompt {
+                prompt: maknae_proto::SecretText::new(String::from("sentinel-913")),
+            },
+            labels: maknae_proto::Labels {},
+            bindings: vec![],
+            reach: vec![],
+        };
+        let signed = sign_task(&kernel, task("hobi")).unwrap();
+        let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+        let now = maknae_io::now_since_epoch().unwrap();
+        let check = || verify_task(&trust, domain, &hobi, &signed, now);
+        assert_eq!(check(), Ok(()));
+
+        let (answer, _) = ask(&fx, ROOT, &serial).await;
+        revoked_until(&answer);
+        assert_eq!(check(), Err(TaskSignatureError::NotKernel));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_serial_of_no_bytes_or_over_twenty_is_refused_and_nothing_is_listed() {
         let fx = revoking("cert-revoke-bounds").await;
         for (serial, len) in [(vec![], 0), (vec![0; 3], 0), (vec![0x11; 21], 21)] {
@@ -44138,7 +45323,7 @@ mod cert_tests {
                 0,
                 fx.reloader.sink.as_ref(),
                 &ctx,
-                Duration::from_secs(30),
+                (Duration::from_secs(30), Duration::from_secs(30)),
             )
             .await;
         assert_eq!(answer.shortfall_or_until(), Ok(answer.until));
@@ -44149,9 +45334,9 @@ mod cert_tests {
         let written = cert_revokes(&fx);
         assert_eq!(written.len(), 1);
         assert!(
-            written[0].0.ends_with(
-                "; it is listed; it was the kernel's own leaf, and the kernel made itself a new one"
-            ),
+            written[0]
+                .0
+                .ends_with("; it is listed; it was the kernel's own leaf"),
             "{:?}",
             written[0].0
         );
@@ -44163,7 +45348,7 @@ mod cert_tests {
                 0,
                 fx.reloader.sink.as_ref(),
                 &ctx,
-                Duration::from_secs(30),
+                (Duration::from_secs(30), Duration::from_secs(30)),
             )
             .await;
         assert_eq!(
@@ -44173,36 +45358,62 @@ mod cert_tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_own_leaf_that_cannot_be_renewed_is_told_so() {
-        let fx = revoking("cert-revoke-unrenewed").await;
-        let own = vec![0x42; 8];
-        let r = &fx.reloader.revocation;
-        let shown = own.clone();
-        let revocation = Revocation::new(
-            Arc::clone(&r.crl),
-            Arc::clone(&r.issuer),
-            Arc::clone(&r.desired),
-            Arc::new(move || Some(shown.clone())),
-            Arc::new(crate::issue_socket::NoKeys),
-        );
-        let (seq, au3) = (Seq::new(), serde_json::json!({}));
-        let ctx = BootCtx {
+    /// The kernel's leaf `serial`, which no attempt renews; each attempt is counted.
+    struct Unrenewable {
+        serial: Vec<u8>,
+        tries: std::sync::atomic::AtomicUsize,
+        tried: tokio::sync::Notify,
+    }
+
+    impl Presenting for Unrenewable {
+        fn serial(&self) -> Option<Vec<u8>> {
+            Some(self.serial.clone())
+        }
+
+        fn renew(&self) -> BoxFuture<'_, Result<(), String>> {
+            self.tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.tried.notify_one();
+            Box::pin(async { Err("this presenter makes no leaf".to_string()) })
+        }
+    }
+
+    fn cert_ctx<'a>(seq: &'a Seq, au3: &'a serde_json::Value) -> BootCtx<'a> {
+        BootCtx {
             event: "cert",
             host: "h",
             socket: "s",
             euid: 0,
             session_id: 1,
-            seq: &seq,
-            au3_1: &au3,
-        };
+            seq,
+            au3_1: au3,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_leaf_that_cannot_be_renewed_is_told_so_and_the_kernel_keeps_trying() {
+        let fx = revoking("cert-revoke-unrenewed").await;
+        let own = vec![0x42; 8];
+        let r = &fx.reloader.revocation;
+        let presenter = Arc::new(Unrenewable {
+            serial: own.clone(),
+            tries: std::sync::atomic::AtomicUsize::new(0),
+            tried: tokio::sync::Notify::new(),
+        });
+        let revocation = Revocation::new(
+            Arc::clone(&r.crl),
+            Arc::clone(&r.issuer),
+            Arc::clone(&r.desired),
+            Arc::clone(&presenter) as Arc<dyn Presenting>,
+            Arc::new(crate::issue_socket::NoKeys),
+        );
+        let (seq, au3) = (Seq::new(), serde_json::json!({}));
         let answer = revocation
             .revoke_by_admin(
                 &own,
                 0,
                 fx.reloader.sink.as_ref(),
-                &ctx,
-                Duration::from_secs(30),
+                &cert_ctx(&seq, &au3),
+                (Duration::from_secs(30), Duration::from_secs(30)),
             )
             .await;
         assert_eq!(
@@ -44213,17 +45424,164 @@ mod cert_tests {
         assert_eq!(
             why,
             format!(
-                "the serial is revoked until {}; it was the kernel's own leaf, and no new one could be made: this presenter makes no leaf",
+                "the serial is revoked until {}; it was the kernel's own leaf, and its new one is still being made: this presenter makes no leaf; the kernel keeps trying",
                 answer.until
             )
         );
         assert_eq!(
             reply,
-            "the revocation is in force; it was the kernel's own leaf and no new one could be made, so components refuse the kernel until it has one"
+            "the revocation is in force; it was the kernel's own leaf and its new one is still being made; the kernel keeps trying, and components refuse the kernel until it has one"
         );
-        assert!(cert_revokes(&fx)[0].0.ends_with(
-            "; it was the kernel's own leaf, and no new one could be made: this presenter makes no leaf"
-        ));
+        let written = cert_revokes(&fx);
+        assert_eq!(written.len(), 1);
+        assert!(written[0]
+            .0
+            .ends_with("; it is listed; it was the kernel's own leaf"));
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while presenter.tries.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                presenter.tried.notified().await;
+            }
+        })
+        .await
+        .expect("a second attempt");
+        assert_eq!(cert_revokes(&fx).len(), 1, "no second cert.revoke");
+    }
+
+    /// The kernel's own client, its leaves signed through `ca` and recorded on the fixture's trail,
+    /// and the revocation that presents it.
+    async fn kernel_signed_by(
+        fx: &Fx,
+        ca: &Arc<crate::issuer::outside_ca::TestCa>,
+    ) -> (Arc<PlaneClient>, Arc<Revocation>) {
+        let r = &fx.reloader.revocation;
+        let issuer = ca.issuer_over(TD, r.desired.leaves());
+        let trail = crate::issuer::IssueTrail {
+            emit: Arc::clone(&fx.reloader.sink),
+            host: "h".into(),
+            socket: "s".into(),
+            euid: 0,
+            au3_1: serde_json::json!({}),
+            session_ids: Arc::new(maknae_audit_append::SessionIds::with_nonce(1)),
+            append_bound: Duration::from_secs(30),
+        };
+        let leaves = crate::issuer::KernelLeaves::new(Arc::clone(&issuer), trail);
+        let kernel = Arc::new(
+            PlaneClient::with_source(PlaneSubject::Fixed(Plane::Kernel), TD, Arc::new(leaves))
+                .unwrap(),
+        );
+        kernel.mint().await.unwrap();
+        let revocation = Revocation::new(
+            Arc::clone(&r.crl),
+            issuer,
+            Arc::clone(&r.desired),
+            Arc::clone(&kernel) as Arc<dyn Presenting>,
+            Arc::new(crate::issue_socket::NoKeys),
+        );
+        (kernel, revocation)
+    }
+
+    fn kernel_issues(fx: &Fx) -> Vec<(String, String)> {
+        fx.records()
+            .into_iter()
+            .filter(|r| r.action == crate::issuer::ISSUE_ACTION)
+            .map(|r| (r.outcome.result, r.outcome.reason))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_revocation_of_the_kernels_own_leaf_is_recorded_before_its_new_one_is_signed() {
+        use crate::issuer::outside_ca::{Answer, Gate, TestCa};
+        let fx = revoking("cert-revoke-own-outside").await;
+        let ca = TestCa::at(unix_now());
+        let (kernel, revocation) = kernel_signed_by(&fx, &ca).await;
+        let own = kernel.leaf_serial().unwrap();
+        let gate = Arc::new(Gate::default());
+        ca.then(Answer::Waits(Arc::clone(&gate)));
+        let revoking = tokio::spawn({
+            let (revocation, own, sink) = (
+                Arc::clone(&revocation),
+                own.clone(),
+                Arc::clone(&fx.reloader.sink),
+            );
+            async move {
+                let (seq, au3) = (Seq::new(), serde_json::json!({}));
+                revocation
+                    .revoke_by_admin(
+                        &own,
+                        0,
+                        sink.as_ref(),
+                        &cert_ctx(&seq, &au3),
+                        (Duration::from_secs(30), Duration::from_secs(3_600)),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(60), gate.entered.notified())
+            .await
+            .expect("the new leaf is asked for");
+        let written = cert_revokes(&fx);
+        assert_eq!(written.len(), 1, "recorded before the signing ends");
+        assert!(written[0]
+            .0
+            .ends_with("; it is listed; it was the kernel's own leaf"));
+        revoking.abort();
+        assert!(revoking.await.unwrap_err().is_cancelled());
+        assert!(revocation.crl.lists(&own));
+        assert!(stored(&fx, &own).is_some());
+        assert_eq!(cert_revokes(&fx), written, "the dropped run lost nothing");
+
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while kernel.leaf_serial().as_deref() == Some(own.as_slice()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the kernel goes on to make its new leaf");
+        let renewed = kernel.leaf_serial().unwrap();
+        let issues = kernel_issues(&fx);
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        assert_eq!(issues[1].0, "permit");
+        assert!(issues[1]
+            .1
+            .starts_with(&format!("issued: serial {}, ", lower_hex(&renewed))));
+        assert_eq!(cert_revokes(&fx).len(), 1, "no second cert.revoke");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_own_leaf_not_made_in_time_is_answered_as_still_being_made() {
+        use crate::issuer::outside_ca::{Answer, Gate, TestCa};
+        let fx = revoking("cert-revoke-own-waiting").await;
+        let ca = TestCa::at(unix_now());
+        let (kernel, revocation) = kernel_signed_by(&fx, &ca).await;
+        let own = kernel.leaf_serial().unwrap();
+        let gate = Arc::new(Gate::default());
+        ca.then(Answer::Waits(Arc::clone(&gate)));
+        let (seq, au3) = (Seq::new(), serde_json::json!({}));
+        let answer = revocation
+            .revoke_by_admin(
+                &own,
+                0,
+                fx.reloader.sink.as_ref(),
+                &cert_ctx(&seq, &au3),
+                (Duration::from_secs(30), Duration::ZERO),
+            )
+            .await;
+        assert_eq!(
+            answer.unrenewed.as_deref(),
+            Some("none was made within 0 ms")
+        );
+        let (_, reply) = answer.shortfall_or_until().unwrap_err();
+        assert!(reply.starts_with("the revocation is in force; it was the kernel's own leaf and its new one is still being made; the kernel keeps trying"), "{reply}");
+        assert_eq!(kernel.leaf_serial(), Some(own.clone()));
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while kernel.leaf_serial().as_deref() == Some(own.as_slice()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the kernel goes on to make its new leaf");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -44292,7 +45650,7 @@ mod cert_tests {
             )
         );
         let until = stored(&fx, &serial).expect("the revocation is stored");
-        let refused = maknae_crypto::ca::CaError::Encode("the test refuses the list".into());
+        let refused = maknae_vault::VaultError::RevocationList("the test refuses the list");
         let hex = lower_hex(&serial);
         assert_eq!(
             outcomes(&records),

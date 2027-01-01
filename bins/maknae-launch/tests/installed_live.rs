@@ -69,7 +69,7 @@ fn write_person_trust(home: &Path, rig: &Rig) -> Result<(), String> {
     write_private(
         &dir.join("maknae.yaml"),
         format!(
-            "core:\n  deployment_id: {trust_domain}\nvault:\n  addr: https://vault.installed-live.invalid:8200\ntransport: {{}}\nagent: {{}}\n"
+            "core:\n  deployment_id: {trust_domain}\nvault:\n  url: https://vault.installed-live.invalid:8200\ntransport: {{}}\nagent: {{}}\n"
         )
         .as_bytes(),
     )

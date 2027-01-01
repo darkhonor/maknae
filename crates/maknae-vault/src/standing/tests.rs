@@ -1102,17 +1102,14 @@ fn serial(n: u16) -> [u8; 20] {
     serial
 }
 
-fn listing(ca: &crate::test_pki::TestCa, first: u16, count: u16) -> Vec<u8> {
+fn listing(first: u16, count: u16) -> Vec<u8> {
     let serials: Vec<[u8; 20]> = (first..first + count).map(serial).collect();
-    let refs: Vec<&[u8]> = serials.iter().map(|s| s.as_slice()).collect();
-    ca.crl(&refs)
+    crate::encode_list(serials.iter().map(|s| s.as_slice()))
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_list_sent_in_parts_is_installed_whole_and_no_part_is_answered() {
-    maknae_crypto::init().unwrap();
-    let ca = crate::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
-    let der = listing(&ca, 1, 500);
+    let der = listing(1, 1000);
     let parts = parts_of(&der);
     assert!(parts.len() > 2, "{}", parts.len());
     let (seat, fake, crl) = (Arc::new(Seat::new()), Fake::new(), crate::Crl::none());
@@ -1128,16 +1125,14 @@ async fn a_list_sent_in_parts_is_installed_whole_and_no_part_is_answered() {
     );
     k.send(last.clone()).await;
     assert_eq!(k.exchange(state(E, 1)).await, ack(E, 1, Applied::Nothing));
-    assert!(crl.lists(&serial(1)) && crl.lists(&serial(500)));
-    assert!(!crl.lists(&serial(501)));
-    assert_eq!(crl.der().as_deref(), Some(der.as_slice()));
+    assert!(crl.lists(&serial(1)) && crl.lists(&serial(1000)));
+    assert!(!crl.lists(&serial(1001)));
+    assert_eq!(crl.bytes().as_deref(), Some(der.as_slice()));
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_member_sent_a_list_it_cannot_install_keeps_the_previous_one_and_its_session() {
-    maknae_crypto::init().unwrap();
-    let ca = crate::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
-    let held = listing(&ca, 1, 1);
+    let held = listing(1, 1);
     let (seat, fake, crl) = (Arc::new(Seat::new()), Fake::new(), crate::Crl::none());
     let mut k = session_revoking(&seat, &fake, 1 << 20, Arc::clone(&crl));
     for part in parts_of(&held) {
@@ -1145,10 +1140,10 @@ async fn a_member_sent_a_list_it_cannot_install_keeps_the_previous_one_and_its_s
     }
     assert_eq!(k.exchange(state(E, 1)).await, ack(E, 1, Applied::Nothing));
     assert_eq!(k.ack().await, ack(E, 1, Applied::Through(1)));
-    assert_eq!(crl.der().as_deref(), Some(held.as_slice()));
+    assert_eq!(crl.bytes().as_deref(), Some(held.as_slice()));
 
-    let gapped = parts_of(&listing(&ca, 2, 500));
-    let unparsable = parts_of(b"sentinel-881-not-a-crl");
+    let gapped = parts_of(&listing(2, 1000));
+    let unparsable = parts_of(b"sentinel-881-not-a-list");
     for list in [
         unparsable,
         vec![gapped[0].clone(), gapped[2].clone()],
@@ -1163,7 +1158,7 @@ async fn a_member_sent_a_list_it_cannot_install_keeps_the_previous_one_and_its_s
         ack(E, 2, Applied::Through(1))
     );
     assert_eq!(k.ack().await, ack(E, 2, Applied::Through(2)));
-    assert_eq!(crl.der().as_deref(), Some(held.as_slice()));
+    assert_eq!(crl.bytes().as_deref(), Some(held.as_slice()));
     assert!(crl.lists(&serial(1)) && !crl.lists(&serial(2)));
     assert!(!fake.log().contains(&Seen::StoppedAll), "{:?}", fake.log());
     assert!(!k.session.is_finished());
@@ -1171,9 +1166,7 @@ async fn a_member_sent_a_list_it_cannot_install_keeps_the_previous_one_and_its_s
 
 #[test]
 fn a_dropped_list_is_named_once_at_its_last_part_and_a_restart_is_not() {
-    maknae_crypto::init().unwrap();
-    let ca = crate::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
-    let parts: Vec<CrlPart> = parts_of(&listing(&ca, 1, 1000))
+    let parts: Vec<CrlPart> = parts_of(&listing(1, 2000))
         .into_iter()
         .map(|down| match down {
             StandingDown::CrlPart(part) => part,
@@ -1202,6 +1195,6 @@ fn a_dropped_list_is_named_once_at_its_last_part_and_a_restart_is_not() {
         bytes: maknae_proto::Bytes::new(b"sentinel-881".to_vec().into()),
     };
     let why = said(&garbage).unwrap();
-    assert!(why.contains("the CRL was refused"), "{why}");
+    assert!(why.contains("the revocation list was refused"), "{why}");
     assert!(crl.lists(&serial(1)));
 }

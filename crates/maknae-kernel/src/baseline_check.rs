@@ -21,6 +21,7 @@ pub struct Validated {
     pub deployment: maknae_config::Deployment,
     /// `core.deployment_id`: the trust domain every plane name is issued under.
     pub trust_domain: String,
+    pub tls: maknae_vault::TlsConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,11 +72,20 @@ pub trait Env: maknae_config::ReaderLookup + Send + Sync {
     fn trail_prepared(&self, path: &Path) -> Result<(), String>;
     /// Bind a listener at `path` (absent) and remove it again.
     fn listener_bindable(&self, path: &Path) -> Result<(), String>;
+    /// The gid of the group that owns a listener.
+    fn listener_gid(&self, group: ListenerGroup) -> Result<u32, String>;
     /// Connect to the deputy's socket at `path` and close.
     fn deputy_reachable(&self, path: &Path) -> Result<(), String>;
     /// Whether `path` exists; `Err` when that cannot be determined.
     fn presence(&self, path: &Path) -> Result<bool, String>;
     fn env_var(&self, key: &str) -> Option<String>;
+}
+
+/// `maknae` owns the client listener, `maknae-agents` the agent and control listeners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerGroup {
+    Maknae,
+    Agents,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +131,8 @@ pub fn validate(
     let egress = maknae_config::egress_from_section(boot.section(maknae_config::EGRESS_SECTION))
         .map_err(document)?;
     let proxy = maknae_config::proxy_from_section(boot.section(maknae_config::PROXY_SECTION))
+        .map_err(document)?;
+    let tls = maknae_vault::tls_from_section(boot.section(maknae_config::TLS_SECTION), config_dir)
         .map_err(document)?;
     let audit = audit_of(boot.document(), config_dir)?;
     crate::boot_gate::audit_offload_boot_gate(&audit)
@@ -192,6 +204,7 @@ pub fn validate(
         readers,
         deployment,
         trust_domain,
+        tls,
     })
 }
 

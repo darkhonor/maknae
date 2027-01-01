@@ -112,3 +112,4 @@ maknae-sys = { path = "../../crates/maknae-sys" }
 
 [dev-dependencies]
 maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }
+maknae-config = { path = "../../crates/maknae-config", features = ["hermetic-test-seam"] }

@@ -253,7 +253,7 @@ pub struct SessionRecord {
     pub(crate) task: OnceLock<(String, String)>,
     /// The peer's SELinux context, read from its socket at accept.
     pub context: Option<String>,
-    /// The CA's revocation list the agent listener checks leaves against.
+    /// The kernel's revocation list the agent listener checks leaves against.
     pub revocation: std::sync::Arc<maknae_vault::Crl>,
 }
 
@@ -681,10 +681,10 @@ mod tests {
 
     #[test]
     fn only_an_agent_session_whose_serial_the_list_names_is_revoked() {
-        maknae_crypto::init().unwrap();
-        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
         let mut s = SessionRecord::for_test(1, None);
-        s.revocation.install(&ca.crl(&[&[0x5e; 20]])).unwrap();
+        s.revocation
+            .install(&maknae_vault::encode_list([&[0x5e; 20][..]]))
+            .unwrap();
         assert!(!s.revoked(), "a client session has no leaf to list");
         assert_eq!(s.expiry(), None);
         for (serial, listed) in [([0x5e; 20], true), ([0x5f; 20], false)] {

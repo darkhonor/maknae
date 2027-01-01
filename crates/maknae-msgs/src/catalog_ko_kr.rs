@@ -41,7 +41,7 @@ pub(crate) fn text(id: MsgId) -> &'static str {
             "커널 그래프 저장소가 이미 있어서 새 키로는 열 수 없어요. sudo maknae reseed를 실행하세요"
         }
         MsgId::EnrollAccountSourceNone => {
-            "경고: 이 호스트에는 systemd-userdbd가 없어서 deployment.account_source: none으로 기록했어요. systemd-userdbd를 설치하고 이 키를 userdb로 바꾸기 전까지는 잠기거나 만료된 계정을 거부하지 않아요"
+            "경고: /etc/maknae/maknae.yaml에 deployment.account_source: none이 있어서, systemd-userdbd를 설치하고 이 키를 userdb로 바꾸기 전까지는 잠기거나 만료된 계정을 거부하지 않아요"
         }
         MsgId::EnrollProvisioningCli => "CLI 설정을 기록하고 있어요",
         MsgId::EnrollPostureSummary => "등록이 완료됐어요. CLI 설정: {cli_dir}",
@@ -93,6 +93,18 @@ pub(crate) fn text(id: MsgId) -> &'static str {
         }
         MsgId::EnrollMintingWithdrawn => {
             "minting.yaml에 GitHub App이 없어요. Egress Daemon의 발급 로그인을 지웠고, SecretID {count}개 중 Vault에 남은 것은 없어요"
+        }
+        MsgId::EnrollDaemonLoginWithdrawn => {
+            "tls.internal.ca가 vault가 아니에요. maknaed의 Vault 로그인을 지웠고, SecretID {count}개 중 Vault에 남은 것은 없어요"
+        }
+        MsgId::EnrollDaemonLoginKeptMacos => {
+            "maknaed의 이전 SecretID {count}개는 다음 등록까지 유효해요. 실행 중인 maknaed는 다시 시작할 때까지 그대로 동작해요"
+        }
+        MsgId::EnrollDaemonLoginCleared => {
+            "maknaed에 로그인 기록이 없는 Vault 드롭인이나 자격 증명이 있었어요. 지웠으니 maknaed는 Vault 로그인 없이 시작해요"
+        }
+        MsgId::EnrollDaemonLoginRestartMacos => {
+            "maknaed는 시작할 때 Vault 로그인을 읽어요. 실행 중이라면 다시 시작하세요: {command}"
         }
         MsgId::EnrollAgentRetired => "이 에이전트의 이전 SecretID {count}개를 폐기했어요",
         MsgId::EnrollAgentReload => {

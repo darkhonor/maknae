@@ -127,7 +127,7 @@ pub(crate) fn client_token<'a>(
         VaultOp::Unwrap => wrapping
             .map(|t| Some(t.expose()))
             .ok_or_else(missing_client_token),
-        VaultOp::TransitSign => service
+        VaultOp::TransitSign | VaultOp::PkiSign => service
             .map(|t| Some(t.expose()))
             .ok_or_else(missing_client_token),
     }
@@ -695,6 +695,22 @@ mod tests {
         ));
         assert!(matches!(
             client_token(VaultOp::Unwrap, Some(&user), None, None),
+            Err(VaultError::InvalidSecret {
+                what: "client token",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn client_token_requires_the_service_token_for_pki_sign() {
+        let user = MaknaeSecret::vault_token(Zeroizing::new("hvs.user".into())).unwrap();
+        let wrap = wrapping("hvs.wrap");
+        let service = MaknaeSecret::vault_token(Zeroizing::new("hvs.service".into())).unwrap();
+        let (u, w, s) = (Some(&user), Some(&wrap), Some(&service));
+        assert!(client_token(VaultOp::PkiSign, u, w, s).unwrap() == Some("hvs.service"));
+        assert!(matches!(
+            client_token(VaultOp::PkiSign, u, w, None),
             Err(VaultError::InvalidSecret {
                 what: "client token",
                 ..

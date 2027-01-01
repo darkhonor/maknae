@@ -77,7 +77,7 @@ pub enum Ending {
     Revisit,
     Lifetime,
     LeafExpired,
-    /// An agent's session whose leaf the CA's revocation list now names.
+    /// An agent's session whose leaf the kernel's revocation list now names.
     LeafRevoked,
     Denied(DenyCause),
 }

@@ -2,7 +2,7 @@
 //! a GitHub App, enroll writes the daemon's role id and seals a SecretID for its unit's
 //! credentials, and takes the login back once it no longer does. macOS does not mint.
 #![cfg_attr(target_os = "macos", allow(dead_code))]
-use super::agent::{io_error, is_not_found, AgentState};
+use super::agent::{io_error, is_not_found, published, AgentState};
 use super::agent_access::Run;
 use super::artifact_table::{self, Artifact, ContentKind};
 use super::artifact_write::{self, OwnerResolver};
@@ -71,7 +71,7 @@ pub(crate) enum MintingStep {
 pub(crate) struct PlanInputs<'a> {
     pub macos: bool,
     pub login: bool,
-    pub vault_addr: &'a str,
+    pub vault_url: &'a str,
     pub recorded_vault: &'a dyn Fn() -> Result<String, String>,
     pub agent_mounts: &'a dyn Fn() -> Result<Vec<String>, EnrollError>,
     pub files: &'a dyn Fn() -> Result<MintingFiles, EnrollError>,
@@ -93,7 +93,7 @@ pub(crate) fn plan(
         check_login_vault(
             Path::new(super::agent::EGRESS_BOUNDS),
             (host.recorded_vault)(),
-            host.vault_addr,
+            host.vault_url,
         )?;
     }
     let Some(config) = config else {
@@ -111,7 +111,7 @@ pub(crate) fn plan(
 
 /// The Egress Daemon logs in on a mount of its own, not an agent's.
 pub(crate) fn check_mount(mount: &str, agent_mounts: &[String]) -> Result<(), EnrollError> {
-    let what = "minting.yaml vault.approle_mount";
+    let what = "minting.yaml vault.auth.mount";
     let same = |other: &str| mount.trim_matches('/') == other.trim_matches('/');
     if agent_mounts.iter().any(|m| same(m)) {
         return Err(EnrollError::InvalidVaultMount(format!(
@@ -260,16 +260,16 @@ impl MintingFiles {
 
     fn write_state(&self, state: &AgentState) -> Result<(), EnrollError> {
         let r = row(ContentKind::EnrollState);
-        self.existing(&self.private, 0o027)?
-            .publish_owned(
-                &leaf(&r),
-                None,
-                state.to_yaml().as_bytes(),
-                Mode(r.mode),
-                self.root,
-            )
-            .map(drop)
-            .map_err(|e| io_error(&self.state_path(), e))
+        published(self.existing(&self.private, 0o027)?.publish_owned(
+            &leaf(&r),
+            None,
+            state.to_yaml().as_bytes(),
+            Mode(r.mode),
+            self.root,
+        ))
+        .map_err(|e| io_error(&self.state_path(), e))?;
+        artifact_write::RELABEL.restorecon(&self.state_path());
+        Ok(())
     }
 
     fn write_role_id(&self, role_id: &str) -> Result<(), EnrollError> {
@@ -303,7 +303,7 @@ impl MintingFiles {
     }
 }
 
-fn root_anchor(
+pub(super) fn root_anchor(
     dir: &Path,
     owner: u32,
     mode_mask: u32,
@@ -335,14 +335,14 @@ fn state_present(private: &Path, owner: u32) -> Result<bool, EnrollError> {
 pub(crate) fn check_login_vault(
     bounds: &Path,
     recorded: Result<String, String>,
-    addr: &str,
+    url: &str,
 ) -> Result<(), EnrollError> {
     let state = row(ContentKind::EnrollState).path;
-    let same = |a: &str| a.trim_end_matches('/') == addr.trim_end_matches('/');
+    let same = |a: &str| a.trim_end_matches('/') == url.trim_end_matches('/');
     match recorded {
         Ok(old) if same(&old) => Ok(()),
         Ok(old) => Err(EnrollError::State(format!(
-            "{} records the Egress Daemon's minting login in the Vault at {old}, which {} names, but --vault-addr is {addr}; nothing was changed. Take the login back from {old} first: remove the GitHub Apps from minting.yaml and run maknae enroll with --vault-addr {old}, then enroll with {addr}",
+            "{} records the Egress Daemon's minting login in the Vault at {old}, which {} names, but --vault-url is {url}; nothing was changed. Take the login back from {old} first: remove the GitHub Apps from minting.yaml and run maknae enroll with --vault-url {old}, then enroll with {url}",
             state.display(),
             bounds.display()
         ))),
@@ -373,7 +373,7 @@ fn drop_in_text() -> String {
     )
 }
 
-struct AsOwner(FileOwner);
+pub(super) struct AsOwner(pub(super) FileOwner);
 
 impl OwnerResolver for AsOwner {
     fn resolve(
@@ -386,7 +386,7 @@ impl OwnerResolver for AsOwner {
                 Some(nix::unistd::Gid::from_raw(self.0.gid)),
             )),
             other => Err(EnrollError::Owner(format!(
-                "the Egress Daemon's drop-in is not written as {other:?}"
+                "a unit's drop-in is not written as {other:?}"
             ))),
         }
     }
@@ -395,7 +395,7 @@ impl OwnerResolver for AsOwner {
 const SYSTEMCTL_NO_SUCH_UNIT: i32 = 5;
 
 /// "Restart if running": a unit that is not installed is not running, so exit 5 is success.
-fn try_restart(run: &dyn Run, unit: &str) -> Result<(), EnrollError> {
+pub(super) fn try_restart(run: &dyn Run, unit: &str) -> Result<(), EnrollError> {
     let args = vec!["try-restart".to_string(), unit.to_string()];
     match run.run(Program::Systemctl, &args) {
         Ok(out) if out.ok || out.code == Some(SYSTEMCTL_NO_SUCH_UNIT) => Ok(()),
@@ -452,7 +452,7 @@ impl<O: MintingOps> SecretSlot for Slot<'_, O> {
 /// Refuses a mount other than the one the state file records, before anything is minted or
 /// written.
 pub(crate) fn check_recorded_mount(files: &MintingFiles, mount: &str) -> Result<(), EnrollError> {
-    let source = "minting.yaml vault.approle_mount";
+    let source = "minting.yaml vault.auth.mount";
     let recorded = files.read_state()?.approle_mount;
     if !recorded.is_empty() && recorded != mount {
         return Err(EnrollError::State(format!(
@@ -643,6 +643,7 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::super::agent::tests::{scratch_anchor, strings, Scratch};
     use super::super::agent_access::Ran;
+    use super::super::daemon_login;
     use super::*;
     use maknae_io::program::Program;
     use std::cell::{Cell, RefCell};
@@ -1116,7 +1117,7 @@ mod tests {
         ] {
             let e = check_mount(MOUNT, &agents).unwrap_err();
             assert!(
-                matches!(&e, EnrollError::InvalidVaultMount(m) if m.contains("minting.yaml vault.approle_mount maknae-egress-approle is also an agent's AppRole mount")),
+                matches!(&e, EnrollError::InvalidVaultMount(m) if m.contains("minting.yaml vault.auth.mount maknae-egress-approle is also an agent's AppRole mount")),
                 "{e:?}"
             );
         }
@@ -1166,7 +1167,7 @@ mod tests {
         std::fs::set_permissions(h.yaml(), std::fs::Permissions::from_mode(0o640)).unwrap();
     }
 
-    const MINTS: &str = "vault:\n  approle_mount: m\ngithub_apps:\n  acme:\n    app_id: 1\n    installation_id: 2\n    host: github.com\n    api: https://api.github.com\n    transit_mount: t\n    transit_key: k\napis:\n  github.com:\n    provider: github\n    api: https://api.github.com\n";
+    const MINTS: &str = "vault:\n  auth:\n    type: approle\n    mount: m\ngithub_apps:\n  acme:\n    app_id: 1\n    installation_id: 2\n    host: github.com\n    api: https://api.github.com\n    transit_mount: t\n    transit_key: k\napis:\n  github.com:\n    provider: github\n    api: https://api.github.com\n";
 
     const VAULT_AT: &str = "https://vault.example:8200";
 
@@ -1203,7 +1204,7 @@ mod tests {
             &PlanInputs {
                 macos,
                 login,
-                vault_addr: VAULT_AT,
+                vault_url: VAULT_AT,
                 recorded_vault: &|| {
                     asked.recorded_vault.set(asked.recorded_vault.get() + 1);
                     Ok(recorded.clone())
@@ -1220,9 +1221,27 @@ mod tests {
         )
     }
 
+    fn open_minting(
+        minting: bool,
+        intake: impl FnOnce() -> Result<MaknaeSecret, EnrollError>,
+    ) -> Result<Option<()>, EnrollError> {
+        let enroll = daemon_login::VaultAt {
+            url: VAULT_AT.into(),
+            namespace: None,
+            ca: PathBuf::from("/etc/maknae/tls/vault-ca.crt"),
+            pem: Vec::new(),
+        };
+        let i = daemon_login::Intake {
+            minting,
+            enroll,
+            daemon: None,
+        };
+        daemon_login::open_vaults(&i, |_| intake(), |_| panic!(), |_, _| Ok(())).map(|(m, _)| m)
+    }
+
     fn token_asked(step: Option<MintingStep>) -> u32 {
         let calls = Cell::new(0);
-        let token = super::super::token_for(step, || {
+        let token = open_minting(step.is_some(), || {
             calls.set(calls.get() + 1);
             Ok(MaknaeSecret::new(Zeroizing::new("t".to_string())).unwrap())
         })
@@ -1236,7 +1255,11 @@ mod tests {
         let h = host("plan-nothing");
         let apis_only =
             "apis:\n  github.com:\n    provider: github\n    api: https://api.github.com\n";
-        for text in [None, Some(apis_only), Some("vault:\n  approle_mount: m\n")] {
+        for text in [
+            None,
+            Some(apis_only),
+            Some("vault:\n  auth:\n    type: approle\n    mount: m\n"),
+        ] {
             let c = text.and_then(config);
             assert!(c.is_none(), "{text:?}");
             for macos in [false, true] {
@@ -1252,7 +1275,7 @@ mod tests {
             .next()
             .is_none());
         assert!(matches!(
-            super::super::token_for(Some(()), || Err(EnrollError::MissingToken)),
+            open_minting(true, || Err(EnrollError::MissingToken)),
             Err(EnrollError::MissingToken)
         ));
     }
@@ -1328,7 +1351,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            e.contains(MOUNT) && e.contains("minting.yaml vault.approle_mount is m"),
+            e.contains(MOUNT) && e.contains("minting.yaml vault.auth.mount is m"),
             "{e}"
         );
         assert_eq!(asked.counts(), (1, 1, 1));
@@ -1393,7 +1416,7 @@ mod tests {
             parsed(&h).map(|c| c.vault.approle_mount),
             Some("m".to_string())
         );
-        yaml_perms(&h, "vault:\n  approle_mount: m\n");
+        yaml_perms(&h, "vault:\n  auth:\n    type: approle\n    mount: m\n");
         assert!(parsed(&h).is_none());
     }
 
@@ -1403,7 +1426,7 @@ mod tests {
         let path = d.join("minting.yaml");
         assert_eq!(load(&path).unwrap(), None);
         for (mode, text) in [
-            (0o644, "vault:\n  approle_mount: m\n"),
+            (0o644, "vault:\n  auth:\n    type: approle\n    mount: m\n"),
             (0o640, "vault: [\n"),
         ] {
             std::fs::write(&path, text).unwrap();
@@ -1469,7 +1492,7 @@ mod tests {
 
     fn operator(s: &Stub) -> maknae_vault::OperatorClient {
         maknae_vault::OperatorClient::new(
-            &s.vault.addr,
+            &s.vault.url,
             &s.ca,
             MaknaeSecret::new(Zeroizing::new("t".to_string())).unwrap(),
         )
@@ -1806,9 +1829,9 @@ mod tests {
             "/etc/maknae/private/maknae-egress-enroll-state.yaml",
             "the Vault at https://vault.old:8200",
             "/etc/maknae/egress-bounds.yaml",
-            "--vault-addr is https://vault.new:8200",
+            "--vault-url is https://vault.new:8200",
             "nothing was changed",
-            "--vault-addr https://vault.old:8200",
+            "--vault-url https://vault.old:8200",
         ] {
             assert!(e.contains(want), "{want}: {e}");
         }
@@ -1945,8 +1968,8 @@ mod tests {
         };
         for part in [
             h.files.state_path().display().to_string(),
-            "on AppRole mount custom, but minting.yaml vault.approle_mount is ".to_string(),
-            "set minting.yaml vault.approle_mount to custom".to_string(),
+            "on AppRole mount custom, but minting.yaml vault.auth.mount is ".to_string(),
+            "set minting.yaml vault.auth.mount to custom".to_string(),
         ] {
             assert!(m.contains(&part), "{part} not in {m}");
         }

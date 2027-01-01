@@ -5,7 +5,9 @@ use maknae_proto::{CredentialRef, ReachRequest, ReachSide, RepoAsk, SealedKey};
 
 pub(crate) const MINTING: &str = concat!(
     "vault:\n",
-    "  approle_mount: approle-mint\n",
+    "  auth:\n",
+    "    type: approle\n",
+    "    mount: approle-mint\n",
     "apis:\n",
     "  github.com:\n",
     "    provider: github\n",
@@ -107,6 +109,6 @@ pub(crate) fn bounds() -> EgressBounds {
         kv_mount: "maknae-kv".into(),
         user_prefix: "maknae/users".into(),
         agent_prefix: None,
-        vault_addr: "https://vault.example:8200".into(),
+        vault_url: "https://vault.example:8200".into(),
     }
 }

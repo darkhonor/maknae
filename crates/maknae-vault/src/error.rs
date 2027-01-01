@@ -21,11 +21,11 @@ pub enum VaultError {
     InvalidKeyVaultPath(String),
     /// `deployment_id` failed the charset guard (empty / glob / slash / space).
     InvalidDeploymentId(String),
-    /// `vault.addr` is not a valid `https://` URL (a non-TLS addr would disclose
+    /// `vault.url` is not a valid `https://` URL (a non-TLS url would disclose
     /// credentials; the CA cert cannot protect a plaintext connection).
-    InvalidAddr(String),
+    InvalidUrl(String),
     /// A Vault mount name failed the shape check (#240b). Its own variant: the
-    /// message names the key, never `vault.addr`.
+    /// message names the key, never `vault.url`.
     InvalidMount(String),
     /// A file could not be read.
     Io {
@@ -75,10 +75,10 @@ pub enum VaultError {
     Handshake(String),
     /// The peer leaf's plane URI-SAN was wrong/absent/extra (wraps the T1 verifier error).
     PeerIdentity(crate::VerifyError),
-    /// A certificate in the peer's verified chain is outside the control plane's profile.
+    /// A certificate in the peer's verified chain is outside the control plane's profile, or the
+    /// peer's leaf key is not ML-DSA-87.
     PeerCertificate(String),
-    /// The pinned Maknae intermediate's key, named, is not ML-DSA-87; the control plane
-    /// anchors nothing else.
+    /// The pinned issuer's key, named, is not ML-DSA-87 while the internal CA is Maknae's own.
     ControlAnchor(String),
     /// An `OperatorClient` operation (client build, RoleID read, SecretID
     /// mint/destroy, CA-chain fetch) failed against Vault.
@@ -170,12 +170,14 @@ pub enum VaultError {
     GraphKeyAbsent(String),
     Random,
     Crypto(String),
+    RevocationList(&'static str),
     /// The kernel refused a certificate request, or the leaf it issued is not the one asked for.
     Issue(String),
     /// An identity key, or the public half the registry holds, is malformed.
     IdentityKey(&'static str),
     /// The internal issuer's key, as its credential or keychain item holds it, is malformed.
     IssuerKey(&'static str),
+    InvalidLifetime,
 }
 
 impl From<maknae_crypto::CryptoError> for VaultError {
@@ -211,7 +213,7 @@ impl std::fmt::Display for VaultError {
                 "deployment_id {id:?} is invalid: it is the SPIFFE trust domain, at most 255 bytes \
                  of [a-z0-9._-] with at least one [a-z0-9]"
             ),
-            VaultError::InvalidAddr(msg) => write!(f, "invalid vault.addr: {msg}"),
+            VaultError::InvalidUrl(msg) => write!(f, "invalid vault.url: {msg}"),
             VaultError::InvalidMount(msg) => write!(f, "invalid Vault mount: {msg}"),
             VaultError::Io { path, source } => write!(f, "reading {}: {source}", path.display()),
             VaultError::InsecureCredential { path, detail } => {
@@ -267,7 +269,7 @@ impl std::fmt::Display for VaultError {
             VaultError::Keychain { status } => write!(f, "keychain read failed: status {status}"),
             VaultError::UnknownUserAuth(t) => write!(
                 f,
-                "vault.user_auth.type {t:?} is not supported: the only method is `userpass`"
+                "vault.auth.type {t:?} is not supported: the only method is `userpass`"
             ),
             VaultError::ConfigShape { key, want } => write!(f, "config key {key} must be {want}"),
             VaultError::InvalidUsername(m) => write!(f, "invalid Vault username: {m}"),
@@ -303,9 +305,9 @@ impl std::fmt::Display for VaultError {
                 f,
                 "the stored Vault token could not be read ({m}): run `maknae login`"
             ),
-            VaultError::TokenOtherVault(addr) => write!(
+            VaultError::TokenOtherVault(url) => write!(
                 f,
-                "the stored Vault token was issued by a different Vault ({addr}): run `maknae login`"
+                "the stored Vault token was issued by a different Vault ({url}): run `maknae login`"
             ),
             VaultError::TokenStore(m) => write!(f, "Vault token storage failed: {m}"),
             VaultError::SealPubAbsent => write!(
@@ -356,9 +358,15 @@ impl std::fmt::Display for VaultError {
             VaultError::GraphKey(why) => write!(f, "the kernel graph key is malformed ({why})"),
             VaultError::Random => write!(f, "the FIPS random generator failed"),
             VaultError::Crypto(e) => write!(f, "a cryptographic operation failed: {e}"),
+            VaultError::RevocationList(why) => write!(f, "the revocation list was refused: {why}"),
             VaultError::Issue(why) => write!(f, "the certificate request failed: {why}"),
             VaultError::IdentityKey(why) => write!(f, "the identity key is malformed ({why})"),
             VaultError::IssuerKey(why) => write!(f, "the issuer key is malformed ({why})"),
+            VaultError::InvalidLifetime => write!(
+                f,
+                "a certificate lifetime under one second is not asked for: Vault reads 0s as the \
+                 role's default"
+            ),
             VaultError::GraphKeyAbsent(detail) => write!(
                 f,
                 "no kernel graph key ({detail}): run `sudo maknae enroll`"
@@ -481,7 +489,7 @@ mod tests {
             VaultError::Keychain { status: -25308 },
             VaultError::UnknownUserAuth("ldap".into()),
             VaultError::ConfigShape {
-                key: "vault.user_auth",
+                key: "vault.auth",
                 want: "a map",
             },
             VaultError::InvalidUsername("\"Alice\" has an upper-case letter".into()),
@@ -556,6 +564,7 @@ mod tests {
             VaultError::GraphKeyAbsent("no credential".into()),
             VaultError::Random,
             VaultError::Crypto("x".into()),
+            VaultError::RevocationList("over its size cap"),
             VaultError::Issue("refused".into()),
             VaultError::IdentityKey("not hex"),
             VaultError::IssuerKey("not hex"),

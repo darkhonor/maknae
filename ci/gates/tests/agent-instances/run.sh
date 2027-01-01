@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The packages stop every maknae-agent@ instance on erase and restart them on upgrade, and
-# disable each instance and remove its drop-in, and the Egress Daemon's, on purge and erase
+# disable each instance and remove its drop-in, the Egress Daemon's and maknaed's Vault one, on purge and erase
 # (#629): the deb prerm, postinst and postrm, and the rendered RPM %preun and %postun, over
 # stub systemctl and apparmor_parser. A failed stop, profile load or restart is never reported as success.
 set -euo pipefail
@@ -85,6 +85,7 @@ plant() { # each enrolled instance's drop-in and link, and units that are not ag
   : >"$units/user@1001.service.d/maknae-fence-hobi.conf"; : >"$units/user@1001.service.d/local.conf"
   : >"$units/user@1002.service.d/maknae-fence-jin.conf"
   mkdir "$units/maknae-egress.service.d"; : >"$units/maknae-egress.service.d/50-minting.conf"
+  : >"$units/maknaed.service.d/50-vault-ca.conf"
   mkdir -p "$root/sys/module/apparmor/parameters"
   echo Y >"$root/sys/module/apparmor/parameters/enabled"
 }

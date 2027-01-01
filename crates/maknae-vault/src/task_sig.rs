@@ -412,18 +412,52 @@ mod tests {
             let root = TestCa::new(k);
             let int = root.intermediate("int", k.rcgen_algorithm());
             let crl = crate::Crl::none();
-            let trust = ControlTrust::from_pin(&int.pin(), std::sync::Arc::clone(&crl)).unwrap();
+            let trust = ControlTrust::from_pin(
+                &int.pin(),
+                std::sync::Arc::clone(&crl),
+                maknae_crypto::Internal::default(),
+            )
+            .unwrap();
             let (listed, unlisted) = (int.kernel(k, None), int.kernel(k, None));
             let check = |identity: &PlaneIdentity| {
                 let signed = sign_task(identity, task("suga")).unwrap();
                 verify_task(&trust, TRUST_DOMAIN, &agent("suga"), &signed, now())
             };
             assert_eq!(check(&listed), Ok(()), "{k:?}");
-            crl.install(&int.crl(&[&crate::test_pki::identity_serial(&listed)]))
+            crl.install(&crate::encode_list([crate::test_pki::identity_serial(
+                &listed,
+            )
+            .as_slice()]))
                 .unwrap();
             assert_eq!(check(&listed), Err(TaskSignatureError::NotKernel), "{k:?}");
             assert_eq!(check(&unlisted), Ok(()), "{k:?}");
         }
+    }
+
+    #[test]
+    fn a_leaf_whose_der_serial_begins_00_is_refused_once_revoked() {
+        let int =
+            TestCa::new(PlaneKey::MlDsa87).intermediate("int", PlaneKey::MlDsa87.rcgen_algorithm());
+        let crl = crate::Crl::none();
+        let trust = ControlTrust::from_pin(
+            &int.pin(),
+            std::sync::Arc::clone(&crl),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap();
+        let kernel = int.leaf_with_serial(
+            &crate::Plane::Kernel.uri_san(TRUST_DOMAIN),
+            &hex("c3 5a 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e"),
+        );
+        let signed = sign_task(&kernel, task("suga")).unwrap();
+        let check = || verify_task(&trust, TRUST_DOMAIN, &agent("suga"), &signed, now());
+        assert_eq!(check(), Ok(()));
+        let typed = hex("c35a0102030405060708090a0b0c0d0e");
+        crl.install(&crate::encode_list([
+            maknae_proto::cert_serial(&typed).unwrap()
+        ]))
+        .unwrap();
+        assert_eq!(check(), Err(TaskSignatureError::NotKernel));
     }
 
     #[test]
@@ -585,6 +619,51 @@ mod tests {
             let signed = sign_task(&below.kernel(k, None), task("suga")).unwrap();
             assert_eq!(verify(&pinned, "suga", &signed), want, "{alg:?}");
         }
+    }
+
+    #[test]
+    fn a_kernel_signature_under_a_classical_authority_verifies_with_an_outside_ca() {
+        use maknae_crypto::rcgen::PKCS_ECDSA_P384_SHA384;
+        let k = PlaneKey::MlDsa87;
+        let outside = maknae_crypto::Internal {
+            own_ca: false,
+            ..maknae_crypto::Internal::default()
+        };
+        let root = TestCa::new(k);
+        let classical = root.intermediate("classical", &PKCS_ECDSA_P384_SHA384);
+        let signed = sign_task(&classical.kernel(k, None), task("suga")).unwrap();
+        let check = |anchor: &TestCa, internal| {
+            verify_task(
+                &anchor.trust_under(internal),
+                TRUST_DOMAIN,
+                &agent("suga"),
+                &signed,
+                now(),
+            )
+        };
+        assert_eq!(check(&classical, outside), Ok(()));
+        assert_eq!(check(&root, outside), Ok(()));
+        assert_eq!(
+            check(&root, maknae_crypto::Internal::default()),
+            Err(TaskSignatureError::NotKernel)
+        );
+
+        let mut p384 = signed.clone();
+        p384.signature.leaf = maknae_proto::Bytes(
+            classical
+                .kernel_leaf_der_with_key(&PKCS_ECDSA_P384_SHA384)
+                .into(),
+        );
+        assert_eq!(
+            verify_task(
+                &classical.trust_under(outside),
+                TRUST_DOMAIN,
+                &agent("suga"),
+                &p384,
+                now(),
+            ),
+            Err(TaskSignatureError::NotKernel)
+        );
     }
 
     #[test]

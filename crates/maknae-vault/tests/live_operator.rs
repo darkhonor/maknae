@@ -31,7 +31,7 @@ fn env_or(key: &str, default: &str) -> String {
 async fn operator_client_role_id_and_secret_id_roundtrip() {
     maknae_crypto::init().unwrap();
 
-    let addr = std::env::var("MAKNAE_VAULT_ADDR")
+    let url = std::env::var("MAKNAE_VAULT_ADDR")
         .expect("set MAKNAE_VAULT_ADDR (e.g. https://vault.example:8200)");
     let ca_path =
         std::env::var("MAKNAE_VAULT_CA").expect("set MAKNAE_VAULT_CA to the Vault TLS CA path");
@@ -43,7 +43,7 @@ async fn operator_client_role_id_and_secret_id_roundtrip() {
     let approle_mount = env_or("MAKNAE_APPROLE_MOUNT", "maknae-egress-approle");
     let approle_role = env_or("MAKNAE_APPROLE_ROLE", "maknae-egress");
 
-    let client = maknae_vault::OperatorClient::new(&addr, Path::new(&ca_path), token)
+    let client = maknae_vault::OperatorClient::new(&url, Path::new(&ca_path), token)
         .expect("build OperatorClient from the operator's own token");
 
     let role_id = client

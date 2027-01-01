@@ -60,6 +60,7 @@ pub mod sync;
 mod task;
 pub mod task_store;
 mod task_verbs;
+mod tls_start;
 mod tool_call;
 mod tool_invoke;
 mod tool_launch;

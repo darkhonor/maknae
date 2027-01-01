@@ -14,6 +14,7 @@ gen_require(`
     type maknae_etc_t;
     type maknae_agent_etc_t;
     type maknae_tls_t;
+    type maknae_external_t;
     type maknae_agent_home_t;
     type maknae_agent_homes_root_t;
     type conmon_exec_t;
@@ -131,8 +132,8 @@ allow init_t maknae_launch_state_t:dir { add_name write };
 
 allow maknae_launch_domain maknae_launch_exec_t:file { read execute execute_no_trans open getattr map };
 
-allow maknae_launch_domain { maknae_etc_t maknae_agent_etc_t maknae_tls_t maknae_launch_etc_t }:dir { open read search getattr };
-allow maknae_launch_domain { maknae_agent_etc_t maknae_tls_t maknae_launch_etc_t }:file { read open getattr };
+allow maknae_launch_domain { maknae_etc_t maknae_agent_etc_t maknae_tls_t maknae_launch_etc_t maknae_external_t }:dir { open read search getattr };
+allow maknae_launch_domain { maknae_agent_etc_t maknae_tls_t maknae_launch_etc_t maknae_external_t }:file { read open getattr };
 allow maknae_launch_domain maknae_launch_etc_t:lnk_file { read getattr };
 userdom_search_user_home_dirs(maknae_launch_t)
 userdom_search_user_home_dirs(maknae_launch_user_t)
@@ -518,8 +519,8 @@ tunable_policy(`maknae_tool_run_tmpfs_credentials',`
 ')
 
 allow maknae_tool_run_domain maknae_tool_run_exec_t:file { read execute execute_no_trans open getattr map };
-allow maknae_tool_run_domain { maknae_etc_t maknae_agent_etc_t maknae_tls_t maknae_launch_etc_t }:dir { open read search getattr };
-allow maknae_tool_run_domain { maknae_etc_t maknae_agent_etc_t maknae_tls_t maknae_launch_etc_t }:file { read open getattr };
+allow maknae_tool_run_domain { maknae_etc_t maknae_agent_etc_t maknae_tls_t maknae_launch_etc_t maknae_external_t }:dir { open read search getattr };
+allow maknae_tool_run_domain { maknae_etc_t maknae_agent_etc_t maknae_tls_t maknae_launch_etc_t maknae_external_t }:file { read open getattr };
 allow maknae_tool_run_domain { maknae_etc_t maknae_launch_etc_t }:lnk_file { read getattr };
 maknae_tool_runners(`files_read_etc_files')
 maknae_tool_runners(`auth_use_nsswitch')

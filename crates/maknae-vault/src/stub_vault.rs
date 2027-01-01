@@ -4,14 +4,28 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub type Seen = (String, String);
-type Logs = (Arc<Mutex<Vec<Seen>>>, Arc<Mutex<Vec<Seen>>>);
+type Logs = (
+    Arc<Mutex<Vec<Seen>>>,
+    Arc<Mutex<Vec<Seen>>>,
+    Arc<Mutex<Vec<Received>>>,
+);
 type Route = dyn Fn(&str, &str) -> (u16, Vec<u8>) + Send + Sync;
 
 pub struct StubVault {
-    pub addr: String,
+    pub url: String,
     pub ca_pem: String,
     seen: Arc<Mutex<Vec<Seen>>>,
     tokens: Arc<Mutex<Vec<Seen>>>,
+    received: Arc<Mutex<Vec<Received>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Received {
+    pub method: String,
+    pub path: String,
+    /// Its `X-Vault-Namespace`, when it carried one.
+    pub namespace: Option<String>,
+    pub body: Vec<u8>,
 }
 
 fn preferred() -> maknae_crypto::tls::Policy {
@@ -100,10 +114,15 @@ impl StubVault {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let addr = format!("https://{}", listener.local_addr().unwrap());
+        let url = format!("https://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let tokens = Arc::new(Mutex::new(Vec::new()));
-        let log = (Arc::clone(&seen), Arc::clone(&tokens));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let log = (
+            Arc::clone(&seen),
+            Arc::clone(&tokens),
+            Arc::clone(&received),
+        );
         let route = Arc::new(route);
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -125,10 +144,11 @@ impl StubVault {
             });
         });
         Self {
-            addr,
+            url,
             ca_pem: ca.pem(),
             seen,
             tokens,
+            received,
         }
     }
 
@@ -139,6 +159,10 @@ impl StubVault {
     /// `(path, X-Vault-Token)` of each request that carried a token.
     pub fn tokens_seen(&self) -> Vec<Seen> {
         self.tokens.lock().unwrap().clone()
+    }
+
+    pub fn received(&self) -> Vec<Received> {
+        self.received.lock().unwrap().clone()
     }
 }
 
@@ -182,13 +206,22 @@ async fn serve(
         first.next().unwrap_or("").to_string(),
         first.next().unwrap_or("").to_string(),
     );
-    if let Some(token) = head.lines().find_map(|l| {
-        l.split_once(':')
-            .filter(|(k, _)| k.eq_ignore_ascii_case("x-vault-token"))
-            .map(|(_, v)| v.trim().to_string())
-    }) {
+    let header = |name: &str| {
+        head.lines().find_map(|l| {
+            l.split_once(':')
+                .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.trim().to_string())
+        })
+    };
+    if let Some(token) = header("x-vault-token") {
         log.1.lock().unwrap().push((path.clone(), token));
     }
+    log.2.lock().unwrap().push(Received {
+        method: method.clone(),
+        path: path.clone(),
+        namespace: header("x-vault-namespace"),
+        body: req[head_end..].to_vec(),
+    });
     log.0.lock().unwrap().push((method.clone(), path.clone()));
     let (status, body) = route(&method, &path);
     let head = format!(

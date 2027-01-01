@@ -35,8 +35,16 @@ pub(crate) fn hardened_http_client(
     vault_ca: &Path,
     timeout: Duration,
 ) -> Result<reqwest::Client, VaultError> {
-    let pem = crate::read_storage(vault_ca)?;
-    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| VaultError::Io {
+    hardened_http_client_from(vault_ca, &crate::read_storage(vault_ca)?, timeout)
+}
+
+/// [`hardened_http_client`] trusting `pem`, the bytes read from `vault_ca`.
+pub(crate) fn hardened_http_client_from(
+    vault_ca: &Path,
+    pem: &[u8],
+    timeout: Duration,
+) -> Result<reqwest::Client, VaultError> {
+    let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|e| VaultError::Io {
         path: vault_ca.to_path_buf(),
         source: std::io::Error::other(format!("Vault CA bundle did not parse: {e}")),
     })?;
@@ -73,6 +81,18 @@ pub(crate) fn harden(
     timeout: Duration,
 ) -> Result<(), VaultError> {
     client.http = HTTPClient::new(address, hardened_http_client(vault_ca, timeout)?);
+    Ok(())
+}
+
+/// [`harden`] trusting `pem`, the bytes read from `vault_ca`.
+pub(crate) fn harden_from(
+    client: &mut VaultClient,
+    address: &str,
+    vault_ca: &Path,
+    pem: &[u8],
+    timeout: Duration,
+) -> Result<(), VaultError> {
+    client.http = HTTPClient::new(address, hardened_http_client_from(vault_ca, pem, timeout)?);
     Ok(())
 }
 

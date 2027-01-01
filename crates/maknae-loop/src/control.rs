@@ -43,7 +43,7 @@ impl<S> Drop for Session<S> {
 
 /// Forwards each frame the kernel sends, and one that cannot be read as a control frame as
 /// `Undecodable`; the channel closes at the stream's end. The session is dropped on
-/// `Undecodable`, which ends this task. The CA's list it is sent in parts is installed into
+/// `Undecodable`, which ends this task. The revocation list it is sent in parts is installed into
 /// `crl`, and not forwarded.
 async fn read_downs<S: AsyncRead>(
     mut reader: ReadHalf<S>,
@@ -130,7 +130,7 @@ impl<D: Dial> ControlLink<D>
 where
     D::Stream: 'static,
 {
-    /// Each list of the CA's the kernel sends on the session is installed into `crl`.
+    /// Each revocation list the kernel sends on the session is installed into `crl`.
     pub fn new(dial: D, transport: TransportConfig, crl: Arc<Crl>) -> Self {
         Self {
             dial,
@@ -738,8 +738,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_list_sent_before_a_reply_is_installed_and_the_reply_still_answers_the_poll() {
-        maknae_crypto::init().unwrap();
-        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
         let serials: Vec<[u8; 20]> = (0u16..600)
             .map(|n| {
                 let mut s = [0x40; 20];
@@ -747,7 +745,7 @@ mod tests {
                 s
             })
             .collect();
-        let der = ca.crl(&serials.iter().map(|s| s.as_slice()).collect::<Vec<_>>());
+        let list = maknae_vault::encode_list(serials.iter().map(|s| s.as_slice()));
         let (accepted, mut conns) = mpsc::unbounded_channel();
         let crl = Crl::none();
         let k = Kernel {
@@ -762,7 +760,7 @@ mod tests {
         next_poll(&mut k).await;
         let mut changed = crl.changed();
         let parts: Vec<_> = (0..)
-            .map_while(|i| maknae_proto::desired::CrlPart::of(&der, i))
+            .map_while(|i| maknae_proto::desired::CrlPart::of(&list, i))
             .collect();
         assert!(parts.len() > 1);
         for part in parts {
@@ -771,7 +769,7 @@ mod tests {
         reply(&mut k, nothing(1)).await;
         bounded(stops.released()).await;
         bounded(changed.changed()).await.unwrap();
-        assert_eq!(crl.der().as_deref(), Some(der.as_slice()));
+        assert_eq!(crl.bytes().as_deref(), Some(list.as_slice()));
     }
 
     #[tokio::test(start_paused = true)]

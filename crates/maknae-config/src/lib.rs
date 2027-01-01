@@ -77,6 +77,8 @@ mod web;
 
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use loader::load_config_root_owned_with_requirement;
+#[cfg(unix)]
+pub use loader::{config_d_section, CONFIG_ARTIFACT, ROOT_ARTIFACT};
 pub use loader::{load_config, load_config_root_owned};
 
 #[cfg(unix)]
@@ -93,8 +95,8 @@ pub use agents::{
     tasks_right_canonical, AccountRefusal, AgentClientConfig, AgentEnrollment, AgentId,
     AgentPolicy, AgentProvider, AgentRole, AgentsLoad, HostAccounts, InvalidAgentId, PersonaMode,
     SkippedAgentEntry, TaskerRef, AGENTS_DIR, AGENT_CLIENT_FILE, AGENT_ENTITY_PREFIX,
-    ENROLLMENT_FILE, NON_LOGIN_SHELLS, PERSONA_FILE, POLICY_FILE, RESERVED_AGENT_IDS,
-    STARTER_POLICY, TASKS_RIGHT_ACTIONS, TASKS_RIGHT_PATHS,
+    APPROLE_AUTH_TYPE, ENROLLMENT_FILE, NON_LOGIN_SHELLS, PERSONA_FILE, POLICY_FILE,
+    RESERVED_AGENT_IDS, STARTER_POLICY, TASKS_RIGHT_ACTIONS, TASKS_RIGHT_PATHS,
 };
 pub use argpattern::{first_denied, ArgPattern, ArgPatternError, ArgToken, Bound, DenyArg};
 pub use audit_cfg::{
@@ -246,8 +248,10 @@ pub use value::{canonical_json, Value};
 
 use builder::Builder;
 
+pub const TLS_SECTION: &str = "tls";
+
 /// The sections `maknaed` reads from `maknae.yaml` and `config.d`.
-pub const DAEMON_SECTIONS: [&str; 11] = [
+pub const DAEMON_SECTIONS: [&str; 12] = [
     "lake",
     "transport",
     "audit",
@@ -259,6 +263,7 @@ pub const DAEMON_SECTIONS: [&str; 11] = [
     "board",
     "proxy",
     "web",
+    TLS_SECTION,
 ];
 
 /// Refuse a key the section's parser does not read (#210).
@@ -412,7 +417,13 @@ mod tests {
     fn daemon_sections_name_web() {
         assert!(DAEMON_SECTIONS.contains(&"web"));
         assert_eq!(WEB_SECTION, "web");
-        assert_eq!(DAEMON_SECTIONS.len(), 11);
+    }
+
+    #[test]
+    fn daemon_sections_name_tls() {
+        assert!(DAEMON_SECTIONS.contains(&"tls"));
+        assert_eq!(TLS_SECTION, "tls");
+        assert_eq!(DAEMON_SECTIONS.len(), 12);
     }
 
     #[cfg(unix)]

@@ -46,7 +46,7 @@ rustify = { version = "=0.7.0", default-features = false }        # direct dep f
 maknae-crypto = { path = "../maknae-crypto" }
 maknae-msgs = { path = "../maknae-msgs" }
 x509-parser = "0.18"  # also parses CA/leaf PEM->DER (rustls-pemfile is unmaintained, RUSTSEC-2025-0134)
-url = "2"             # validate vault.addr is a well-formed https:// URL (fail-closed, no plaintext)
+url = "2"             # validate vault.url is a well-formed https:// URL (fail-closed, no plaintext)
 zeroize = "1"
 # The version reqwest and pem already resolve, so decoding Transit signatures adds no second base64 0.23.
 base64 = "=0.23.1"

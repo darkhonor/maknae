@@ -43,6 +43,7 @@ pub(crate) enum VaultOp {
     TransitSign,
     WrappedWrite,
     DeleteMetadata,
+    PkiSign,
 }
 
 impl VaultOp {
@@ -57,16 +58,17 @@ impl VaultOp {
             VaultOp::TransitSign => "Transit sign",
             VaultOp::WrappedWrite => "wrapped KV write",
             VaultOp::DeleteMetadata => "KV metadata delete",
+            VaultOp::PkiSign => "PKI sign",
         }
     }
 }
 
-pub(crate) fn addr_refusal(parsed: &url::Url, addr: &str) -> Option<&'static str> {
-    let raw_tail = addr
+pub(crate) fn url_refusal(parsed: &url::Url, url: &str) -> Option<&'static str> {
+    let raw_tail = url
         .split_once("://")
         .and_then(|(_, rest)| rest.find(['/', '?', '#']).map(|i| &rest[i..]))
         .unwrap_or("");
-    if addr.contains('@') {
+    if url.contains('@') {
         Some("userinfo")
     } else if parsed.scheme() != "https" {
         Some("a scheme other than https")
@@ -119,6 +121,13 @@ pub(crate) fn refuse_status(op: VaultOp, status: u16) -> VaultError {
         (VaultOp::AppRoleLogin, 400) => "the role_id or SecretID was refused",
         (VaultOp::TransitSign, 403) => {
             "the service token is expired or its policy does not grant Transit sign on this key"
+        }
+        (VaultOp::PkiSign, 403) => {
+            "the token is expired or its policy does not grant sign on this role"
+        }
+        (VaultOp::PkiSign, 400) => {
+            "the role refused the request: its allowed_uri_sans must admit the name, its \
+             key_type the ML-DSA-87 key, and require_cn must be false"
         }
         _ => "",
     };
@@ -270,6 +279,24 @@ mod tests {
     }
 
     #[test]
+    fn the_pki_sign_names_its_refusals() {
+        assert_eq!(VaultOp::PkiSign.as_str(), "PKI sign");
+        assert!(matches!(
+            refuse_status(VaultOp::PkiSign, 403),
+            VaultError::VaultStatus { op: "PKI sign", status: 403, hint } if hint.contains("sign on this role")
+        ));
+        assert!(matches!(
+            refuse_status(VaultOp::PkiSign, 400),
+            VaultError::VaultStatus { op: "PKI sign", status: 400, hint }
+                if ["allowed_uri_sans", "key_type", "require_cn"].iter().all(|k| hint.contains(k))
+        ));
+        assert!(matches!(
+            refuse_status(VaultOp::PkiSign, 500),
+            VaultError::VaultStatus { hint: "", .. }
+        ));
+    }
+
+    #[test]
     fn each_status_maps_to_its_named_refusal() {
         assert!(matches!(
             refuse_status(VaultOp::UserpassLogin, 400),
@@ -392,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn a_vault_address_is_refused_by_the_part_it_must_not_carry() {
+    fn a_vault_url_is_refused_by_the_part_it_must_not_carry() {
         let rows: [(&str, Option<&str>); 23] = [
             ("https://vault.example:8200", None),
             ("https://vault.example:8200/", None),
@@ -418,9 +445,9 @@ mod tests {
             ("https://vault.example/x/..", Some("path")),
             ("https://vault.example\\prefix", Some("path")),
         ];
-        for (addr, want) in rows {
-            let parsed = url::Url::parse(addr).unwrap();
-            assert_eq!(addr_refusal(&parsed, addr), want, "{addr}");
+        for (url, want) in rows {
+            let parsed = url::Url::parse(url).unwrap();
+            assert_eq!(url_refusal(&parsed, url), want, "{url}");
         }
     }
 

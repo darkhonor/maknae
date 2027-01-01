@@ -1849,7 +1849,12 @@ mod ordered_874 {
         let rig = rig();
         let root = TestCa::new(PlaneKey::MlDsa87);
         let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
-        let trust = ControlTrust::from_pin(&int.pin(), maknae_vault::Crl::none()).unwrap();
+        let trust = ControlTrust::from_pin(
+            &int.pin(),
+            maknae_vault::Crl::none(),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap();
         let sockets = tempfile::tempdir_in("/tmp").unwrap();
         let state = tempfile::Builder::new()
             .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))

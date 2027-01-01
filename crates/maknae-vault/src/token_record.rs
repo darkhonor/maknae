@@ -16,29 +16,27 @@ pub(crate) const TOKEN_FILE_MODE: u32 = 0o600;
 const OWNER_ONLY: u32 = 0o077;
 const RECORD_PREFIX: &[u8] = b"maknae-vault-token v1 ";
 const MAX_EXPIRY_DIGITS: usize = 20;
-pub const MAX_VAULT_ADDR_BYTES: usize = "https://".len() + 253 + ":65535".len() + "/v1/".len();
+pub const MAX_VAULT_URL_BYTES: usize = "https://".len() + 253 + ":65535".len() + "/v1/".len();
 pub const MAX_TOKEN_RECORD_BYTES: usize =
-    RECORD_PREFIX.len() + MAX_EXPIRY_DIGITS + 1 + MAX_VAULT_ADDR_BYTES + 1 + MAX_TOKEN_BYTES;
+    RECORD_PREFIX.len() + MAX_EXPIRY_DIGITS + 1 + MAX_VAULT_URL_BYTES + 1 + MAX_TOKEN_BYTES;
 
 #[derive(Debug)]
 pub struct StoredToken {
     token: MaknaeSecret,
     expires_at: u64,
-    vault_addr: String,
+    vault_url: String,
 }
 
-fn vault_addr_is_recordable(addr: &[u8]) -> bool {
-    !addr.is_empty()
-        && addr.len() <= MAX_VAULT_ADDR_BYTES
-        && addr.iter().all(|b| b.is_ascii_graphic())
+fn vault_url_is_recordable(url: &[u8]) -> bool {
+    !url.is_empty() && url.len() <= MAX_VAULT_URL_BYTES && url.iter().all(|b| b.is_ascii_graphic())
 }
 
-pub fn check_vault_addr(vault_addr: &str) -> Result<(), VaultError> {
-    if vault_addr_is_recordable(vault_addr.as_bytes()) {
+pub fn check_vault_url(vault_url: &str) -> Result<(), VaultError> {
+    if vault_url_is_recordable(vault_url.as_bytes()) {
         return Ok(());
     }
     Err(VaultError::TokenStore(format!(
-        "the Vault address is empty, over {MAX_VAULT_ADDR_BYTES} bytes, or not printable \
+        "the Vault address is empty, over {MAX_VAULT_URL_BYTES} bytes, or not printable \
          ASCII without spaces, so a token from it cannot be recorded"
     )))
 }
@@ -69,22 +67,22 @@ impl StoredToken {
     pub fn from_login(
         login: UserLogin,
         issued_before: u64,
-        vault_addr: &str,
+        vault_url: &str,
     ) -> Result<Self, VaultError> {
-        check_vault_addr(vault_addr)?;
+        check_vault_url(vault_url)?;
         Ok(Self {
             expires_at: issued_before.saturating_add(login.lease.as_secs()),
             token: login.token,
-            vault_addr: vault_addr.to_string(),
+            vault_url: vault_url.to_string(),
         })
     }
 
-    pub fn vault_addr(&self) -> &str {
-        &self.vault_addr
+    pub fn vault_url(&self) -> &str {
+        &self.vault_url
     }
 
-    pub fn issued_by(&self, vault_addr: &str) -> bool {
-        self.vault_addr == vault_addr
+    pub fn issued_by(&self, vault_url: &str) -> bool {
+        self.vault_url == vault_url
     }
 
     pub fn token(&self) -> &MaknaeSecret {
@@ -97,14 +95,14 @@ impl StoredToken {
 
     pub fn encode(&self) -> Zeroizing<Vec<u8>> {
         let expiry = self.expires_at.to_string();
-        let addr = self.vault_addr.as_bytes();
+        let url = self.vault_url.as_bytes();
         let token = self.token.expose().as_bytes();
-        let len = RECORD_PREFIX.len() + expiry.len() + 1 + addr.len() + 1 + token.len();
+        let len = RECORD_PREFIX.len() + expiry.len() + 1 + url.len() + 1 + token.len();
         let mut out = Zeroizing::new(Vec::with_capacity(len));
         out.extend_from_slice(RECORD_PREFIX);
         out.extend_from_slice(expiry.as_bytes());
         out.push(b' ');
-        out.extend_from_slice(addr);
+        out.extend_from_slice(url);
         out.push(b' ');
         out.extend_from_slice(token);
         out
@@ -128,8 +126,8 @@ impl StoredToken {
             .iter()
             .position(|&b| b == b' ')
             .ok_or(VaultError::TokenRecord("no Vault address"))?;
-        let addr = &rest[..at];
-        if !vault_addr_is_recordable(addr) {
+        let url = &rest[..at];
+        if !vault_url_is_recordable(url) {
             return Err(VaultError::TokenRecord("malformed Vault address"));
         }
         let token = std::str::from_utf8(&rest[at + 1..])
@@ -138,7 +136,7 @@ impl StoredToken {
             token: crate::user_token(Zeroizing::new(token.to_owned()))
                 .map_err(record_token_error)?,
             expires_at,
-            vault_addr: String::from_utf8_lossy(addr).into_owned(),
+            vault_url: String::from_utf8_lossy(url).into_owned(),
         })
     }
 
@@ -157,9 +155,9 @@ impl StoredToken {
         Ok(self.token)
     }
 
-    pub fn usable_at(self, vault_addr: &str, now: u64) -> Result<MaknaeSecret, VaultError> {
-        if !self.issued_by(vault_addr) {
-            return Err(VaultError::TokenOtherVault(self.vault_addr));
+    pub fn usable_at(self, vault_url: &str, now: u64) -> Result<MaknaeSecret, VaultError> {
+        if !self.issued_by(vault_url) {
+            return Err(VaultError::TokenOtherVault(self.vault_url));
         }
         self.fresh_at(now)
     }
@@ -376,13 +374,13 @@ mod tests {
         MaknaeSecret::vault_token(Zeroizing::new(s.to_string())).unwrap()
     }
 
-    const ADDR: &str = "https://vault.example:8200/v1/";
+    const URL: &str = "https://vault.example:8200/v1/";
 
     fn stored(s: &str, expires_at: u64) -> StoredToken {
         StoredToken {
             token: token(s),
             expires_at,
-            vault_addr: ADDR.to_string(),
+            vault_url: URL.to_string(),
         }
     }
 
@@ -393,17 +391,17 @@ mod tests {
             lease: Duration::from_secs(28_800),
             renewable: true,
         };
-        let s = StoredToken::from_login(login, 1_000, ADDR).unwrap();
+        let s = StoredToken::from_login(login, 1_000, URL).unwrap();
         assert_eq!(s.expires_at(), 29_800);
         assert!(s.token().expose() == "hvs.a");
-        assert_eq!(s.vault_addr(), ADDR);
+        assert_eq!(s.vault_url(), URL);
         let login = UserLogin {
             token: token("hvs.a"),
             lease: Duration::from_secs(10),
             renewable: false,
         };
         assert_eq!(
-            StoredToken::from_login(login, u64::MAX, ADDR)
+            StoredToken::from_login(login, u64::MAX, URL)
                 .unwrap()
                 .expires_at(),
             u64::MAX
@@ -411,21 +409,19 @@ mod tests {
     }
 
     #[test]
-    fn only_a_recordable_vault_address_is_stored_with_a_token() {
+    fn only_a_recordable_vault_url_is_stored_with_a_token() {
         let longest = format!("https://{}:65535/v1/", "a".repeat(253));
-        assert_eq!(longest.len(), MAX_VAULT_ADDR_BYTES);
-        assert_eq!(MAX_VAULT_ADDR_BYTES, 271);
+        assert_eq!(longest.len(), MAX_VAULT_URL_BYTES);
+        assert_eq!(MAX_VAULT_URL_BYTES, 271);
         let over = format!("https://{}:65535/v1/", "a".repeat(254));
         let login = || UserLogin {
             token: token("hvs.a"),
             lease: Duration::from_secs(1),
             renewable: false,
         };
-        for ok in [ADDR, "https://[::1]:8200/v1/", longest.as_str(), "!", "~"] {
+        for ok in [URL, "https://[::1]:8200/v1/", longest.as_str(), "!", "~"] {
             assert_eq!(
-                StoredToken::from_login(login(), 0, ok)
-                    .unwrap()
-                    .vault_addr(),
+                StoredToken::from_login(login(), 0, ok).unwrap().vault_url(),
                 ok
             );
         }
@@ -449,7 +445,7 @@ mod tests {
     #[test]
     fn a_token_is_presented_only_to_the_vault_that_issued_it() {
         let rows = [
-            (ADDR, true),
+            (URL, true),
             ("https://vault.example:8201/v1/", false),
             ("https://vault.other:8200/v1/", false),
             ("https://vault.example:8200/v1", false),
@@ -471,20 +467,20 @@ mod tests {
                 match used {
                     Err(e @ VaultError::TokenOtherVault(_)) => {
                         let m = e.to_string();
-                        assert!(m.contains(ADDR) && !m.contains("hvs.a"), "{m}");
+                        assert!(m.contains(URL) && !m.contains("hvs.a"), "{m}");
                         assert!(m.ends_with("run `maknae login`"), "{m}");
                     }
-                    other => panic!("{current:?}: a token from {ADDR} was usable: {other:?}"),
+                    other => panic!("{current:?}: a token from {URL} was usable: {other:?}"),
                 }
             }
         }
         assert!(matches!(
-            stored("hvs.a", 1_000).usable_at(ADDR, 1_000),
+            stored("hvs.a", 1_000).usable_at(URL, 1_000),
             Err(VaultError::TokenExpired)
         ));
         assert!(matches!(
             stored("hvs.a", 1_000).usable_at("https://vault.other/v1/", 1_000),
-            Err(VaultError::TokenOtherVault(a)) if a == ADDR
+            Err(VaultError::TokenOtherVault(a)) if a == URL
         ));
     }
 
@@ -499,7 +495,7 @@ mod tests {
         let back = StoredToken::decode(&bytes).unwrap();
         assert!(back.token().expose() == "hvs.CAESIabc_-9");
         assert_eq!(back.expires_at(), 1_790_000_000);
-        assert_eq!(back.vault_addr(), ADDR);
+        assert_eq!(back.vault_url(), URL);
         let zero = StoredToken::decode(b"maknae-vault-token v1 0 https://v/v1/ hvs.a").unwrap();
         assert_eq!(zero.expires_at(), 0);
     }
@@ -507,13 +503,13 @@ mod tests {
     #[test]
     fn the_largest_record_is_exactly_the_bound() {
         let mut largest = stored(&"a".repeat(MAX_TOKEN_BYTES), u64::MAX);
-        largest.vault_addr = "h".repeat(MAX_VAULT_ADDR_BYTES);
+        largest.vault_url = "h".repeat(MAX_VAULT_URL_BYTES);
         let bytes = largest.encode();
         assert_eq!(bytes.len(), MAX_TOKEN_RECORD_BYTES);
         assert_eq!(MAX_TOKEN_RECORD_BYTES, 1339);
         let back = StoredToken::decode(&bytes).unwrap();
         assert_eq!(back.expires_at(), u64::MAX);
-        assert_eq!(back.vault_addr().len(), MAX_VAULT_ADDR_BYTES);
+        assert_eq!(back.vault_url().len(), MAX_VAULT_URL_BYTES);
         let mut over = bytes.to_vec();
         over.push(b'a');
         assert!(matches!(
@@ -532,7 +528,7 @@ mod tests {
 
     #[test]
     fn a_malformed_record_is_refused_by_name() {
-        let long_addr = format!("maknae-vault-token v1 1 {} hvs.a", "h".repeat(272));
+        let long_url = format!("maknae-vault-token v1 1 {} hvs.a", "h".repeat(272));
         let rows: [(&[u8], &str); 18] = [
             (b"", "not a maknae token record"),
             (
@@ -567,7 +563,7 @@ mod tests {
                 b"maknae-vault-token v1 1 https://v\x7f/v1/ hvs.a",
                 "malformed Vault address",
             ),
-            (long_addr.as_bytes(), "malformed Vault address"),
+            (long_url.as_bytes(), "malformed Vault address"),
             (
                 b"maknae-vault-token v1 1 https://v/v1/ \xff",
                 "the token is not UTF-8",
@@ -593,7 +589,7 @@ mod tests {
         assert_eq!(
             StoredToken::decode(at_bound.as_bytes())
                 .unwrap()
-                .vault_addr()
+                .vault_url()
                 .len(),
             271
         );

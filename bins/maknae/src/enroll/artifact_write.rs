@@ -12,7 +12,7 @@
 //! strategy without this module caring which caller it is.
 use super::EnrollError;
 use crate::enroll::artifact_table::{Artifact, ContentKind, Owner};
-use nix::unistd::{Gid, Uid};
+use nix::unistd::{AccessFlags, Gid, Uid};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -170,6 +170,71 @@ pub fn write_file(
     sync_with_dir(&file, &artifact.path)
 }
 
+/// Replaces `artifact.path` by a temporary file renamed over it, its owner and mode set
+/// before the rename, so the old content stays whole until the new content is complete.
+pub fn publish_file(
+    artifact: &Artifact,
+    bytes: &[u8],
+    resolver: &dyn OwnerResolver,
+) -> Result<(), EnrollError> {
+    let (uid, gid) = resolver.resolve(artifact.owner)?;
+    let owner = maknae_io::FileOwner {
+        uid: uid.unwrap_or_else(nix::unistd::geteuid).as_raw(),
+        gid: gid.unwrap_or_else(nix::unistd::getegid).as_raw(),
+    };
+    let path = &artifact.path;
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(EnrollError::State(format!(
+            "{} names no file in a directory",
+            path.display()
+        )));
+    };
+    let io = |e: maknae_io::IoError| crate::enroll::agent::io_error(path, e);
+    resolved_dir(dir, owner.uid, Some(0o022))?
+        .publish_owned(
+            Path::new(name),
+            None,
+            bytes,
+            maknae_io::Mode(artifact.mode),
+            owner,
+        )
+        .map_err(io)?;
+    RELABEL.restorecon(path);
+    Ok(())
+}
+
+/// Refuses an existing directory at `path` that applying a [`ContentKind::Dir`] row and
+/// [`publish_file`] under it would refuse: one `owner` does not own, or not a directory. For
+/// an absent one, the nearest existing directory above it must be one this process can write.
+pub fn check_dir(path: &Path, owner: u32) -> Result<(), EnrollError> {
+    let abs = std::path::absolute(path).map_err(|e| io_err(path, e))?;
+    if !maknae_io::presence(&abs).map_err(|e| io_err(path, e))? {
+        return match abs.ancestors().skip(1).find(|dir| dir.is_dir()) {
+            Some(dir) => nix::unistd::access(dir, AccessFlags::W_OK | AccessFlags::X_OK)
+                .map_err(|e| io_err(dir, e.into())),
+            None => Ok(()),
+        };
+    }
+    resolved_dir(path, owner, None).map(drop)
+}
+
+fn resolved_dir(
+    dir: &Path,
+    owner: u32,
+    mode_mask: Option<u32>,
+) -> Result<maknae_io::Anchor, EnrollError> {
+    let abs = std::path::absolute(dir).map_err(|e| io_err(dir, e))?;
+    maknae_io::open_anchor_resolved(
+        &abs,
+        maknae_io::AnchorRequired {
+            owner: Some(owner),
+            mode_mask,
+        },
+        maknae_io::StrategyPref::Auto,
+    )
+    .map_err(|e| crate::enroll::agent::io_error(dir, e))
+}
+
 /// Flushes the file at `path`, and the directory entry naming it, to the disk.
 pub fn sync_to_disk(path: &Path) -> Result<(), EnrollError> {
     #[expect(
@@ -218,11 +283,53 @@ pub fn write_artifacts(
                         artifact.path.display()
                     ))
                 })?;
-                write_file(artifact, bytes, resolver)?;
+                if replaced_by_rename(&artifact.content) {
+                    publish_file(artifact, bytes, resolver)?;
+                } else {
+                    write_file(artifact, bytes, resolver)?;
+                }
             }
         }
     }
     Ok(())
+}
+
+/// Whether the file is published whole: its old content holds settings the new content is
+/// merged from, it is in the person's own directory, or a program may read it while it is
+/// replaced. A file an agent is granted on by an access entry of its own is written in place,
+/// since a rename drops the entry.
+pub(crate) fn replaced_by_rename(kind: &ContentKind) -> bool {
+    match kind {
+        ContentKind::DaemonYaml
+        | ContentKind::DaemonYamlWithTransport
+        | ContentKind::EgressBounds
+        | ContentKind::CliYaml
+        | ContentKind::CliVaultCaCopy
+        | ContentKind::PublicCaCertificate(_)
+        | ContentKind::EgressIntCaCopy
+        | ContentKind::ProxyIntCaCopy
+        | ContentKind::TlsSettings => true,
+        ContentKind::Dir
+        | ContentKind::SealedKey(_)
+        | ContentKind::CaCertificate(_)
+        | ContentKind::VaultCaCopy
+        | ContentKind::IntCaCopy
+        | ContentKind::IdentityPublic(_)
+        | ContentKind::SealedGraphKey
+        | ContentKind::SealPub
+        | ContentKind::EnrollState
+        | ContentKind::Posture
+        | ContentKind::MintRoleId
+        | ContentKind::SealedEgressSecretId
+        | ContentKind::SealedDaemonSecretId
+        | ContentKind::DaemonEnrollState
+        | ContentKind::AgentSealPub
+        | ContentKind::SealedAgentSealKey
+        | ContentKind::EgressVaultCaCopy
+        | ContentKind::ProxyPlane => false,
+        #[cfg(not(target_os = "macos"))]
+        ContentKind::SealedAgentSecret => false,
+    }
 }
 
 // ---- YAML building (yaml_rust2::YamlEmitter, spec §7 "YAML, never JSON") ---
@@ -236,6 +343,24 @@ pub fn yaml_map(pairs: Vec<(&str, Yaml)>) -> Yaml {
         h.insert(Yaml::String(k.to_string()), v);
     }
     Yaml::Hash(h)
+}
+
+pub fn yaml_of(value: &maknae_config::Value) -> Yaml {
+    use maknae_config::Value;
+    match value {
+        Value::Null => Yaml::Null,
+        Value::Bool(b) => Yaml::Boolean(*b),
+        Value::Int(n) => Yaml::Integer(*n),
+        Value::Float(f) => Yaml::Real(format!("{f:?}")),
+        Value::Str(s) => Yaml::String(s.clone()),
+        Value::Seq(items) => Yaml::Array(items.iter().map(yaml_of).collect()),
+        Value::Map(entries) => Yaml::Hash(
+            entries
+                .iter()
+                .map(|(k, v)| (Yaml::String(k.clone()), yaml_of(v)))
+                .collect(),
+        ),
+    }
 }
 
 /// Emit a `Yaml` document to a `String` (trailing newline). `YamlEmitter::dump`
@@ -335,7 +460,7 @@ mod tests {
             ),
             (
                 "vault",
-                yaml_map(vec![("addr", Yaml::String("https://v:8200".into()))]),
+                yaml_map(vec![("url", Yaml::String("https://v:8200".into()))]),
             ),
         ]);
         let text = emit_yaml(doc);
@@ -420,6 +545,79 @@ mod tests {
         assert_eq!(std::fs::read(present.join("other")).unwrap(), b"kept");
     }
 
+    fn acl_entry(path: &Path) -> Option<String> {
+        let me = nix::unistd::geteuid().as_raw();
+        if cfg!(target_os = "macos") {
+            let name = nix::unistd::User::from_uid(nix::unistd::geteuid())
+                .ok()??
+                .name;
+            let set = std::process::Command::new("/bin/chmod")
+                .args(["+a", &format!("user:{name} allow read")])
+                .arg(path)
+                .status()
+                .ok()?;
+            set.success().then(|| format!("user:{name} allow read"))
+        } else {
+            let set = std::process::Command::new("/usr/bin/setfacl")
+                .args(["-m", &format!("u:{me}:r")])
+                .arg(path)
+                .status()
+                .ok()?;
+            set.success().then(|| format!("user:{me}:r--"))
+        }
+    }
+
+    fn acl_of(path: &Path) -> String {
+        let out = if cfg!(target_os = "macos") {
+            std::process::Command::new("/bin/ls")
+                .arg("-le")
+                .arg(path)
+                .output()
+        } else {
+            std::process::Command::new("/usr/bin/getfacl")
+                .args(["-n", "-p"])
+                .arg(path)
+                .output()
+        };
+        out.map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_hosts_vault_ca_keeps_its_access_entries_when_written_again_and_the_persons_copy_is_replaced(
+    ) {
+        let td = TempDir::new("vault-ca-acl");
+        let cli = td.0.join("cli");
+        let table = artifact_table(&cli, false);
+        let host = table
+            .iter()
+            .find(|a| a.path == Path::new("/etc/maknae/tls/vault-ca.crt"))
+            .unwrap();
+        let person = table
+            .iter()
+            .find(|a| a.path == cli.join("tls/vault-ca.crt"))
+            .unwrap();
+        for (row, kept) in [(host, true), (person, false)] {
+            let path = td.0.join(if kept { "host.crt" } else { "person.crt" });
+            std::fs::write(&path, b"old\n").unwrap();
+            let entry = acl_entry(&path);
+            let before = std::fs::metadata(&path).unwrap().ino();
+            let row = Artifact {
+                path: path.clone(),
+                ..row.clone()
+            };
+            let contents = BTreeMap::from([(path.clone(), b"new\n".to_vec())]);
+            write_artifacts(&[row], &contents, &NoopOwnerResolver).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"new\n");
+            let after = std::fs::metadata(&path).unwrap().ino();
+            assert_eq!(before == after, kept, "{}", path.display());
+            if let (true, Some(entry)) = (kept, entry) {
+                let acl = acl_of(&path);
+                assert!(acl.contains(&entry), "{entry}: {acl}");
+            }
+        }
+    }
+
     #[test]
     fn write_file_writes_bytes_and_chmods() {
         let td = TempDir::new("file");
@@ -440,6 +638,45 @@ mod tests {
         assert_eq!(got, "core:\n  deployment_id: dev\n");
         let meta = std::fs::metadata(&target).unwrap();
         assert_eq!(meta.mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_kept_file_whose_replacement_fails_is_left_whole() {
+        let td = TempDir::new("kept-whole");
+        let target = td.0.join("maknae.yaml");
+        let old = "core:\n  handling: kept\n";
+        for kind in [
+            ContentKind::DaemonYaml,
+            ContentKind::DaemonYamlWithTransport,
+            ContentKind::EgressBounds,
+            ContentKind::CliYaml,
+        ] {
+            std::fs::write(&target, old).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+            std::fs::set_permissions(&td.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let rows = [Artifact {
+                path: target.clone(),
+                owner: Owner::Operator,
+                mode: 0o640,
+                content: kind.clone(),
+            }];
+            let contents = BTreeMap::from([(target.clone(), b"core: {}\n".to_vec())]);
+            let got = write_artifacts(&rows, &contents, &NoopOwnerResolver);
+            std::fs::set_permissions(&td.0, std::fs::Permissions::from_mode(0o775)).unwrap();
+            assert!(got.is_err(), "{kind:?}");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), old, "{kind:?}");
+            let got = write_artifacts(&rows, &contents, &NoopOwnerResolver);
+            std::fs::set_permissions(&td.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(got.is_err(), "{kind:?}");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), old, "{kind:?}");
+            let rows = [Artifact {
+                mode: 0o600,
+                ..rows[0].clone()
+            }];
+            write_artifacts(&rows, &contents, &NoopOwnerResolver).unwrap();
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "core: {}\n");
+            assert_eq!(std::fs::metadata(&target).unwrap().mode() & 0o777, 0o600);
+        }
     }
 
     #[test]

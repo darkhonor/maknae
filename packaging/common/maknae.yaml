@@ -1,8 +1,9 @@
 ---
 # Maknae daemon configuration (shipped skeleton).
 #
-# `sudo maknae enroll` REWRITES this file with your real deployment values and
-# adds the `principal` section (operator name/uid). Until then the daemon
+# `sudo maknae enroll` sets core.deployment_id and the `principal` section
+# (operator name/uid), fills only the keys it needs that are missing, and keeps
+# every other setting. It does not keep these comments. Until then the daemon
 # fail-closes: the boot gate refuses to start without a `principal` (#77 —
 # a daemon that can authorize no one is a failed system) — this is deliberate.
 #
@@ -21,9 +22,10 @@ audit:
 
 deployment:
   # The kind of host: linux-host, macos-host or container. The daemon checks it
-  # against the host at boot and refuses a mismatch. Set by enroll, which also
-  # writes account_source on linux-host (userdb, or none without
-  # systemd-userdbd); the key must be absent on container.
+  # against the host at boot and refuses a mismatch. Enroll fills it when it is
+  # missing (on macOS it always sets macos-host), and fills account_source on
+  # linux-host (userdb, or none without systemd-userdbd); the key must be absent
+  # on container.
   mode: linux-host
 
 proxy:

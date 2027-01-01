@@ -1,5 +1,5 @@
 variable "user_prefix" {
-  description = "KV v2 path prefix, relative to kv_mount_path, under which each Vault user owns <user_prefix>/<username>/*. Must equal user_prefix in /etc/maknae/egress-bounds.yaml."
+  description = "KV v2 path prefix, relative to kv_mount_path, under which each Vault user owns <user_prefix>/<username>/*. Must equal vault.user_prefix in /etc/maknae/egress-bounds.yaml."
   type        = string
   default     = "maknae/users"
 
@@ -10,7 +10,7 @@ variable "user_prefix" {
 }
 
 variable "userpass_mount" {
-  description = "Userpass auth mount path for local users. Must equal vault.user_auth.mount in maknae.yaml."
+  description = "Userpass auth mount path for local users. Must equal vault.auth.mount in maknae.yaml."
   type        = string
   default     = "maknae-userpass"
 
@@ -34,7 +34,7 @@ variable "maknae_users" {
 }
 
 variable "kv_mount_path" {
-  description = "Mount path of the KV v2 engine holding each user's provider API keys. Must equal kv_mount in /etc/maknae/egress-bounds.yaml."
+  description = "Mount path of the KV v2 engine holding each user's provider API keys. Must equal vault.kv_mount in /etc/maknae/egress-bounds.yaml."
   type        = string
   default     = "maknae-kv"
 
@@ -135,7 +135,7 @@ variable "egress_approle_path" {
 
   validation {
     condition     = can(regex("^[A-Za-z0-9_-]{1,64}$", var.egress_approle_path))
-    error_message = "egress_approle_path must be 1-64 bytes of [A-Za-z0-9_-], the grammar minting.yaml accepts for vault.approle_mount."
+    error_message = "egress_approle_path must be 1-64 bytes of [A-Za-z0-9_-], the grammar minting.yaml accepts for vault.auth.mount."
   }
   validation {
     condition     = var.egress_approle_path != var.agent_approle_path
@@ -144,12 +144,16 @@ variable "egress_approle_path" {
 }
 
 variable "egress_bind_cidrs" {
-  description = "Addresses maknae-egress may log in from: binds both its SecretID and its token. Required and never empty: the egress login is never unbound."
+  description = "Addresses maknae-egress may log in from: binds both its SecretID and its token. Required, never empty, and no entry may have a zero-length prefix."
   type        = list(string)
 
   validation {
     condition     = length(var.egress_bind_cidrs) > 0 && alltrue([for c in var.egress_bind_cidrs : can(cidrhost(c, 0))])
     error_message = "egress_bind_cidrs must name at least one CIDR, each such as 10.0.0.5/32."
+  }
+  validation {
+    condition     = alltrue([for c in var.egress_bind_cidrs : try(tonumber(split("/", c)[1]) > 0, false)])
+    error_message = "egress_bind_cidrs may not contain a /0: it would bind the login to every address."
   }
 }
 

@@ -1,6 +1,6 @@
 //! Client work, to services outside Maknae, is on the admin's [`External`] setting, which is
-//! also the process default. Service work, between Maknae's own components and outside TLS, is
-//! on `cnsa2`.
+//! also the process default. Service work between Maknae's own components is on the admin's
+//! [`Internal`] setting, `cnsa2` unless chosen; outside TLS it is always `cnsa2`.
 use crate::{
     digest, fips, tls, Admitted, CryptoError, HashAlgorithm, Options, Profile, Resolved, TlsError,
 };
@@ -59,6 +59,75 @@ pub fn resolve_external(external: External) -> Result<Resolved, CryptoError> {
     crypto_profile_awslc4::resolve(external.profile.profile(), options)
 }
 
+/// The profiles an admin may choose for connections between Maknae's components.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InternalProfile {
+    /// `cnsa2`.
+    #[default]
+    Cnsa2,
+    /// `preferred`.
+    Preferred,
+    /// `fips1403`.
+    Fips1403,
+}
+
+impl InternalProfile {
+    /// The profile `name` names exactly, or `None`.
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Cnsa2, Self::Preferred, Self::Fips1403]
+            .into_iter()
+            .find(|p| p.as_str() == name)
+    }
+
+    /// The name an admin writes.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cnsa2 => "cnsa2",
+            Self::Preferred => "preferred",
+            Self::Fips1403 => "fips1403",
+        }
+    }
+
+    const fn profile(self) -> Profile {
+        match self {
+            Self::Cnsa2 => Profile::Cnsa2,
+            Self::Preferred => Profile::Preferred,
+            Self::Fips1403 => Profile::Fips1403,
+        }
+    }
+}
+
+/// The admin's setting for every connection between Maknae's components.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Internal {
+    /// The profile.
+    pub profile: InternalProfile,
+    /// Refuse P-256, X25519 and Ed25519.
+    pub refuse_256_bit_curves: bool,
+    /// The certificate authority is Maknae's own.
+    pub own_ca: bool,
+}
+
+impl Default for Internal {
+    fn default() -> Self {
+        Self {
+            profile: InternalProfile::default(),
+            refuse_256_bit_curves: true,
+            own_ca: true,
+        }
+    }
+}
+
+/// `internal` resolved against the linked module. Peer certificates must match the profile only
+/// with Maknae's own CA and a profile other than `preferred` (crypto-profile#166).
+pub fn resolve_internal(internal: Internal) -> Result<Resolved, CryptoError> {
+    let mut options = Options::default();
+    options.refuse_256_bit_curves = internal.refuse_256_bit_curves;
+    options.peer_certificates_match_profile =
+        internal.own_ca && internal.profile != InternalProfile::Preferred;
+    crypto_profile_awslc4::resolve(internal.profile.profile(), options)
+}
+
 static HELD: OnceLock<External> = OnceLock::new();
 
 fn held() -> External {
@@ -75,16 +144,12 @@ pub fn policy() -> Result<&'static Resolved, CryptoError> {
         .map_err(|e| *e)
 }
 
-/// Service work: the `cnsa2` profile with strict peer-certificate matching and the 256-bit
-/// curves refused, for every connection between Maknae's components (#772).
+/// Service work under [`Internal::default`], resolved once: the `cnsa2` profile with strict
+/// peer-certificate matching and the 256-bit curves refused (#772).
 pub fn control_policy() -> Result<&'static Resolved, CryptoError> {
     static POLICY: OnceLock<Result<Resolved, CryptoError>> = OnceLock::new();
     POLICY
-        .get_or_init(|| {
-            let mut options = without_256_bit_curves();
-            options.peer_certificates_match_profile = true;
-            crypto_profile_awslc4::resolve(Profile::Cnsa2, options)
-        })
+        .get_or_init(|| resolve_internal(Internal::default()))
         .as_ref()
         .map_err(|e| *e)
 }
@@ -152,6 +217,7 @@ mod tests {
         AeadAlgorithm, Algorithm, KdfAlgorithm, KemAlgorithm, KeyAgreementAlgorithm,
         SignatureAlgorithm,
     };
+    use crypto_profile_awslc4::PeerCertificateRuleId;
 
     #[test]
     fn sha384_is_fips_180_4() {
@@ -323,6 +389,115 @@ mod tests {
         assert_eq!(
             &resolve_external(External::default()).unwrap(),
             policy().unwrap()
+        );
+    }
+
+    const INTERNAL_PROFILES: [InternalProfile; 3] = [
+        InternalProfile::Cnsa2,
+        InternalProfile::Preferred,
+        InternalProfile::Fips1403,
+    ];
+
+    fn internal(profile: InternalProfile, own_ca: bool) -> Resolved {
+        resolve_internal(Internal {
+            profile,
+            own_ca,
+            ..Internal::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn the_default_internal_setting_is_the_control_policy() {
+        assert_eq!(
+            &resolve_internal(Internal::default()).unwrap(),
+            control_policy().unwrap()
+        );
+    }
+
+    #[test]
+    fn an_outside_ca_turns_the_chain_rule_off_and_nothing_else() {
+        let default = control_policy().unwrap();
+        let mut expected = default.tls.clone();
+        expected.peer_certificate_rule = None;
+        let outside = internal(InternalProfile::Cnsa2, false);
+        assert_eq!(outside.profile, Profile::Cnsa2);
+        assert_eq!(outside.tls, expected);
+        assert_eq!(outside.keys, default.keys);
+    }
+
+    #[test]
+    fn preferred_with_maknaes_own_ca_has_no_chain_rule() {
+        let r = internal(InternalProfile::Preferred, true);
+        assert_eq!(r.profile, Profile::Preferred);
+        assert_eq!(r.tls.peer_certificate_rule, None);
+    }
+
+    #[test]
+    fn fips1403_with_maknaes_own_ca_keeps_the_chain_rule() {
+        let r = internal(InternalProfile::Fips1403, true);
+        assert_eq!(r.profile, Profile::Fips1403);
+        assert_eq!(
+            r.tls.peer_certificate_rule,
+            Some(PeerCertificateRuleId::Fips1403)
+        );
+        let outside = internal(InternalProfile::Fips1403, false);
+        assert_eq!(outside.tls.peer_certificate_rule, None);
+    }
+
+    #[test]
+    fn the_curve_refusal_follows_the_setting_under_each_profile() {
+        use crate::rustls::pki_types::alg_id::ECDSA_P256;
+        for profile in INTERNAL_PROFILES {
+            for own_ca in [true, false] {
+                let verifies_p256 = |refuse_256_bit_curves| {
+                    let r = resolve_internal(Internal {
+                        profile,
+                        refuse_256_bit_curves,
+                        own_ca,
+                    })
+                    .unwrap();
+                    tls::crypto_provider(&r.tls)
+                        .unwrap()
+                        .signature_verification_algorithms
+                        .all
+                        .iter()
+                        .any(|v| v.public_key_alg_id() == ECDSA_P256)
+                };
+                assert!(verifies_p256(false), "{profile:?} own_ca={own_ca}");
+                assert!(!verifies_p256(true), "{profile:?} own_ca={own_ca}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_three_names_are_internal_profiles() {
+        assert_eq!(
+            INTERNAL_PROFILES.map(InternalProfile::as_str),
+            ["cnsa2", "preferred", "fips1403"]
+        );
+        for p in INTERNAL_PROFILES {
+            assert_eq!(InternalProfile::parse(p.as_str()), Some(p));
+        }
+        for name in [
+            "cnsa1",
+            "fips1402",
+            "bsi",
+            "unrestricted",
+            "Cnsa2",
+            "",
+            "cnsa2 ",
+        ] {
+            assert_eq!(InternalProfile::parse(name), None, "{name:?}");
+        }
+        assert_eq!(InternalProfile::default(), InternalProfile::Cnsa2);
+        assert_eq!(
+            Internal::default(),
+            Internal {
+                profile: InternalProfile::Cnsa2,
+                refuse_256_bit_curves: true,
+                own_ca: true,
+            }
         );
     }
 

@@ -368,8 +368,8 @@ async fn a_stop_reaches_every_member_concurrently_and_a_stalled_one_delays_none(
     assert_eq!(Instant::now(), at, "no member waited on the stalled one");
 }
 
-/// The CA's list naming `count` serials from `first`, several parts long at 400 or more.
-fn listing(ca: &maknae_vault::test_pki::TestCa, first: u16, count: u16) -> Vec<u8> {
+/// The kernel's list naming `count` serials from `first`, several parts long at 400 or more.
+fn listing(first: u16, count: u16) -> Vec<u8> {
     let serials: Vec<[u8; 20]> = (first..first + count)
         .map(|n| {
             let mut s = [0x40; 20];
@@ -377,19 +377,12 @@ fn listing(ca: &maknae_vault::test_pki::TestCa, first: u16, count: u16) -> Vec<u
             s
         })
         .collect();
-    let refs: Vec<&[u8]> = serials.iter().map(|s| s.as_slice()).collect();
-    ca.crl(&refs)
-}
-
-fn test_ca() -> maknae_vault::test_pki::TestCa {
-    maknae_crypto::init().unwrap();
-    maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87)
+    maknae_vault::encode_list(serials.iter().map(|s| s.as_slice()))
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_member_that_connects_is_sent_its_state_then_the_list_in_parts() {
-    let ca = test_ca();
-    let der = listing(&ca, 0, 600);
+    let der = listing(0, 600);
     let (dial, mut rx) = Dial::new();
     let k = kit(&[(Component::Egress, dial)]);
     k.crl.install(&der).unwrap();
@@ -405,8 +398,7 @@ async fn a_member_that_connects_is_sent_its_state_then_the_list_in_parts() {
 
 #[tokio::test(start_paused = true)]
 async fn a_state_published_while_a_list_is_being_sent_goes_out_before_the_next_part() {
-    let ca = test_ca();
-    let der = listing(&ca, 0, 600);
+    let der = listing(0, 600);
     let (dial, mut rx) = Dial::sized(64);
     let k = kit(&[(Component::Egress, dial)]);
     k.crl.install(&der).unwrap();
@@ -432,8 +424,7 @@ async fn a_state_published_while_a_list_is_being_sent_goes_out_before_the_next_p
 
 #[tokio::test(start_paused = true)]
 async fn a_list_installed_while_another_is_being_sent_starts_again_at_part_0() {
-    let ca = test_ca();
-    let (older, newer) = (listing(&ca, 0, 600), listing(&ca, 1000, 700));
+    let (older, newer) = (listing(0, 600), listing(1000, 700));
     let (dial, mut rx) = Dial::sized(64);
     let k = kit(&[(Component::Egress, dial)]);
     k.crl.install(&older).unwrap();

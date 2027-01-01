@@ -8,6 +8,9 @@ use zeroize::Zeroizing;
 pub const SYSTEM_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
 pub const KEYCHAIN_ACCOUNT: &str = "secret-id";
 pub const KEYCHAIN_ACCOUNT_REST: &str = "secret-id-2";
+/// `maknaed`'s second SecretID item: enroll adds the new SecretID beside the one its pointer
+/// names, so a failed add leaves that one in place.
+pub const DAEMON_ACCOUNT_ALTERNATE: &str = "secret-id-alternate";
 
 pub const CLI_TOKEN_KEYCHAIN_ITEM: KeychainItem = KeychainItem {
     service: "maknae-cli",
@@ -28,6 +31,7 @@ pub enum KeychainDelete {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeychainPlane {
+    Daemon,
     Egress,
     Graph,
     EgressIdentity,
@@ -40,6 +44,7 @@ pub enum KeychainPlane {
 impl KeychainPlane {
     pub const fn service(self) -> &'static str {
         match self {
+            KeychainPlane::Daemon => "io.maknae.maknaed",
             KeychainPlane::Egress => "io.maknae.maknae-egress",
             KeychainPlane::Graph => "io.maknae.maknaed.graph",
             KeychainPlane::EgressIdentity => "io.maknae.maknae-egress.identity-key",
@@ -52,7 +57,7 @@ impl KeychainPlane {
 
     pub const fn account_name(self) -> &'static str {
         match self {
-            KeychainPlane::Graph | KeychainPlane::Issuer => "_maknae",
+            KeychainPlane::Daemon | KeychainPlane::Graph | KeychainPlane::Issuer => "_maknae",
             KeychainPlane::Egress | KeychainPlane::EgressIdentity => "_maknae-egress",
             KeychainPlane::ProxyIdentity => "_maknae-proxy",
             KeychainPlane::RootCa | KeychainPlane::ClientIssuer => "root",
@@ -64,7 +69,22 @@ impl KeychainPlane {
     pub const fn accounts(self) -> &'static [&'static str] {
         match self {
             KeychainPlane::Egress => &[KEYCHAIN_ACCOUNT, KEYCHAIN_ACCOUNT_REST],
-            KeychainPlane::Graph
+            KeychainPlane::Daemon
+            | KeychainPlane::Graph
+            | KeychainPlane::EgressIdentity
+            | KeychainPlane::ProxyIdentity
+            | KeychainPlane::Issuer
+            | KeychainPlane::RootCa
+            | KeychainPlane::ClientIssuer => &[KEYCHAIN_ACCOUNT],
+        }
+    }
+
+    /// The accounts the plane's pointer may name.
+    pub const fn pointer_accounts(self) -> &'static [&'static str] {
+        match self {
+            KeychainPlane::Daemon => &[KEYCHAIN_ACCOUNT, DAEMON_ACCOUNT_ALTERNATE],
+            KeychainPlane::Egress
+            | KeychainPlane::Graph
             | KeychainPlane::EgressIdentity
             | KeychainPlane::ProxyIdentity
             | KeychainPlane::Issuer
@@ -75,6 +95,7 @@ impl KeychainPlane {
 
     pub const fn pointer_file(self) -> &'static str {
         match self {
+            KeychainPlane::Daemon => "maknaed-secret-id.keychain",
             KeychainPlane::Egress => "maknae-egress-secret-id.keychain",
             KeychainPlane::Graph => "maknaed-graph-key.keychain",
             KeychainPlane::EgressIdentity => "maknae-egress-identity-key.keychain",
@@ -89,6 +110,10 @@ impl KeychainPlane {
 /// #76: the one place that names the daemon's keychain pointer directory.
 pub fn daemon_keychain_dir(config_dir: &std::path::Path) -> std::path::PathBuf {
     config_dir.join("private")
+}
+
+pub fn daemon_keychain_pointer(config_dir: &std::path::Path) -> std::path::PathBuf {
+    daemon_keychain_dir(config_dir).join(KeychainPlane::Daemon.pointer_file())
 }
 
 pub fn graph_keychain_pointer(config_dir: &std::path::Path) -> std::path::PathBuf {
@@ -128,16 +153,29 @@ pub fn parse_pointer(doc: &Value, plane: KeychainPlane) -> Result<KeychainItem, 
     };
     expect("keychain", SYSTEM_KEYCHAIN)?;
     expect("service", plane.service())?;
-    expect("account", KEYCHAIN_ACCOUNT)?;
+    let named = field(doc, "account");
+    let Some(account) = plane.pointer_accounts().iter().find(|a| Some(**a) == named) else {
+        return Err(VaultError::KeychainPointer(match named {
+            Some(got) => format!(
+                "account is {got:?}, expected one of {:?}",
+                plane.pointer_accounts()
+            ),
+            None => "account is missing".to_string(),
+        }));
+    };
     Ok(KeychainItem {
         service: plane.service(),
-        account: KEYCHAIN_ACCOUNT,
+        account,
     })
 }
 
 pub fn pointer_document(plane: KeychainPlane) -> String {
+    pointer_document_for(plane, KEYCHAIN_ACCOUNT)
+}
+
+pub fn pointer_document_for(plane: KeychainPlane, account: &str) -> String {
     format!(
-        "keychain: {SYSTEM_KEYCHAIN}\nservice: {}\naccount: {KEYCHAIN_ACCOUNT}\n",
+        "keychain: {SYSTEM_KEYCHAIN}\nservice: {}\naccount: {account}\n",
         plane.service()
     )
 }
@@ -628,6 +666,80 @@ mod tests {
         );
         assert!(parse_pointer(&good(plane), plane).is_ok());
         assert!(parse_pointer(&good(KeychainPlane::Graph), plane).is_err());
+    }
+
+    #[test]
+    fn maknaeds_pointer_may_name_either_of_its_two_items_and_no_other_plane_has_two() {
+        let plane = KeychainPlane::Daemon;
+        assert_eq!(
+            plane.pointer_accounts(),
+            &[KEYCHAIN_ACCOUNT, DAEMON_ACCOUNT_ALTERNATE][..]
+        );
+        for account in plane.pointer_accounts() {
+            let doc = maknae_config::load_str(&pointer_document_for(plane, account)).unwrap();
+            assert_eq!(
+                parse_pointer(&doc, plane).unwrap(),
+                KeychainItem {
+                    service: "io.maknae.maknaed",
+                    account,
+                }
+            );
+        }
+        assert_eq!(
+            pointer_document(plane),
+            pointer_document_for(plane, KEYCHAIN_ACCOUNT)
+        );
+        for other in [
+            KeychainPlane::Egress,
+            KeychainPlane::Graph,
+            KeychainPlane::EgressIdentity,
+            KeychainPlane::ProxyIdentity,
+            KeychainPlane::Issuer,
+            KeychainPlane::RootCa,
+            KeychainPlane::ClientIssuer,
+        ] {
+            assert_eq!(
+                other.pointer_accounts(),
+                &[KEYCHAIN_ACCOUNT][..],
+                "{other:?}"
+            );
+            let alternate = format!(
+                "keychain: {SYSTEM_KEYCHAIN}\nservice: {}\naccount: {DAEMON_ACCOUNT_ALTERNATE}\n",
+                other.service()
+            );
+            let doc = maknae_config::load_str(&alternate).unwrap();
+            assert!(parse_pointer(&doc, other).is_err(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_daemon_item_is_the_kernels_own_and_its_pointer_is_under_private() {
+        let plane = KeychainPlane::Daemon;
+        assert_eq!(
+            (
+                plane.service(),
+                plane.account_name(),
+                plane.pointer_file(),
+                plane.accounts()
+            ),
+            (
+                "io.maknae.maknaed",
+                "_maknae",
+                "maknaed-secret-id.keychain",
+                &[KEYCHAIN_ACCOUNT][..]
+            )
+        );
+        assert_eq!(
+            daemon_keychain_pointer(std::path::Path::new("/etc/maknae")),
+            std::path::PathBuf::from("/etc/maknae/private/maknaed-secret-id.keychain")
+        );
+        assert!(parse_pointer(&good(plane), plane).is_ok());
+        for other in [KeychainPlane::Graph, KeychainPlane::Issuer] {
+            assert!(parse_pointer(&good(other), plane).is_err());
+            assert!(parse_pointer(&good(plane), other).is_err());
+        }
+        assert!(gate(992, Some(992), plane).is_ok());
+        assert!(gate(0, Some(992), plane).is_err());
     }
 
     #[test]

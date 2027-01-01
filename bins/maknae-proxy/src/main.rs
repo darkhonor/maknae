@@ -29,9 +29,8 @@ fn main() {
             )),
         }
     }
-    if let Err(e) = maknae_crypto::init() {
-        fail(maknae_vault::crypto_refusal_message(&e));
-    }
+    let settings = maknae_vault::init_crypto(Path::new(maknae_vault::HOST_EXTERNAL_PATH))
+        .unwrap_or_else(|e| fail(e));
     let file = maknae_config::load_proxy_file(&path).unwrap_or_else(|e| fail(e));
     let dir = path
         .parent()
@@ -102,6 +101,7 @@ fn main() {
             0,
             Path::new("/"),
             credentials_dir.as_deref(),
+            settings.internal,
         )
         .unwrap_or_else(|e| fail(e));
         let started = control::listening(&plane, socket, &journal);
@@ -138,7 +138,7 @@ mod tests {
             "maknae_vault::scrub_with(|k| ",
             "std::env::remove_var(k))"
         ));
-        let crypto = at(concat!("maknae_crypto::init", "()"));
+        let crypto = at(concat!("maknae_vault::init_crypto", "(Path::new("));
         let file = at(concat!("maknae_config::load_proxy_file", "(&path)"));
         let plane_file = at(concat!("maknae_config::load_proxy_plane", "(&dir.join("));
         let kernel = at(concat!(

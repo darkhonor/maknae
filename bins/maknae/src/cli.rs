@@ -930,14 +930,13 @@ fn absolute_path(path: PathBuf) -> Result<String, String> {
         .map_err(|_| "path is not valid UTF-8".into())
 }
 
-/// The FIPS provider installed, then the CLI's document and its transport section.
+/// The CLI's document, then the FIPS provider installed, then the transport section.
 pub(crate) fn cli_config() -> Result<(PathBuf, Document, TransportConfig), String> {
-    maknae_vault::init_crypto(Path::new(maknae_vault::HOST_EXTERNAL_PATH))?;
-
     let dir = resolve_config_dir();
 
     // Loaded once with every section registered, never again under a narrower registry.
     let document = load_config(&dir, &cli_config_specs()).map_err(|e| e.to_string())?;
+    maknae_vault::init_crypto(Path::new(maknae_vault::HOST_EXTERNAL_PATH))?;
     let transport =
         transport_from_section(document.section(TRANSPORT_SECTION)).map_err(|e| e.to_string())?;
     Ok((dir, document, transport))
@@ -945,17 +944,25 @@ pub(crate) fn cli_config() -> Result<(PathBuf, Document, TransportConfig), Strin
 
 /// The host's public issuer as trust, and the kernel's name in the CLI's trust domain.
 pub(crate) fn kernel_trust(document: &Document) -> Result<(Arc<ControlTrust>, SanRule), String> {
-    trust_from(document, maknae_vault::read_public_issuer)
+    let copy = Path::new(maknae_vault::HOST_EXTERNAL_PATH);
+    let settings =
+        maknae_vault::load_settings(copy).map_err(|e| format!("{}: {e}", copy.display()))?;
+    trust_from(
+        document,
+        maknae_vault::read_public_issuer,
+        settings.internal,
+    )
 }
 
 fn trust_from(
     document: &Document,
     issuer: impl FnOnce() -> Result<CaBundle, VaultError>,
+    internal: maknae_crypto::Internal,
 ) -> Result<(Arc<ControlTrust>, SanRule), String> {
     let deployment_id = maknae_vault::deployment_id_of(document).map_err(|e| e.to_string())?;
     let issuer = issuer().map_err(|e| e.to_string())?;
-    let trust =
-        ControlTrust::from_pin(&issuer, maknae_vault::Crl::none()).map_err(|e| e.to_string())?;
+    let trust = ControlTrust::from_pin(&issuer, maknae_vault::Crl::none(), internal)
+        .map_err(|e| e.to_string())?;
     let kernel = SanRule::for_plane(maknae_vault::Plane::Kernel, &deployment_id);
     Ok((trust, kernel))
 }
@@ -1245,6 +1252,13 @@ fn status_lines(s: &maknae_proto::StatusView) -> Vec<String> {
             match s.external.is_empty() {
                 true => "not reported".to_string(),
                 false => terminal_safe(&s.external.join(" ")),
+            }
+        ),
+        format!(
+            "internal_at_start     {}",
+            match s.internal.is_empty() {
+                true => "not reported".to_string(),
+                false => terminal_safe(&s.internal.join(" ")),
             }
         ),
     ];
@@ -2931,7 +2945,7 @@ mod tests {
             std::fs::write(
                 &yaml,
                 format!(
-                    "core:\n  deployment_id: d\nvault:\n  addr: https://127.0.0.1:1\ntransport:\n  socket_path: {}\n",
+                    "core:\n  deployment_id: d\nvault:\n  url: https://127.0.0.1:1\ntransport:\n  socket_path: {}\n",
                     socket.display()
                 ),
             )
@@ -3006,8 +3020,35 @@ mod tests {
         }
 
         fn trust(&self, document: &Document) -> Result<(Arc<ControlTrust>, SanRule), String> {
-            trust_from(document, || Ok(self.ca.pin()))
+            trust_from(
+                document,
+                || Ok(self.ca.pin()),
+                maknae_crypto::Internal::default(),
+            )
         }
+    }
+
+    #[tokio::test]
+    async fn the_cli_anchors_under_the_setting_it_is_given() {
+        let kernel = StandIn::new("anchor-setting");
+        let (_, document, _) = kernel.config().unwrap();
+        let anchor =
+            maknae_vault::test_pki::TestCa::root_on(&maknae_crypto::rcgen::PKCS_ECDSA_P384_SHA384);
+        let outside = maknae_crypto::Internal {
+            own_ca: false,
+            ..maknae_crypto::Internal::default()
+        };
+        assert!(trust_from(&document, || Ok(anchor.pin()), outside).is_ok());
+        assert_eq!(
+            trust_from(
+                &document,
+                || Ok(anchor.pin()),
+                maknae_crypto::Internal::default()
+            )
+            .err()
+            .unwrap(),
+            maknae_vault::VaultError::ControlAnchor("ecdsa-p384-sha384".into()).to_string()
+        );
     }
 
     impl Drop for StandIn {
@@ -3636,7 +3677,7 @@ mod tests {
         "enroll",
         "--vault-ca",
         "/tmp/ca.crt",
-        "--vault-addr",
+        "--vault-url",
         "https://v.example:8200",
         "--deployment-id",
         "dev-01",
@@ -3648,11 +3689,11 @@ mod tests {
         match cli.command.unwrap() {
             Command::Enroll(args) => {
                 assert_eq!(args.vault_ca, Some(std::path::PathBuf::from("/tmp/ca.crt")));
-                assert_eq!(args.vault_addr.as_deref(), Some("https://v.example:8200"));
+                assert_eq!(args.vault_url.as_deref(), Some("https://v.example:8200"));
                 assert_eq!(args.deployment_id.as_deref(), Some("dev-01"));
-                assert_eq!(args.userpass_mount, "maknae-userpass");
-                assert_eq!(args.kv_mount, "maknae-kv");
-                assert_eq!(args.user_prefix, "maknae/users");
+                assert_eq!(args.userpass_mount, None);
+                assert_eq!(args.kv_mount, None);
+                assert_eq!(args.user_prefix, None);
                 assert!(!args.rotate);
                 assert!(!args.rotate_seal_key);
                 assert!(!args.verbose);
@@ -3746,7 +3787,7 @@ mod tests {
                         (Some("openai"), Some(128_000))
                     );
                     assert!(!a.refresh_access);
-                    assert_eq!(a.approle_mount, "maknae-agent-approle");
+                    assert_eq!(a.approle_mount, None);
                     assert!(!a.rotate);
                     assert_eq!(a.token_file, None);
                 }
@@ -3847,7 +3888,7 @@ mod tests {
             "enroll",
             "--vault-ca",
             "/x",
-            "--vault-addr",
+            "--vault-url",
             "https://v:8200",
             "--deployment-id",
             "d",
@@ -3856,7 +3897,7 @@ mod tests {
         match h.command.unwrap() {
             Command::Enroll(args) => {
                 assert!(args.sub.is_none());
-                assert_eq!(args.vault_addr.as_deref(), Some("https://v:8200"));
+                assert_eq!(args.vault_url.as_deref(), Some("https://v:8200"));
                 assert_eq!(args.deployment_id.as_deref(), Some("d"));
             }
             other => panic!("expected Command::Enroll, got {other:?}"),
@@ -3864,7 +3905,7 @@ mod tests {
         assert!(parse(&[
             "maknae",
             "enroll",
-            "--vault-addr",
+            "--vault-url",
             "https://v:8200",
             "--deployment-id",
             "d"
@@ -3884,7 +3925,7 @@ mod tests {
             "enroll",
             "--vault-ca",
             "/x",
-            "--vault-addr",
+            "--vault-url",
             "https://v:8200"
         ])
         .is_err());
@@ -3917,7 +3958,7 @@ mod tests {
         assert!(Cli::try_parse_from([
             "maknae",
             "enroll",
-            "--vault-addr",
+            "--vault-url",
             "https://v.example:8200",
             "--deployment-id",
             "dev-01",
@@ -3926,7 +3967,7 @@ mod tests {
     }
 
     #[test]
-    fn enroll_missing_vault_addr_is_refused() {
+    fn enroll_missing_vault_url_is_refused() {
         assert!(Cli::try_parse_from([
             "maknae",
             "enroll",
@@ -3945,7 +3986,7 @@ mod tests {
             "enroll",
             "--vault-ca",
             "/tmp/ca.crt",
-            "--vault-addr",
+            "--vault-url",
             "https://v.example:8200",
         ])
         .is_err());
@@ -3968,9 +4009,9 @@ mod tests {
         let cli = Cli::try_parse_from(argv).expect("parses");
         match cli.command.unwrap() {
             Command::Enroll(args) => {
-                assert_eq!(args.userpass_mount, "corp-userpass");
-                assert_eq!(args.kv_mount, "corp-kv");
-                assert_eq!(args.user_prefix, "corp/users");
+                assert_eq!(args.userpass_mount.as_deref(), Some("corp-userpass"));
+                assert_eq!(args.kv_mount.as_deref(), Some("corp-kv"));
+                assert_eq!(args.user_prefix.as_deref(), Some("corp/users"));
                 assert!(args.rotate);
                 assert!(args.rotate_seal_key);
                 assert!(args.verbose);
@@ -4047,6 +4088,7 @@ mod tests {
             incidents: 0,
             notices: 0,
             external: vec![],
+            internal: vec![],
         };
         let base = status_lines(&s);
         assert_eq!(
@@ -4058,9 +4100,17 @@ mod tests {
         reported.plane_key = Some("ml-dsa-87".into());
         assert!(status_lines(&reported).contains(&"plane_key             ml-dsa-87".to_string()));
         assert!(base.contains(&"external_at_start     not reported".to_string()));
+        assert!(base.contains(&"internal_at_start     not reported".to_string()));
         reported.external = vec![
+            "ca=maknae".into(),
             "profile=fips1403".into(),
             "refuse_256_bit_curves=true".into(),
+        ];
+        reported.internal = vec![
+            "ca=vault".into(),
+            "profile=preferred".into(),
+            "refuse_256_bit_curves=true".into(),
+            "warning=the internal profile is preferred, weaker than cnsa2\u{1b}[2J".into(),
         ];
         let lines = status_lines(&reported);
         let at = lines
@@ -4069,7 +4119,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             lines[at + 1],
-            "external_at_start     profile=fips1403 refuse_256_bit_curves=true"
+            "external_at_start     ca=maknae profile=fips1403 refuse_256_bit_curves=true"
+        );
+        assert_eq!(
+            lines[at + 2],
+            "internal_at_start     ca=vault profile=preferred refuse_256_bit_curves=true \
+             warning=the internal profile is preferred, weaker than cnsa2\\u{1b}[2J"
         );
         assert!(!base.iter().any(|l| l.starts_with("identity problem")));
         s.identity_problem_counts = vec!["unbound_conflict=0".into(), "released=0".into()];
@@ -4502,7 +4557,7 @@ mod tests {
         let d = cfg_dir(
             "combined",
             "core:\n  deployment_id: dev-01\n\
-             vault:\n  addr: https://v.example:8200\n\
+             vault:\n  url: https://v.example:8200\n\
              transport:\n  socket_path: /run/maknae/maknaed.sock\n",
         );
         let doc = load_config(&d.0, &cli_config_specs()).expect("combined CLI config loads");
@@ -4515,16 +4570,16 @@ mod tests {
         );
         let vc = maknae_vault::vault_config_from_document(&doc)
             .expect("vault parses from the shared document");
-        assert_eq!(vc.addr, "https://v.example:8200");
+        assert_eq!(vc.url, "https://v.example:8200");
     }
 
     #[cfg(unix)]
     #[test]
-    fn the_cli_reads_vault_user_auth_beside_addr() {
+    fn the_cli_reads_vault_auth_beside_url() {
         let d = cfg_dir(
             "vault-user-auth",
             "core:\n  deployment_id: dev-01\n\
-             vault:\n  addr: https://v.example:8200\n  user_auth:\n    type: userpass\n    mount: corp-userpass\n",
+             vault:\n  url: https://v.example:8200\n  auth:\n    type: userpass\n    mount: corp-userpass\n",
         );
         let doc = load_config(&d.0, &cli_config_specs()).expect("loads");
         let vc = maknae_vault::vault_config_from_document(&doc).expect("parses");
@@ -4539,7 +4594,7 @@ mod tests {
         let d = cfg_dir(
             "bogus",
             "core:\n  deployment_id: dev-01\n\
-             vault:\n  addr: https://v.example:8200\n\
+             vault:\n  url: https://v.example:8200\n\
              transport:\n  socket_path: /run/maknae/maknaed.sock\n\
              mystery:\n  a: 1\n",
         );
@@ -4555,7 +4610,7 @@ mod tests {
         let d = cfg_dir(
             "user-provider",
             "core:\n  deployment_id: dev-01\n\
-             vault:\n  addr: https://v.example:8200\n\
+             vault:\n  url: https://v.example:8200\n\
              provider:\n  context_tokens: 128000\n",
         );
         match load_config(&d.0, &cli_config_specs()) {
@@ -4627,7 +4682,7 @@ mod tests {
             "pending",
             "restart",
             &h,
-            &["vault.addr: <value changed>", "principal.uid: 1000 -> 1001"],
+            &["vault.url: <value changed>", "principal.uid: 1000 -> 1001"],
         );
         assert_eq!(
             baseline_lines(&v),
@@ -4636,7 +4691,7 @@ mod tests {
                 "source     root-file".into(),
                 "apply      restart".into(),
                 format!("hash       {h}"),
-                "  vault.addr: <value changed>".into(),
+                "  vault.url: <value changed>".into(),
                 "  principal.uid: 1000 -> 1001".into(),
                 format!("accept with: maknae baseline-accept {h}"),
             ]
@@ -4711,7 +4766,7 @@ mod tests {
                     "accepted",
                     "restart",
                     "",
-                    &["vault.addr: https://v:8200 -> https://w:8200"]
+                    &["vault.url: https://v:8200 -> https://w:8200"]
                 )
             ),
             Ok(format!(
@@ -4911,6 +4966,7 @@ mod tests {
             incidents: 0,
             notices: 0,
             external: vec![],
+            internal: vec![],
         };
         let lines = status_lines(&s);
         assert_eq!(
@@ -5191,6 +5247,7 @@ mod tests {
             incidents: 0,
             notices: 0,
             external: vec![],
+            internal: vec![],
         };
         let base = status_lines(&s);
         s.control = control;
@@ -5235,6 +5292,7 @@ mod tests {
             incidents: 0,
             notices: 0,
             external: vec![],
+            internal: vec![],
         };
         let base = status_lines(&s);
         s.liveness = liveness;
@@ -5783,6 +5841,7 @@ mod tests {
             incidents,
             notices,
             external: vec![],
+            internal: vec![],
         }
     }
 

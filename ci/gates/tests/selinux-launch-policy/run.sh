@@ -110,7 +110,7 @@ for H in maknae_launch_t maknae_launch_user_t $runners; do
 done
 for p in open read search getattr; do has maknaed_t maknae_launch_etc_t dir "$p"; done
 for p in read open getattr; do has maknaed_t maknae_launch_etc_t file "$p"; done
-for d in maknaed_t maknae_egress_t maknae_agentd_t staff_t user_t; do
+for d in maknaed_t maknae_egress_t maknae_agentd_t maknae_proxy_t maknae_launch_t maknae_launch_user_t $runners staff_t user_t; do
   for p in open read search getattr; do has "$d" maknae_external_t dir "$p"; done
   for p in read open getattr; do has "$d" maknae_external_t file "$p"; done
 done
@@ -579,8 +579,8 @@ for H in maknae_tool_t maknae_tool_relay_t; do
 done
 for p in search read; do has maknae_proxy_t maknae_proxy_etc_t dir "$p"; done
 has maknae_proxy_t maknae_proxy_etc_t file read
-never maknaed_t maknae_vault_port_t tcp_socket name_connect
-for H in maknae_egress_t maknae_agentd_t; do has "$H" maknae_vault_port_t tcp_socket name_connect; done
+for port in maknae_proxy_port_t maknae_relay_port_t; do never maknaed_t "$port" tcp_socket name_connect; done
+for H in maknaed_t maknae_egress_t maknae_agentd_t; do has "$H" maknae_vault_port_t tcp_socket name_connect; done
 for p in accept read write; do has maknae_proxy_t init_t unix_stream_socket "$p"; done
 has maknaed_t maknae_proxy_t unix_stream_socket connectto
 has maknaed_t maknae_proxy_etc_t dir search

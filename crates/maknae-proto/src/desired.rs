@@ -19,7 +19,7 @@ const STANDING_DOWN_ENVELOPE: usize = 54;
 pub const STANDING_DOWN_MAX: usize =
     MEMBER_STOPPED_MAX * STOPPED_ENTRY_MAX + STANDING_DOWN_ENVELOPE;
 pub const STANDING_UP_MAX: usize = 135;
-/// The most of the CA's revocation list one [`CrlPart`] carries.
+/// The most of the kernel's revocation list one [`CrlPart`] carries.
 pub const CRL_PART_MAX: usize = 8 * 1024;
 
 fn checked_agent_id<E: de::Error>(id: String) -> Result<String, E> {
@@ -235,7 +235,7 @@ fn part_bytes<'de, D: Deserializer<'de>>(d: D) -> Result<Bytes, D::Error> {
 
 const CRL_PART_OVER: &str = "a CRL part over its bound";
 
-/// One part of the CA's revocation list: parts 0 to the one marked `last`, in order, are the
+/// One part of the kernel's revocation list: parts 0 to the one marked `last`, in order, are the
 /// whole list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -247,14 +247,14 @@ pub struct CrlPart {
 }
 
 impl CrlPart {
-    /// Part `index` of the list `der`, or `None` past its end.
-    pub fn of(der: &[u8], index: u32) -> Option<Self> {
+    /// Part `index` of `list`, or `None` past its end.
+    pub fn of(list: &[u8], index: u32) -> Option<Self> {
         let at = usize::try_from(index).ok()?.checked_mul(CRL_PART_MAX)?;
-        let end = der.len().min(at.checked_add(CRL_PART_MAX)?);
-        let bytes = der.get(at..end).filter(|b| !b.is_empty())?;
+        let end = list.len().min(at.checked_add(CRL_PART_MAX)?);
+        let bytes = list.get(at..end).filter(|b| !b.is_empty())?;
         Some(Self {
             index,
-            last: end == der.len(),
+            last: end == list.len(),
             bytes: Bytes::new(bytes.to_vec().into()),
         })
     }

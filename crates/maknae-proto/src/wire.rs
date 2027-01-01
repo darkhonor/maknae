@@ -961,6 +961,7 @@ impl Whole for WhoamiView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(clippy::large_enum_variant)]
 pub enum Payload {
     Pong,
     Whoami(WhoamiView),
@@ -1568,10 +1569,14 @@ pub struct StatusView {
     pub incidents: u64,
     #[serde(default)]
     pub notices: u64,
-    /// The outgoing-connection setting as `maknaed` read it at its start:
-    /// `profile=<name>` and `refuse_256_bit_curves=<bool>`.
+    /// The clients' side of `tls` as `maknaed` started under it: `ca=<name>`, `profile=<name>`
+    /// and `refuse_256_bit_curves=<bool>`.
     #[serde(default)]
     pub external: Vec<String>,
+    /// The control plane's side of `tls` as `maknaed` started under it: the same three lines, and
+    /// `warning=<text>` under a profile weaker than `cnsa2`.
+    #[serde(default)]
+    pub internal: Vec<String>,
 }
 
 impl Whole for StatusView {
@@ -1594,6 +1599,7 @@ impl Whole for StatusView {
             incidents,
             notices,
             external,
+            internal,
         }) = None::<&Self>
         {
             // The daemon's own version; an operator debugging needs it and any peer that
@@ -1636,9 +1642,10 @@ impl Whole for StatusView {
             // How many are open, never an id, agent or task (#775).
             let _: &&u64 = &incidents;
             let _: &&u64 = &notices;
-            // The admin's outgoing TLS profile and curve refusal, from a file every account
-            // can read.
+            // Each side's CA, profile and curve refusal; the same values a file every account
+            // can read holds.
             let _: &&Vec<String> = &external;
+            let _: &&Vec<String> = &internal;
         }
     };
 }
@@ -2423,6 +2430,7 @@ mod tests {
                 incidents: 0,
                 notices: 0,
                 external: vec![],
+                internal: vec![],
             })),
             None,
         )
@@ -4634,6 +4642,43 @@ mod tests {
         assert_eq!(old.listener, "l");
         let again: StatusView = ciborium::from_reader(new.as_slice()).unwrap();
         assert_eq!(again.external, external);
+    }
+
+    #[test]
+    fn an_old_kernels_status_decodes_with_no_internal_lines() {
+        let mut old = Vec::new();
+        ciborium::into_writer(
+            &OldStatusView {
+                version: "v".into(),
+                protocol_version: 1,
+                listener: "l".into(),
+                authz_backend: "b".into(),
+                classification_policy: "US".into(),
+            },
+            &mut old,
+        )
+        .unwrap();
+        let back: StatusView = ciborium::from_reader(old.as_slice()).unwrap();
+        assert!(back.internal.is_empty());
+        let internal = vec![
+            "ca=vault".to_string(),
+            "profile=preferred".into(),
+            "refuse_256_bit_curves=true".into(),
+            "warning=the internal profile is preferred, weaker than cnsa2".into(),
+        ];
+        let mut new = Vec::new();
+        ciborium::into_writer(
+            &StatusView {
+                internal: internal.clone(),
+                ..back
+            },
+            &mut new,
+        )
+        .unwrap();
+        let old: OldStatusView = ciborium::from_reader(new.as_slice()).unwrap();
+        assert_eq!(old.listener, "l");
+        let again: StatusView = ciborium::from_reader(new.as_slice()).unwrap();
+        assert_eq!(again.internal, internal);
     }
 
     mod class_tests {

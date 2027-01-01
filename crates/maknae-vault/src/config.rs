@@ -44,10 +44,10 @@ pub struct UserAuth {
 
 fn mount_refusal(mount: &str) -> Option<String> {
     if let Err(why) = maknae_config::mount_path_is_acceptable(mount) {
-        return Some(format!("vault.user_auth.mount {why}"));
+        return Some(format!("vault.auth.mount {why}"));
     }
     if !crate::api_shape::url_path_is_safe(mount) {
-        return Some("vault.user_auth.mount has a character outside [A-Za-z0-9._/-]".into());
+        return Some("vault.auth.mount has a character outside [A-Za-z0-9._/-]".into());
     }
     None
 }
@@ -100,27 +100,20 @@ pub fn user_auth_from_value(user_auth: Option<&Value>) -> Result<UserAuth, Vault
     };
     let Value::Map(entries) = value else {
         return Err(VaultError::ConfigShape {
-            key: "vault.user_auth",
+            key: "vault.auth",
             want: "a map",
         });
     };
-    maknae_config::reject_unknown_keys("vault.user_auth", entries, &USER_AUTH_KEYS)?;
-    let method = str_entry(entries, "type", "vault.user_auth.type")?
-        .ok_or(VaultError::MissingKey("vault.user_auth.type"))?;
-    let mount =
-        str_entry(entries, "mount", "vault.user_auth.mount")?.unwrap_or(DEFAULT_USERPASS_MOUNT);
+    maknae_config::reject_unknown_keys("vault.auth", entries, &USER_AUTH_KEYS)?;
+    let method = str_entry(entries, "type", "vault.auth.type")?
+        .ok_or(VaultError::MissingKey("vault.auth.type"))?;
+    let mount = str_entry(entries, "mount", "vault.auth.mount")?.unwrap_or(DEFAULT_USERPASS_MOUNT);
     UserAuth::new(UserAuthMethod::parse(method)?, mount)
 }
 
 /// #210: the keys this section's parser reads — the closed vocabulary, held
-/// EQUAL to `VaultConfig`'s fields by a test below.
-pub(crate) const VAULT_KEYS: [&str; 5] = [
-    "addr",
-    "deployment_id",
-    "user_auth",
-    "kv_mount",
-    "user_prefix",
-];
+/// to `VaultConfig`'s fields by a test below.
+pub(crate) const VAULT_KEYS: [&str; 4] = ["url", "auth", "kv_mount", "user_prefix"];
 
 /// Vault's own messages for a refused request. vaultrs's `Display` for `APIError` carries
 /// only the status code, so the messages are read from the variant.
@@ -171,7 +164,7 @@ fn chain_part(e: &(dyn std::error::Error + 'static)) -> String {
 
 /// The non-sensitive Vault settings.
 pub struct VaultConfig {
-    pub addr: String,
+    pub url: String,
     pub deployment_id: String,
     pub user_auth: UserAuthConfig,
     pub kv_mount: Option<String>,
@@ -273,25 +266,25 @@ pub fn validate_deployment_id(id: &str) -> Result<(), VaultError> {
     }
 }
 
-/// `vault.addr` must be a well-formed `https://` URL. A plaintext `http://` addr
+/// `vault.url` must be a well-formed `https://` URL. A plaintext `http://` url
 /// would send the SecretID / Vault token in the clear (the CA cert
 /// cannot protect a non-TLS connection), and a malformed URL would panic vaultrs's
 /// builder — both rejected fail-closed here.
-pub fn validate_vault_addr(addr: &str) -> Result<(), VaultError> {
+pub fn validate_vault_url(url: &str) -> Result<(), VaultError> {
     // `url` requires a non-empty host for the special `https` scheme — verified
     // empirically: "https://", "https://:8200", and "https://user@:9" all fail to parse
     // with "empty host". So once parse succeeds AND the scheme is https, a host is
     // guaranteed; a separate empty-host branch would be unreachable (and untestable).
-    let url = url::Url::parse(addr)
-        .map_err(|e| VaultError::InvalidAddr(format!("the Vault address is not a URL: {e}")))?;
-    if url.scheme() != "https" {
-        return Err(VaultError::InvalidAddr(format!(
+    let parsed = url::Url::parse(url)
+        .map_err(|e| VaultError::InvalidUrl(format!("the Vault address is not a URL: {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(VaultError::InvalidUrl(format!(
             "scheme must be https (got {:?}) — plaintext would disclose credentials",
-            url.scheme()
+            parsed.scheme()
         )));
     }
-    if addr.contains('@') {
-        return Err(VaultError::InvalidAddr(
+    if url.contains('@') {
+        return Err(VaultError::InvalidUrl(
             "the Vault address must not carry userinfo".into(),
         ));
     }
@@ -326,18 +319,12 @@ pub fn vault_config_from_document(doc: &Document) -> Result<VaultConfig, VaultEr
     if let maknae_config::Value::Map(entries) = vault {
         maknae_config::reject_unknown_keys(VAULT_SECTION, entries, &VAULT_KEYS)?;
     }
-    let addr = get_str(vault, "addr")
-        .ok_or(VaultError::MissingKey("vault.addr"))?
+    let url = get_str(vault, "url")
+        .ok_or(VaultError::MissingKey("vault.url"))?
         .to_string();
-    validate_vault_addr(&addr)?;
-    let deployment_id = doc
-        .section("core")
-        .and_then(|c| get_str(c, "deployment_id"))
-        .or_else(|| get_str(vault, "deployment_id"))
-        .ok_or(VaultError::MissingKey("deployment_id"))?
-        .to_string();
-    validate_deployment_id(&deployment_id)?;
-    let user_auth = UserAuthConfig::from(&user_auth_from_value(get_value(vault, "user_auth"))?);
+    validate_vault_url(&url)?;
+    let deployment_id = deployment_id_of(doc)?;
+    let user_auth = UserAuthConfig::from(&user_auth_from_value(get_value(vault, "auth"))?);
     let kv_mount = kv_location(
         vault,
         "kv_mount",
@@ -351,7 +338,7 @@ pub fn vault_config_from_document(doc: &Document) -> Result<VaultConfig, VaultEr
         VaultError::InvalidKeyVaultPath,
     )?;
     Ok(VaultConfig {
-        addr,
+        url,
         deployment_id,
         user_auth,
         kv_mount,
@@ -443,35 +430,35 @@ mod tests {
     }
 
     #[test]
-    fn validate_vault_addr_guard() {
-        assert!(validate_vault_addr("https://v.example:8200").is_ok());
+    fn validate_vault_url_guard() {
+        assert!(validate_vault_url("https://v.example:8200").is_ok());
         for bad in [
             "https://u:SENTINEL839@v.example:8200",
             "http://u:SENTINEL839@v.example:8200",
             "not a url SENTINEL839",
         ] {
-            let err = validate_vault_addr(bad).unwrap_err().to_string();
+            let err = validate_vault_url(bad).unwrap_err().to_string();
             assert!(!err.contains("SENTINEL839"), "{err}");
         }
         // Plaintext http:// — would disclose the SecretID / Vault token.
         assert!(matches!(
-            validate_vault_addr("http://v.example:8200"),
-            Err(VaultError::InvalidAddr(_))
+            validate_vault_url("http://v.example:8200"),
+            Err(VaultError::InvalidUrl(_))
         ));
         // Any non-https scheme is refused.
         assert!(matches!(
-            validate_vault_addr("ftp://v.example"),
-            Err(VaultError::InvalidAddr(_))
+            validate_vault_url("ftp://v.example"),
+            Err(VaultError::InvalidUrl(_))
         ));
         // Malformed URL fails closed (would otherwise panic vaultrs's builder).
         assert!(matches!(
-            validate_vault_addr("not a url"),
-            Err(VaultError::InvalidAddr(_))
+            validate_vault_url("not a url"),
+            Err(VaultError::InvalidUrl(_))
         ));
         // Empty-host https fails at parse (url guarantees a host for the https scheme).
         assert!(matches!(
-            validate_vault_addr("https://:8200"),
-            Err(VaultError::InvalidAddr(_))
+            validate_vault_url("https://:8200"),
+            Err(VaultError::InvalidUrl(_))
         ));
     }
 
@@ -548,14 +535,14 @@ mod tests {
     }
 
     #[test]
-    fn loads_addr_and_deployment_id_from_core() {
+    fn loads_url_and_deployment_id_from_core() {
         let d = TempDir::new("core");
         d.write(
             "maknae.yaml",
-            "vault:\n  addr: https://v.example:8200\ncore:\n  deployment_id: dev-01\n",
+            "vault:\n  url: https://v.example:8200\ncore:\n  deployment_id: dev-01\n",
         );
         let c = load(&d.0).unwrap();
-        assert_eq!(c.addr, "https://v.example:8200");
+        assert_eq!(c.url, "https://v.example:8200");
         assert_eq!(c.deployment_id, "dev-01");
     }
 
@@ -583,7 +570,7 @@ mod tests {
         ));
         d.write(
             "maknae.yaml",
-            "vault:\n  addr: https://v.example:8200\n  deployment_id: dev-02\n",
+            "vault:\n  url: https://v.example:8200\n  deployment_id: dev-02\n",
         );
         assert!(matches!(
             deployment_id_in(&d.0),
@@ -597,32 +584,75 @@ mod tests {
     }
 
     #[test]
-    fn deployment_id_falls_back_to_vault_section() {
-        let d = TempDir::new("fallback");
-        d.write(
-            "maknae.yaml",
-            "vault:\n  addr: https://v.example:8200\n  deployment_id: dev-02\n",
-        );
-        assert_eq!(load(&d.0).unwrap().deployment_id, "dev-02");
+    fn an_old_spelling_is_refused_as_an_unknown_key() {
+        for (tag, block, old) in [
+            (
+                "old-user-auth",
+                "  user_auth:\n    type: userpass\n",
+                "user_auth",
+            ),
+            (
+                "old-deployment-id",
+                "  deployment_id: dev-02\n",
+                "deployment_id",
+            ),
+        ] {
+            let d = TempDir::new(tag);
+            d.write(
+                "maknae.yaml",
+                &format!(
+                    "core:\n  deployment_id: dev-01\nvault:\n  url: https://v.example:8200\n{block}"
+                ),
+            );
+            match load(&d.0) {
+                Err(VaultError::Config(maknae_config::ConfigError::UnknownKey {
+                    section,
+                    key,
+                })) => {
+                    assert_eq!((section.as_str(), key.as_str()), (VAULT_SECTION, old));
+                }
+                Err(e) => panic!("{old}: expected Err(Config(UnknownKey)), got Err({e:?})"),
+                Ok(_) => panic!("{old} was accepted"),
+            }
+        }
     }
 
     #[test]
-    fn missing_addr_fails_closed() {
+    fn the_old_address_key_is_refused_as_unknown() {
+        let d = TempDir::new("oldaddr");
+        d.write(
+            "maknae.yaml",
+            "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n",
+        );
+        match load(&d.0) {
+            Err(VaultError::Config(maknae_config::ConfigError::UnknownKey { section, key })) => {
+                assert_eq!((section.as_str(), key.as_str()), (VAULT_SECTION, "addr"));
+            }
+            Err(e) => panic!("expected Err(Config(UnknownKey)), got Err({e:?})"),
+            Ok(_) => panic!("the old key `addr` was accepted"),
+        }
+    }
+
+    #[test]
+    fn missing_url_fails_closed() {
         let d = TempDir::new("noaddr");
-        d.write("maknae.yaml", "vault:\n  deployment_id: dev-01\n");
+        d.write(
+            "maknae.yaml",
+            "core:\n  deployment_id: dev-01\nvault:\n  kv_mount: maknae-kv\n",
+        );
         assert!(matches!(
             load(&d.0),
-            Err(VaultError::MissingKey("vault.addr"))
+            Err(VaultError::MissingKey("vault.url"))
         ));
     }
 
     #[test]
     fn missing_deployment_id_fails_closed() {
         let d = TempDir::new("noid");
-        d.write("maknae.yaml", "vault:\n  addr: https://v.example:8200\n");
+        d.write("maknae.yaml", "vault:\n  url: https://v.example:8200\n");
         assert!(matches!(
             load(&d.0),
-            Err(VaultError::MissingKey("deployment_id"))
+            Err(VaultError::MissingKey("core.deployment_id"))
         ));
     }
 
@@ -631,7 +661,7 @@ mod tests {
         let d = TempDir::new("glob");
         d.write(
             "maknae.yaml",
-            "vault:\n  addr: https://v.example:8200\n  deployment_id: \"*\"\n",
+            "core:\n  deployment_id: \"*\"\nvault:\n  url: https://v.example:8200\n",
         );
         assert!(matches!(
             load(&d.0),
@@ -652,7 +682,7 @@ mod tests {
         d.write(
             "maknae.yaml",
             "core:\n  deployment_id: dev-01\n\
-             vault:\n  addr: https://v.example:8200\n\
+             vault:\n  url: https://v.example:8200\n\
              transport:\n  socket_path: /run/maknae/maknaed.sock\n\
              audit:\n  jsonl_path: /var/log/maknae/audit.jsonl\n",
         );
@@ -675,7 +705,7 @@ mod tests {
         )
         .expect("combined config loads with all sections registered");
         let c = vault_config_from_document(&doc).expect("vault parses from the shared document");
-        assert_eq!(c.addr, "https://v.example:8200");
+        assert_eq!(c.url, "https://v.example:8200");
         assert_eq!(c.deployment_id, "dev-01");
     }
 
@@ -706,7 +736,11 @@ mod tests {
                 let (ident, _) = rest.split_once(':').unwrap_or_else(|| {
                     panic!("cannot parse field-shaped line `{l}` — teach the extractor")
                 });
-                Some(ident.to_string())
+                match ident {
+                    "deployment_id" => None,
+                    "user_auth" => Some("auth".to_string()),
+                    other => Some(other.to_string()),
+                }
             })
             .collect();
         let mut from_list: Vec<String> = VAULT_KEYS.iter().map(|k| k.to_string()).collect();
@@ -727,7 +761,7 @@ mod tests {
         let d = TempDir::new("vaultunknown");
         d.write(
             "maknae.yaml",
-            "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n  approle_mnt: x\n",
+            "core:\n  deployment_id: dev-01\nvault:\n  url: https://v.example:8200\n  approle_mnt: x\n",
         );
         let doc = load_config(
             &d.0,
@@ -760,7 +794,7 @@ mod tests {
             d.write(
                 "maknae.yaml",
                 &format!(
-                    "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n  {key}: {value}\n"
+                    "core:\n  deployment_id: dev-01\nvault:\n  url: https://v.example:8200\n  {key}: {value}\n"
                 ),
             );
             match load(&d.0) {
@@ -833,7 +867,7 @@ mod tests {
         assert_eq!(a.mount(), "corp-userpass");
         assert!(matches!(
             user_auth_from_value(Some(&ua_map(&[("mount", ua_str("userpass"))]))),
-            Err(VaultError::MissingKey("vault.user_auth.type"))
+            Err(VaultError::MissingKey("vault.auth.type"))
         ));
     }
 
@@ -864,14 +898,14 @@ mod tests {
         assert!(matches!(
             user_auth_from_value(Some(&ua_str("userpass"))),
             Err(VaultError::ConfigShape {
-                key: "vault.user_auth",
+                key: "vault.auth",
                 want: "a map"
             })
         ));
         assert!(matches!(
             user_auth_from_value(Some(&ua_map(&[("type", Value::Int(5))]))),
             Err(VaultError::ConfigShape {
-                key: "vault.user_auth.type",
+                key: "vault.auth.type",
                 ..
             })
         ));
@@ -881,7 +915,7 @@ mod tests {
                 ("mount", Value::Int(5))
             ]))),
             Err(VaultError::ConfigShape {
-                key: "vault.user_auth.mount",
+                key: "vault.auth.mount",
                 ..
             })
         ));
@@ -904,7 +938,7 @@ mod tests {
                 ("mount", ua_str(bad)),
             ]))) {
                 Err(VaultError::InvalidMount(m)) => {
-                    assert!(m.starts_with("vault.user_auth.mount "), "{bad:?}: {m}")
+                    assert!(m.starts_with("vault.auth.mount "), "{bad:?}: {m}")
                 }
                 Err(e) => panic!("{bad:?}: wrong refusal {e}"),
                 Ok(_) => panic!("{bad:?} must be refused"),
@@ -917,14 +951,11 @@ mod tests {
         let rows: [(&str, Option<&str>); 5] = [
             ("userpass", None),
             ("team/userpass", None),
-            ("", Some("vault.user_auth.mount is empty")),
-            (
-                "a/../b",
-                Some("vault.user_auth.mount has a '.' or '..' segment"),
-            ),
+            ("", Some("vault.auth.mount is empty")),
+            ("a/../b", Some("vault.auth.mount has a '.' or '..' segment")),
             (
                 "a#b",
-                Some("vault.user_auth.mount has a character outside [A-Za-z0-9._/-]"),
+                Some("vault.auth.mount has a character outside [A-Za-z0-9._/-]"),
             ),
         ];
         for (mount, want) in rows {
@@ -944,11 +975,11 @@ mod tests {
     }
 
     #[test]
-    fn vault_user_auth_defaults_to_userpass_on_maknae_userpass() {
+    fn vault_auth_defaults_to_userpass_on_maknae_userpass() {
         let d = TempDir::new("ua-default");
         d.write(
             "maknae.yaml",
-            "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n",
+            "core:\n  deployment_id: dev-01\nvault:\n  url: https://v.example:8200\n",
         );
         let c = load(&d.0).unwrap();
         assert_eq!(
@@ -962,11 +993,11 @@ mod tests {
     }
 
     #[test]
-    fn vault_user_auth_is_read_beside_addr() {
+    fn vault_auth_is_read_beside_url() {
         let d = TempDir::new("ua-read");
         d.write(
             "maknae.yaml",
-            "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n  user_auth:\n    type: userpass\n    mount: corp-userpass\n",
+            "core:\n  deployment_id: dev-01\nvault:\n  url: https://v.example:8200\n  auth:\n    type: userpass\n    mount: corp-userpass\n",
         );
         let c = load(&d.0).unwrap();
         assert_eq!(c.user_auth.mount, "corp-userpass");
@@ -974,21 +1005,18 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_vault_user_auth_refuses_the_whole_vault_config() {
+    fn a_bad_vault_auth_refuses_the_whole_vault_config() {
         let cases: [(&str, &str); 3] = [
-            ("ua-ldap", "  user_auth:\n    type: ldap\n"),
-            (
-                "ua-mount",
-                "  user_auth:\n    type: userpass\n    mount: a#b\n",
-            ),
-            ("ua-scalar", "  user_auth: userpass\n"),
+            ("ua-ldap", "  auth:\n    type: ldap\n"),
+            ("ua-mount", "  auth:\n    type: userpass\n    mount: a#b\n"),
+            ("ua-scalar", "  auth: userpass\n"),
         ];
         let mut got = Vec::new();
         for (tag, block) in cases {
             let d = TempDir::new(tag);
             d.write(
                 "maknae.yaml",
-                &format!("core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n{block}"),
+                &format!("core:\n  deployment_id: dev-01\nvault:\n  url: https://v.example:8200\n{block}"),
             );
             got.push(match load(&d.0) {
                 Err(VaultError::UnknownUserAuth(t)) => format!("unknown {t}"),
@@ -1002,8 +1030,8 @@ mod tests {
             got,
             [
                 "unknown ldap",
-                "vault.user_auth.mount has a character outside [A-Za-z0-9._/-]",
-                "vault.user_auth a map",
+                "vault.auth.mount has a character outside [A-Za-z0-9._/-]",
+                "vault.auth a map",
             ]
         );
     }
@@ -1035,11 +1063,11 @@ mod tests {
     }
 
     #[test]
-    fn the_user_key_location_is_optional_and_read_beside_addr() {
+    fn the_user_key_location_is_optional_and_read_beside_url() {
         let d = TempDir::new("kvloc-absent");
         d.write(
             "maknae.yaml",
-            "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n",
+            "core:\n  deployment_id: dev-01\nvault:\n  url: https://v.example:8200\n",
         );
         let c = load(&d.0).unwrap();
         assert_eq!(c.kv_mount, None);
@@ -1047,7 +1075,7 @@ mod tests {
         let d = TempDir::new("kvloc-present");
         d.write(
             "maknae.yaml",
-            "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n  kv_mount: maknae-kv\n  user_prefix: maknae/users\n",
+            "core:\n  deployment_id: dev-01\nvault:\n  url: https://v.example:8200\n  kv_mount: maknae-kv\n  user_prefix: maknae/users\n",
         );
         let c = load(&d.0).unwrap();
         assert_eq!(c.kv_mount.as_deref(), Some("maknae-kv"));
@@ -1102,7 +1130,7 @@ mod tests {
             d.write(
                 "maknae.yaml",
                 &format!(
-                    "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n{block}"
+                    "core:\n  deployment_id: dev-01\nvault:\n  url: https://v.example:8200\n{block}"
                 ),
             );
             match load(&d.0) {
@@ -1114,7 +1142,7 @@ mod tests {
         d.write(
             "maknae.yaml",
             &format!(
-                "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n  user_prefix: {at}\n"
+                "core:\n  deployment_id: dev-01\nvault:\n  url: https://v.example:8200\n  user_prefix: {at}\n"
             ),
         );
         assert_eq!(

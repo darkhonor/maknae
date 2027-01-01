@@ -365,7 +365,7 @@ enum Event<R, W> {
 /// installed is dropped, once, at its last part. The list held stays.
 pub fn take_part(parts: &mut CrlParts, crl: &Crl, part: &CrlPart) -> Option<String> {
     match parts.push(part.index, part.last, &part.bytes.0) {
-        Some(der) => crl.install(&der).err().map(|e| e.to_string()),
+        Some(list) => crl.install(&list).err().map(|e| e.to_string()),
         None if part.last => Some("its parts did not arrive in order or within its cap".into()),
         None => None,
     }
