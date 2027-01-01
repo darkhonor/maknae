@@ -287,7 +287,7 @@ pub(crate) fn skin(dir: &Path, home: Option<&str>) -> Skin {
         colours: palette.colours,
         note: why.map(|why| {
             let file = crate::agent::shown(&dir.join(maknae_config::UI_FILE), home);
-            format!("{file}: {why}. The colours are {}.", palette.name)
+            format!("{file}: {why}. Using the {} palette.", palette.name)
         }),
     }
 }
@@ -575,7 +575,7 @@ mod tests {
             let home = Home::with_ui(yaml);
             let skin = home.skin();
             assert_eq!(skin.colours, DARK, "{yaml:?}");
-            let want = format!("~/.maknae/ui.yaml: {why}. The colours are dark.");
+            let want = format!("~/.maknae/ui.yaml: {why}. Using the dark palette.");
             assert_eq!(skin.note, Some(want));
             let note = home.skin_at("/home/sentinel-913").note.unwrap();
             assert!(note.starts_with('/'), "{note}");
