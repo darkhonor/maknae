@@ -613,37 +613,38 @@ impl<'s> Build<'s> {
     /// marker opens one, and indentation keeps it open on later lines.
     fn markers(&mut self) -> Option<()> {
         for line in self.src.as_bytes().split(|&b| b == b'\n' || b == b'\r') {
-            let (mut col, mut count, mut i) = (0, 0, 0);
-            while let Some(&b) = line.get(i) {
-                let len = match b {
-                    b' ' | b'\t' => {
-                        col = if b == b' ' {
-                            col + 1
-                        } else {
-                            col + 4 - col % 4
-                        };
-                        i += 1;
+            let (mut col, mut count, mut rest) = (0, 0, line);
+            while let Some((&b, tail)) = rest.split_first() {
+                let after = match b {
+                    b' ' => {
+                        col += 1;
+                        rest = tail;
                         continue;
                     }
-                    b'>' => 1,
-                    b'-' | b'+' | b'*' if !is_rule(&line[i..]) => 1,
+                    b'\t' => {
+                        col += 4 - col % 4;
+                        rest = tail;
+                        continue;
+                    }
+                    b'>' => tail,
+                    b'-' | b'+' | b'*' if !is_rule(rest) => tail,
                     b'0'..=b'9' => {
-                        let digits = line[i..].iter().take_while(|b| b.is_ascii_digit()).count();
-                        if digits > 9 || !matches!(line.get(i + digits), Some(b'.' | b')')) {
-                            break;
+                        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+                        match rest[digits..].split_first() {
+                            Some((b'.' | b')', after)) if digits <= 9 => after,
+                            _ => break,
                         }
-                        digits + 1
                     }
                     _ => break,
                 };
-                if b != b'>' && !matches!(line.get(i + len), None | Some(b' ' | b'\t')) {
+                if b != b'>' && !matches!(after.first(), None | Some(b' ' | b'\t')) {
                     break;
                 }
                 count += 1;
                 self.within(Bound::Markers, count)?;
                 self.within(Bound::Column, col)?;
-                col += len;
-                i += len;
+                col += rest.len() - after.len();
+                rest = after;
             }
         }
         Some(())
@@ -1513,6 +1514,8 @@ impl<'s> Build<'s> {
                     _ => face,
                 };
                 self.push(What::Source(range(line.clone())), face, line.start)?;
+            } else if !code && !self.line_open {
+                self.blank = Some(self.open.len());
             }
             if ends {
                 if !self.joins_line() && code {
@@ -1983,6 +1986,9 @@ pub(crate) fn hostile_markdown(seed: u64, bytes: usize) -> String {
         "</b>",
         "<div>\n",
         "<!-- c -->",
+        "<pre>\na\n\nb\n</pre>\n",
+        "[a](b\n)c",
+        "[a](\nb)",
         "<!--",
         "&amp;",
         "&#27;",
@@ -2225,6 +2231,10 @@ mod tests {
             ("![alt](p.png)", &["{d:[image: alt] <p.png>}"]),
             ("<http://x.y>", &["{u:http://x.y}"]),
             ("<div>\nhi\n</div>", &["{d:<div>}", "{d:hi}", "{d:</div>}"]),
+            (
+                "<pre>\na\n\n\r\nb\n</pre>\n\nc",
+                &["{d:<pre>}", "{d:a}", "", "{d:b}", "{d:</pre>}", "", "c"],
+            ),
             ("a <!-- c --> b", &["a {d:<!-- c -->} b"]),
             ("<!-- c -->", &["{d:<!-- c -->}"]),
             ("> ```sh\n> x\n> ```", &["{l:▎ }{d:sh}", "▒{l:▎ }x"]),
@@ -2364,10 +2374,9 @@ mod tests {
     fn a_layout_holds_no_empty_piece() {
         for src in ["## ] #", "# a #", "a\n\n&amp;", "[a]()"] {
             let layout = formatted(src, SHOWN);
-            assert!(
-                layout.pieces.iter().all(|piece| !empty(&piece.what)),
-                "{src:?}"
-            );
+            for piece in &layout.pieces {
+                assert!(!piece_text(src, &layout, piece).is_empty(), "{src:?}");
+            }
         }
         assert_eq!(plain("## ] #"), ["]"]);
     }
@@ -2919,6 +2928,7 @@ mod tests {
                         mark(&mut m, r.start..r.start + opening);
                     }
                     links.push((*link_type, offset_in(src, dest_url), dest_url.len()));
+                    cur = cur.max(r.start);
                 }
                 Event::End(TagEnd::Link | TagEnd::Image) => {
                     let (link_type, dest, len) = links.pop().unwrap();
@@ -3109,7 +3119,7 @@ mod tests {
         for piece in &layout.pieces {
             let text = piece_text(src, layout, piece);
             assert!(
-                !empty(&piece.what) && !text.contains(is_ending),
+                !text.is_empty() && !text.contains(is_ending),
                 "piece {text:?} of {src:?} with {marks:?}"
             );
         }
@@ -3177,7 +3187,7 @@ mod tests {
                             (!repeated.contains(&at)).then_some(at)
                         }
                         What::Decoded(_) => entity.next(),
-                        What::Maknae(Word::Space) => {
+                        What::Maknae(Word::Space | Word::AddressOpen | Word::AddressClose) => {
                             space = true;
                             None
                         }
