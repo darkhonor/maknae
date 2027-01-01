@@ -9,7 +9,7 @@
 - **Raised by:** [#883](https://github.com/darkhonor/maknae/issues/883), part of [#882](https://github.com/darkhonor/maknae/issues/882)
 - **Builds on:** [ADR-0006](ADR-0006-client-authentication-model.md) (how a local and a remote person authenticate); [ADR-0026](ADR-0026-memory-hygiene-boundary.md) (secret-class buffers and the residual list); [ADR-0035](ADR-0035-policy-enforcement-points-placement-and-trust-tiers.md) (`maknaed` the sole PDP; a front end is outside the TCB); [ADR-0036](ADR-0036-the-tool-model.md) (the same programs enforce toward the model's tool calls; this record is about what a person sees and does, and changes none of that)
 
-This record chooses an interface, not a UI library. `crates/maknae-client` is the client core, the full-screen session and line mode in `bins/maknae` are its front ends, and the test cases a re-implementation must pass are in `crates/maknae-client/conformance/`. *(Corrected 2026-12-30, #885: this said no code implements it yet. The interface graph of decision 9 is still not built.)*
+This record chooses an interface, not a UI library. `crates/maknae-client` is the client core, the full-screen session and line mode in `bins/maknae` are its front ends, and the test cases a re-implementation must pass are in `crates/maknae-client/conformance/`. *(Corrected 2026-12-30, #885: this said no code implements it yet. The interface graph of decision 9 is still not built. Corrected 2027-01-01, #913: its settings half is built; the policy half waits for #876.)*
 
 ## Context
 
@@ -75,12 +75,14 @@ This is the reasoning of AGENTS.md's core principle 7, modular by contract where
    - **An iPhone client is written in Swift, to use Apple's own libraries and feel native, and may re-implement the core instead of linking it.** Access control does not depend on the choice, because `maknaed` decides every request and trusts no client. Drift does: a second implementation can resend an unknown outcome, or call a report seen too early. So a re-implementation passes the same test cases as the Rust core, kept as data that both can run. *(Noted 2026-12-31, [#887](https://github.com/darkhonor/maknae/issues/887): the cases in `crates/maknae-client/conformance/` describe one agent's `Book`; none describes the `Desk` over several agents.)* Whether the iPhone client links the core or re-implements it is chosen with the gateway ([#117](https://github.com/darkhonor/maknae/issues/117)), whose design settles how much of the session a phone holds.
    - *Failure it prevents:* a host-only dependency entering the core and closing a platform nobody was building for that day.
 
-9. **The interface reads one compiled graph** *(added 2026-12-28, maintainer; [#913](https://github.com/darkhonor/maknae/issues/913))*. Nothing builds it yet.
+9. **The interface reads one compiled graph** *(added 2026-12-28, maintainer; [#913](https://github.com/darkhonor/maknae/issues/913))*. *(Corrected 2027-01-01, #913: this said nothing builds it yet. `maknae_client::ui::compile` builds the part that comes from the person's settings; the policy portion is not built.)*
    - **It has two sources.** How the interface looks and is laid out comes from the person's configuration files in `~/.maknae`. What the person may do comes from `maknaed` after they log in, and is dropped at sign-out. A client on a platform with no `~/.maknae` passes in the settings it keeps itself.
    - **It is compiled, not a record of what the person typed.** The files are the source. The graph holds no conversation, prompt, report or credential.
    - **It is a `maknae-graph` graph in its own vocabulary,** as the tool catalog is ([ADR-0039](ADR-0039-the-per-subject-tool-catalog-and-forges.md) decision 3). A platform adds record kinds for its own features. The front end reads the files and the core compiles, so the core still performs no I/O.
    - **A client is a policy enforcement point, and `maknaed` stays the only decision point** ([ADR-0035](ADR-0035-policy-enforcement-points-placement-and-trust-tiers.md) decisions 1 and 2). It enforces toward the model's tool calls, not toward its own user, who controls the program. It uses the policy in the graph to refuse early or to hide what cannot succeed. Nothing in the graph is permission, and decision 4 stands: every request is still decided by `maknaed`, which accepts no graph from a client.
    - **The policy portion is that person's own rights and limits,** never the rules, the deny lists or another person's rights. No settings file can supply or change it. How it is delivered is decided with [#876](https://github.com/darkhonor/maknae/issues/876).
+   - **The vocabulary is `maknae_graph::ui`, and the settings file is `~/.maknae/ui.yaml`** *(added 2027-01-01, #913)*. Two records so far: the interface, and the palette it wears. Kinds 1 to 99 are common to every client and 100 and up belong to one platform. The policy portion gets kinds of its own with #876; until then a graph that holds any other kind is refused.
+   - **A person picks a palette by name and sets no single colour** *(added 2027-01-01, maintainer)*. The palettes are in the core, so every client that links it shows the same colours, and a test holds each to WCAG 2.0 AA contrast before it ships.
    - *Failure it prevents:* two parts of an interface disagreeing about what the person may do, or a settings file passing for policy.
 
 ## Alternatives considered
@@ -103,5 +105,5 @@ This is the reasoning of AGENTS.md's core principle 7, modular by contract where
 ## Not decided here
 
 - Which library draws the terminal session (#886), its layout (#884) and its themes (#889).
-- The record kinds of the interface graph and the name of its settings file (#913).
+- ~~The record kinds of the interface graph and the name of its settings file (#913).~~ *(Decided 2027-01-01, decision 9.)*
 - Any web, desktop or mobile interface, its toolkit or its language, except that an iPhone client is written in Swift (decision 8).

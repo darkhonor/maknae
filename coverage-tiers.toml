@@ -911,6 +911,9 @@ files = [
   # #674: the tool catalog, a hint no decision reads (ADR-0039). T2: a defect
   # misinforms a model and carries no verdict.
   "crates/maknae-graph/src/catalog.rs",
+  # #913: the interface graph, the palette a front end draws with. T2: a defect gives wrong colours and carries no verdict.
+  "crates/maknae-graph/src/ui.rs",
+  "crates/maknae-client/src/ui.rs",
   # #674: the loop's held catalog. T2: it refetches on a changed stamp and drops a
   # catalog whose digest or decode fails; a defect misinforms a model and carries no verdict.
   "crates/maknae-loop/src/catalog.rs",

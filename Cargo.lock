@@ -1293,6 +1293,7 @@ dependencies = [
 name = "maknae-client"
 version = "0.0.0"
 dependencies = [
+ "maknae-graph",
  "maknae-proto",
  "serde",
  "serde_json",

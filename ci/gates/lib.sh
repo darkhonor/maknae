@@ -5,7 +5,7 @@ UNTRUSTED_BINS=(maknae maknae-agentd)
 # P2-loop (#629): unreachable through normal dependencies from every TRUSTED_ROOTS member.
 LOOP_CRATES=(maknae-loop maknae-agent maknae-client)
 CLIENT_CORE=maknae-client
-CLIENT_CORE_DEPS=(maknae-proto)
+CLIENT_CORE_DEPS=(maknae-proto maknae-graph)
 TRUSTED_ROOTS=(maknaed maknae-egress maknae-proxy maknae-spifc maknae-tool-run "${PRIVILEGED_CRATES[@]}")
 # Per-consumer allowlist: which privileged crate each trust-plane binary may DIRECTLY depend on
 # (mirrors packaging/isolation-contract.md crate×binary matrix). maknaed gets the kernel (which
