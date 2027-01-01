@@ -70,6 +70,7 @@ mod sensitive;
 pub mod state;
 mod tools;
 mod transport;
+mod ui;
 mod user_providers;
 mod user_providers_io;
 mod value;
@@ -237,10 +238,13 @@ pub use transport::{
     PROMPT_MAX_BYTES_FLOOR, PROMPT_MAX_CEILING, STOP_ALL_REPLY_STAGES, TRANSPORT_SECTION,
     TRANSPORT_TIMEOUT_MS_MAX,
 };
+pub use ui::{ui_from_document, UiFile, UI_FILE};
 pub use user_providers::{
     user_providers_from_document, UserProviderEntry, UserProviders, USER_PROVIDERS_FILE,
 };
-pub use user_providers_io::{load_personal_forges, load_user_providers, load_user_sensitive};
+pub use user_providers_io::{
+    load_personal_forges, load_ui, load_user_providers, load_user_sensitive,
+};
 pub use web::{search_site, web_from_section, SearchBackend, WebConfig, WEB_SECTION};
 
 pub const PERSONAL_FORGES_FILE: &str = "forges.yaml";
