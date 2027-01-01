@@ -221,13 +221,14 @@ The user side, `~/.maknae` (or `$MAKNAE_CONFIG_DIR`):
 ├── providers.yaml              # written by the user: the providers they use (§6.1.1)
 ├── sensitive.yaml              # optional, written by the user: paths of their own to protect (§2.5)
 ├── forges.yaml                 # optional, written by the user: git servers of their own to bind (§6.6.1)
+├── ui.yaml                     # optional, written by the user: the colours of their sessions (§2.13)
 ├── maknae-vault-token.cred     # Linux, systemd 256 or later: the `maknae login` token, a `systemd-creds --user` file
 └── maknae-vault-token          # Linux, older systemd: the same token in a 0600 file
 ```
 
 On macOS `maknae login` keeps the token in the default keychain instead (service `maknae-cli`, account `maknae-vault-token`), and neither token file exists (`crates/maknae-vault/src/token_record.rs`, `keychain_policy.rs`).
 
-**Sections versus standalone documents.** `maknae.yaml` and `config.d/*.yaml` contribute **registered sections** and are merged section-by-section by this loader. `authz.yaml`, `bindings.yaml`, `sensitive.yaml`, `tools.yaml`, `banner.yaml` and `egress-bounds.yaml` are **standalone documents with their own readers**: each is opened by path (`<config-dir>/authz.yaml`, `<config-dir>/bindings.yaml`, `<config-dir>/sensitive.yaml`, `<config-dir>/tools.yaml`, `<config-dir>/banner.yaml`, `<config-dir>/egress-bounds.yaml`), never merged, never shadowed, and putting any of them inside `config.d/` does not work. `providers.yaml`, the personal `sensitive.yaml` and the personal `forges.yaml` are likewise standalone documents, read by the CLI from its own directory.
+**Sections versus standalone documents.** `maknae.yaml` and `config.d/*.yaml` contribute **registered sections** and are merged section-by-section by this loader. `authz.yaml`, `bindings.yaml`, `sensitive.yaml`, `tools.yaml`, `banner.yaml` and `egress-bounds.yaml` are **standalone documents with their own readers**: each is opened by path (`<config-dir>/authz.yaml`, `<config-dir>/bindings.yaml`, `<config-dir>/sensitive.yaml`, `<config-dir>/tools.yaml`, `<config-dir>/banner.yaml`, `<config-dir>/egress-bounds.yaml`), never merged, never shadowed, and putting any of them inside `config.d/` does not work. `providers.yaml`, the personal `sensitive.yaml`, the personal `forges.yaml` and `ui.yaml` are likewise standalone documents, read by the CLI from its own directory.
 
 - **`maknae.yaml`** — the **base** file. Required: it is the deployment's anchor, the
   one file that must exist even if empty. A missing base is an error. An empty base is
@@ -257,7 +258,7 @@ path involved is checked: **no world/other permission bits at all** (`mode & 0o0
 | Path | Recommended modes | Rejected |
 |---|---|---|
 | `maknae.yaml`, `config.d/*.yaml` | `640`, `600`, root-owned | not owned by root, or group- or other-writable (e.g. `660`), or any world/other bit (e.g. `644`) |
-| `~/.maknae/providers.yaml`, `~/.maknae/sensitive.yaml`, `~/.maknae/forges.yaml` | `600`, `640`, the user's own | anything with a world/other bit — **`egress-bounds.yaml` is a root artifact that is `0644` by design (§6.1.3)** |
+| `~/.maknae/providers.yaml`, `~/.maknae/sensitive.yaml`, `~/.maknae/forges.yaml`, `~/.maknae/ui.yaml` | `600`, `640`, the user's own | anything with a world/other bit — **`egress-bounds.yaml` is a root artifact that is `0644` by design (§6.1.3)** |
 | `<config-dir>` | `750`, owned by root (`root:_maknae 0750` as packaged) | not owned by root, or group- or other-writable (e.g. `770`, `775`) |
 | `config.d/` | `750`, `700`, owned by root | not owned by root, or group- or other-writable (e.g. `770`, `775`) |
 
@@ -846,6 +847,22 @@ The file must be a regular file owned by root and not writable by group or other
 
 Each process reads it once, at its own start: the CLI wherever it reaches the kernel or Vault (`maknae login` and `maknae enroll` included), each Agent Daemon, the Egress Daemon, the forward proxy, both tool runners and every launch helper, a person's and an agent's. Each installs `tls.external` for its connections to services outside Maknae and builds its connections to other components under `tls.internal`. A refused file stops that process from starting, and its refusal names the file and ends ``run `sudo maknae first-start`, which writes it again from the tls section of maknae.yaml``. `maknae first-start` and `maknae ca renew` do not read it: they install `tls.external` from the `tls` section they read. A change takes a restart of each process. `maknaed` reads the file at its start and installs `tls.external` for its connection to Vault, which it opens only when Vault is the internal CA. It builds its own connections under the `tls` section of `maknae.yaml`, and refuses to start on a file it refuses or one that does not hold that section's values (§6.10). `maknae status` prints the sides it started under as `external_at_start     ca=<ca> profile=<name> refuse_256_bit_curves=<true|false>` and `internal_at_start` likewise, or `not reported` from a kernel that does not report them.
 
+### 2.13 `ui.yaml` (#913)
+
+`~/.maknae/ui.yaml` says how your full-screen sessions look. It is optional, and you write it yourself:
+
+```yaml
+theme: light
+```
+
+| Key | Type | Required | Meaning |
+|---|---|---|---|
+| `theme` | string | no; without it `dark` | The palette, by name: `dark` (Maknae's purple and gold on a dark background) or `light` (dark text on a light background). |
+
+There is no setting for a single colour or for a width: a session uses the window's whole width. The operator's banner keeps its own colours under every palette ([2.7](#27-banneryaml-630)). A terminal that announces 24-bit colour (`COLORTERM` is `truecolor` or `24bit`) gets the palette's exact colours, and any other gets the nearest of the 256.
+
+The file is read once, when a full-screen session opens. A session without a terminal has no colours and does not read it. **A file that cannot be used never stops a session:** it opens in `dark`, and its first line names the file and the reason, for example `~/.maknae/ui.yaml: no palette is named lilac; there are dark and light. Using the dark palette.` That covers a name there is no palette for, any key but `theme`, YAML that does not parse, and a file other accounts can read (§2.2).
+
 ## 3. Sections and precedence
 
 > **Every section with a parser refuses a key it does not read** (#210), naming the token and the level: `unknown key 'jsonl_pth' in 'audit'`. An ignored key would silently substitute the default for what you wrote — `jsonl_pth` would quietly move the audit sink to `<config-dir>/audit.jsonl`, and `handlng` would hide the whole classification-ceiling block so the instance came up at the system's lowest level — and the direction is not always weaker: `max_connections` defaults to 64 against a ceiling of 4096, so a typo'd raise would land stricter. No single section of this reference lists every key, so the closed sets are listed here (§4 does not enumerate all of `core`; it omits `deployment_id`, which is on every enrolled host):
@@ -875,7 +892,7 @@ Each process reads it once, at its own start: the CLI wherever it reaches the ke
 > | `tls.<side>.cert_manager.auth` | `type`, `token_file` |
 > | `tls.<side>.cert_manager.issuer` | `name`, `kind`, `group` |
 >
-> The CLI's own `maknae.yaml` registers `vault`, `transport` and `agent` only (`bins/maknae/src/cli.rs`), so any other section there — a `provider:` block included — refuses every CLI verb with `UnknownSection`. Standalone documents close their keys the same way: `egress-bounds.yaml` (§6.1.3), `providers.yaml` (§6.1.1) and `authz.yaml`.
+> The CLI's own `maknae.yaml` registers `vault`, `transport` and `agent` only (`bins/maknae/src/cli.rs`), so any other section there — a `provider:` block included — refuses every CLI verb with `UnknownSection`. Standalone documents close their keys the same way: `egress-bounds.yaml` (§6.1.3), `providers.yaml` (§6.1.1), `ui.yaml` (§2.13) and `authz.yaml`.
 >
 > **Two places are deliberately still open** and a key there continues to load: `lake`, which is registered for a forthcoming subsystem and has no parser, and `core.identity`, left as it is by maintainer direction. **Three limits, stated so the note is not read as more than it is.** (1) This closes wrong key NAMES. A key with the right name and the wrong SHAPE is handled per field and NOT uniformly: the bounded numeric and typed fields refuse (`transport: { max_connections: nope }` is `InvalidTransport`), while the shape-TOLERANT ones — `audit.jsonl_path`, `audit.siem`, and `vault`'s `get_str` keys — silently default that one field. That tolerance is a deliberate decision recorded in the parsers. (2) `core`'s own level is checked where the DAEMON consumes it, so a `core` typo in a CLI-side `maknae.yaml` is not caught by this at all — it may surface later as a missing-key refusal, or not at all: an extra `handlng` beside a valid `deployment_id` is simply ignored there, and a misspelled `deployment_id` is reported as a missing `core.deployment_id`. (3) A `core` that is present but not a MAP still boots at the system's lowest level, as `ceiling_from_core` has always documented and a test pins — the sibling sections refuse a non-map, `core` does not, and changing that is a decision nobody has taken. **The check applies to the contribution that WINS precedence** — a `config.d/` member replaces a whole section, so a key in a shadowed block is never read and is not refused. Three checks are the exceptions and read shadowed blocks too: the plaintext-key scan of `providers`, the root `vault` check above, and `principal`, where a shadowed block must not carry an unknown key such as `home`.
 
@@ -1866,7 +1883,7 @@ and `providers.yaml` is read by the CLI. One name below is not the config crate'
 | A duplicate section name in the registration | `DuplicateSpec` |
 | `egress-bounds.yaml` read but refused: a missing `vault` block or key, a fragment outside `[A-Za-z0-9._/-]` or with an empty, `.`, `..` or `data` segment, a value over 256 bytes, a `call_timeout_ms` that is not an integer or is outside `1000..=440000` (§6.1.3). Reads `egress-bounds.yaml: <reason>`; an unknown key such as `key_vault_path_prefix`, or `kv_mount` outside `vault`, is `UnknownKey` | `InvalidEgressBounds` |
 | The `egress` section (§6.2): a non-map section, a value of the wrong type or out of range (#240) | `InvalidEgress` |
-| **A key no parser reads** — in `maknae.yaml`'s `core` (own level), `transport`, `audit`, `principal`, each `providers` entry, each `forges` entry, `egress`, `deployment`, `board`, `proxy`, `web`, `web.search`, `vault` and `vault.auth`; in `core.handling` and `core.handling.ceiling`; in `egress-bounds.yaml` and its `vault` block (`egress-bounds.yaml/vault`); in `providers.yaml` at its top level (`providers.yaml`), each entry (`providers.yaml/providers`) and each entry's `key` (`providers.yaml/providers/key`); and at `authz.yaml`'s map levels (the document, `permissions`, each role body under `roles:`/`destinations:`, each `subjects:` entry, and its `permissions`, `actions` and `models` maps — a mistyped ROLE NAME is `UnknownRole`, not this). **Not** `lake` or `core.identity`, which are deliberately open (§3) (#210) | **`UnknownKey`** |
+| **A key no parser reads** — in `maknae.yaml`'s `core` (own level), `transport`, `audit`, `principal`, each `providers` entry, each `forges` entry, `egress`, `deployment`, `board`, `proxy`, `web`, `web.search`, `vault` and `vault.auth`; in `core.handling` and `core.handling.ceiling`; in `egress-bounds.yaml` and its `vault` block (`egress-bounds.yaml/vault`); in `providers.yaml` at its top level (`providers.yaml`), each entry (`providers.yaml/providers`) and each entry's `key` (`providers.yaml/providers/key`); in `ui.yaml`, which refuses the file and not the session (§2.13); and at `authz.yaml`'s map levels (the document, `permissions`, each role body under `roles:`/`destinations:`, each `subjects:` entry, and its `permissions`, `actions` and `models` maps — a mistyped ROLE NAME is `UnknownRole`, not this). **Not** `lake` or `core.identity`, which are deliberately open (§3) (#210) | **`UnknownKey`** |
 | A present-but-malformed `core.handling` ceiling | `InvalidCeiling` |
 | `transport.prompt_max_bytes` outside 65536..=16777216 (default 1048576 since #372; it bounds prompt-class frames only, and control and attempt frames have fixed caps) | `InvalidTransport` |
 | The `providers` section (§6.1): not a list (a null `providers:` included), more than 32 entries, a duplicate `name`, an entry that is not a map, a missing or malformed `name`, `endpoint` or `models`, a malformed `reasoning_effort`, an `output_tokens_field` other than `max_completion_tokens` or `max_tokens`. Reads `invalid provider config: <reason>` | `InvalidProvider` |
@@ -1875,6 +1892,7 @@ and `providers.yaml` is read by the CLI. One name below is not the config crate'
 | `maknae.yaml`, any `config.d/` member, `<config-dir>` or `config.d/` not root-owned, or group/other-writable: `<path> must be owned by root and not group- or world-writable, as must every maknae.yaml and config.d source and the directories that hold them` | `SourceNotRootOwned` |
 | `core.handling.policy` names a system the build does not carry: `core.handling.policy names a classification system this build does not carry: '<name>'` | `UnknownClassificationPolicy` |
 | `providers.yaml` (§6.1.1) malformed, or no entry selectable: `providers.yaml: <reason>` | `UserProviders` |
+| `ui.yaml` (§2.13): not a mapping, or a `theme` that is not 1 to 32 ASCII letters, digits and `-`. Any other key is `UnknownKey`. Neither stops a session: it opens in `dark`, and its first line reads `~/.maknae/ui.yaml: <reason>. Using the dark palette.` | `InvalidUi` |
 | `sensitive.yaml` (§2.5), host or personal: a missing `sensitive:` key, a `schema_version` other than `1`, an entry that is not a quoted string, or an entry that is relative, uses `~name`, or has a `.` or `..` component. An unknown key reads `sensitive.yaml: unknown key '<key>' in 'sensitive.yaml'`, and every other cause `sensitive.yaml: <reason>`. A missing host file is `NotFound` and refuses start | `InvalidSensitive` |
 | `tools.yaml` (§2.8): a document that does not parse or is not a mapping, a `schema_version` other than `1`, a top-level key other than `schema_version`, `credential_classes` and `tools`, or a credential class named `none`. Reads `tools.yaml: <reason>`. A missing file is an empty catalog, and an entry that fails its own checks is disabled alone | `ToolsError` (`Invalid`, or `Config` wrapping the loader's error, such as `UnknownKey`) |
 | `audit.readers` not a list of strings, an entry outside `^[a-z_][a-z0-9_-]{0,30}[$]?$`, or a name listed twice (§6.3) | `InvalidAudit` |
@@ -2019,7 +2037,7 @@ As §2.2 states for every section, `maknae.yaml`, every `config.d/` member **and
 | The file carrying `providers` | `640`, `600`, `440` — root-owned | **`660`** (group-writable), any world bit, any non-root owner |
 | `<config-dir>`, `config.d/` | `750`, `700` — root-owned | **`770`** (group-writable), any world bit, any non-root owner |
 | `egress-bounds.yaml` | `644` — root-owned | any group or other write bit, any non-root owner |
-| `~/.maknae/providers.yaml`, `~/.maknae/forges.yaml` | `600`, `640` — the user's own | any world bit |
+| `~/.maknae/providers.yaml`, `~/.maknae/sensitive.yaml`, `~/.maknae/forges.yaml`, `~/.maknae/ui.yaml` | `600`, `640` — the user's own | any world bit |
 
 The failure names the path that failed (`SourceNotRootOwned`, §2.2). The packaged `/etc/maknae` (`root:_maknae 0640` under `0750`) satisfies this as shipped. **A dev-shape `~/.maknae/maknae.yaml` owned by the operator does not, by design** — the subject the loop runs as must not be able to authorize a destination for its own content. `config.d/` itself is checked as well as the file, because a subject who can write the directory could otherwise hide a root-authored override and hand the win to the base file.
 

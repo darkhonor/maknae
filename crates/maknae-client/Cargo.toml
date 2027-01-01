@@ -12,6 +12,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+maknae-graph = { path = "../maknae-graph" }
 maknae-proto = { path = "../maknae-proto" }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 

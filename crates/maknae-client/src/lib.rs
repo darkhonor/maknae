@@ -9,6 +9,7 @@ mod fixed;
 mod notice;
 mod store;
 mod text;
+pub mod ui;
 mod unbound;
 
 pub use book::{

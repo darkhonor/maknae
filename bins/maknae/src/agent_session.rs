@@ -6,6 +6,7 @@ use crate::screen::plain::{Line, Lines};
 use crate::screen::rows::shown;
 use crate::screen::run::Ending;
 use crate::screen::term::{both_terminals, Session, TermError};
+use crate::session_screen::{skin, Skin};
 use crate::stderr::errln;
 use crate::tasking::session;
 use crate::tasking::text::{self, Words};
@@ -417,6 +418,7 @@ struct Plane {
     tasker: TaskerClient,
     logins: crate::agent::ForgeLogins,
     input_cap: usize,
+    dir: PathBuf,
 }
 
 async fn connect() -> Result<Plane, String> {
@@ -433,6 +435,7 @@ async fn connect() -> Result<Plane, String> {
             place: crate::agent::ForgePlace::of(&document),
         },
         input_cap,
+        dir,
     })
 }
 
@@ -549,7 +552,7 @@ pub(crate) async fn run_session(name: &str, wait: bool) -> ExitCode {
     };
     let screen = both_terminals();
     let io = if screen {
-        Io::Screen(Box::new(Session::enter))
+        Io::Screen(Box::new(Session::enter), plane.skin())
     } else {
         match Lines::stdio(plane.input_cap) {
             Ok(lines) => Io::Plain(lines),
@@ -585,9 +588,9 @@ pub(crate) async fn run_bare() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let opening = plane.opening(false);
+    let (opening, skin) = (plane.opening(false), plane.skin());
     let enter: Enter = Box::new(Session::enter);
-    let (end, left) = open_bare(plane.tasker, plane.logins, opening, enter).await;
+    let (end, left) = open_bare(plane.tasker, plane.logins, opening, enter, skin).await;
     for line in left.lines(None) {
         errln!("maknae: {line}");
     }
@@ -595,6 +598,11 @@ pub(crate) async fn run_bare() -> ExitCode {
 }
 
 impl Plane {
+    fn skin(&self) -> Skin {
+        let home = maknae_io::session_home();
+        skin(&self.dir, home.as_deref().and_then(Path::to_str))
+    }
+
     fn opening(&self, wait: bool) -> Opening {
         let workdir = match std::env::current_dir() {
             Ok(cwd) => Workdir::read(&cwd, nix::unistd::geteuid().as_raw()),
@@ -612,7 +620,7 @@ impl Plane {
 pub(crate) type Enter = Box<dyn FnOnce() -> Result<Session, TermError>>;
 
 pub(crate) enum Io {
-    Screen(Enter),
+    Screen(Enter, Skin),
     Plain(Lines),
 }
 
@@ -762,11 +770,13 @@ pub(crate) async fn open<T: Tasker, S: TokenSupply>(
     }
     let (kernel, cwd) = ready(tasker, logins, workdir, &mut notes).await;
     match io {
-        Io::Screen(enter) => {
+        Io::Screen(enter, skin) => {
             let facts = facts_of(&kernel, cwd.as_deref());
             let address = Some(agent.as_str());
-            crate::session_screen::full_screen(&kernel, roster, address, input_cap, facts, enter)
-                .await
+            crate::session_screen::full_screen(
+                &kernel, roster, address, input_cap, facts, enter, skin,
+            )
+            .await
         }
         Io::Plain(mut lines) => plain(&kernel, &agent, standing, wait, &mut lines).await,
     }
@@ -779,6 +789,7 @@ pub(crate) async fn open_bare<T: Tasker, S: TokenSupply>(
     logins: S,
     opening: Opening,
     enter: Enter,
+    skin: Skin,
 ) -> (End, Left) {
     let Opening {
         input_cap,
@@ -798,7 +809,7 @@ pub(crate) async fn open_bare<T: Tasker, S: TokenSupply>(
     }
     let (kernel, cwd) = ready(tasker, logins, workdir, &mut notes).await;
     let facts = facts_of(&kernel, cwd.as_deref());
-    crate::session_screen::full_screen(&kernel, roster, None, input_cap, facts, enter).await
+    crate::session_screen::full_screen(&kernel, roster, None, input_cap, facts, enter, skin).await
 }
 
 pub(crate) fn ms(start: Instant) -> u64 {
@@ -2060,7 +2071,7 @@ mod tests {
                 NoLogins::lasting(),
                 name,
                 quiet(false),
-                Io::Screen(enter),
+                Io::Screen(enter, no_settings()),
             ))
             .await;
             assert_eq!(end, End::Failed, "{name}");
@@ -2293,9 +2304,17 @@ mod tests {
         let pty = OnPty::new();
         let (input, output) = (pty.pty.slave(), pty.pty.slave());
         let done = spawn_named(fake, logins, name, false, move || {
-            Io::Screen(Box::new(move || Session::enter_on(input, output)))
+            Io::Screen(
+                Box::new(move || Session::enter_on(input, output)),
+                no_settings(),
+            )
         });
         (pty, done)
+    }
+
+    /// The look of a person with no `ui.yaml`.
+    fn no_settings() -> Skin {
+        skin(Path::new("/nonexistent/sentinel-913"), None)
     }
 
     /// Opens plain `maknae`'s session on a pty with `fake`.
@@ -2303,12 +2322,20 @@ mod tests {
         fake: &Fake,
         logins: NoLogins,
     ) -> (OnPty, std::sync::mpsc::Receiver<(End, Left)>) {
+        screen_wearing(fake, logins, no_settings())
+    }
+
+    fn screen_wearing(
+        fake: &Fake,
+        logins: NoLogins,
+        skin: Skin,
+    ) -> (OnPty, std::sync::mpsc::Receiver<(End, Left)>) {
         let pty = OnPty::new();
         let (input, output) = (pty.pty.slave(), pty.pty.slave());
         let session = fake.clone();
         let done = spawn_run(move || {
             let enter: Enter = Box::new(move || Session::enter_on(input, output));
-            open_bare(session, logins, quiet(false), enter)
+            open_bare(session, logins, quiet(false), enter, skin)
         });
         (pty, done)
     }
@@ -2547,7 +2574,10 @@ mod tests {
         });
         let (input, output) = (pty.pty.slave(), pty.pty.slave());
         let done = spawn_session(&fake, NoLogins::lasting(), false, move || {
-            Io::Screen(Box::new(move || Session::enter_on(input, output)))
+            Io::Screen(
+                Box::new(move || Session::enter_on(input, output)),
+                no_settings(),
+            )
         });
         assert!(pty.shows("TEST BANNER 630"), "no banner");
         assert!(pty.shows("connected"), "the header never said connected");
@@ -3167,6 +3197,42 @@ mod tests {
             )
         );
         assert!(!fake.calls().contains(&"submit"));
+    }
+
+    /// Opens plain `maknae` with `yaml` as the person's `ui.yaml`, until it says
+    /// `text`, and gives hobi one request; every byte the terminal was sent.
+    fn wearing(yaml: &str, text: &str) -> Vec<u8> {
+        let home = crate::session_screen::testing::Home::with_ui(yaml);
+        let _one = crate::screen::testing::one_session();
+        let fake = enrolled(&["hobi"]);
+        let (mut pty, done) = screen_wearing(&fake, NoLogins::lasting(), home.skin());
+        assert!(pty.shows(text), "never said {text}");
+        pty.type_keys(b"@hobi one\r");
+        assert!(pty.shows("#1 submitted"), "no echo");
+        pty.type_keys(b"/bye\r");
+        ended(&mut pty, &done);
+        pty.pty.out.seen.clone()
+    }
+
+    #[test]
+    fn a_session_wears_the_palette_its_person_names() {
+        // In 24-bit or 256 colours, by the environment the test runs in.
+        let drawn = |bytes: &[u8], grounds: [&[u8]; 2]| {
+            let has = |ground: &[u8]| bytes.windows(ground.len()).any(|at| at == ground);
+            grounds.into_iter().any(has)
+        };
+        let light: [&[u8]; 2] = [b"48;2;251;250;255", b"48;5;231"];
+        let dark: [&[u8]; 2] = [b"48;2;19;17;28", b"48;5;233"];
+        let worn = wearing("theme: light\n", "connected");
+        assert!(drawn(&worn, light) && !drawn(&worn, dark));
+        let worn = wearing("theme: dark\n", "connected");
+        assert!(drawn(&worn, dark) && !drawn(&worn, light));
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_used_is_said_and_the_session_works() {
+        wearing("theme: sentinel-913\n", "no palette is named sentinel-913");
+        wearing("policy: {}\n", "unknown key 'policy'");
     }
 
     #[test]

@@ -96,7 +96,7 @@ edges, so `maknaed` → `maknae-spif-compile` fails P1 although its cell here re
 `maknae-agent`, `maknae-loop` and `maknae-client` rows (`LOOP_CRATES`), `p2-invert-tree.sh` enforces
 the FORBIDDEN `maknaed` cell: none of them may be reachable through normal or build dependencies from
 `maknaed`, `maknae-egress`, `maknae-spifc`, `maknae-kernel` or any privileged crate. `p1-manifest-lint.sh`
-also refuses `maknae-client` any workspace dependency but `maknae-proto`. `maknae-kernel` takes
+also refuses `maknae-client` any workspace dependency but `maknae-proto` and `maknae-graph`. `maknae-kernel` takes
 `maknae-agent` and `maknae-loop` as **dev**-dependencies, for its
 integration tests (`agent_loop.rs`, `task_loop.rs`, `agent_daemon.rs`), which link into no shipped
 binary. The other NON-PRIVILEGED rows are un-gated prose.

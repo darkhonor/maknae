@@ -126,6 +126,8 @@ pub enum ConfigError {
     InvalidLaunchFile(String),
     /// `~/.maknae/providers.yaml` was refused, or names no entry that can be selected.
     UserProviders(String),
+    /// `~/.maknae/ui.yaml` was refused by its parser.
+    InvalidUi(String),
     /// A persisted baseline section is not the canonical JSON this crate writes (#490).
     BaselineValue(String),
     /// An `agents/<id>/` enrollment or policy was refused.
@@ -244,6 +246,7 @@ impl std::fmt::Display for ConfigError {
             ConfigError::UserProviders(reason) => {
                 write!(f, "providers.yaml: {reason}")
             }
+            ConfigError::InvalidUi(reason) => write!(f, "ui.yaml: {reason}"),
             ConfigError::BaselineValue(reason) => {
                 write!(f, "baseline value refused: {reason}")
             }

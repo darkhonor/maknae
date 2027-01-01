@@ -1,6 +1,7 @@
 use crate::{
-    personal_forges_from_section, user_providers_from_document, ConfigError, ForgeSet,
-    SensitiveList, UserProviders, PERSONAL_FORGES_FILE, SENSITIVE_FILE, USER_PROVIDERS_FILE,
+    personal_forges_from_section, ui_from_document, user_providers_from_document, ConfigError,
+    ForgeSet, SensitiveList, UiFile, UserProviders, PERSONAL_FORGES_FILE, SENSITIVE_FILE, UI_FILE,
+    USER_PROVIDERS_FILE,
 };
 use std::path::Path;
 
@@ -8,6 +9,14 @@ pub fn load_user_providers(cli_dir: &Path) -> Result<UserProviders, ConfigError>
     match crate::load_file(&cli_dir.join(USER_PROVIDERS_FILE)) {
         Ok(doc) => user_providers_from_document(&doc),
         Err(ConfigError::NotFound { .. }) => Ok(UserProviders::empty()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn load_ui(cli_dir: &Path) -> Result<UiFile, ConfigError> {
+    match crate::load_file(&cli_dir.join(UI_FILE)) {
+        Ok(doc) => ui_from_document(&doc),
+        Err(ConfigError::NotFound { .. }) => Ok(UiFile::default()),
         Err(e) => Err(e),
     }
 }
@@ -267,6 +276,23 @@ mod tests {
         assert!(matches!(
             load_personal_forges(&d.0),
             Err(ConfigError::InvalidForge(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ui_yaml_is_read_when_it_is_there_and_refused_when_others_can_read_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = Dir::new("ui");
+        assert_eq!(load_ui(&d.0).unwrap(), UiFile::default());
+        let file = d.0.join(UI_FILE);
+        std::fs::write(&file, "theme: light\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load_ui(&d.0).unwrap().theme.as_deref(), Some("light"));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o604)).unwrap();
+        assert!(matches!(
+            load_ui(&d.0),
+            Err(ConfigError::InsecurePermissions { .. })
         ));
     }
 }

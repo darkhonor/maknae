@@ -22,15 +22,12 @@ const TOO_SMALL: &str = "terminal too small";
 pub(crate) const MIN_COLS: u16 = 40;
 /// Logo 2, rule 1, conversation 3, input box 3, bottom row 1.
 pub(crate) const MIN_ROWS: u16 = 10;
-pub(crate) const TEXT_COLS_MAX: u16 = 110;
 /// The columns of an entry's mark, between the frame's edge and the text.
 const GUTTER: u16 = 2;
 const INPUT_ROWS_MAX: usize = 3;
 const MENU_ROWS_MAX: usize = 10;
 const LIST_ROWS_MAX: usize = 12;
 const MENU_COLS: u16 = 62;
-/// The widest the conversation and the input are drawn, from the window's left edge.
-const BLOCK_COLS_MAX: u16 = 130;
 /// From this width the header, the bottom row and the first screen show in full.
 const FULL_COLS: u16 = 100;
 const FULL_FIRST_ROWS: u16 = 20;
@@ -159,11 +156,10 @@ impl View {
             paint.too_small(scene.banner);
             return None;
         }
-        let col = w.min(BLOCK_COLS_MAX);
-        let text_cols = col - 6;
-        let revision = (scene.editor.revision(), text_cols);
+        let input_cols = w - 6;
+        let revision = (scene.editor.revision(), input_cols);
         if self.input_of != Some(revision) {
-            text_rows(scene.editor.text(), text_cols, &mut self.input);
+            text_rows(scene.editor.text(), input_cols, &mut self.input);
             if self.input.capacity() / 4 > self.input.len() {
                 self.input.shrink_to_fit();
             }
@@ -258,7 +254,7 @@ impl View {
             let region_end = menu_top - u16::from(tag_row);
             (tag_row, items, menu_top, region_end)
         };
-        let text_cols = (col - 4).min(TEXT_COLS_MAX);
+        let text_cols = w - 4;
         let (page, viewport) = (scene.page, scene.viewport);
         let (mut tag_row, mut items, mut menu_top, mut region_end) = below(false);
         viewport.fit(text_cols, region_end - region);
@@ -273,23 +269,23 @@ impl View {
         }
         match listing {
             Some(listing) if items > 0 => {
-                paint.list(0, menu_top, MENU_COLS.min(col), listing, items);
+                paint.list(0, menu_top, MENU_COLS.min(w), listing, items);
             }
             None if items > 0 => {
                 let more = scene.menu.len() - items;
-                paint.menu(0, menu_top, MENU_COLS.min(col), &scene.menu[..items], more);
+                paint.menu(0, menu_top, MENU_COLS.min(w), &scene.menu[..items], more);
             }
             _ => {}
         }
         let too_short = wanted > 0 && items == 0 && listing.is_some();
-        let area = Rect::new(0, region, col, region_end - region);
+        let area = Rect::new(0, region, w, region_end - region);
         if let Some(top) = viewport.top(page) {
             self.width = text_cols;
             let ended =
                 paint.conversation(page, top, area, text_cols, &mut self.rows, &mut self.runs);
             let new = new_below(page, viewport, Some(top), text_cols, area.height);
             if tag_row && new > 0 {
-                paint.new_below(0, region_end, col, new);
+                paint.new_below(0, region_end, w, new);
             }
             let start = page.first_item().map(|item| Pos { item, row: 0 });
             let more = start.is_some_and(|first| page.next_item(first.item).is_some());
@@ -297,7 +293,6 @@ impl View {
                 paint.scroll_column(page, viewport.following(), top, area);
             }
         } else if page.first_item().is_none() && scene.menu.is_empty() && items == 0 {
-            let area = Rect { width: w, ..area };
             paint.first_screen(area, scene.aim);
         }
         let sends = matches!(scene.aim, Aimed::Agent { sends: true, .. });
@@ -315,7 +310,7 @@ impl View {
             shown,
             name,
         };
-        let cursor = paint.input(0, input_top, col, &input, role);
+        let cursor = paint.input(0, input_top, w, &input, role);
         let waiting = !(one_row || news_row) && header.waiting();
         let pill = if too_short {
             Some(Part::new(TOO_SHORT, Role::WarnPill))
@@ -1309,9 +1304,9 @@ fn sparkle(c: char) -> bool {
 
 fn head(_: usize, _: usize, c: char) -> Role {
     if sparkle(c) {
-        Role::AgentPill
+        Role::Glint
     } else {
-        Role::Agent
+        Role::Logo(5)
     }
 }
 
