@@ -7,6 +7,7 @@ use crate::screen::rows::{push_report, push_request, Page, EARLIER_OUTPUT_DROPPE
 use crate::screen::tui::place::unsure;
 use crate::screen::tui::theme::{Depth, Glyph, Look, Role};
 use crate::screen::viewport::{Scroll, Viewport};
+use crate::screen::wrap::cell_width;
 use crate::screen::{Aimed, HeaderState, ListRow, Listing, MenuItem, RowMark, Summary};
 use crate::tasking::session::Session;
 use crate::tasking::text::{header_state, Words, CLOCK};
@@ -3385,6 +3386,55 @@ fn a_formatted_report_draws_each_style_in_its_cells() {
     }
     assert!(ys.clone().any(|y| text(&buf, y).is_empty()));
     assert_eq!(seen(&f, id), Some(true));
+}
+
+#[test]
+fn a_style_covers_its_own_columns_beside_wide_and_joined_characters() {
+    let mut f = formatted(TRUE);
+    let said = "한a글 **강b조** ce\u{301} *기i* \u{1f469}\u{200d}\u{1f4bb} **e\u{301}x** z";
+    let id = push_report(&mut f.page.store, said);
+    let buf = f.shown(80, 20);
+    let ys = report_rows(&mut f, &buf, id);
+    let (left, y) = spot(&buf, ys.clone(), "한");
+    let mut want = [Modifier::empty(); 80];
+    for (needle, cols, modifier) in [
+        ("강", 5, Modifier::BOLD),
+        ("기", 3, Modifier::ITALIC),
+        ("e\u{301}x", 2, Modifier::BOLD),
+    ] {
+        let (x, at) = spot(&buf, ys.clone(), needle);
+        assert_eq!(at, y, "{needle}");
+        want[usize::from(x)..usize::from(x + cols)].fill(modifier);
+    }
+    let hidden = |x: u16| x > left && buf[(x - 1, y)].symbol().chars().any(|c| cell_width(c) == 2);
+    for x in (left..79).filter(|&x| !hidden(x)) {
+        assert_eq!(
+            buf[(x, y)].modifier,
+            want[usize::from(x)],
+            "{x}\n{}",
+            all(&buf)
+        );
+    }
+}
+
+#[test]
+fn a_mark_after_a_styled_span_leaves_its_last_character_styled() {
+    let mut f = formatted(TRUE);
+    let said = "x `a`\u{301} **b**\u{301} [c](d)\u{301} y";
+    let id = push_report(&mut f.page.store, said);
+    let buf = f.shown(80, 20);
+    let ys = report_rows(&mut f, &buf, id);
+    let cell = |needle| {
+        let at = spot(&buf, ys.clone(), needle);
+        (buf[at].fg, buf[at].bg, buf[at].modifier)
+    };
+    let (good, surface) = (TRUE.style(Role::Good).fg, TRUE.style(Role::Surface).bg);
+    assert_eq!(
+        cell("a\u{301}"),
+        (good.unwrap(), surface.unwrap(), Modifier::empty())
+    );
+    assert_eq!(cell("b\u{301}").2, Modifier::BOLD);
+    assert_eq!(cell(">\u{301}").0, TRUE.style(Role::Dim).fg.unwrap());
 }
 
 #[test]
