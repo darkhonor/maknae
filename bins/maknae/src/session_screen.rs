@@ -368,7 +368,7 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::Home;
     use super::*;
-    use maknae_client::ui::{LIGHT, PURPLE_GOLD};
+    use maknae_client::ui::{DARK, LIGHT};
     use maknae_client::{Answer, Body, Notice, Op};
     use maknae_proto::{
         AgentEntry, AgentStanding, TaskCursor, TaskId, TaskRef, TaskState, TaskView,
@@ -550,14 +550,14 @@ mod tests {
             note: None,
         };
         for (yaml, colours) in [
-            ("", PURPLE_GOLD),
-            ("theme: purple-gold\n", PURPLE_GOLD),
+            ("", DARK),
+            ("theme: dark\n", DARK),
             ("theme: light\n", LIGHT),
         ] {
             assert_eq!(Home::with_ui(yaml).skin(), worn(colours), "{yaml:?}");
         }
         let absent = skin(Path::new("/nonexistent/sentinel-913"), None);
-        assert_eq!(absent, worn(PURPLE_GOLD));
+        assert_eq!(absent, worn(DARK));
     }
 
     #[test]
@@ -565,7 +565,7 @@ mod tests {
         for (yaml, why) in [
             (
                 "theme: sentinel-913\n",
-                "no palette is named sentinel-913; there are purple-gold and light",
+                "no palette is named sentinel-913; there are dark and light",
             ),
             (
                 "theme: 7\n",
@@ -574,15 +574,15 @@ mod tests {
         ] {
             let home = Home::with_ui(yaml);
             let skin = home.skin();
-            assert_eq!(skin.colours, PURPLE_GOLD, "{yaml:?}");
-            let want = format!("~/.maknae/ui.yaml: {why}. The colours are purple-gold.");
+            assert_eq!(skin.colours, DARK, "{yaml:?}");
+            let want = format!("~/.maknae/ui.yaml: {why}. The colours are dark.");
             assert_eq!(skin.note, Some(want));
             let note = home.skin_at("/home/sentinel-913").note.unwrap();
             assert!(note.starts_with('/'), "{note}");
             assert!(note.contains("/.maknae/ui.yaml: "), "{note}");
         }
         let policy = Home::with_ui("theme: light\npolicy: {}\n").skin();
-        assert_eq!(policy.colours, PURPLE_GOLD);
+        assert_eq!(policy.colours, DARK);
         assert!(policy.note.unwrap().contains("unknown key 'policy'"));
     }
 }

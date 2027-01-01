@@ -613,7 +613,7 @@ mod tests {
     const LOOK: Look = Look {
         depth: Depth::True,
         console: false,
-        colours: maknae_client::ui::PURPLE_GOLD,
+        colours: maknae_client::ui::DARK,
     };
 
     #[derive(Default)]

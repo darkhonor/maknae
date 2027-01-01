@@ -50,7 +50,7 @@ mod tests {
             assert_eq!(read(yaml).unwrap(), UiFile::default(), "{yaml:?}");
         }
         let longest = "a".repeat(THEME_MAX_BYTES);
-        for name in ["light", "purple-gold", "Sentinel-913", &longest] {
+        for name in ["light", "dark", "Sentinel-913", &longest] {
             let file = read(&format!("theme: {name}\n")).unwrap();
             assert_eq!(file.theme.as_deref(), Some(name));
         }

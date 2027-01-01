@@ -7,7 +7,7 @@ use maknae_graph::graph::Graph;
 use maknae_graph::ui;
 pub use maknae_graph::ui::{Colours, Palette};
 
-pub const PURPLE_GOLD: Colours = Colours {
+pub const DARK: Colours = Colours {
     background: 0x13111c,
     surface: 0x231f33,
     text: 0xe9e6f2,
@@ -38,7 +38,7 @@ pub const LIGHT: Colours = Colours {
 };
 
 /// The palettes a person can name, the default first.
-pub const PALETTES: [(&str, Colours); 2] = [("purple-gold", PURPLE_GOLD), ("light", LIGHT)];
+pub const PALETTES: [(&str, Colours); 2] = [("dark", DARK), ("light", LIGHT)];
 
 /// What a front end read from the person's settings, wherever it keeps them.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -113,7 +113,7 @@ mod tests {
     #[test]
     fn no_theme_is_the_default_and_an_unknown_one_is_the_default_and_said() {
         let default = compile(&UiSettings::default());
-        assert_eq!(default.palette().name, "purple-gold");
+        assert_eq!(default.palette().name, "dark");
         assert!(!default.unknown_theme());
         for theme in ["", "Light", "sentinel-913"] {
             let unknown = named(theme);
@@ -130,7 +130,7 @@ mod tests {
             let read = ui::palette(&ui::decode(&bytes).unwrap());
             assert_eq!(read.as_ref(), Some(named(theme).palette()), "{theme}");
         }
-        assert_ne!(named("purple-gold").bytes(), named("light").bytes());
+        assert_ne!(named("dark").bytes(), named("light").bytes());
     }
 
     fn luminance(rgb: u32) -> f64 {

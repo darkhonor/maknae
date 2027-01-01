@@ -857,11 +857,11 @@ theme: light
 
 | Key | Type | Required | Meaning |
 |---|---|---|---|
-| `theme` | string | no; without it `purple-gold` | The palette, by name: `purple-gold` (light text on a dark background) or `light` (dark text on a light background). |
+| `theme` | string | no; without it `dark` | The palette, by name: `dark` (Maknae's purple and gold on a dark background) or `light` (dark text on a light background). |
 
 There is no setting for a single colour or for a width: a session uses the window's whole width. The operator's banner keeps its own colours under every palette ([2.7](#27-banneryaml-630)). A terminal that announces 24-bit colour (`COLORTERM` is `truecolor` or `24bit`) gets the palette's exact colours, and any other gets the nearest of the 256.
 
-The file is read once, when a full-screen session opens. A session without a terminal has no colours and does not read it. **A file that cannot be used never stops a session:** it opens in `purple-gold`, and its first line names the file and the reason, for example `~/.maknae/ui.yaml: no palette is named lilac; there are purple-gold and light. The colours are purple-gold.` That covers a name there is no palette for, any key but `theme`, YAML that does not parse, and a file other accounts can read (§2.2).
+The file is read once, when a full-screen session opens. A session without a terminal has no colours and does not read it. **A file that cannot be used never stops a session:** it opens in `dark`, and its first line names the file and the reason, for example `~/.maknae/ui.yaml: no palette is named lilac; there are dark and light. The colours are dark.` That covers a name there is no palette for, any key but `theme`, YAML that does not parse, and a file other accounts can read (§2.2).
 
 ## 3. Sections and precedence
 

@@ -198,17 +198,17 @@ fn nearest(rgb: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maknae_client::ui::{LIGHT, PALETTES, PURPLE_GOLD};
+    use maknae_client::ui::{DARK, LIGHT, PALETTES};
 
     const TRUE: Look = Look {
         depth: Depth::True,
         console: false,
-        colours: PURPLE_GOLD,
+        colours: DARK,
     };
     const CONSOLE: Look = Look {
         depth: Depth::Indexed,
         console: true,
-        colours: PURPLE_GOLD,
+        colours: DARK,
     };
 
     const ROLES: [Role; 20] = [
@@ -250,7 +250,7 @@ mod tests {
     ];
 
     fn look(colorterm: Option<&str>, term: Option<&str>) -> Look {
-        Look::from_env(colorterm.map(OsStr::new), term.map(OsStr::new), PURPLE_GOLD)
+        Look::from_env(colorterm.map(OsStr::new), term.map(OsStr::new), DARK)
     }
 
     fn rgb(value: u32) -> Option<Color> {

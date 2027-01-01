@@ -19,12 +19,12 @@ use zeroize::Zeroizing;
 const TRUE: Look = Look {
     depth: Depth::True,
     console: false,
-    colours: maknae_client::ui::PURPLE_GOLD,
+    colours: maknae_client::ui::DARK,
 };
 const CONSOLE: Look = Look {
     depth: Depth::Indexed,
     console: true,
-    colours: maknae_client::ui::PURPLE_GOLD,
+    colours: maknae_client::ui::DARK,
 };
 const STATES: [HeaderState; 6] = [
     HeaderState::LoginEnded,

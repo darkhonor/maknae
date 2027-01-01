@@ -3225,7 +3225,7 @@ mod tests {
         let dark: [&[u8]; 2] = [b"48;2;19;17;28", b"48;5;233"];
         let worn = wearing("theme: light\n", "connected");
         assert!(drawn(&worn, light) && !drawn(&worn, dark));
-        let worn = wearing("theme: purple-gold\n", "connected");
+        let worn = wearing("theme: dark\n", "connected");
         assert!(drawn(&worn, dark) && !drawn(&worn, light));
     }
 
