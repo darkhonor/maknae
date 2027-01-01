@@ -1,6 +1,8 @@
 use super::wrap::{cell_width, RowSpan, Wrapper};
 use crate::screen::escape::{display_piece, DISPLAY_PIECE_MAX};
-use crate::screen::markdown::{layout, Face, Layout, Line, Marks, Piece, What, FORMAT_SOURCE_MAX};
+use crate::screen::markdown::{
+    layout, layout_bytes_max, Face, Layout, Line, Marks, Piece, What, FORMAT_SOURCE_MAX,
+};
 use crate::tasking::text::Words;
 use maknae_client::{Body, Conversation, EntryId, Escaper, FixedText, Flow};
 use std::collections::VecDeque;
@@ -11,7 +13,8 @@ pub(crate) const EARLIER_OUTPUT_DROPPED: &str = "earlier output dropped";
 const CHECKPOINT_ROWS: u32 = 64;
 const TAB_STOP: usize = 8;
 const TAB_SPACES: &str = "        ";
-const LAYOUTS_BYTES_MAX: usize = 4 * 1024 * 1024;
+const LAYOUTS_BYTES_MAX: usize = 8 * 1024 * 1024;
+const _: () = assert!(2 * layout_bytes_max(FORMAT_SOURCE_MAX) <= LAYOUTS_BYTES_MAX);
 
 /// A place in an entry's shown text: `shown` is its offset there, `source` the
 /// offset of the character whose piece holds it, `col` the tab column before
@@ -198,8 +201,8 @@ fn read_piece(
             };
             store.read(id, at.start as usize + from, &mut upto);
         }
-        What::Decoded(at) => {
-            to.raw(layout.decoded(at.clone()).get(from..).unwrap_or_default());
+        What::Decoded { at, len, .. } => {
+            to.raw(layout.decoded(*at, *len).get(from..).unwrap_or_default());
         }
         What::Maknae(word) => {
             to.raw(word.text().get(from..).unwrap_or_default());
@@ -243,7 +246,6 @@ fn line_chars(
         at = Mark {
             piece: at.piece + 1,
             source: 0,
-            skip: 0,
             ..at
         };
     }
@@ -389,8 +391,8 @@ impl<'p> Text<'p> {
     }
 
     /// Hands `each` the rows at `width` from row `row`, which starts at
-    /// `from`, each with its place, until it says stop; `carried` is the
-    /// largest place of the rows before.
+    /// `from`, each with its place, until it says stop; `carried` is row
+    /// `row`'s place when the walk resumes there, else 0.
     fn rows(
         &self,
         width: u16,
@@ -456,19 +458,21 @@ impl<'p> Text<'p> {
             };
             let cols = width.saturating_sub(layout.prefix_cols(line));
             let pieces = layout.text(line);
-            let end = lines.get(i + 1).map_or(usize::MAX, |next| next.at as usize);
+            let own =
+                line.at as usize..lines.get(i + 1).map_or(usize::MAX, |next| next.at as usize);
+            let mut passed = start.piece as usize;
             let mut place = |r: &Row| {
-                let at = if r.from.shown == 0 {
-                    (!pieces.is_empty()).then_some(line.at as usize)
+                let at = r.from.piece as usize;
+                carried = passed_place(pieces.get(passed..at), &own, carried);
+                passed = at;
+                let start = if r.from.shown == 0 {
+                    (!pieces.is_empty()).then_some(1 + line.at as usize)
                 } else {
-                    match pieces.get(r.from.piece as usize).map(|piece| &piece.what) {
-                        Some(What::Source(at)) => {
-                            Some(at.start as usize + r.from.source).filter(|&at| at < end)
-                        }
-                        _ => None,
-                    }
+                    pieces
+                        .get(at)
+                        .and_then(|piece| start_place(&piece.what, &own, r.from.source))
                 };
-                carried = at.map_or(carried, |at| carried.max(at + 1));
+                carried = start.map_or(carried, |start| carried.max(start));
                 carried
             };
             if let [Piece {
@@ -503,8 +507,42 @@ impl<'p> Text<'p> {
             if flow == Flow::Stop {
                 return;
             }
+            carried = passed_place(pieces.get(passed..), &own, carried);
         }
     }
+}
+
+/// The place of the byte `offset` into the text `what` shows, when that text
+/// starts in the source line `own`.
+fn start_place(what: &What, own: &Range<usize>, offset: usize) -> Option<usize> {
+    match *what {
+        What::Source(ref at) => own
+            .contains(&(at.start as usize))
+            .then(|| 1 + at.start as usize + offset),
+        What::Decoded { source, .. } => own
+            .contains(&(source as usize))
+            .then_some(1 + source as usize),
+        What::Maknae(_) | What::Pad(_) | What::Rule => None,
+    }
+}
+
+/// `carried` raised to the place of the last byte of each of `pieces` whose
+/// text starts in the source line `own`.
+fn passed_place(pieces: Option<&[Piece]>, own: &Range<usize>, carried: usize) -> usize {
+    let last = |piece: &Piece| match piece.what {
+        What::Source(ref at) => own
+            .contains(&(at.start as usize))
+            .then_some(at.end as usize),
+        What::Decoded { source, typed, .. } => own
+            .contains(&(source as usize))
+            .then_some(source as usize + usize::from(typed)),
+        What::Maknae(_) | What::Pad(_) | What::Rule => None,
+    };
+    pieces
+        .unwrap_or_default()
+        .iter()
+        .filter_map(last)
+        .fold(carried, usize::max)
 }
 
 /// Maknae's rows before an item: a blank row, then a head row.
@@ -532,8 +570,8 @@ struct WrapIndex {
     width: u16,
     rows: u32,
     checkpoints: Vec<Mark>,
-    /// The largest place of the rows before each checkpoint.
-    carried: Vec<usize>,
+    /// The place of each checkpoint's row.
+    places: Vec<usize>,
 }
 
 enum Format {
@@ -954,6 +992,7 @@ impl Page {
         if !self.is_report(id) {
             return row as usize;
         }
+        let row = row.min(self.item_rows(id, width).saturating_sub(1));
         let mut place = 0;
         self.rows_from(id, width, row, &mut |k, _, p| {
             place = p;
@@ -1049,9 +1088,9 @@ impl Page {
         each: &mut dyn FnMut(u32, Row, usize) -> Flow,
     ) {
         let checkpoint = (row / CHECKPOINT_ROWS) as usize;
-        let Some((from, carried)) = self
+        let Some((from, place)) = self
             .index(id, width)
-            .and_then(|i| Some((*i.checkpoints.get(checkpoint)?, *i.carried.get(checkpoint)?)))
+            .and_then(|i| Some((*i.checkpoints.get(checkpoint)?, *i.places.get(checkpoint)?)))
         else {
             return;
         };
@@ -1060,7 +1099,7 @@ impl Page {
                 width,
                 from,
                 checkpoint as u32 * CHECKPOINT_ROWS,
-                carried,
+                place,
                 each,
             );
         }
@@ -1074,14 +1113,13 @@ impl Page {
             .is_some_and(|i| i.width == width);
         if !fresh {
             let text = self.text(id)?;
-            let (mut rows, mut last) = (0u32, 0);
-            let (mut checkpoints, mut carried) = (Vec::new(), Vec::new());
+            let mut rows = 0u32;
+            let (mut checkpoints, mut places) = (Vec::new(), Vec::new());
             text.rows(width, Mark::default(), 0, 0, &mut |k, row, place| {
                 if k.is_multiple_of(CHECKPOINT_ROWS) {
                     checkpoints.push(row.from);
-                    carried.push(last);
+                    places.push(place);
                 }
-                last = place;
                 rows = k + 1;
                 Flow::More
             });
@@ -1089,7 +1127,7 @@ impl Page {
                 width,
                 rows,
                 checkpoints,
-                carried,
+                places,
             });
         }
         self.records[at].index.as_ref()
@@ -2203,7 +2241,7 @@ mod tests {
         for piece in pieces {
             let text = match &piece.what {
                 What::Source(at) => src[at.start as usize..at.end as usize].to_string(),
-                What::Decoded(at) => laid.decoded(at.clone()).to_string(),
+                What::Decoded { at, len, .. } => laid.decoded(*at, *len).to_string(),
                 What::Maknae(word) => word.text().to_string(),
                 What::Pad(n) => " ".repeat(usize::from(*n)),
                 What::Rule => String::new(),
@@ -2500,40 +2538,78 @@ mod tests {
         page.records.iter().map(Record::layout_bytes).sum()
     }
 
+    /// A report whose layout is about the largest one of its length can be.
+    fn densest() -> String {
+        "|\u{1}|\n|-|\n\n".repeat(FORMAT_SOURCE_MAX / 9)
+    }
+
     #[test]
     fn layouts_past_the_budget_are_dropped_and_rebuild_to_the_same_rows() {
-        let big = "- a\n".repeat(16_000);
+        let big = densest();
         let bytes = layout(&big, SHOWN).unwrap().bytes();
-        assert!(
-            2 * bytes <= LAYOUTS_BYTES_MAX && 3 * bytes > LAYOUTS_BYTES_MAX,
-            "{bytes}"
-        );
+        let kept = LAYOUTS_BYTES_MAX / bytes;
+        assert_eq!(kept, 3, "{bytes}");
         let mut page = formatted_page();
-        let ids: Vec<EntryId> = (0..3).map(|_| push_report(&mut page.store, &big)).collect();
+        let ids: Vec<EntryId> = (0..=kept)
+            .map(|_| push_report(&mut page.store, &big))
+            .collect();
         let first = shown_rows(&mut page, ids[0], 80);
         let mut window = Vec::new();
         page.rows_of(ids[0], 80, 100..110, &mut window);
-        page.item_rows(ids[1], 80);
-        assert!(built(&page, ids[0]) && built(&page, ids[1]));
-        page.item_rows(ids[2], 80);
-        assert!(!built(&page, ids[0]) && built(&page, ids[1]) && built(&page, ids[2]));
+        for &id in &ids[1..kept] {
+            page.item_rows(id, 80);
+        }
+        assert!(ids[..kept].iter().all(|&id| built(&page, id)));
+        page.item_rows(ids[kept], 80);
+        assert!(!built(&page, ids[0]) && ids[1..].iter().all(|&id| built(&page, id)));
         assert!(held(&page) <= LAYOUTS_BYTES_MAX);
-        assert_eq!(page.formats, 3);
+        assert_eq!(page.formats, kept + 1);
 
         let texts: Vec<String> = window
             .iter()
             .map(|r| row_text(&mut page, ids[0], r))
             .collect();
         assert_eq!(texts, first[100..110]);
-        assert!(built(&page, ids[0]) && !built(&page, ids[1]) && built(&page, ids[2]));
+        assert!(built(&page, ids[0]) && !built(&page, ids[1]) && built(&page, ids[kept]));
         assert!(held(&page) <= LAYOUTS_BYTES_MAX);
-        assert_eq!(page.formats, 4);
+        assert_eq!(page.formats, kept + 2);
         assert_eq!(shown_rows(&mut page, ids[0], 80), first);
-        assert_eq!(page.formats, 4);
+        assert_eq!(page.formats, kept + 2);
         page.rows_of(ids[1], 80, 0..3, &mut window);
         assert!(window.iter().all(|r| !page.ground(ids[1], r)));
         assert!(built(&page, ids[0]) && built(&page, ids[1]) && !built(&page, ids[2]));
-        assert_eq!(page.formats, 5);
+        assert_eq!(page.formats, kept + 3);
+    }
+
+    #[test]
+    fn two_of_the_largest_reports_drawn_in_turn_are_each_parsed_once() {
+        let big = densest();
+        let mut page = formatted_page();
+        let ids = [0, 1].map(|_| push_report(&mut page.store, &big));
+        let mut window = Vec::new();
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            for id in ids {
+                let total = page.item_rows(id, 80);
+                for rows in [0..20, total - 20..total] {
+                    page.rows_of(id, 80, rows, &mut window);
+                    let texts: Vec<String> = window
+                        .clone()
+                        .iter()
+                        .map(|row| row_text(&mut page, id, row))
+                        .collect();
+                    seen.push(texts);
+                }
+            }
+        }
+        assert_eq!(seen[0][..4], [HEAD, "\\u{0001}", "────────", ""]);
+        assert!(seen
+            .iter()
+            .skip(4)
+            .zip(&seen)
+            .all(|(now, then)| now == then));
+        assert_eq!(page.formats, 2);
+        assert!(ids.iter().all(|&id| built(&page, id)));
     }
 
     /// The row `row` of `id` at `width` comes to in the other view, which stays.
@@ -2601,7 +2677,7 @@ mod tests {
                 switched(&mut page, id, 80, row)
             })
             .collect();
-        assert_eq!(to_formatted, [0, 1, 1, 3, 4, 5, 5, 7, 7, 9, 10, 11, 11]);
+        assert_eq!(to_formatted, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 11]);
         page.set_formatted(true);
         for row in [0, 1, 3, 4, 5, 7, 9, 10, 11] {
             assert_eq!(there_and_back(&mut page, id, 80, row), row);
@@ -2672,7 +2748,7 @@ mod tests {
         let there = switched(&mut page, block, 40, blank);
         assert_eq!(sent[there as usize], "line 19");
         let sent_blank = find(&sent, "line 19") + 1;
-        assert_eq!(switched(&mut page, block, 40, sent_blank), blank - 1);
+        assert_eq!(switched(&mut page, block, 40, sent_blank), blank);
 
         let md = "see [x][r] and more\n\nmiddle\n\n[r]: http://example.com/aaaa/bbbb/cccc\n";
         let linked = push_report(&mut page.store, md);
@@ -2700,12 +2776,125 @@ mod tests {
             find(&sent, "see [x][r] and more")
         );
         page.set_formatted(true);
-        assert_eq!(page.place(linked, 20, see + 1), page.place(linked, 20, see));
-        assert_eq!(page.place(linked, 20, see + 2), page.place(linked, 20, see));
+        let label_end = 1 + md.find("] and").unwrap();
+        assert_eq!(page.place(linked, 20, see + 1), label_end);
+        assert_eq!(page.place(linked, 20, see + 2), label_end);
         assert_eq!(
             page.place(linked, 20, see + 3),
             1 + md.find("more").unwrap()
         );
+    }
+
+    /// Rows of `id` at `width` whose round trip from the view `on` lands after
+    /// them, or more than one row before them. As sent, rows can be finer:
+    /// the trip may also lose the rows before it that go to the same row.
+    fn lost(page: &mut Page, id: EntryId, width: u16, on: bool) -> Vec<(u32, u32)> {
+        page.set_formatted(on);
+        let total = page.item_rows(id, width);
+        let mut there = Vec::new();
+        for row in 0..total {
+            there.push(switched(page, id, width, row));
+            page.set_formatted(on);
+        }
+        let mut lost = Vec::new();
+        for row in 0..total {
+            let back = there_and_back(page, id, width, row);
+            assert_eq!(page.formatted(), on);
+            let first = if on {
+                row
+            } else {
+                there
+                    .iter()
+                    .position(|&t| t == there[row as usize])
+                    .unwrap() as u32
+            };
+            if back > row || back + 1 < first {
+                lost.push((row, back));
+            }
+        }
+        lost
+    }
+
+    #[test]
+    fn a_switch_keeps_the_reader_in_a_paragraph_of_links_and_entities() {
+        let mut sources = String::from("Sources:\n");
+        for n in 1..=25 {
+            sources.push_str(&format!(
+                "[issue {n}](https://github.com/example/project/issues/{n}#issuecomment-3141592653)\n"
+            ));
+        }
+        let mut inline = String::new();
+        for n in 1..=30 {
+            let address = format!("https://example.com/{n:02}/{}", "a".repeat(41));
+            assert_eq!(address.len(), 64);
+            inline.push_str(&format!("see [link {n}]({address}) and on\n"));
+        }
+        let definition = "[r]: http://example.com/aaaa/bbbb/cccc/dddd\n";
+        let refs: String = (1..=20).map(|n| format!("[see {n}][r]\n")).collect();
+        let below = format!("{refs}\n{definition}");
+        let above = format!("{definition}\n{refs}");
+        let entities = "&#54620;&#44544; ".repeat(300);
+        let decoded = "&#54620;&#44544;&#32;".repeat(300);
+        let mut page = formatted_page();
+        let mut moved = Vec::new();
+        for (case, (md, widths)) in [
+            (&sources, &[100][..]),
+            (&inline, &[76, 100]),
+            (&entities, &[40]),
+            (&decoded, &[40]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = push_report(&mut page.store, md);
+            for &width in widths {
+                for on in [true, false] {
+                    page.set_formatted(on);
+                    assert!(
+                        shown_rows(&mut page, id, width).len() > 20,
+                        "{case} {width}"
+                    );
+                    let lost = lost(&mut page, id, width, on);
+                    if !lost.is_empty() {
+                        moved.push((case, width, on, lost));
+                    }
+                }
+            }
+        }
+        assert_eq!(moved, []);
+
+        for md in [&below, &above] {
+            let id = push_report(&mut page.store, md);
+            for on in [true, false] {
+                page.set_formatted(on);
+                let rows = shown_rows(&mut page, id, 40);
+                let top = rows.iter().position(|r| r.contains("see 1")).unwrap() as u32;
+                let last = rows.iter().rposition(|r| r.contains("see 20")).unwrap() as u32;
+                assert!(last > top + 10, "{rows:?}");
+                for row in top + 2..=last {
+                    assert_ne!(
+                        there_and_back(&mut page, id, 40, row),
+                        top,
+                        "{on} {row} {md:?}"
+                    );
+                }
+            }
+        }
+
+        page.set_formatted(true);
+        let md = "aaaa &#54620;\n\n[&#54620;](http://example.com/aaaa/bbbb/cccc)\n";
+        let id = push_report(&mut page.store, md);
+        let rows = shown_rows(&mut page, id, 5);
+        let aaaa = rows.iter().position(|r| r == "aaaa ").unwrap();
+        assert_eq!(rows[aaaa + 1], "한");
+        assert_eq!(
+            page.place(id, 5, aaaa as u32 + 1),
+            1 + md.find('&').unwrap()
+        );
+        let rows = shown_rows(&mut page, id, 20);
+        let link = rows.iter().position(|r| r == "한 ").unwrap() as u32;
+        assert_eq!(rows[link as usize + 1], "<http://example.com/");
+        assert_eq!(page.place(id, 20, link + 1), 1 + md.rfind(';').unwrap());
     }
 
     #[test]
@@ -2729,6 +2918,86 @@ mod tests {
                     assert!(first as usize <= row, "{on} {width} {row} {src:?}");
                     assert_eq!(places[first as usize], place, "{on} {width} {row} {src:?}");
                     assert!(first == 0 || places[first as usize - 1] < place);
+                }
+                let blank: Vec<bool> = shown_rows(&mut page, id, width)
+                    .iter()
+                    .map(|row| row.replace("\\u{000d}", "").trim().is_empty())
+                    .collect();
+                let mut top: Vec<usize> = Vec::new();
+                for row in 0..blank.len() {
+                    let joins = row > 0 && (blank[row] || !blank[row - 1]);
+                    top.push(if joins { top[row - 1] } else { row });
+                }
+                for row in 0..total as usize {
+                    let back = there_and_back(&mut page, id, width, row as u32) as usize;
+                    let above = back < top[row] && blank[back + 1..top[row]].iter().all(|&b| b);
+                    assert!(
+                        top[back] == top[row] || above,
+                        "{on} {width} {row} {back} {src:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_piece_across_the_stores_blocks_is_read_whole_and_no_further() {
+        let md = format!("{}**b** c\n\n{}\n", "aaaa ".repeat(60), "d".repeat(150));
+        let mut whole = formatted_page();
+        let mut split = Page::new(Conversation::new(1 << 16, 64), words());
+        split.set_formatted(true);
+        let ids = [
+            push_report(&mut whole.store, &md),
+            push_report(&mut split.store, &md),
+        ];
+        for width in [7, 12, 40] {
+            let rows = shown_rows(&mut whole, ids[0], width);
+            assert_eq!(shown_rows(&mut split, ids[1], width), rows);
+            assert_eq!(rows.concat().matches("aaaa").count(), 60, "{rows:?}");
+            let mut full = Vec::new();
+            split.rows_from(ids[1], width, 0, &mut |_, _, place| {
+                full.push(place);
+                Flow::More
+            });
+            let places: Vec<usize> = (0..rows.len() as u32)
+                .map(|row| split.place(ids[1], width, row))
+                .collect();
+            assert_eq!(places, full, "{width}");
+            let mut window = Vec::new();
+            for start in 0..rows.len() as u32 {
+                split.rows_of(ids[1], width, start..start + 2, &mut window);
+                let texts: Vec<String> = window
+                    .clone()
+                    .iter()
+                    .map(|row| row_text(&mut split, ids[1], row))
+                    .collect();
+                let end = rows.len().min(start as usize + 2);
+                assert_eq!(texts, rows[start as usize..end], "{width} {start}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_walk_resumed_at_a_checkpoint_gives_the_places_of_a_full_walk() {
+        let mut page = formatted_page();
+        for seed in 0..20_u64 {
+            let src = hostile_markdown(seed, 400 + (seed as usize * 211) % 1600);
+            let id = push_report(&mut page.store, &src);
+            for width in [12, 20, 36, 80] {
+                for on in [true, false] {
+                    page.set_formatted(on);
+                    let mut full = Vec::new();
+                    page.rows_from(id, width, 0, &mut |_, _, place| {
+                        full.push(place);
+                        Flow::More
+                    });
+                    let total = page.item_rows(id, width);
+                    assert_eq!(full.len(), total as usize);
+                    let resumed: Vec<usize> =
+                        (0..total).map(|r| page.place(id, width, r)).collect();
+                    assert_eq!(resumed, full, "{on} {width} {src:?}");
+                    assert_eq!(page.place(id, width, total), full[total as usize - 1]);
+                    assert_eq!(page.place(id, width, u32::MAX), full[total as usize - 1]);
                 }
             }
         }

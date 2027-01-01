@@ -54,8 +54,14 @@ pub(crate) struct Face {
 pub(crate) enum What {
     /// Bytes of the report's stored text.
     Source(Range<u32>),
-    /// Bytes of [`Layout::decoded`].
-    Decoded(Range<u32>),
+    /// `len` bytes of [`Layout::decoded`] from `at`, decoded from the `typed`
+    /// bytes of the entity at byte `source` of the report's stored text.
+    Decoded {
+        at: u32,
+        len: u8,
+        source: u32,
+        typed: u8,
+    },
     Maknae(Word),
     /// Spaces.
     Pad(u16),
@@ -157,10 +163,11 @@ impl Layout {
             .sum()
     }
 
-    pub(crate) fn decoded(&self, at: Range<u32>) -> &str {
+    pub(crate) fn decoded(&self, at: u32, len: u8) -> &str {
+        let at = at as usize;
         self.decoded
             .as_str()
-            .get(at.start as usize..at.end as usize)
+            .get(at..at + usize::from(len))
             .unwrap_or_default()
     }
 
@@ -188,7 +195,8 @@ impl Layout {
 /// and an ordered list's ASCII marker.
 fn piece_cols(what: &What) -> u16 {
     match what {
-        What::Source(at) | What::Decoded(at) => (at.end - at.start) as u16,
+        What::Source(at) => (at.end - at.start) as u16,
+        What::Decoded { len, .. } => u16::from(*len),
         What::Maknae(word) => word
             .text()
             .chars()
@@ -258,6 +266,15 @@ enum Bound {
     Text,
 }
 
+/// The most heap a layout of `len` source bytes holds, its decoded entities included.
+pub(crate) const fn layout_bytes_max(len: usize) -> usize {
+    placed_bytes_max(len) + 8 * len
+}
+
+const fn placed_bytes_max(len: usize) -> usize {
+    40 * len + 4096
+}
+
 /// The bounds a layout of `len` source bytes is built within.
 struct Limits {
     markers: usize,
@@ -277,7 +294,7 @@ impl Limits {
             events: 2 * len + 64,
             depth: 16,
             prefix: usize::from(PREFIX_COLS_MAX),
-            layout: 40 * len + 4096,
+            layout: placed_bytes_max(len),
             text: 4 * len + 4096,
         }
     }
@@ -1346,8 +1363,9 @@ impl<'s> Build<'s> {
     fn feed_piece(&self, measure: &mut Measure, what: &What) {
         match what {
             What::Source(at) => measure.feed_shown(&self.src[at.start as usize..at.end as usize]),
-            What::Decoded(at) => {
-                measure.feed_shown(&self.decoded.as_str()[at.start as usize..at.end as usize])
+            What::Decoded { at, len, .. } => {
+                let at = *at as usize;
+                measure.feed_shown(&self.decoded.as_str()[at..at + usize::from(*len)])
             }
             What::Maknae(word) => measure.feed_shown(word.text()),
             What::Pad(n) => {
@@ -1414,11 +1432,13 @@ impl<'s> Build<'s> {
                 } else {
                     let start = self.decoded.len();
                     self.decoded.push_str(text).ok()?;
-                    self.push(
-                        What::Decoded(range(start..self.decoded.len())),
-                        face,
-                        at.start,
-                    )?;
+                    let decoded = What::Decoded {
+                        at: start as u32,
+                        len: u8::try_from(text.len()).ok()?,
+                        source: at.start as u32,
+                        typed: u8::try_from(end - at.start).ok()?,
+                    };
+                    self.push(decoded, face, at.start)?;
                 }
                 return self.marked(end..at.end, false);
             }
@@ -1730,13 +1750,11 @@ impl<'s> Build<'s> {
         if let Some(table) = &mut self.table {
             if table.zone == Zone::Cell {
                 let shown = match &what {
-                    What::Source(span) => {
-                        Some((&self.src[span.start as usize..span.end as usize], span))
+                    What::Source(span) => Some(&self.src[span.start as usize..span.end as usize]),
+                    What::Decoded { at, len, .. } => {
+                        let at = *at as usize;
+                        Some(&self.decoded.as_str()[at..at + usize::from(*len)])
                     }
-                    What::Decoded(span) => Some((
-                        &self.decoded.as_str()[span.start as usize..span.end as usize],
-                        span,
-                    )),
                     What::Maknae(word) => {
                         table.measure.feed_shown(word.text());
                         None
@@ -1749,10 +1767,10 @@ impl<'s> Build<'s> {
                     }
                     What::Rule => None,
                 };
-                if let Some((text, span)) = shown {
+                if let Some(text) = shown {
                     table.source_only |= text.contains(['\t', '\n', '\r']);
                     table.measure.feed_shown(text);
-                    self.text += span.len();
+                    self.text += text.len();
                 }
                 table.pieces.push(Piece { what, face });
                 self.within(Bound::Text, self.text)?;
@@ -1788,10 +1806,15 @@ impl<'s> Build<'s> {
     }
 
     fn add_piece(&mut self, what: What, face: Face, counted: bool) -> Option<()> {
-        if let What::Source(span) | What::Decoded(span) = &what {
+        let shown = match &what {
+            What::Source(span) => Some(span.len()),
+            What::Decoded { len, .. } => Some(usize::from(*len)),
+            What::Maknae(_) | What::Pad(_) | What::Rule => None,
+        };
+        if let Some(bytes) = shown {
             self.shown = true;
             if counted {
-                self.text += span.len();
+                self.text += bytes;
                 self.within(Bound::Text, self.text)?;
             }
         }
@@ -2087,7 +2110,7 @@ mod tests {
     fn piece_text(src: &str, layout: &Layout, piece: &Piece) -> String {
         match &piece.what {
             What::Source(at) => src[at.start as usize..at.end as usize].to_owned(),
-            What::Decoded(at) => layout.decoded(at.clone()).to_owned(),
+            What::Decoded { at, len, .. } => layout.decoded(*at, *len).to_owned(),
             What::Maknae(word) => word.text().to_owned(),
             What::Pad(n) => " ".repeat(usize::from(*n)),
             What::Rule => "───".to_owned(),
@@ -3144,7 +3167,7 @@ mod tests {
                 .iter()
                 .flat_map(|line| layout.text(line))
                 .filter_map(|piece| match &piece.what {
-                    What::Decoded(at) => Some(layout.decoded(at.clone())),
+                    What::Decoded { at, len, .. } => Some(layout.decoded(*at, *len)),
                     _ => None,
                 })
                 .collect();
@@ -3168,7 +3191,7 @@ mod tests {
                             let at = at.start as usize..at.end as usize;
                             (!repeated.contains(&at)).then_some(at)
                         }
-                        What::Decoded(_) => entity.next(),
+                        What::Decoded { .. } => entity.next(),
                         What::Maknae(Word::Space | Word::AddressOpen | Word::AddressClose) => {
                             space = true;
                             None
@@ -3199,6 +3222,7 @@ mod tests {
             layout.lines.len() * size_of::<Line>() + layout.pieces.len() * size_of::<Piece>();
         assert!(peak.layout >= placed, "{src:?}");
         assert!(layout.bytes() <= limits.layout + 8 * amps, "{src:?}");
+        assert!(layout.bytes() <= layout_bytes_max(len), "{src:?}");
         let held = layout.lines.len() * size_of::<Line>()
             + layout.pieces.len() * size_of::<Piece>()
             + layout.decoded.capacity();
@@ -3224,10 +3248,22 @@ mod tests {
                         );
                         text += (r.end - r.start) as usize;
                     }
-                    What::Decoded(r) => {
+                    What::Decoded {
+                        at,
+                        len,
+                        source,
+                        typed,
+                    } => {
                         let decoded = layout.decoded.as_str();
-                        assert!(decoded.get(r.start as usize..r.end as usize).is_some());
-                        text += (r.end - r.start) as usize;
+                        let at = *at as usize;
+                        assert!(decoded.get(at..at + usize::from(*len)).is_some());
+                        let typed =
+                            src.get(*source as usize..*source as usize + usize::from(*typed));
+                        assert!(
+                            typed.is_some_and(|t| t.starts_with('&') && t.ends_with(';')),
+                            "{typed:?} {src:?}"
+                        );
+                        text += usize::from(*len);
                     }
                     What::Maknae(_) | What::Pad(_) | What::Rule => {}
                 }
