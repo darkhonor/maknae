@@ -31,6 +31,10 @@ pub enum Command {
     List,
     Bye,
     Help,
+    At,
+    Tasks,
+    Inbox,
+    Agents,
 }
 
 /// Why a request was not sent.
@@ -95,6 +99,8 @@ pub enum Notice {
     },
     NoTasks,
     NoOpenTasks,
+    /// Some listed agent's tasks have not been read, so not every open task is known.
+    TasksNotRead,
     /// A task's state changed, for a front end with no standing task list.
     State {
         task: u32,
@@ -103,6 +109,8 @@ pub enum Notice {
     Held(u32),
     NoSuchTask(u32),
     NoOpenTask(Steer),
+    /// Not done: a command with no number while the last request has no task number yet.
+    NoNumberYet,
     Withdrawn,
     AgentRemoved,
     AgentContained,
@@ -115,6 +123,27 @@ pub enum Notice {
     },
     Refused,
     ReadFailed(Failure),
+    /// A session task's report is gone from the kernel, read by another session.
+    ReadElsewhere(u32),
+    /// The agent's waiting reports could not be read.
+    InboxFailed(Failure),
+    /// The entry's agent is addressed now.
+    Addressing,
+    /// Not sent: nobody is addressed. `None` for plain text, else the command that needed an agent.
+    NobodyAddressed(Option<Command>),
+    /// Not sent: no listed agent has the name typed.
+    NotAnAgent,
+    /// Not sent: the name is not on an agent list that may be incomplete.
+    ListIncomplete,
+    /// Not sent: the kernel could not decide whether the person may task the entry's agent.
+    Undecided,
+    /// The entry's agent left the agent list, and the address with it.
+    NoLongerListed,
+    NoReports,
+    /// Not every agent could be checked for reports.
+    InboxIncomplete,
+    /// The reports the agent list gave the listed agents, which `/inbox` reads.
+    InboxReading(u32),
     Unanswered(u32),
     UnexpectedAnswer,
     BoardUnseen(BoardUnseen),
@@ -141,7 +170,8 @@ impl Notice {
                 cause: Cause::Other(why),
                 ..
             }
-            | Notice::ReadFailed(Failure::NotSent(why)) => why.len(),
+            | Notice::ReadFailed(Failure::NotSent(why))
+            | Notice::InboxFailed(Failure::NotSent(why)) => why.len(),
             Notice::Submitted(_)
             | Notice::StartedBeside(_)
             | Notice::Added(_)
@@ -158,6 +188,8 @@ impl Notice {
             | Notice::Held(_)
             | Notice::NoSuchTask(_)
             | Notice::NoOpenTask(_)
+            | Notice::NoNumberYet
+            | Notice::TasksNotRead
             | Notice::Withdrawn
             | Notice::AgentRemoved
             | Notice::AgentContained
@@ -167,6 +199,17 @@ impl Notice {
             | Notice::NotSent { .. }
             | Notice::Refused
             | Notice::ReadFailed(_)
+            | Notice::ReadElsewhere(_)
+            | Notice::InboxFailed(_)
+            | Notice::Addressing
+            | Notice::NobodyAddressed(_)
+            | Notice::NotAnAgent
+            | Notice::ListIncomplete
+            | Notice::Undecided
+            | Notice::NoLongerListed
+            | Notice::NoReports
+            | Notice::InboxIncomplete
+            | Notice::InboxReading(_)
             | Notice::Unanswered(_)
             | Notice::UnexpectedAnswer
             | Notice::BoardUnseen(_)
@@ -239,6 +282,9 @@ mod tests {
             (Notice::ReadFailed(Failure::NotSent(text(12))), 12),
             (Notice::ReadFailed(Failure::Unreadable), 0),
             (Notice::Submitted(3), 0),
+            (Notice::InboxFailed(Failure::NotSent(text(13))), 13),
+            (Notice::InboxFailed(Failure::Clock), 0),
+            (Notice::ReadElsewhere(3), 0),
         ];
         for (notice, len) in rows {
             assert_eq!(notice.untrusted_len(), len, "{notice:?}");

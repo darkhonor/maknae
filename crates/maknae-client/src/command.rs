@@ -32,14 +32,7 @@ pub fn parse(line: &str) -> Parsed {
     let Some(rest) = line.strip_prefix('/') else {
         return Parsed::Request;
     };
-    let (word, args, from) = match rest.find(char::is_whitespace) {
-        Some(at) => {
-            let after = &rest[at..];
-            let from = 1 + at + after.len() - after.trim_start().len();
-            (&rest[..at], after.trim(), from)
-        }
-        None => (rest, "", line.len()),
-    };
+    let (word, args, from) = word_and_args(rest);
     match word {
         "add" => add(args, from),
         "stop" if args == "all" => Parsed::StopAll,
@@ -51,6 +44,61 @@ pub fn parse(line: &str) -> Parsed {
         "help" => bare(args, Parsed::Help, Command::Help),
         _ => Parsed::Unknown,
     }
+}
+
+/// A line entered in the session over several agents.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Typed {
+    /// `@name`, and after it the request for that agent. Byte ranges of the line.
+    At {
+        name: Range<usize>,
+        text: Option<Range<usize>>,
+    },
+    Tasks,
+    Inbox,
+    Agents,
+    Usage(Command),
+    /// Every other line, as [`parse`] reads it.
+    Line(Parsed),
+}
+
+pub fn parse_desk(line: &str) -> Typed {
+    if let Some(rest) = line.strip_prefix('@') {
+        let (name, text, from) = word_and_args(rest);
+        if name.is_empty() {
+            return Typed::Usage(Command::At);
+        }
+        return Typed::At {
+            name: 1..1 + name.len(),
+            text: (!text.is_empty()).then(|| from..from + text.len()),
+        };
+    }
+    if let Some(rest) = line.strip_prefix('/') {
+        let (word, args, _) = word_and_args(rest);
+        let found = match word {
+            "tasks" => Some((Typed::Tasks, Command::Tasks)),
+            "inbox" => Some((Typed::Inbox, Command::Inbox)),
+            "agents" => Some((Typed::Agents, Command::Agents)),
+            _ => None,
+        };
+        if let Some((typed, usage)) = found {
+            return if args.is_empty() {
+                typed
+            } else {
+                Typed::Usage(usage)
+            };
+        }
+    }
+    Typed::Line(parse(line))
+}
+
+/// Splits what follows a line's one-byte prefix: the first word, the rest
+/// without the white space around it, and the byte of the line the rest starts at.
+fn word_and_args(rest: &str) -> (&str, &str, usize) {
+    let at = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let (word, after) = rest.split_at(at);
+    let from = 1 + at + after.len() - after.trim_start().len();
+    (word, after.trim(), from)
 }
 
 /// `args` starts at byte `from` of the line.
@@ -171,6 +219,131 @@ mod tests {
         assert_eq!(parse(""), Parsed::Empty);
         assert_eq!(parse("  \t"), Parsed::Empty);
         assert_eq!(parse("tidy my downloads"), Parsed::Request);
+    }
+
+    /// The addressed name and the text, read back out of the line.
+    fn at_of(line: &str) -> Option<(&str, Option<&str>)> {
+        match parse_desk(line) {
+            Typed::At { name, text } => Some((&line[name], text.map(|t| &line[t]))),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn at_name_alone_and_at_name_with_text_are_told_apart() {
+        for line in ["@jin", "@jin ", "@jin \n\t"] {
+            assert_eq!(at_of(line), Some(("jin", None)), "{line:?}");
+        }
+        assert_eq!(at_of("@jin hi"), Some(("jin", Some("hi"))));
+        assert_eq!(
+            at_of("@jin   tidy my downloads  "),
+            Some(("jin", Some("tidy my downloads")))
+        );
+        assert_eq!(at_of("@가 나 다"), Some(("가", Some("나 다"))));
+        assert_eq!(at_of("@jin /stop"), Some(("jin", Some("/stop"))));
+    }
+
+    #[test]
+    fn only_a_first_character_at_addresses() {
+        for line in [" @jin hi", "\n@jin hi", "hi @jin", "a@b"] {
+            assert_eq!(parse_desk(line), Typed::Line(Parsed::Request), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_lone_at_is_a_usage_line() {
+        for line in ["@", "@ ", "@ hi", "@\njin"] {
+            assert_eq!(parse_desk(line), Typed::Usage(Command::At), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn the_name_ends_at_the_first_white_space_a_line_break_included() {
+        assert_eq!(
+            at_of("@jin\nfirst\nsecond\n"),
+            Some(("jin", Some("first\nsecond")))
+        );
+        for line in ["@jin\thi", "@jin\r\nhi", "@jin\u{3000}hi"] {
+            assert_eq!(at_of(line), Some(("jin", Some("hi"))), "{line:?}");
+        }
+        assert_eq!(at_of("@jin, hi"), Some(("jin,", Some("hi"))));
+    }
+
+    #[test]
+    fn tasks_inbox_and_agents_take_no_argument() {
+        for (word, typed, command) in [
+            ("/tasks", Typed::Tasks, Command::Tasks),
+            ("/inbox", Typed::Inbox, Command::Inbox),
+            ("/agents", Typed::Agents, Command::Agents),
+        ] {
+            assert_eq!(parse_desk(word), typed);
+            assert_eq!(parse_desk(&format!("{word}  ")), typed);
+            assert_eq!(parse_desk(&format!("{word} all")), Typed::Usage(command));
+        }
+    }
+
+    #[test]
+    fn every_other_line_parses_as_parse_does() {
+        for line in [
+            "",
+            "  \t",
+            "tidy my downloads",
+            "summarise /etc/hosts",
+            " /stop",
+            "/frobnicate the files",
+            "/etc/hosts please",
+            "/",
+            "/Stop",
+            "/stop",
+            "/stop 2",
+            "/stop #2",
+            "/stop all",
+            "/stop  all ",
+            "/drop  3 ",
+            "/drop",
+            "/status",
+            "/status 1",
+            "/list",
+            "/bye",
+            "/help",
+            "/add 1 also the logs",
+            "/add also the logs",
+            "/add\tx",
+            "/stop two",
+            "/stop 0",
+            "/stop 2 3",
+            "/stop 99999999999",
+            "/stop +2",
+            "/stop all now",
+            "/stop ALL",
+            "/drop -1",
+            "/status x",
+            "/add",
+            "/add   ",
+            "/add 2",
+            "/list all",
+            "/bye now",
+            "/help me",
+            "/add  2   more  ",
+            "/add #12\tx y ",
+            "/add \t 가 나 ",
+            "/add 2x",
+            "/Tasks",
+            "/tasksx",
+            " /inbox",
+        ] {
+            assert_eq!(parse_desk(line), Typed::Line(parse(line)), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn parse_still_reads_an_at_line_as_a_request() {
+        for line in ["@jin hi", "@jin", "@"] {
+            assert_eq!(parse(line), Parsed::Request, "{line}");
+        }
+        for line in ["/tasks", "/inbox", "/agents"] {
+            assert_eq!(parse(line), Parsed::Unknown, "{line}");
+        }
     }
 
     #[test]

@@ -1,0 +1,461 @@
+//! The full-screen session over every agent (#887): a `maknae_client::Desk`
+//! driven by `screen::run` against the kernel, one verb in flight at a time.
+use crate::agent_session::{ms, Ask, End, Enter, Event, Hints, Kernel, Left, Tasker, TokenSupply};
+use crate::screen::rows::Page;
+use crate::screen::run::{Caller, Driver, Exit, Pace, Step};
+use crate::screen::tui::screen::ScreenError;
+use crate::screen::tui::theme::Look;
+use crate::screen::tui::view::Facts;
+use crate::screen::{Aimed, Commands, Listing, MenuItem, Summary};
+use crate::stderr::errln;
+use crate::tasking::desk;
+use crate::tasking::text::{self, Words};
+use maknae_agent::hints::{choose, ChooseBound};
+use maknae_client::{Call, Conversation, Desk, Failure, Untrusted, Went, Who};
+use maknae_config::AgentId;
+use maknae_loop::tasker::AgentRoster;
+use maknae_proto::BindingRequest;
+use std::path::Path;
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+use zeroize::Zeroizing;
+
+const UNNAMED: &str = "the kernel takes no agent of this name";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum List {
+    Tasks,
+    Agents,
+}
+
+/// The screen's caller: the desk, where its calls go, and which list is open.
+pub(crate) struct Screen {
+    desk: Desk,
+    asks: mpsc::UnboundedSender<Ask>,
+    /// Each name of the desk's, parsed once, by `Who`.
+    agents: Vec<Option<AgentId>>,
+    start: Instant,
+    list: Option<List>,
+}
+
+impl Screen {
+    fn new(desk: Desk, asks: mpsc::UnboundedSender<Ask>, start: Instant) -> Screen {
+        Screen {
+            desk,
+            asks,
+            agents: Vec::new(),
+            start,
+            list: None,
+        }
+    }
+
+    /// Sends the desk's next call, if one is due; a call that cannot be sent is
+    /// answered as a failure, so the desk never waits on it. True then.
+    fn pump(&mut self, now: u64, conv: &mut Conversation) -> bool {
+        let Some(call) = self.desk.next_op(now, conv) else {
+            return false;
+        };
+        let ask = match call {
+            Call::Agent(who, op) => match self.agent(who) {
+                Some(agent) => Ask::Agent(agent, op),
+                None => {
+                    let why = Untrusted::new(Zeroizing::new(UNNAMED.into()));
+                    self.desk.done(Err(Failure::NotSent(why)), now, conv);
+                    return true;
+                }
+            },
+            Call::StopAll => Ask::StopAll,
+            Call::Agents => Ask::Agents,
+        };
+        if self.asks.send(ask).is_ok() {
+            return false;
+        }
+        let gone = Failure::Unreachable { maybe_sent: false };
+        self.desk.done(Err(gone), now, conv);
+        true
+    }
+
+    fn agent(&mut self, who: Who) -> Option<AgentId> {
+        let known = self.agents.len();
+        let names = &self.desk.names()[known..];
+        self.agents
+            .extend(names.iter().map(|name| AgentId::parse(name).ok()));
+        self.agents.get(usize::from(who.0)).cloned().flatten()
+    }
+
+    fn opened(&mut self, went: Went) -> Step {
+        match went {
+            Went::Leave => return Step::Leave,
+            Went::Stay => {}
+            Went::Tasks => self.list = Some(List::Tasks),
+            Went::Agents => self.list = Some(List::Agents),
+        }
+        Step::Changed
+    }
+}
+
+impl Commands for Screen {
+    fn summary(&self) -> Summary {
+        desk::summary(&self.desk)
+    }
+    fn menu(&self, prefix: &str) -> Vec<MenuItem> {
+        text::menu(prefix)
+    }
+    fn aim(&self, line: &str) -> Aimed {
+        desk::aimed(&self.desk, line)
+    }
+    fn listing(&self) -> Option<Listing> {
+        match self.list? {
+            List::Tasks => Some(desk::task_listing(&self.desk, ms(self.start))),
+            List::Agents => Some(desk::agent_listing(&self.desk)),
+        }
+    }
+    fn waiting(&self) -> Vec<(String, u32)> {
+        desk::waiting(&self.desk)
+    }
+    fn complete(&self, line: &str) -> Option<String> {
+        if line.starts_with('@') {
+            return self.desk.complete(line);
+        }
+        let names = text::menu(line);
+        crate::screen::complete(line, names.iter().map(|item| item.name.as_str()))
+    }
+    fn names(&self) -> &[String] {
+        self.desk.names()
+    }
+}
+
+impl Caller for Screen {
+    type Event = Event;
+
+    fn pace(&self) -> Pace {
+        if self.desk.stopped() {
+            Pace::Idle
+        } else if self.desk.animating() {
+            Pace::Animating
+        } else {
+            Pace::Open
+        }
+    }
+
+    fn tick(&mut self, conversation: &mut Conversation) -> Step {
+        let now = ms(self.start);
+        let ticked = self.desk.tick(now, conversation);
+        let answered = self.pump(now, conversation);
+        let spinning = self.list == Some(List::Tasks) && self.desk.animating();
+        if ticked || answered || spinning {
+            Step::Changed
+        } else {
+            Step::Unchanged
+        }
+    }
+
+    fn event(&mut self, event: Event, conversation: &mut Conversation) -> Step {
+        let now = ms(self.start);
+        match event {
+            Event::Done(answer, unseen) => {
+                self.desk.done(answer, now, conversation);
+                if let Some(unseen) = unseen {
+                    self.desk.unseen(unseen, conversation);
+                }
+            }
+            Event::LoginExpired => self.desk.signed_out(conversation),
+        }
+        self.pump(now, conversation);
+        Step::Changed
+    }
+
+    fn submit(&mut self, text: Zeroizing<String>, conversation: &mut Conversation) -> Step {
+        let now = ms(self.start);
+        let went = self.desk.enter(text, now, conversation);
+        self.pump(now, conversation);
+        self.opened(went)
+    }
+
+    fn leave(&mut self, conversation: &mut Conversation) -> Step {
+        let went = self.desk.leave(conversation);
+        self.opened(went)
+    }
+
+    fn dismiss(&mut self) -> Step {
+        match self.list.take() {
+            Some(_) => Step::Changed,
+            None => Step::Unchanged,
+        }
+    }
+}
+
+/// Runs the session over every agent `roster` lists, addressed to `address`
+/// when it is listed, until the person leaves or a signal ends it.
+pub(crate) async fn full_screen<T: Tasker, S: TokenSupply>(
+    kernel: &Kernel<T, S>,
+    roster: AgentRoster,
+    address: Option<&str>,
+    input_cap: usize,
+    facts: Facts,
+    enter: Enter,
+) -> (End, Left) {
+    let (ask_tx, ask_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = mpsc::channel(4);
+    let start = Instant::now();
+    let mut conversation = Conversation::for_prompt_ceiling(maknae_config::PROMPT_MAX_CEILING);
+    let (entries, undecided) = desk::roster(roster.entries, roster.undecided);
+    let desk = Desk::new(&entries, undecided, address);
+    if let (Some(name), None) = (address, desk.addressed()) {
+        errln!("{}", text::past_the_list(name));
+        return (End::Failed, Left::default());
+    }
+    let mut screen = Screen::new(desk, ask_tx, start);
+    screen.pump(0, &mut conversation);
+    let page = Page::new(conversation, Words::desk(screen.desk.names()));
+    let look = Look::from_env(
+        std::env::var_os("COLORTERM").as_deref(),
+        std::env::var_os("TERM").as_deref(),
+    );
+    let driver = match Driver::new(
+        enter,
+        screen,
+        event_rx,
+        roster.banner,
+        page,
+        input_cap,
+        facts,
+        look,
+    ) {
+        Ok(driver) => driver,
+        Err(e) => {
+            errln!("maknae: {e}");
+            return (End::Failed, Left::default());
+        }
+    };
+    let run = driver.run();
+    tokio::pin!(run);
+    let (screen, result) = tokio::select! {
+        out = &mut run => out,
+        () = kernel.serve_asks(ask_rx, event_tx) => run.await,
+    };
+    let end = screen_end(result, screen.desk.stopped());
+    let left = Left::of_desk(&screen.desk);
+    drop(screen);
+    (left.end(end), left)
+}
+
+pub(crate) fn screen_end(result: Result<Exit, ScreenError>, stopped: bool) -> End {
+    match result {
+        Ok(Exit::Signal(signal)) => End::Signal(signal),
+        Ok(Exit::Bye | Exit::InputClosed) if stopped => {
+            errln!("maknae: {}", crate::agent::LOGIN_EXPIRED);
+            End::Failed
+        }
+        Ok(Exit::Bye | Exit::InputClosed) => End::Left,
+        Err(e) => {
+            errln!("maknae: {e}");
+            End::Failed
+        }
+    }
+}
+
+/// What the screen says of where the session runs: the working directory with
+/// the home as `~`, and the repositories a request sent now would ask to bind.
+pub(crate) fn facts(cwd: Option<&Path>, home: Option<&Path>, hints: &Hints) -> Facts {
+    let directory = cwd.map_or_else(String::new, |cwd| {
+        match home.and_then(|home| cwd.strip_prefix(home).ok()) {
+            Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+            Some(rest) => format!("~/{}", rest.display()),
+            None => cwd.display().to_string(),
+        }
+    });
+    let chosen = choose(
+        &[&hints.remotes],
+        "",
+        hints.forges.as_deref(),
+        None,
+        Some(ChooseBound::TASK),
+    );
+    Facts {
+        directory,
+        binds: chosen
+            .bindings
+            .into_iter()
+            .map(|BindingRequest::Git(git)| git.base)
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maknae_client::{Answer, Body, Notice, Op};
+    use maknae_proto::{
+        AgentEntry, AgentStanding, TaskCursor, TaskId, TaskRef, TaskState, TaskView,
+    };
+
+    fn entry(name: &str) -> AgentEntry {
+        AgentEntry {
+            agent: name.into(),
+            standing: AgentStanding::Enrolled,
+            waiting: 0,
+            board: false,
+        }
+    }
+
+    fn working(agent: &str) -> TaskView {
+        TaskView {
+            task: TaskRef::from_id(&TaskId([1; 16])),
+            agent: agent.into(),
+            state: TaskState::Working,
+            close: None,
+            submitted_secs: 0,
+            elapsed_secs: 0,
+            actions: 0,
+            last_action_secs: None,
+            cursor: TaskCursor::from_seq(1),
+            bindings: vec![],
+            reach: vec![],
+        }
+    }
+
+    fn screen(names: &[&str]) -> (Screen, mpsc::UnboundedReceiver<Ask>, Conversation) {
+        let entries: Vec<_> = names.iter().map(|name| entry(name)).collect();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let desk = Desk::new(&entries, 0, names.first().copied());
+        let conv = Conversation::new(1 << 20, 4096);
+        (Screen::new(desk, tx, Instant::now()), rx, conv)
+    }
+
+    #[tokio::test]
+    async fn a_call_whose_agent_cannot_be_named_or_sent_is_answered_and_the_desk_goes_on() {
+        let (mut unnamed, mut asks, mut conv) = screen(&["Bad Name"]);
+        assert!(
+            unnamed.pump(0, &mut conv),
+            "the unnamed call was not answered here"
+        );
+        assert!(
+            asks.try_recv().is_err(),
+            "a call went out for a name the kernel refuses"
+        );
+        assert!(!unnamed.desk.in_flight(), "the call was left unanswered");
+        let (mut gone, asks, mut conv) = screen(&["hobi"]);
+        drop(asks);
+        assert!(
+            gone.pump(0, &mut conv),
+            "the unsent call was not answered here"
+        );
+        assert!(
+            !gone.desk.in_flight(),
+            "a call that could not be sent was left unanswered"
+        );
+        let (mut sent, mut asks, mut conv) = screen(&["hobi"]);
+        assert!(!sent.pump(0, &mut conv), "a sent call was answered here");
+        assert!(
+            matches!(asks.try_recv(), Ok(Ask::Agent(agent, Op::ListAll)) if agent.as_str() == "hobi")
+        );
+        assert!(sent.desk.in_flight());
+    }
+
+    #[tokio::test]
+    async fn a_tick_that_answers_its_own_call_redraws() {
+        let (mut gone, asks, mut conv) = screen(&["hobi"]);
+        drop(asks);
+        while gone.desk.tick(ms(gone.start), &mut conv) {}
+        assert_eq!(
+            gone.tick(&mut conv),
+            Step::Changed,
+            "the failure was not drawn"
+        );
+        let unreachable = crate::screen::HeaderState::Unreachable;
+        assert_eq!(desk::summary(&gone.desk).state, unreachable);
+        assert_eq!(gone.tick(&mut conv), Step::Unchanged);
+    }
+
+    /// Answers every call `screen` sends until none is due, its tasks read as `tasks`.
+    fn answer_all(
+        screen: &mut Screen,
+        asks: &mut mpsc::UnboundedReceiver<Ask>,
+        conv: &mut Conversation,
+        tasks: &[TaskView],
+    ) {
+        screen.pump(0, conv);
+        while let Ok(ask) = asks.try_recv() {
+            let answer = match ask {
+                Ask::Agent(_, Op::ListAll) => Answer::Tasks(tasks.to_vec()),
+                Ask::Agent(_, Op::Poll { .. }) => Answer::Page(maknae_proto::TaskPage {
+                    entries: tasks.to_vec(),
+                    next: None,
+                }),
+                other => panic!("{other:?}"),
+            };
+            screen.event(Event::Done(Ok(answer), None), conv);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_task_list_turns_its_indicator_every_tick_only_while_open_with_a_task() {
+        let (mut busy, mut asks, mut conv) = screen(&["hobi"]);
+        answer_all(&mut busy, &mut asks, &mut conv, &[working("hobi")]);
+        assert_eq!(busy.pace(), Pace::Animating);
+        while busy.desk.tick(0, &mut conv) {}
+        assert_eq!(busy.tick(&mut conv), Step::Unchanged, "no list is open");
+        assert_eq!(
+            busy.submit(Zeroizing::new("/tasks".into()), &mut conv),
+            Step::Changed
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                busy.tick(&mut conv),
+                Step::Changed,
+                "the indicator stood still"
+            );
+        }
+        assert_eq!(busy.dismiss(), Step::Changed);
+        assert_eq!(busy.dismiss(), Step::Unchanged);
+        assert_eq!(busy.tick(&mut conv), Step::Unchanged, "the list is closed");
+        assert_eq!(
+            busy.submit(Zeroizing::new("/agents".into()), &mut conv),
+            Step::Changed
+        );
+        assert!(busy
+            .listing()
+            .is_some_and(|l| l.title.starts_with("Agents")));
+        assert_eq!(
+            busy.tick(&mut conv),
+            Step::Unchanged,
+            "the agent list has no indicator"
+        );
+        let (mut idle, mut asks, mut conv) = screen(&["hobi"]);
+        answer_all(&mut idle, &mut asks, &mut conv, &[]);
+        assert_eq!(idle.pace(), Pace::Open);
+        idle.submit(Zeroizing::new("/tasks".into()), &mut conv);
+        while idle.desk.tick(0, &mut conv) {}
+        assert_eq!(idle.tick(&mut conv), Step::Unchanged, "no task is open");
+        assert!(idle.listing().is_some_and(|l| l.title.starts_with("Tasks")));
+        idle.desk.signed_out(&mut conv);
+        assert_eq!(idle.pace(), Pace::Idle);
+    }
+
+    #[tokio::test]
+    async fn every_menu_command_typed_into_the_session_is_known() {
+        let menu = text::menu("/");
+        assert_eq!(menu.len(), 10);
+        for item in menu {
+            let (mut screen, _asks, mut conv) = screen(&["hobi"]);
+            screen.submit(Zeroizing::new(item.name.clone()), &mut conv);
+            screen.desk.tick(0, &mut conv);
+            let mut at = conv.first();
+            while let Some(id) = at {
+                let unknown = matches!(conv.body(id), Some(Body::Notice(Notice::UnknownCommand)));
+                assert!(!unknown, "{} is answered as an unknown command", item.name);
+                at = conv.next(id);
+            }
+        }
+    }
+
+    #[test]
+    fn tab_completes_an_agent_after_at_and_a_command_after_a_slash() {
+        let (screen, _asks, _conv) = screen(&["hobi", "jin", "jimin"]);
+        assert_eq!(screen.complete("@ho"), Some("bi ".into()));
+        assert_eq!(screen.complete("@j"), Some("i".into()));
+        assert_eq!(screen.complete("/ag"), Some("ents ".into()));
+        assert_eq!(screen.complete("ho"), None);
+    }
+}

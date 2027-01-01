@@ -1,10 +1,9 @@
-use super::session::{Session, SPIN_MS};
-use super::testing::{outcome_unknown_line, untrusted};
-use super::text;
+use super::Session;
 use crate::screen::rows::{shown, Page};
-use crate::screen::{Counts, HeaderState, Summary};
+use crate::tasking::testing::{outcome_unknown_line, untrusted};
+use crate::tasking::text;
 use maknae_client::{
-    Answer, Body, Conversation, Entered, Failure, Flow, Op, Sent, Standing, TaskLine, Unbound,
+    Answer, Body, Conversation, Entered, Failure, Flow, Op, Sent, Standing, Unbound,
     COLLECT_IDLE_MS, COLLECT_OPEN_MS, POLL_EVERY_MS, SWEEP_PAGES, UNSAID_CAP,
 };
 use maknae_proto::{
@@ -12,6 +11,32 @@ use maknae_proto::{
     TaskReportView, TaskState, TaskView,
 };
 use zeroize::Zeroizing;
+
+impl Session {
+    fn tasks(&self) -> Vec<maknae_client::TaskLine> {
+        self.book.tasks()
+    }
+
+    fn leave(&mut self, conv: &mut Conversation) -> Entered {
+        self.book.leave(conv)
+    }
+
+    fn animating(&self) -> bool {
+        self.book.animating()
+    }
+
+    fn in_flight(&self) -> bool {
+        self.book.in_flight()
+    }
+
+    fn unanswered(&self) -> usize {
+        self.book.unanswered()
+    }
+
+    fn queued(&self) -> usize {
+        self.book.queued()
+    }
+}
 
 fn task(n: u8) -> TaskRef {
     TaskRef::from_id(&TaskId([n; 16]))
@@ -60,22 +85,23 @@ fn page(entries: Vec<TaskView>, next: Option<u64>) -> Result<Answer, Failure> {
 
 /// The header's state line, as the agent's name and the state word.
 fn header(book: &Session) -> String {
-    format!(
-        "{} · {}",
-        book.agent(),
-        text::header_state(book.summary().state)
-    )
+    let state = if book.stopped() {
+        text::LOGIN_ENDED
+    } else {
+        book.link()
+    };
+    format!("{} · {state}", book.agent())
 }
 
 /// The reports and whether a notice wait beyond the screen.
 fn waiting(book: &Session) -> (usize, bool) {
-    let summary = book.summary();
-    (summary.reports_waiting, summary.notice_waiting)
+    let book = &book.book;
+    (book.reports_waiting(), book.notices_waiting() > 0)
 }
 
-/// Each shown task's indicator and words, as the task line draws them.
+/// Each shown task's indicator and words, as a task row draws them.
 fn status(book: &Session) -> Vec<String> {
-    let at = book.summary().at_ms;
+    let at = book.now;
     book.tasks()
         .iter()
         .map(|task| {
@@ -107,7 +133,13 @@ impl Run {
             conv: Conversation::new(1 << 20, 4096),
             now: 0,
         };
-        assert!(matches!(run.op(), Op::Collect { after: None }));
+        assert!(matches!(
+            run.op(),
+            Op::Collect {
+                after: None,
+                task: None
+            }
+        ));
         run.answer(reports(away));
         assert!(matches!(run.op(), Op::ListAll));
         run.answer(Ok(Answer::Tasks(open)));
@@ -451,7 +483,13 @@ fn reports_on_open_are_marked_while_you_were_away_and_acknowledged_after_display
     );
     run.now = COLLECT_IDLE_MS;
     assert!(
-        matches!(run.op(), Op::Collect { after: None }),
+        matches!(
+            run.op(),
+            Op::Collect {
+                after: None,
+                task: None
+            }
+        ),
         "nothing is acknowledged before it is drawn"
     );
     run.answer(reports(vec![
@@ -466,21 +504,27 @@ fn reports_on_open_are_marked_while_you_were_away_and_acknowledged_after_display
     let first = run.conv.first().unwrap();
     run.conv.seen(first, first);
     run.now += COLLECT_IDLE_MS;
-    assert!(matches!(run.op(), Op::Collect { after: Some(a) } if a.seq() == 4));
+    assert!(matches!(run.op(), Op::Collect { after: Some(a), task: None } if a.seq() == 4));
     run.answer(reports(vec![report(8, 5, "also done", None)]));
     run.draw_all();
     run.now += COLLECT_IDLE_MS;
-    assert!(matches!(run.op(), Op::Collect { after: Some(a) } if a.seq() == 5));
+    assert!(matches!(run.op(), Op::Collect { after: Some(a), task: None } if a.seq() == 5));
     run.answer(reports(vec![]));
     run.now += COLLECT_IDLE_MS;
     assert!(
-        matches!(run.op(), Op::Collect { after: None }),
+        matches!(
+            run.op(),
+            Op::Collect {
+                after: None,
+                task: None
+            }
+        ),
         "an acknowledgement already made is not sent again"
     );
     run.answer(reports(vec![report(9, 6, "later", None)]));
     run.draw_all();
     run.now += COLLECT_IDLE_MS;
-    assert!(matches!(run.op(), Op::Collect { after: Some(a) } if a.seq() == 6));
+    assert!(matches!(run.op(), Op::Collect { after: Some(a), task: None } if a.seq() == 6));
 }
 
 #[test]
@@ -493,11 +537,17 @@ fn a_refused_acknowledgement_shows_the_reports_again() {
     );
     run.draw_all();
     run.now = COLLECT_IDLE_MS;
-    assert!(matches!(run.op(), Op::Collect { after: Some(a) } if a.seq() == 4));
+    assert!(matches!(run.op(), Op::Collect { after: Some(a), task: None } if a.seq() == 4));
     run.answer(Err(REFUSED));
     assert_eq!(run.last_text(), outcome_unknown_line(Sent::Collect));
     run.now += COLLECT_IDLE_MS;
-    assert!(matches!(run.op(), Op::Collect { after: None }));
+    assert!(matches!(
+        run.op(),
+        Op::Collect {
+            after: None,
+            task: None
+        }
+    ));
     run.answer(reports(vec![report(7, 4, "done", None)]));
     let shown: Vec<_> = run
         .texts()
@@ -636,7 +686,7 @@ fn collect_pauses_while_an_unseen_report_would_be_dropped() {
     );
     assert_eq!(waiting(&run.book), (0, false));
     assert!(
-        matches!(run.op(), Op::Collect { after: Some(a) } if a.seq() == 1),
+        matches!(run.op(), Op::Collect { after: Some(a), task: None } if a.seq() == 1),
         "only what was drawn is acknowledged"
     );
 }
@@ -676,7 +726,7 @@ fn collect_stays_paused_while_a_tall_report_is_only_partly_drawn() {
         "{texts:?}"
     );
     assert!(
-        matches!(run.op(), Op::Collect { after: Some(a) } if a.seq() == 1),
+        matches!(run.op(), Op::Collect { after: Some(a), task: None } if a.seq() == 1),
         "only the report every row of which was drawn is acknowledged"
     );
 }
@@ -709,16 +759,14 @@ fn an_unreachable_kernel_changes_only_the_header_and_resumes() {
 
 #[test]
 fn a_removed_contained_or_withdrawn_session_refuses_tasking_locally() {
-    for (standing, state, refusal) in [
-        (Standing::Removed, "hobi · removed", "hobi was removed"),
+    for (standing, refusal) in [
+        (Standing::Removed, "hobi was removed"),
         (
             Standing::Contained,
-            "hobi · on hold (contained)",
             "hobi is on hold because it was contained",
         ),
     ] {
         let mut run = Run::with(standing, false, vec![], vec![view(1, 1, TaskState::Held)]);
-        assert_eq!(header(&run.book), state);
         for line in ["do it", "/add more", "/stop", "/drop 1"] {
             run.enter(line);
             run.nothing_queued();
@@ -730,10 +778,6 @@ fn a_removed_contained_or_withdrawn_session_refuses_tasking_locally() {
         false,
         vec![],
         vec![view(1, 1, TaskState::Working)],
-    );
-    assert_eq!(
-        header(&run.book),
-        "hobi · you can no longer task this agent"
     );
     for line in ["do it", "/add more"] {
         run.enter(line);
@@ -854,7 +898,7 @@ fn plain_mode_announces_state_changes_and_settles() {
     assert!(!run.book.settled(false));
     run.draw_all();
     run.book.hurry();
-    assert!(matches!(run.op(), Op::Collect { after: Some(a) } if a.seq() == 1));
+    assert!(matches!(run.op(), Op::Collect { after: Some(a), task: None } if a.seq() == 1));
     run.answer(reports(vec![]));
     assert!(run.book.settled(true));
 }
@@ -1442,7 +1486,13 @@ fn the_opening_list_keeps_the_session_busy_until_it_is_answered() {
         now: 0,
     };
     assert_eq!(run.book.queued(), 2, "the opening reads are queued");
-    assert!(matches!(run.op(), Op::Collect { after: None }));
+    assert!(matches!(
+        run.op(),
+        Op::Collect {
+            after: None,
+            task: None
+        }
+    ));
     run.answer(reports(vec![]));
     assert!(matches!(run.op(), Op::ListAll));
     assert_eq!(run.book.unanswered(), 0);
@@ -1584,16 +1634,6 @@ fn a_read_that_fails_says_why_and_to_try_again() {
 }
 
 #[test]
-fn a_tick_reports_a_change_only_when_the_screen_changed() {
-    let mut run = Run::new(Standing::Enrolled);
-    assert!(!run.book.tick(run.now, &mut run.conv));
-    run.submit("one", 1, 1);
-    assert!(!run.book.tick(run.now, &mut run.conv));
-    run.now += SPIN_MS;
-    assert!(run.book.tick(run.now, &mut run.conv), "the spinner turned");
-}
-
-#[test]
 fn a_session_without_a_screen_is_not_settled_while_a_request_waits_or_is_in_flight() {
     let mut run = Run::with(Standing::Enrolled, true, vec![], vec![]);
     run.enter("one");
@@ -1686,7 +1726,13 @@ fn a_failed_opening_list_says_nothing_and_rereads() {
         conv: Conversation::new(1 << 20, 4096),
         now: 0,
     };
-    assert!(matches!(run.op(), Op::Collect { after: None }));
+    assert!(matches!(
+        run.op(),
+        Op::Collect {
+            after: None,
+            task: None
+        }
+    ));
     run.answer(reports(vec![]));
     assert!(matches!(run.op(), Op::ListAll));
     run.answer(Err(REFUSED));
@@ -1750,7 +1796,13 @@ fn an_add_with_no_room_in_the_conversation_is_refused_and_said_once_there_is() {
 fn two_reports_waiting_for_room_are_counted_in_the_header() {
     let mut run = full_run();
     run.now = COLLECT_IDLE_MS;
-    assert!(matches!(run.op(), Op::Collect { after: None }));
+    assert!(matches!(
+        run.op(),
+        Op::Collect {
+            after: None,
+            task: None
+        }
+    ));
     run.answer(reports(vec![
         report(1, 2, &"b".repeat(100), None),
         report(1, 3, &"c".repeat(100), None),
@@ -1933,83 +1985,4 @@ fn stopping_clears_the_status_rows_before_any_tick() {
     assert_eq!(status(&run.book), ["⠋ #1 working 0:00"]);
     run.book.stop(&mut run.conv);
     assert!(status(&run.book).is_empty(), "{:?}", status(&run.book));
-}
-
-#[test]
-fn the_summary_counts_tasks_and_held_and_names_the_newest() {
-    let mut run = Run::with(
-        Standing::Enrolled,
-        false,
-        vec![],
-        vec![
-            view(1, 1, TaskState::Working),
-            view(2, 2, TaskState::Held),
-            view(3, 3, TaskState::Queued),
-        ],
-    );
-    run.wait(1_200);
-    assert_eq!(
-        run.book.summary(),
-        Summary {
-            state: HeaderState::Connected,
-            counts: Some(Counts { tasks: 3, held: 1 }),
-            reports_waiting: 0,
-            notice_waiting: false,
-            newest: Some(TaskLine {
-                number: 3,
-                state: Some(TaskState::Queued),
-                elapsed_secs: 1,
-                running: true,
-            }),
-            at_ms: 1_200,
-        }
-    );
-}
-
-#[test]
-fn the_summary_counts_no_task_until_the_list_was_read() {
-    let mut run = Run {
-        book: Session::new("hobi", Standing::Enrolled, false),
-        conv: Conversation::new(1 << 20, 4096),
-        now: 0,
-    };
-    assert_eq!(run.book.summary().counts, None);
-    assert!(matches!(run.op(), Op::Collect { after: None }));
-    run.answer(Err(Failure::Unreachable { maybe_sent: false }));
-    let summary = run.book.summary();
-    assert_eq!(
-        (summary.state, summary.counts),
-        (HeaderState::Unreachable, None)
-    );
-    assert!(matches!(run.op(), Op::ListAll));
-    run.answer(Ok(Answer::Tasks(vec![view(1, 1, TaskState::Held)])));
-    assert_eq!(
-        run.book.summary().counts,
-        Some(Counts { tasks: 1, held: 1 })
-    );
-    run.book.stop(&mut run.conv);
-    let summary = run.book.summary();
-    assert_eq!(
-        (summary.state, summary.counts),
-        (HeaderState::LoginEnded, None)
-    );
-}
-
-#[test]
-fn the_summary_reports_what_waits_for_room() {
-    let mut run = full_run();
-    let waiting = |run: &Run| {
-        let summary = run.book.summary();
-        (summary.reports_waiting, summary.notice_waiting)
-    };
-    assert_eq!(waiting(&run), (0, false));
-    run.enter(&format!("/add 1 {}", "m".repeat(100)));
-    assert_eq!(waiting(&run), (0, true));
-    run.now = COLLECT_IDLE_MS;
-    assert!(matches!(run.op(), Op::Collect { after: None }));
-    run.answer(reports(vec![
-        report(1, 2, &"b".repeat(100), None),
-        report(1, 3, &"c".repeat(100), None),
-    ]));
-    assert_eq!(waiting(&run), (2, true));
 }

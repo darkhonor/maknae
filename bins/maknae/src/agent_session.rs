@@ -1,29 +1,25 @@
-//! `maknae agent list` and `maknae agent <name>` (#630): the agent list, the
-//! full-screen session over `screen::run`, and the plain-line session, wired
-//! to the kernel's tasker verbs. What the session decides is
-//! `maknae_client::Book`'s.
+//! `maknae`, `maknae agent list` and `maknae agent <name>` (#630, #887): the
+//! agent list, the session over every agent on a terminal
+//! (`session_screen`), and the plain-line session with one agent, wired to
+//! the kernel's tasker verbs. What a session decides is `maknae_client`'s.
 use crate::screen::plain::{Line, Lines};
-use crate::screen::rows::{shown, Page};
-use crate::screen::run::{Caller, Driver, Ending, Exit, Pace, Step};
+use crate::screen::rows::shown;
+use crate::screen::run::Ending;
 use crate::screen::term::{both_terminals, Session, TermError};
-use crate::screen::tui::screen::ScreenError;
-use crate::screen::tui::theme::Look;
-use crate::screen::tui::view::Facts;
-use crate::screen::{Commands, MenuItem, Summary};
 use crate::stderr::errln;
 use crate::tasking::session;
 use crate::tasking::text::{self, Words};
 use maknae_agent::hints::{choose, token_servers, ChooseBound, Forge, Links, RemoteUrl, Remotes};
 use maknae_client::{
-    alloc_of, Alloc, Answer, Body, Conversation, Entered, EntryId, Failure, Flow, Op, Standing,
-    Untrusted,
+    alloc_of, Alloc, Answer, Body, Conversation, Desk, Entered, EntryId, Failure, Flow, Op,
+    Standing, Untrusted,
 };
 use maknae_config::{AgentId, Document, TransportConfig};
 use maknae_loop::tasker::{AgentRoster, TaskerClient, TaskerError};
 use maknae_loop::workdir::Unreadable;
 use maknae_proto::{
-    AgentStanding, Binding, BindingRequest, BoardUnseen, ForgeTokens, SecretText, StoppedAllView,
-    TaskCursor, TaskPage, TaskRef, TaskReportPage, TaskView,
+    Binding, BindingRequest, BoardUnseen, ForgeTokens, SecretText, StoppedAllView, TaskCursor,
+    TaskPage, TaskRef, TaskReportPage, TaskView,
 };
 use maknae_vault::{ControlTrust, SanRule};
 use std::path::{Path, PathBuf};
@@ -70,6 +66,7 @@ pub(crate) trait Tasker {
         &self,
         agent: &AgentId,
         after: Option<TaskCursor>,
+        task: Option<TaskRef>,
     ) -> Result<TaskReportPage, TaskerError>;
     fn board_unseen(&self) -> Option<BoardUnseen> {
         None
@@ -127,8 +124,9 @@ impl Tasker for TaskerClient {
         &self,
         agent: &AgentId,
         after: Option<TaskCursor>,
+        task: Option<TaskRef>,
     ) -> Result<TaskReportPage, TaskerError> {
-        TaskerClient::collect(self, agent, after).await
+        self.collect_from(agent, after, task).await
     }
     fn board_unseen(&self) -> Option<BoardUnseen> {
         self.take_board_unseen()
@@ -158,17 +156,25 @@ pub(crate) enum Event {
     LoginExpired,
 }
 
-/// One agent's verbs over one tasker client.
+/// A verb for the kernel: an op to one agent, the stop of all the person's
+/// work, or the agent list.
+#[derive(Debug)]
+pub(crate) enum Ask {
+    Agent(AgentId, Op),
+    StopAll,
+    Agents,
+}
+
+/// The tasker verbs over one tasker client.
 pub(crate) struct Kernel<T, S> {
     tasker: T,
     logins: S,
-    agent: AgentId,
     hints: Hints,
 }
 
 pub(crate) struct Hints {
-    forges: Option<Vec<Forge>>,
-    remotes: Remotes,
+    pub(crate) forges: Option<Vec<Forge>>,
+    pub(crate) remotes: Remotes,
 }
 
 pub(crate) struct Opening {
@@ -211,11 +217,25 @@ impl Workdir {
 }
 
 impl<T: Tasker, S: TokenSupply> Kernel<T, S> {
-    async fn send(&self, op: Op, now: u64) -> Event {
+    /// The login is checked first: once it has expired nothing is sent.
+    pub(crate) async fn answer(&self, ask: Ask, now: u64) -> Event {
         if crate::agent::login_expired(self.logins.login_expires_at(), now) {
             return Event::LoginExpired;
         }
-        let answer = self.perform(op, now).await;
+        let answer = match ask {
+            Ask::Agent(agent, op) => self.perform(&agent, op, now).await,
+            Ask::StopAll => self
+                .tasker
+                .stop_all()
+                .await
+                .map(Answer::StoppedAll)
+                .map_err(failure),
+            Ask::Agents => self.tasker.agents().await.map_err(failure).map(|roster| {
+                let (entries, undecided) =
+                    crate::tasking::desk::roster(roster.entries, roster.undecided);
+                Answer::Agents { entries, undecided }
+            }),
+        };
         Event::Done(answer, self.tasker.board_unseen())
     }
 
@@ -227,10 +247,10 @@ impl<T: Tasker, S: TokenSupply> Kernel<T, S> {
             .map_err(|why| Failure::NotSent(Untrusted::new(Zeroizing::new(why))))
     }
 
-    async fn perform(&self, op: Op, now: u64) -> Result<Answer, Failure> {
-        let (t, a) = (&self.tasker, &self.agent);
+    async fn perform(&self, a: &AgentId, op: Op, now: u64) -> Result<Answer, Failure> {
+        let t = &self.tasker;
         let answer = match op {
-            Op::Collect { after } => t.collect(a, after).await.map(Answer::Reports),
+            Op::Collect { after, task } => t.collect(a, after, task).await.map(Answer::Reports),
             Op::Poll { after } => t.list_page(a, after).await.map(Answer::Page),
             Op::ListAll => t.list(a).await.map(Answer::Tasks),
             Op::Submit { text } => {
@@ -280,13 +300,41 @@ impl<T: Tasker, S: TokenSupply> Kernel<T, S> {
         answer.map_err(failure)
     }
 
-    /// Sends each op in turn until the session drops its sender. Without a clock
-    /// the login cannot be judged, so nothing is sent.
-    async fn serve(&self, mut ops: mpsc::UnboundedReceiver<Op>, events: mpsc::Sender<Event>) {
-        while let Some(op) = ops.recv().await {
-            let event = match maknae_io::now_unix() {
-                Ok(now) => self.send(op, now).await,
-                Err(_) => Event::Done(Err(Failure::Clock), None),
+    /// Line mode's: sends each op to `agent` in turn until the session drops its sender.
+    async fn serve(
+        &self,
+        agent: &AgentId,
+        ops: mpsc::UnboundedReceiver<Op>,
+        events: mpsc::Sender<Event>,
+    ) {
+        let ask = |op| Ask::Agent(agent.clone(), op);
+        self.relay(ops, events, || maknae_io::now_unix().ok(), ask)
+            .await;
+    }
+
+    /// Sends each ask in turn until the session drops its sender.
+    pub(crate) async fn serve_asks(
+        &self,
+        asks: mpsc::UnboundedReceiver<Ask>,
+        events: mpsc::Sender<Event>,
+    ) {
+        self.relay(asks, events, || maknae_io::now_unix().ok(), |ask| ask)
+            .await;
+    }
+
+    /// Answers each of `from` in turn, as `ask` makes it. Without a reading of
+    /// `clock` the login cannot be judged, so nothing is sent.
+    async fn relay<A>(
+        &self,
+        mut from: mpsc::UnboundedReceiver<A>,
+        events: mpsc::Sender<Event>,
+        clock: impl Fn() -> Option<u64>,
+        ask: impl Fn(A) -> Ask,
+    ) {
+        while let Some(next) = from.recv().await {
+            let event = match clock() {
+                Some(now) => self.answer(ask(next), now).await,
+                None => Event::Done(Err(Failure::Clock), None),
             };
             if events.send(event).await.is_err() {
                 return;
@@ -499,7 +547,8 @@ pub(crate) async fn run_session(name: &str, wait: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let io = if both_terminals() {
+    let screen = both_terminals();
+    let io = if screen {
         Io::Screen(Box::new(Session::enter))
     } else {
         match Lines::stdio(plane.input_cap) {
@@ -510,27 +559,54 @@ pub(crate) async fn run_session(name: &str, wait: bool) -> ExitCode {
             }
         }
     };
-    let workdir = match std::env::current_dir() {
-        Ok(cwd) => Workdir::read(&cwd, nix::unistd::geteuid().as_raw()),
-        Err(_) => Workdir::of(Ok(None)),
-    };
-    let (end, left) = open(
-        plane.tasker,
-        plane.logins,
-        name,
-        Opening {
-            wait,
-            input_cap: plane.input_cap,
-            workdir,
-            notes: Box::new(std::io::stderr()),
-        },
-        io,
-    )
-    .await;
-    for line in left.lines(name) {
+    let opening = plane.opening(wait);
+    let (end, left) = open(plane.tasker, plane.logins, name, opening, io).await;
+    for line in left.lines(ending_agent(screen, name)) {
         errln!("maknae: {line}");
     }
     end.exit_code()
+}
+
+/// The agent the ending of `maknae agent NAME` names: none after the screen,
+/// which may have tasked every agent.
+fn ending_agent(screen: bool, name: &str) -> Option<&str> {
+    (!screen).then_some(name)
+}
+
+const NO_SESSION: &str = "maknae: no session was opened; maknae --help lists the other commands";
+
+/// `maknae` alone on a terminal: the session over every agent, with nobody addressed.
+pub(crate) async fn run_bare() -> ExitCode {
+    let plane = match connect().await {
+        Ok(plane) => plane,
+        Err(e) => {
+            errln!("maknae: {e}");
+            errln!("{NO_SESSION}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let opening = plane.opening(false);
+    let enter: Enter = Box::new(Session::enter);
+    let (end, left) = open_bare(plane.tasker, plane.logins, opening, enter).await;
+    for line in left.lines(None) {
+        errln!("maknae: {line}");
+    }
+    end.exit_code()
+}
+
+impl Plane {
+    fn opening(&self, wait: bool) -> Opening {
+        let workdir = match std::env::current_dir() {
+            Ok(cwd) => Workdir::read(&cwd, nix::unistd::geteuid().as_raw()),
+            Err(_) => Workdir::of(Ok(None)),
+        };
+        Opening {
+            wait,
+            input_cap: self.input_cap,
+            workdir,
+            notes: Box::new(std::io::stderr()),
+        }
+    }
 }
 
 pub(crate) type Enter = Box<dyn FnOnce() -> Result<Session, TermError>>;
@@ -575,21 +651,30 @@ impl Left {
         }
     }
 
+    pub(crate) fn of_desk(desk: &Desk) -> Left {
+        Left {
+            cut: desk.steering_in_flight(),
+            unsent: desk.unsent(),
+            not_taken: desk.not_taken(),
+        }
+    }
+
     /// A session that left anything behind did not end cleanly.
-    fn end(&self, end: End) -> End {
+    pub(crate) fn end(&self, end: End) -> End {
         match end {
             End::Left if self.cut || self.unsent > 0 || self.not_taken > 0 => End::Failed,
             end => end,
         }
     }
 
-    fn lines(&self, agent: &str) -> Vec<String> {
+    /// The lines naming what was left; a screen session's name no agent.
+    fn lines(&self, agent: Option<&str>) -> Vec<String> {
         let mut lines = Vec::new();
         if self.cut {
             lines.push(CUT_OFF.to_owned());
         }
         if self.unsent > 0 {
-            lines.push(text::not_sent(self.unsent, agent));
+            lines.push(text::not_sent(self.unsent, agent.unwrap_or(text::AN_AGENT)));
         }
         if self.not_taken > 0 {
             lines.push(text::not_taken(self.not_taken));
@@ -598,7 +683,56 @@ impl Left {
     }
 }
 
-/// Checks `name` against the agent list and runs the session with it.
+/// The agent list read at the start, or `None` once its failure is said.
+async fn read_roster<T: Tasker>(tasker: &T) -> Option<AgentRoster> {
+    match tasker.agents().await {
+        Ok(roster) => Some(roster),
+        Err(e) => {
+            errln!("{}", roster_failure(&e));
+            None
+        }
+    }
+}
+
+fn banner_valid(roster: &AgentRoster) -> bool {
+    match roster.banner.as_ref().map(maknae_proto::check_banner) {
+        Some(Err(e)) => {
+            errln!("maknae: the kernel's banner is not valid ({e}); the session was not opened");
+            false
+        }
+        Some(Ok(())) | None => true,
+    }
+}
+
+/// What a session reads once it may open: the tool catalog, and the checkout
+/// it started in, whose note is said once.
+async fn ready<T: Tasker, S: TokenSupply>(
+    tasker: T,
+    logins: S,
+    workdir: Workdir,
+    notes: &mut Box<dyn std::io::Write + Send>,
+) -> (Kernel<T, S>, Option<PathBuf>) {
+    let forges = tasker.forges().await.ok();
+    if let Some(note) = workdir.note {
+        crate::stderr::line(notes, format_args!("maknae: {note}"));
+    }
+    let kernel = Kernel {
+        tasker,
+        logins,
+        hints: Hints {
+            forges,
+            remotes: Remotes(workdir.remotes),
+        },
+    };
+    (kernel, workdir.cwd)
+}
+
+fn facts_of<T, S>(kernel: &Kernel<T, S>, cwd: Option<&Path>) -> crate::screen::tui::view::Facts {
+    crate::session_screen::facts(cwd, maknae_io::session_home().as_deref(), &kernel.hints)
+}
+
+/// Checks `name` against the agent list and runs the session: on a terminal
+/// over every agent, addressed to `name`; without one, with `name` alone.
 pub(crate) async fn open<T: Tasker, S: TokenSupply>(
     tasker: T,
     logins: S,
@@ -613,12 +747,8 @@ pub(crate) async fn open<T: Tasker, S: TokenSupply>(
         mut notes,
     } = opening;
     let refused = (End::Failed, Left::default());
-    let roster = match tasker.agents().await {
-        Ok(roster) => roster,
-        Err(e) => {
-            errln!("{}", roster_failure(&e));
-            return refused;
-        }
+    let Some(roster) = read_roster(&tasker).await else {
+        return refused;
     };
     let (agent, standing) = match admit(&roster, name) {
         Ok(admitted) => admitted,
@@ -627,39 +757,51 @@ pub(crate) async fn open<T: Tasker, S: TokenSupply>(
             return refused;
         }
     };
-    if let Some(Err(e)) = roster.banner.as_ref().map(maknae_proto::check_banner) {
-        errln!("maknae: the kernel's banner is not valid ({e}); the session was not opened");
+    if !banner_valid(&roster) {
         return refused;
     }
-    let forges = tasker.forges().await.ok();
-    if let Some(note) = workdir.note {
-        crate::stderr::line(&mut notes, format_args!("maknae: {note}"));
-    }
-    let kernel = Kernel {
-        tasker,
-        logins,
-        agent,
-        hints: Hints {
-            forges,
-            remotes: Remotes(workdir.remotes),
-        },
-    };
+    let (kernel, cwd) = ready(tasker, logins, workdir, &mut notes).await;
     match io {
         Io::Screen(enter) => {
-            let facts = facts(
-                &roster,
-                kernel.agent.as_str(),
-                workdir.cwd.as_deref(),
-                maknae_io::session_home().as_deref(),
-                &kernel.hints,
-            );
-            full_screen(&kernel, standing, roster.banner, input_cap, facts, enter).await
+            let facts = facts_of(&kernel, cwd.as_deref());
+            let address = Some(agent.as_str());
+            crate::session_screen::full_screen(&kernel, roster, address, input_cap, facts, enter)
+                .await
         }
-        Io::Plain(mut lines) => plain(&kernel, standing, wait, &mut lines).await,
+        Io::Plain(mut lines) => plain(&kernel, &agent, standing, wait, &mut lines).await,
     }
 }
 
-fn ms(start: Instant) -> u64 {
+/// Runs the session over every agent with nobody addressed, whatever the
+/// agent list holds.
+pub(crate) async fn open_bare<T: Tasker, S: TokenSupply>(
+    tasker: T,
+    logins: S,
+    opening: Opening,
+    enter: Enter,
+) -> (End, Left) {
+    let Opening {
+        input_cap,
+        workdir,
+        mut notes,
+        ..
+    } = opening;
+    let refused = || {
+        errln!("{NO_SESSION}");
+        (End::Failed, Left::default())
+    };
+    let Some(roster) = read_roster(&tasker).await else {
+        return refused();
+    };
+    if !banner_valid(&roster) {
+        return refused();
+    }
+    let (kernel, cwd) = ready(tasker, logins, workdir, &mut notes).await;
+    let facts = facts_of(&kernel, cwd.as_deref());
+    crate::session_screen::full_screen(&kernel, roster, None, input_cap, facts, enter).await
+}
+
+pub(crate) fn ms(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -686,179 +828,6 @@ fn apply(book: &mut session::Session, event: Event, now: u64, conv: &mut Convers
             }
         }
         Event::LoginExpired => book.stop(conv),
-    }
-}
-
-struct Screen {
-    book: session::Session,
-    ops: mpsc::UnboundedSender<Op>,
-    start: Instant,
-}
-
-impl Commands for Screen {
-    fn summary(&self) -> Summary {
-        self.book.summary()
-    }
-    fn menu(&self, prefix: &str) -> Vec<MenuItem> {
-        text::menu(prefix)
-    }
-}
-
-impl Caller for Screen {
-    type Event = Event;
-
-    fn pace(&self) -> Pace {
-        if self.book.stopped() {
-            Pace::Idle
-        } else if self.book.animating() {
-            Pace::Animating
-        } else {
-            Pace::Open
-        }
-    }
-
-    fn tick(&mut self, conversation: &mut Conversation) -> Step {
-        let now = ms(self.start);
-        let changed = self.book.tick(now, conversation);
-        pump(&mut self.book, &self.ops, now, conversation);
-        if changed {
-            Step::Changed
-        } else {
-            Step::Unchanged
-        }
-    }
-
-    fn event(&mut self, event: Event, conversation: &mut Conversation) -> Step {
-        let now = ms(self.start);
-        apply(&mut self.book, event, now, conversation);
-        pump(&mut self.book, &self.ops, now, conversation);
-        Step::Changed
-    }
-
-    fn submit(&mut self, text: Zeroizing<String>, conversation: &mut Conversation) -> Step {
-        let now = ms(self.start);
-        match self.book.enter(text, now, conversation) {
-            Entered::Leave => Step::Leave,
-            Entered::Stay => {
-                pump(&mut self.book, &self.ops, now, conversation);
-                Step::Changed
-            }
-        }
-    }
-
-    fn leave(&mut self, conversation: &mut Conversation) -> Step {
-        match self.book.leave(conversation) {
-            Entered::Leave => Step::Leave,
-            Entered::Stay => Step::Changed,
-        }
-    }
-}
-
-async fn full_screen<T: Tasker, S: TokenSupply>(
-    kernel: &Kernel<T, S>,
-    standing: Standing,
-    banner: Option<maknae_proto::BannerSpec>,
-    input_cap: usize,
-    facts: Facts,
-    enter: Enter,
-) -> (End, Left) {
-    let (op_tx, op_rx) = mpsc::unbounded_channel();
-    let (event_tx, event_rx) = mpsc::channel(4);
-    let start = Instant::now();
-    let mut conversation = Conversation::for_prompt_ceiling(maknae_config::PROMPT_MAX_CEILING);
-    let mut book = session::Session::new(kernel.agent.as_str(), standing, false);
-    pump(&mut book, &op_tx, 0, &mut conversation);
-    let screen = Screen {
-        book,
-        ops: op_tx,
-        start,
-    };
-    let page = Page::new(conversation, screen.book.words().clone());
-    let look = Look::from_env(
-        std::env::var_os("COLORTERM").as_deref(),
-        std::env::var_os("TERM").as_deref(),
-    );
-    let driver = match Driver::new(
-        enter, screen, event_rx, banner, page, input_cap, facts, look,
-    ) {
-        Ok(driver) => driver,
-        Err(e) => {
-            errln!("maknae: {e}");
-            return (End::Failed, Left::default());
-        }
-    };
-    let run = driver.run();
-    tokio::pin!(run);
-    let (screen, result) = tokio::select! {
-        out = &mut run => out,
-        () = kernel.serve(op_rx, event_tx) => run.await,
-    };
-    let end = screen_end(result, screen.book.stopped());
-    let left = Left::of(&screen.book);
-    drop(screen);
-    (left.end(end), left)
-}
-
-fn screen_end(result: Result<Exit, ScreenError>, stopped: bool) -> End {
-    match result {
-        Ok(Exit::Signal(signal)) => End::Signal(signal),
-        Ok(Exit::Bye | Exit::InputClosed) if stopped => {
-            errln!("maknae: {}", crate::agent::LOGIN_EXPIRED);
-            End::Failed
-        }
-        Ok(Exit::Bye | Exit::InputClosed) => End::Left,
-        Err(e) => {
-            errln!("maknae: {e}");
-            End::Failed
-        }
-    }
-}
-
-/// What the screen says of where the session runs: the agents the person may
-/// task, the working directory with the home as `~`, and the repositories a
-/// request sent now would ask to bind.
-fn facts(
-    roster: &AgentRoster,
-    agent: &str,
-    cwd: Option<&Path>,
-    home: Option<&Path>,
-    hints: &Hints,
-) -> Facts {
-    let decided = roster.undecided == 0
-        && roster
-            .entries
-            .iter()
-            .all(|e| e.standing != AgentStanding::Undecided);
-    let agents = decided.then(|| {
-        roster
-            .entries
-            .iter()
-            .filter(|e| e.standing == AgentStanding::Enrolled)
-            .count()
-    });
-    let directory = cwd.map_or_else(String::new, |cwd| {
-        match home.and_then(|home| cwd.strip_prefix(home).ok()) {
-            Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
-            Some(rest) => format!("~/{}", rest.display()),
-            None => cwd.display().to_string(),
-        }
-    });
-    let chosen = choose(
-        &[&hints.remotes],
-        "",
-        hints.forges.as_deref(),
-        None,
-        Some(ChooseBound::TASK),
-    );
-    Facts {
-        agent: agent.to_owned(),
-        agents,
-        directory,
-        binds: chosen
-            .bindings
-            .into_iter()
-            .map(|BindingRequest::Git(git)| git.base)
-            .collect(),
     }
 }
 
@@ -905,6 +874,7 @@ fn entry_text(conv: &Conversation, words: &Words, id: EntryId) -> (Zeroizing<Str
 
 async fn plain<T: Tasker, S: TokenSupply>(
     kernel: &Kernel<T, S>,
+    agent: &AgentId,
     standing: Standing,
     wait: bool,
     lines: &mut Lines,
@@ -916,8 +886,8 @@ async fn plain<T: Tasker, S: TokenSupply>(
             return (End::Failed, Left::default());
         }
     };
-    let mut book = session::Session::new(kernel.agent.as_str(), standing, true);
-    let end = plain_lines(kernel, &mut book, wait, lines, &mut ending).await;
+    let mut book = session::Session::new(agent.as_str(), standing, true);
+    let end = plain_lines(kernel, agent, &mut book, wait, lines, &mut ending).await;
     let left = Left::of(&book);
     (left.end(end), left)
 }
@@ -961,6 +931,7 @@ impl Said {
 
 async fn plain_lines<T: Tasker, S: TokenSupply>(
     kernel: &Kernel<T, S>,
+    agent: &AgentId,
     book: &mut session::Session,
     wait: bool,
     lines: &mut Lines,
@@ -968,7 +939,7 @@ async fn plain_lines<T: Tasker, S: TokenSupply>(
 ) -> End {
     let (op_tx, op_rx) = mpsc::unbounded_channel();
     let (event_tx, mut event_rx) = mpsc::channel(4);
-    let serve = kernel.serve(op_rx, event_tx);
+    let serve = kernel.serve(agent, op_rx, event_tx);
     tokio::pin!(serve);
     let start = Instant::now();
     let mut conv = Conversation::for_prompt_ceiling(maknae_config::PROMPT_MAX_CEILING);
@@ -1048,6 +1019,11 @@ mod tests {
         unreachable: bool,
         count: Option<BoardUnseen>,
         kept: Option<BoardUnseen>,
+        collected: Vec<(String, Option<TaskCursor>, Option<TaskRef>)>,
+        /// Each submit's agent and text.
+        given: Vec<(String, String)>,
+        /// Agents the list names from the next read on.
+        joined: Vec<AgentEntry>,
     }
 
     #[derive(Clone)]
@@ -1122,10 +1098,17 @@ mod tests {
         }
     }
 
+    /// Reports are numbered on their own, as the kernel numbers them.
+    const REPORTS_FROM: u64 = 1000;
+
     fn view(seq: u64, state: TaskState) -> TaskView {
+        view_of("hobi", seq, state)
+    }
+
+    fn view_of(agent: &str, seq: u64, state: TaskState) -> TaskView {
         TaskView {
             task: TaskRef::from_id(&TaskId([seq as u8; 16])),
-            agent: "hobi".into(),
+            agent: agent.into(),
             state,
             close: None,
             submitted_secs: 0,
@@ -1140,8 +1123,14 @@ mod tests {
 
     impl Tasker for Fake {
         async fn agents(&self) -> Result<AgentRoster, TaskerError> {
-            self.note("agents");
-            Ok(self.roster.clone())
+            let s = self.call("agents");
+            let mut roster = self.roster.clone();
+            roster.entries.extend(s.joined.iter().cloned());
+            for entry in &mut roster.entries {
+                let waiting = s.reports.iter().filter(|r| r.agent == entry.agent).count();
+                entry.waiting = u32::try_from(waiting).unwrap();
+            }
+            Ok(roster)
         }
         async fn forges(&self) -> Result<Vec<Forge>, TaskerError> {
             self.note("forges");
@@ -1156,12 +1145,13 @@ mod tests {
         }
         async fn submit(
             &self,
-            _: &AgentId,
-            _: SecretText,
+            agent: &AgentId,
+            text: SecretText,
             bindings: Vec<BindingRequest>,
             tokens: ForgeTokens,
         ) -> Result<TaskView, TaskerError> {
             let mut s = self.call("submit");
+            s.given.push((agent.as_str().into(), text.expose().into()));
             s.submitted.push(bindings);
             s.tokens.push(tokens);
             if s.refuse_submit {
@@ -1171,16 +1161,16 @@ mod tests {
             }
             s.seq += 1;
             let seq = s.seq;
-            let mut v = view(seq, TaskState::Working);
+            let mut v = view_of(agent.as_str(), seq, TaskState::Working);
             if let Some(text) = s.report_with {
                 v.state = TaskState::Reported;
                 s.reports.push(TaskReportView {
                     task: v.task.clone(),
-                    agent: "hobi".into(),
+                    agent: agent.as_str().into(),
                     close: None,
                     text: SecretText::from(Zeroizing::new(text.into())),
                     at_secs: 0,
-                    cursor: TaskCursor::from_seq(seq),
+                    cursor: TaskCursor::from_seq(REPORTS_FROM + seq),
                 });
             }
             s.tasks.push(v.clone());
@@ -1243,7 +1233,7 @@ mod tests {
         }
         async fn list_page(
             &self,
-            _: &AgentId,
+            agent: &AgentId,
             after: Option<TaskCursor>,
         ) -> Result<TaskPage, TaskerError> {
             let s = self.call("list_page");
@@ -1257,7 +1247,7 @@ mod tests {
             let entries = s
                 .tasks
                 .iter()
-                .filter(|t| t.cursor.seq() > after)
+                .filter(|t| t.agent == agent.as_str() && t.cursor.seq() > after)
                 .cloned()
                 .collect();
             Ok(TaskPage {
@@ -1265,29 +1255,46 @@ mod tests {
                 next: None,
             })
         }
-        async fn list(&self, _: &AgentId) -> Result<Vec<TaskView>, TaskerError> {
-            Ok(self.call("list").tasks.clone())
+        async fn list(&self, agent: &AgentId) -> Result<Vec<TaskView>, TaskerError> {
+            let s = self.call("list");
+            Ok(s.tasks
+                .iter()
+                .filter(|t| t.agent == agent.as_str())
+                .cloned()
+                .collect())
         }
         async fn collect(
             &self,
-            _: &AgentId,
+            agent: &AgentId,
             after: Option<TaskCursor>,
+            task: Option<TaskRef>,
         ) -> Result<TaskReportPage, TaskerError> {
             self.gate().await;
             let mut s = self.call("collect");
+            s.collected
+                .push((agent.as_str().into(), after.clone(), task.clone()));
             if s.unreachable {
                 return Err(TaskerError::Unreachable {
                     after_write: false,
                     why: "test".into(),
                 });
             }
+            let named = |r: &TaskReportView| {
+                r.agent == agent.as_str() && task.as_ref().is_none_or(|t| *t == r.task)
+            };
             if let Some(after) = after {
                 let upto = after.seq();
-                s.reports.retain(|r| r.cursor.seq() > upto);
-                s.tasks.retain(|t| t.cursor.seq() > upto);
+                let gone: Vec<TaskRef> = s
+                    .reports
+                    .iter()
+                    .filter(|r| named(r) && r.cursor.seq() <= upto)
+                    .map(|r| r.task.clone())
+                    .collect();
+                s.reports.retain(|r| !gone.contains(&r.task));
+                s.tasks.retain(|t| !gone.contains(&t.task));
             }
             Ok(TaskReportPage {
-                entries: s.reports.clone(),
+                entries: s.reports.iter().filter(|r| named(r)).cloned().collect(),
                 next: None,
             })
         }
@@ -1512,14 +1519,14 @@ mod tests {
         let kernel = Kernel {
             tasker: fake.clone(),
             logins: Logins::new(None),
-            agent: agent(),
             hints: Hints {
                 forges: Some(vec![github()]),
                 remotes: remote_of("git@github.com:darkhonor/maknae.git"),
             },
         };
         let prompt = "review https://github.com/o/r/pull/7 and https://elsewhere.example/x/y";
-        let Ok(Answer::Submitted(_, unbound)) = kernel.perform(submit_op(prompt), now()).await
+        let Ok(Answer::Submitted(_, unbound)) =
+            kernel.perform(&agent(), submit_op(prompt), now()).await
         else {
             panic!("not submitted");
         };
@@ -1546,7 +1553,6 @@ mod tests {
         Kernel {
             tasker: fake.clone(),
             logins,
-            agent: agent(),
             hints: Hints {
                 forges: Some(vec![
                     github(),
@@ -1565,7 +1571,9 @@ mod tests {
     async fn submit_seals_one_token_per_github_server_and_none_for_gitlab() {
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         let kernel = bound_kernel(&fake, Logins::new(None));
-        let answer = kernel.perform(submit_op(BOUND_PROMPT), now()).await;
+        let answer = kernel
+            .perform(&agent(), submit_op(BOUND_PROMPT), now())
+            .await;
         assert!(matches!(answer, Ok(Answer::Submitted(..))), "{answer:?}");
         let state = fake.state.lock().unwrap();
         assert_eq!(
@@ -1597,7 +1605,9 @@ mod tests {
     async fn a_missing_login_refuses_before_submitting_and_names_the_command() {
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         let kernel = bound_kernel(&fake, Logins::new(Some(404)));
-        let answer = kernel.perform(submit_op(BOUND_PROMPT), now()).await;
+        let answer = kernel
+            .perform(&agent(), submit_op(BOUND_PROMPT), now())
+            .await;
         let Err(Failure::NotSent(why)) = answer else {
             panic!("{answer:?}");
         };
@@ -1609,7 +1619,9 @@ mod tests {
         );
         assert!(fake.calls().is_empty(), "{:?}", fake.calls());
         let gitlab_only = "see https://gitlab.lab.local:8443/g/p/-/merge_requests/3";
-        let answer = kernel.perform(submit_op(gitlab_only), now()).await;
+        let answer = kernel
+            .perform(&agent(), submit_op(gitlab_only), now())
+            .await;
         assert!(matches!(answer, Ok(Answer::Submitted(..))), "{answer:?}");
         assert!(fake.state.lock().unwrap().tokens[0].is_empty());
     }
@@ -1619,7 +1631,10 @@ mod tests {
         use maknae_io::program::Program;
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         let kernel = bound_kernel(&fake, Logins::new(None));
-        assert!(kernel.perform(submit_op(BOUND_PROMPT), now()).await.is_ok());
+        assert!(kernel
+            .perform(&agent(), submit_op(BOUND_PROMPT), now())
+            .await
+            .is_ok());
         let paths: Vec<_> = Program::ALL
             .iter()
             .map(|p| p.path().to_str().unwrap())
@@ -1674,6 +1689,7 @@ mod tests {
         };
         let answer = kernel
             .perform(
+                &agent(),
                 add("also https://github.com/o/r/pull/7 and https://ghe.example:8443/o/t/pull/2 and https://elsewhere.example/x/y"),
                 now(),
             )
@@ -1684,7 +1700,9 @@ mod tests {
         assert_eq!(view.task, task);
         assert_eq!(unbound.len(), 1, "{unbound:?}");
         assert!(matches!(
-            kernel.perform(add("just more words"), now()).await,
+            kernel
+                .perform(&agent(), add("just more words"), now())
+                .await,
             Ok(Answer::View(_))
         ));
         let state = fake.state.lock().unwrap();
@@ -1910,26 +1928,39 @@ mod tests {
         wait: bool,
         io: impl FnOnce() -> Io + Send + 'static,
     ) -> std::sync::mpsc::Receiver<(End, Left)> {
-        let (tx, done) = std::sync::mpsc::channel();
+        spawn_named(fake, logins, "hobi", wait, io)
+    }
+
+    fn spawn_named(
+        fake: &Fake,
+        logins: NoLogins,
+        name: &'static str,
+        wait: bool,
+        io: impl FnOnce() -> Io + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<(End, Left)> {
         let session = fake.clone();
+        spawn_run(move || open(session, logins, name, quiet(wait), io()))
+    }
+
+    fn quiet(wait: bool) -> Opening {
+        Opening {
+            wait,
+            input_cap: 4096,
+            workdir: Workdir::of(Ok(None)),
+            notes: Box::new(std::io::sink()),
+        }
+    }
+
+    fn spawn_run<F: std::future::Future<Output = (End, Left)>>(
+        run: impl FnOnce() -> F + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<(End, Left)> {
+        let (tx, done) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
-            let ended = rt.block_on(open(
-                session,
-                logins,
-                "hobi",
-                Opening {
-                    wait,
-                    input_cap: 4096,
-                    workdir: Workdir::of(Ok(None)),
-                    notes: Box::new(std::io::sink()),
-                },
-                io(),
-            ));
-            let _ = tx.send(ended);
+            let _ = tx.send(rt.block_on(run()));
         });
         done
     }
@@ -2001,6 +2032,45 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_name_past_the_agents_a_session_lists_opens_no_screen() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let names: Vec<String> = (0..=maknae_client::AGENTS_MAX)
+            .map(|n| format!("a{n:04}"))
+            .collect();
+        let entries: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), AgentStanding::Enrolled))
+            .collect();
+        let fake = Fake::new(&entries, 0);
+        for (name, opened) in [
+            (&names[maknae_client::AGENTS_MAX - 1], true),
+            (names.last().unwrap(), false),
+        ] {
+            let entered = std::sync::Arc::new(AtomicBool::new(false));
+            let seen = entered.clone();
+            let enter: Enter = Box::new(move || {
+                seen.store(true, Ordering::SeqCst);
+                Err(TermError::Ended)
+            });
+            let (end, _) = bounded(open(
+                fake.clone(),
+                NoLogins::lasting(),
+                name,
+                quiet(false),
+                Io::Screen(enter),
+            ))
+            .await;
+            assert_eq!(end, End::Failed, "{name}");
+            assert_eq!(entered.load(Ordering::SeqCst), opened, "{name}");
+        }
+        assert_eq!(
+            text::past_the_list("a1024"),
+            "maknae: a session lists the first 1024 agents and a1024 is not among them; \
+             without a terminal, maknae agent a1024 tasks it"
+        );
     }
 
     #[tokio::test]
@@ -2079,24 +2149,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_collect_naming_a_task_reaches_the_tasker_with_that_task_and_cursor() {
+        let kernel = Kernel {
+            tasker: Fake::new(&[], 0),
+            logins: NoLogins::lasting(),
+            hints: no_hints(),
+        };
+        let cursor = TaskCursor::from_seq(4);
+        let task = view(7, TaskState::Reported).task;
+        for op in [
+            Op::Collect {
+                after: Some(cursor.clone()),
+                task: Some(task.clone()),
+            },
+            Op::Collect {
+                after: Some(cursor.clone()),
+                task: None,
+            },
+        ] {
+            assert!(matches!(
+                kernel.perform(&agent(), op, now()).await,
+                Ok(Answer::Reports(_))
+            ));
+        }
+        assert_eq!(
+            kernel.tasker.state.lock().unwrap().collected,
+            [
+                ("hobi".to_string(), Some(cursor.clone()), Some(task)),
+                ("hobi".to_string(), Some(cursor), None),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn an_expired_login_sends_nothing() {
         let now = now();
         let logins = NoLogins::until(now + 7200);
         let kernel = Kernel {
             tasker: Fake::new(&[], 0),
             logins: logins.clone(),
-            agent: agent(),
             hints: no_hints(),
         };
         assert!(matches!(
-            kernel.send(Op::Collect { after: None }, now).await,
+            kernel
+                .answer(
+                    Ask::Agent(
+                        agent(),
+                        Op::Collect {
+                            after: None,
+                            task: None
+                        }
+                    ),
+                    now
+                )
+                .await,
             Event::Done(Ok(Answer::Reports(_)), _)
         ));
         logins.expire();
         assert!(matches!(
-            kernel.send(Op::Collect { after: None }, now).await,
+            kernel
+                .answer(
+                    Ask::Agent(
+                        agent(),
+                        Op::Collect {
+                            after: None,
+                            task: None
+                        }
+                    ),
+                    now
+                )
+                .await,
             Event::LoginExpired
         ));
+        for ask in [Ask::Agents, Ask::StopAll] {
+            assert!(matches!(kernel.answer(ask, now).await, Event::LoginExpired));
+        }
         assert_eq!(
             kernel.tasker.calls(),
             ["collect"],
@@ -2143,26 +2270,56 @@ mod tests {
         fn hang_up(&mut self) {
             self.pty.hang_up();
         }
+
+        /// Whether the last frame taken shows `text`.
+        fn showing_now(&self, text: &str) -> bool {
+            crate::screen::testing::showing(text)(&self.model.term)
+        }
     }
 
-    /// Opens a full-screen session on a pty with `fake`.
+    /// Opens a full-screen session on a pty with `fake`, addressed to hobi.
     fn full_screen(
         fake: &Fake,
         logins: NoLogins,
     ) -> (OnPty, std::sync::mpsc::Receiver<(End, Left)>) {
+        screen_named(fake, logins, "hobi")
+    }
+
+    fn screen_named(
+        fake: &Fake,
+        logins: NoLogins,
+        name: &'static str,
+    ) -> (OnPty, std::sync::mpsc::Receiver<(End, Left)>) {
         let pty = OnPty::new();
         let (input, output) = (pty.pty.slave(), pty.pty.slave());
-        let done = spawn_session(fake, logins, false, move || {
+        let done = spawn_named(fake, logins, name, false, move || {
             Io::Screen(Box::new(move || Session::enter_on(input, output)))
         });
         (pty, done)
     }
 
+    /// Opens plain `maknae`'s session on a pty with `fake`.
+    fn screen_bare(
+        fake: &Fake,
+        logins: NoLogins,
+    ) -> (OnPty, std::sync::mpsc::Receiver<(End, Left)>) {
+        let pty = OnPty::new();
+        let (input, output) = (pty.pty.slave(), pty.pty.slave());
+        let session = fake.clone();
+        let done = spawn_run(move || {
+            let enter: Enter = Box::new(move || Session::enter_on(input, output));
+            open_bare(session, logins, quiet(false), enter)
+        });
+        (pty, done)
+    }
+
+    /// Submits `one`, whose report is then read by a collect the fake holds.
     fn submit_one_behind_a_collect(pty: &mut OnPty, fake: &Fake) {
         assert!(pty.shows("connected"), "never connected");
+        fake.set(|s| s.report_with = Some("done"));
+        fake.hold_collects();
         pty.type_keys(b"one\r");
         assert!(pty.shows("#1 submitted"), "no echo");
-        fake.hold_collects();
         fake.held_collect();
     }
 
@@ -2217,8 +2374,8 @@ mod tests {
             )
         );
         assert_eq!(
-            ended.1.lines("hobi"),
-            ["1 request was not sent; it was not given to hobi"]
+            ended.1.lines(None),
+            ["1 request was not sent; it was not given to an agent"]
         );
         assert_eq!(fake.calls().iter().filter(|c| **c == "submit").count(), 1);
     }
@@ -2406,25 +2563,15 @@ mod tests {
     }
 
     #[test]
-    fn facts_count_the_agents_a_person_may_task_and_name_what_a_request_would_bind() {
-        let roster = Fake::new(
-            &[
-                ("hobi", AgentStanding::Enrolled),
-                ("jin", AgentStanding::Withdrawn),
-                ("suga", AgentStanding::Enrolled),
-            ],
-            0,
-        )
-        .roster;
+    fn facts_name_the_directory_and_what_a_request_would_bind() {
         let hints = Hints {
             forges: Some(vec![github()]),
             remotes: remote_of("https://github.com/example/site.git"),
         };
         let home = Path::new("/home/alex");
-        let at = |cwd: Option<&str>| facts(&roster, "hobi", cwd.map(Path::new), Some(home), &hints);
+        use crate::session_screen::facts;
+        let at = |cwd: Option<&str>| facts(cwd.map(Path::new), Some(home), &hints);
         let got = at(Some("/home/alex/src/site"));
-        assert_eq!(got.agent, "hobi");
-        assert_eq!(got.agents, Some(2));
         assert_eq!(got.directory, "~/src/site");
         assert_eq!(got.binds, ["example/site"]);
         for (cwd, shown) in [
@@ -2439,36 +2586,9 @@ mod tests {
             forges: Some(vec![github()]),
             remotes: Remotes(Vec::new()),
         };
-        assert!(facts(&roster, "hobi", None, None, &unbound)
-            .binds
-            .is_empty());
-        let homeless = facts(&roster, "hobi", Some(Path::new("/srv")), None, &hints);
+        assert!(facts(None, None, &unbound).binds.is_empty());
+        let homeless = facts(Some(Path::new("/srv")), None, &hints);
         assert_eq!(homeless.directory, "/srv");
-    }
-
-    #[test]
-    fn facts_count_no_agents_while_any_agent_is_undecided() {
-        let hints = Hints {
-            forges: None,
-            remotes: Remotes(Vec::new()),
-        };
-        let decided = [
-            ("hobi", AgentStanding::Enrolled),
-            ("jin", AgentStanding::Contained),
-        ];
-        let undecided = [
-            ("hobi", AgentStanding::Enrolled),
-            ("jin", AgentStanding::Undecided),
-        ];
-        for (entries, unnamed, want) in [
-            (&decided[..], 0, Some(1)),
-            (&decided[..], 1, None),
-            (&undecided[..], 0, None),
-        ] {
-            let roster = Fake::new(entries, unnamed).roster;
-            let got = facts(&roster, "hobi", None, None, &hints);
-            assert_eq!(got.agents, want, "{entries:?} {unnamed}");
-        }
     }
 
     #[test]
@@ -2565,6 +2685,8 @@ mod tests {
 
     #[test]
     fn a_signal_ends_the_process_with_128_plus_its_number() {
+        use crate::screen::run::Exit;
+        use crate::session_screen::screen_end;
         assert_eq!(End::Signal(15).exit_code(), ExitCode::from(143));
         assert_eq!(End::Signal(1).exit_code(), ExitCode::from(129));
         assert_eq!(End::Left.exit_code(), ExitCode::SUCCESS);
@@ -2676,7 +2798,7 @@ mod tests {
             )
         );
         assert_eq!(
-            ended.1.lines("hobi"),
+            ended.1.lines(Some("hobi")),
             ["1 request was refused, not sent, or of unknown outcome"]
         );
     }
@@ -2698,7 +2820,7 @@ mod tests {
             )
         );
         assert_eq!(
-            ended.1.lines("hobi"),
+            ended.1.lines(Some("hobi")),
             ["1 request was refused, not sent, or of unknown outcome"]
         );
         assert!(!fake.calls().contains(&"submit"));
@@ -2722,9 +2844,10 @@ mod tests {
         let (mut pty, done) = full_screen(&fake, NoLogins::lasting());
         assert!(pty.shows("connected"), "never connected");
         std::thread::sleep(Duration::from_millis(COLLECT_IDLE_MS + COLLECT_OPEN_MS));
+        fake.set(|s| s.report_with = Some("done"));
+        fake.hold_collects();
         pty.type_keys(b"one\r");
         assert!(pty.shows("#1 submitted"), "no echo");
-        fake.hold_collects();
         fake.held_collect();
         leave_with_one_unsent(&mut pty, &done);
     }
@@ -2733,7 +2856,7 @@ mod tests {
     fn what_a_session_left_behind_fails_it_and_is_named() {
         let clean = Left::default();
         assert_eq!(clean.end(End::Left), End::Left);
-        assert!(clean.lines("hobi").is_empty());
+        assert!(clean.lines(Some("hobi")).is_empty());
         let unsent = Left {
             cut: false,
             unsent: 2,
@@ -2742,7 +2865,7 @@ mod tests {
         assert_eq!(unsent.end(End::Left), End::Failed);
         assert_eq!(unsent.end(End::Signal(15)), End::Signal(15));
         assert_eq!(
-            unsent.lines("hobi"),
+            unsent.lines(Some("hobi")),
             ["2 requests were not sent; they were not given to hobi"]
         );
         let cut = Left {
@@ -2751,6 +2874,344 @@ mod tests {
             not_taken: 0,
         };
         assert_eq!(cut.end(End::Left), End::Failed);
-        assert_eq!(cut.lines("hobi"), [CUT_OFF]);
+        assert_eq!(cut.lines(Some("hobi")), [CUT_OFF]);
+    }
+
+    #[test]
+    fn maknae_agent_names_its_agent_in_the_ending_only_without_a_terminal() {
+        let one = Left {
+            cut: false,
+            unsent: 1,
+            not_taken: 0,
+        };
+        assert_eq!(
+            one.lines(ending_agent(true, "hobi")),
+            ["1 request was not sent; it was not given to an agent"]
+        );
+        assert_eq!(
+            one.lines(ending_agent(false, "hobi")),
+            ["1 request was not sent; it was not given to hobi"]
+        );
+    }
+
+    #[test]
+    fn after_a_screen_session_the_unsent_line_names_no_agent() {
+        let one = Left {
+            cut: false,
+            unsent: 1,
+            not_taken: 0,
+        };
+        assert_eq!(
+            one.lines(None),
+            ["1 request was not sent; it was not given to an agent"]
+        );
+        let two = Left { unsent: 2, ..one };
+        assert_eq!(
+            two.lines(None),
+            ["2 requests were not sent; they were not given to an agent"]
+        );
+        assert_eq!(
+            two.lines(Some("hobi")),
+            ["2 requests were not sent; they were not given to hobi"]
+        );
+    }
+
+    fn report_of(agent: &str, seq: u64, text: &str) -> TaskReportView {
+        TaskReportView {
+            task: TaskRef::from_id(&TaskId([seq as u8; 16])),
+            agent: agent.into(),
+            close: None,
+            text: SecretText::from(Zeroizing::new(text.into())),
+            at_secs: 0,
+            cursor: TaskCursor::from_seq(REPORTS_FROM + seq),
+        }
+    }
+
+    type Collect = (String, Option<TaskCursor>, Option<TaskRef>);
+
+    fn collected(fake: &Fake) -> Vec<Collect> {
+        fake.state.lock().unwrap().collected.clone()
+    }
+
+    /// Waits up to [`BOUND`] for `done`.
+    fn eventually(done: impl Fn() -> bool, why: &str) {
+        let deadline = std::time::Instant::now() + BOUND;
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{why}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// `rows` rows of report text, numbered from 1.
+    fn tall(rows: usize) -> &'static str {
+        let text: String = (1..=rows)
+            .map(|n| format!("row {n:02} of the report\n"))
+            .collect();
+        Box::leak(text.into_boxed_str())
+    }
+
+    fn enrolled(names: &[&'static str]) -> Fake {
+        let entries: Vec<_> = names
+            .iter()
+            .map(|name| (*name, AgentStanding::Enrolled))
+            .collect();
+        Fake::new(&entries, 0)
+    }
+
+    #[test]
+    fn a_report_on_a_task_given_here_is_collected_by_name_and_acknowledged_once_seen() {
+        use maknae_client::COLLECT_OPEN_MS;
+        let _one = crate::screen::testing::one_session();
+        let fake = enrolled(&["hobi", "jin"]);
+        fake.set(|s| s.report_with = Some(tall(24)));
+        let (mut pty, done) = screen_named(&fake, NoLogins::lasting(), "jin");
+        assert!(pty.shows("connected"), "never connected");
+        pty.type_keys(b"tidy\r");
+        assert!(pty.shows("row 24 of the report"), "the report never came");
+        assert!(
+            !pty.showing_now("row 01"),
+            "the whole report fits the window"
+        );
+        let task = view(1, TaskState::Reported).task;
+        let read: Collect = ("jin".into(), None, Some(task.clone()));
+        eventually(|| collected(&fake) == [read.clone()], "no read by name");
+        std::thread::sleep(Duration::from_millis(2 * COLLECT_OPEN_MS));
+        assert_eq!(
+            collected(&fake),
+            std::slice::from_ref(&read),
+            "acknowledged unseen"
+        );
+        pty.type_keys(b"\x1b[H");
+        assert!(
+            pty.shows("row 01 of the report"),
+            "Home did not show the top"
+        );
+        eventually(|| collected(&fake).len() == 2, "never acknowledged");
+        let after = Some(TaskCursor::from_seq(REPORTS_FROM + 1));
+        let acknowledged: Collect = ("jin".into(), after, Some(task));
+        assert_eq!(collected(&fake), [read, acknowledged]);
+        assert!(fake.state.lock().unwrap().reports.is_empty());
+        pty.type_keys(b"/bye\r");
+        assert_eq!(ended(&mut pty, &done), (End::Left, Left::default()));
+    }
+
+    #[test]
+    fn a_report_from_another_session_waits_for_inbox_and_every_acknowledgement_names_a_task() {
+        let _one = crate::screen::testing::one_session();
+        let fake = enrolled(&["hobi"]);
+        fake.set(|s| {
+            s.seq = 50;
+            s.tasks.push(view(50, TaskState::Reported));
+            s.reports
+                .push(report_of("hobi", 50, "the report from before"));
+        });
+        let (mut pty, done) = full_screen(&fake, NoLogins::lasting());
+        assert!(pty.shows("hobi 1 report"), "the header never named it");
+        let lists = || fake.calls().iter().filter(|c| **c == "agents").count();
+        eventually(|| lists() >= 3, "the agent list was not read again");
+        assert!(collected(&fake).is_empty(), "{:?}", collected(&fake));
+        assert!(!pty.showing_now("the report from before"));
+        pty.type_keys(b"/inbox\r");
+        assert!(pty.shows("the report from before"), "/inbox showed nothing");
+        eventually(|| collected(&fake).len() == 2, "never acknowledged");
+        let task = view(50, TaskState::Reported).task;
+        assert_eq!(
+            collected(&fake),
+            [
+                ("hobi".into(), None, None),
+                (
+                    "hobi".into(),
+                    Some(TaskCursor::from_seq(REPORTS_FROM + 50)),
+                    Some(task)
+                ),
+            ]
+        );
+        assert!(fake.state.lock().unwrap().reports.is_empty());
+        pty.type_keys(b"/bye\r");
+        assert_eq!(ended(&mut pty, &done), (End::Left, Left::default()));
+        let log = collected(&fake);
+        assert!(log
+            .iter()
+            .all(|(_, after, task)| after.is_none() || task.is_some()));
+    }
+
+    #[test]
+    fn leaving_with_a_report_unread_acknowledges_nothing() {
+        let _one = crate::screen::testing::one_session();
+        let fake = enrolled(&["hobi"]);
+        fake.set(|s| s.report_with = Some(tall(40)));
+        let (mut pty, done) = full_screen(&fake, NoLogins::lasting());
+        assert!(pty.shows("connected"), "never connected");
+        pty.type_keys(b"tidy\r");
+        assert!(pty.shows("row 40 of the report"), "the report never came");
+        eventually(|| collected(&fake).len() == 1, "no read");
+        pty.type_keys(b"/bye\r");
+        assert_eq!(ended(&mut pty, &done), (End::Left, Left::default()));
+        let state = fake.state.lock().unwrap();
+        assert_eq!(state.reports.len(), 1, "the report left the kernel");
+        assert!(state.collected.iter().all(|(_, after, _)| after.is_none()));
+    }
+
+    #[test]
+    fn at_jin_gives_jin_one_task_while_hobi_stays_addressed() {
+        let _one = crate::screen::testing::one_session();
+        let fake = enrolled(&["hobi", "jin"]);
+        let (mut pty, done) = full_screen(&fake, NoLogins::lasting());
+        assert!(pty.shows("connected"), "never connected");
+        pty.type_keys(b"@jin x\r");
+        assert!(pty.shows("#1 submitted"), "no echo");
+        pty.type_keys(b"y\r");
+        assert!(pty.shows("#2 submitted"), "no echo");
+        assert_eq!(
+            fake.state.lock().unwrap().given,
+            [("jin".into(), "x".into()), ("hobi".into(), "y".into())]
+        );
+        pty.type_keys(b"/bye\r");
+        assert_eq!(ended(&mut pty, &done), (End::Left, Left::default()));
+    }
+
+    #[test]
+    fn a_slash_opens_the_menu_of_the_sessions_commands() {
+        let _one = crate::screen::testing::one_session();
+        let fake = enrolled(&["hobi"]);
+        let (mut pty, done) = full_screen(&fake, NoLogins::lasting());
+        assert!(pty.shows("connected"), "never connected");
+        pty.type_keys(b"/");
+        assert!(pty.shows("read the reports that are waiting"), "no menu");
+        pty.type_keys(b"bye\r");
+        assert_eq!(ended(&mut pty, &done), (End::Left, Left::default()));
+    }
+
+    #[test]
+    fn an_agent_enrolled_after_the_session_opened_is_named_on_its_requests() {
+        let _one = crate::screen::testing::one_session();
+        let fake = enrolled(&["hobi"]);
+        let (mut pty, done) = full_screen(&fake, NoLogins::lasting());
+        assert!(pty.shows("connected"), "never connected");
+        fake.set(|s| {
+            s.joined.push(AgentEntry {
+                agent: "jin".into(),
+                standing: AgentStanding::Enrolled,
+                waiting: 0,
+                board: false,
+            });
+        });
+        pty.type_keys(b"/agents\r");
+        assert!(pty.shows("jin"), "jin never joined the list");
+        pty.type_keys(b"@jin sentinel-887-joined\r");
+        assert!(pty.shows("#1 submitted"), "no echo");
+        assert_eq!(
+            fake.state.lock().unwrap().given,
+            [("jin".into(), "sentinel-887-joined".into())]
+        );
+        let rows = pty.model.term.rows();
+        let named = rows
+            .iter()
+            .any(|r| r.contains(" you ") && r.contains("→ jin"));
+        assert!(named, "the request does not name jin: {rows:#?}");
+        pty.type_keys(b"/bye\r");
+        assert_eq!(ended(&mut pty, &done), (End::Left, Left::default()));
+    }
+
+    #[test]
+    fn a_numbered_add_names_the_tasks_agent_in_the_bottom_row_before_enter() {
+        let _one = crate::screen::testing::one_session();
+        let fake = enrolled(&["hobi", "jin"]);
+        let (mut pty, done) = full_screen(&fake, NoLogins::lasting());
+        assert!(pty.shows("connected"), "never connected");
+        pty.type_keys(b"@jin x\r");
+        assert!(pty.shows("#1 submitted"), "no echo");
+        pty.type_keys(b"/add 1 more");
+        let bottom = |pty: &mut OnPty, want: &'static str| {
+            pty.model
+                .until(&mut pty.pty, move |term| term.row(23).contains(want))
+        };
+        assert!(
+            bottom(&mut pty, "TASK → jin"),
+            "{:?}",
+            pty.model.term.row(23)
+        );
+        assert!(!pty.model.term.row(23).contains("hobi"));
+        pty.type_keys(b"\r");
+        assert!(pty.shows("→ jin #1"), "the add was not headed to jin");
+        assert!(
+            bottom(&mut pty, "TASK → hobi"),
+            "{:?}",
+            pty.model.term.row(23)
+        );
+        let adds = || fake.calls().iter().filter(|c| **c == "add").count();
+        eventually(|| adds() == 1, "the add was not sent");
+        pty.type_keys(b"/bye\r");
+        assert_eq!(ended(&mut pty, &done).0, End::Left);
+    }
+
+    #[test]
+    fn plain_maknae_on_a_terminal_opens_with_nobody_addressed_and_sends_no_plain_text() {
+        let _one = crate::screen::testing::one_session();
+        let fake = enrolled(&["hobi"]);
+        let (mut pty, done) = screen_bare(&fake, NoLogins::lasting());
+        assert!(pty.shows("nobody addressed"), "the pill names someone");
+        assert!(pty.shows("connected"), "never connected");
+        pty.type_keys(b"hello\r");
+        assert!(pty.shows("not sent: nobody is addressed"), "not refused");
+        pty.type_keys(b"/bye\r");
+        assert_eq!(
+            ended(&mut pty, &done),
+            (
+                End::Failed,
+                Left {
+                    cut: false,
+                    unsent: 0,
+                    not_taken: 1,
+                }
+            )
+        );
+        assert!(!fake.calls().contains(&"submit"));
+    }
+
+    #[test]
+    fn an_expired_login_ends_the_session_screen_and_says_so() {
+        let _one = crate::screen::testing::one_session();
+        let fake = enrolled(&["hobi"]);
+        let logins = NoLogins::lasting();
+        let (mut pty, done) = full_screen(&fake, logins.clone());
+        assert!(pty.shows("connected"), "never connected");
+        logins.expire();
+        pty.type_keys(b"/agents\r");
+        assert!(pty.shows("login expired"), "the header never said so");
+        assert!(pty.shows("your Vault login expired"), "never said");
+        pty.type_keys(b"/bye\r");
+        assert_eq!(ended(&mut pty, &done), (End::Failed, Left::default()));
+    }
+
+    #[tokio::test]
+    async fn a_clock_before_1970_sends_nothing_and_the_header_says_so() {
+        let fake = enrolled(&["hobi"]);
+        let kernel = Kernel {
+            tasker: fake.clone(),
+            logins: NoLogins::lasting(),
+            hints: no_hints(),
+        };
+        let mut desk = Desk::new(&fake.roster.entries, 0, Some("hobi"));
+        let mut conv = Conversation::for_prompt_ceiling(maknae_config::PROMPT_MAX_CEILING);
+        desk.enter(Zeroizing::new("tidy my downloads".into()), 0, &mut conv);
+        let Some(maknae_client::Call::Agent(_, op)) = desk.next_op(0, &conv) else {
+            panic!("no request to send");
+        };
+        let (ask_tx, ask_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = mpsc::channel(4);
+        ask_tx.send(Ask::Agent(agent(), op)).unwrap();
+        drop(ask_tx);
+        kernel.relay(ask_rx, event_tx, || None, |ask| ask).await;
+        let Some(Event::Done(answer, None)) = event_rx.recv().await else {
+            panic!("no answer");
+        };
+        assert!(matches!(answer, Err(Failure::Clock)), "{answer:?}");
+        desk.done(answer, 0, &mut conv);
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        let header = crate::tasking::desk::summary(&desk);
+        assert_eq!(header.state, crate::screen::HeaderState::Clock);
+        assert_eq!(text::header_state(header.state), text::CLOCK);
+        assert_eq!(desk.not_taken(), 1);
     }
 }

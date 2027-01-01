@@ -76,7 +76,7 @@ fn read_from(store: &Conversation, words: &Words, id: EntryId, from: usize, to: 
         return;
     };
     let (mut line_len, mut flow) = (0, Flow::More);
-    words.line(&body, &mut |piece| {
+    words.line(store.who(id), &body, &mut |piece| {
         let start = line_len;
         line_len += piece.len();
         if flow == Flow::More && line_len > from {
@@ -322,6 +322,18 @@ impl Page {
             records: VecDeque::new(),
             drawn_width: 0,
         }
+    }
+
+    /// Takes the agents' names past those it has; a name never changes, so
+    /// no wrap is made stale.
+    pub(crate) fn learn(&mut self, names: &[String]) {
+        self.words.learn(names);
+    }
+
+    /// Whom request `id` is for, as its head row names them.
+    pub(crate) fn to(&self, id: EntryId) -> Option<(&str, Option<u32>)> {
+        let body = self.store.body(id)?;
+        self.words.to(self.store.who(id), &body)
     }
 
     /// Forgets the records of entries the store dropped and adds one for each new entry.
@@ -571,7 +583,10 @@ pub(crate) fn push_report(store: &mut Conversation, text: &str) -> EntryId {
     let mut session = Session::new("hobi", Standing::Enrolled, false);
     assert!(matches!(
         session.next_op(0, store),
-        Some(Op::Collect { after: None })
+        Some(Op::Collect {
+            after: None,
+            task: None
+        })
     ));
     let report = TaskReportView {
         task: TaskRef::from_id(&TaskId([1; 16])),
@@ -589,6 +604,141 @@ pub(crate) fn push_report(store: &mut Conversation, text: &str) -> EntryId {
     let id = store.last().unwrap();
     assert!(matches!(store.body(id), Some(Body::Report { .. })));
     id
+}
+
+/// What [`push_desk`] put in the conversation.
+#[cfg(test)]
+pub(crate) struct Desked {
+    /// `@<second> …`, then `/add 1 …` to the task it made.
+    pub request: EntryId,
+    pub add: EntryId,
+    /// One report of each agent, read by `/inbox`, in list order.
+    pub reports: Vec<EntryId>,
+    pub names: Vec<String>,
+}
+
+/// Through a session over the agents `names`, addressed to the first: a task
+/// for the second and an add to it, then `/inbox` with a report of each.
+#[cfg(test)]
+pub(crate) fn push_desk(store: &mut Conversation, names: [&str; 2]) -> Desked {
+    use maknae_client::{Answer, Call, Desk, Failure, Op};
+    use maknae_proto::{
+        AgentEntry, AgentStanding, SecretText, TaskCursor, TaskId, TaskPage, TaskRef,
+        TaskReportPage, TaskReportView, TaskState, TaskView,
+    };
+    let entries: Vec<AgentEntry> = names
+        .iter()
+        .map(|name| AgentEntry {
+            agent: (*name).into(),
+            standing: AgentStanding::Enrolled,
+            waiting: 1,
+            board: false,
+        })
+        .collect();
+    let view = |n: u8, agent: &str| TaskView {
+        task: TaskRef::from_id(&TaskId([n; 16])),
+        agent: agent.into(),
+        state: TaskState::Queued,
+        close: None,
+        submitted_secs: 0,
+        elapsed_secs: 0,
+        actions: 0,
+        last_action_secs: None,
+        cursor: TaskCursor::from_seq(u64::from(n)),
+        bindings: vec![],
+        reach: vec![],
+    };
+    let mut desk = Desk::new(&entries, 0, Some(names[0]));
+    let mut open: Vec<Vec<TaskView>> = vec![Vec::new(), Vec::new()];
+    let mut inboxed = [false; 2];
+    let mut pump = |desk: &mut Desk, store: &mut Conversation| {
+        for _ in 0..64 {
+            let Some(call) = desk.next_op(0, store) else {
+                return;
+            };
+            let answer: Result<Answer, Failure> = match call {
+                Call::Agents => Ok(Answer::Agents {
+                    entries: entries.clone(),
+                    undecided: 0,
+                }),
+                Call::Agent(who, op) => {
+                    let at = usize::from(who.0);
+                    let agent = names[at];
+                    match op {
+                        Op::ListAll => Ok(Answer::Tasks(open[at].clone())),
+                        Op::Poll { .. } => Ok(Answer::Page(TaskPage {
+                            entries: open[at].clone(),
+                            next: None,
+                        })),
+                        Op::Submit { .. } => {
+                            let task = view(10 + who.0 as u8, agent);
+                            open[at].push(task.clone());
+                            Ok(Answer::Submitted(task, vec![]))
+                        }
+                        Op::Add { .. } => Ok(Answer::Added(open[at][0].clone(), vec![])),
+                        Op::Collect {
+                            after: None,
+                            task: None,
+                        } => {
+                            let first = !std::mem::replace(&mut inboxed[at], true);
+                            let entries = first
+                                .then(|| TaskReportView {
+                                    task: TaskRef::from_id(&TaskId([20 + who.0 as u8; 16])),
+                                    agent: agent.into(),
+                                    close: None,
+                                    text: SecretText::from(Zeroizing::new(format!(
+                                        "the report of {agent}"
+                                    ))),
+                                    at_secs: 0,
+                                    cursor: TaskCursor::from_seq(30 + u64::from(who.0)),
+                                })
+                                .into_iter()
+                                .collect();
+                            Ok(Answer::Reports(TaskReportPage {
+                                entries,
+                                next: None,
+                            }))
+                        }
+                        Op::Collect { .. } => Ok(Answer::Reports(TaskReportPage {
+                            entries: vec![],
+                            next: None,
+                        })),
+                        other => panic!("{other:?}"),
+                    }
+                }
+                Call::StopAll => panic!("stop all"),
+            };
+            desk.done(answer, 0, store);
+        }
+        panic!("the session never settled");
+    };
+    pump(&mut desk, store);
+    let mut entered = |line: &str, desk: &mut Desk, store: &mut Conversation| {
+        desk.enter(Zeroizing::new(line.into()), 0, store);
+        let id = store.last().unwrap();
+        pump(desk, store);
+        id
+    };
+    let request = entered(
+        &format!("@{} compare the configs", names[1]),
+        &mut desk,
+        store,
+    );
+    let add = entered("/add 1 and the staging one", &mut desk, store);
+    entered("/inbox", &mut desk, store);
+    let reports = std::iter::successors(store.first(), |id| store.next(*id))
+        .filter(|id| matches!(store.body(*id), Some(Body::Report { .. })))
+        .collect();
+    assert!(matches!(
+        store.body(add),
+        Some(Body::Request { add_to: Some(1) })
+    ));
+    Desked {
+        request,
+        add,
+        reports,
+        names: desk.names().to_vec(),
+    }
 }
 
 #[cfg(test)]
@@ -701,6 +851,35 @@ mod tests {
             assert_eq!(page.lead(EntryId::DROPPED_NOTICE), lead(false, false));
             assert_eq!(page.lead(after), want, "{request}");
         }
+    }
+
+    #[test]
+    fn a_report_head_names_the_entrys_own_agent() {
+        let mut page = Page::new(Conversation::new(1 << 20, 4096), Words::desk(&[]));
+        let desked = push_desk(&mut page.store, ["hobi", "jin\u{1b}"]);
+        page.learn(&desked.names);
+        let heads: Vec<String> = desked
+            .reports
+            .iter()
+            .map(|id| {
+                let mut text = String::new();
+                shown(&page.store, &page.words, *id, &mut |piece| {
+                    text.push_str(piece);
+                    Flow::More
+                });
+                text.lines().next().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                "hobi #2 · while you were away",
+                "jin\\u{001b} #3 · while you were away"
+            ]
+        );
+        assert_eq!(page.to(desked.request), Some(("jin\\u{001b}", None)));
+        assert_eq!(page.to(desked.add), Some(("jin\\u{001b}", Some(1))));
+        assert_eq!(page.to(desked.reports[0]), None);
     }
 
     #[test]

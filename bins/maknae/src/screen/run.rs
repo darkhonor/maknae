@@ -64,6 +64,10 @@ pub(crate) trait Caller: Commands {
     fn leave(&mut self, _conversation: &mut Conversation) -> Step {
         Step::Leave
     }
+    /// Esc, or a key that changed the input: an open list closes.
+    fn dismiss(&mut self) -> Step {
+        Step::Unchanged
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -332,7 +336,17 @@ impl<C: Caller> Driver<C> {
             self.dirty = true;
             return Ok(None);
         }
-        let outcome = self.editor.apply(&key);
+        let revision = self.editor.revision();
+        let outcome = match key {
+            Key::Ctrl('i') => self.complete(),
+            _ => self.editor.apply(&key),
+        };
+        if key == Key::Escape || self.editor.revision() != revision {
+            let step = self.caller.dismiss();
+            if let Some(exit) = self.step(step) {
+                return Ok(Some(exit));
+            }
+        }
         let full = matches!(outcome, EditOutcome::Full);
         let exit = match outcome {
             EditOutcome::Submitted(text) => {
@@ -368,15 +382,40 @@ impl<C: Caller> Driver<C> {
         Ok(exit)
     }
 
+    /// Tab with the cursor at the end: what the caller completes is typed,
+    /// one character at a time.
+    fn complete(&mut self) -> EditOutcome {
+        self.editor.disarm_leave();
+        let text = self.editor.text();
+        if self.editor.cursor() != text.len() {
+            return EditOutcome::Nothing;
+        }
+        let Some(rest) = self.caller.complete(text) else {
+            return EditOutcome::Nothing;
+        };
+        let mut outcome = EditOutcome::Nothing;
+        for c in rest.chars() {
+            outcome = self.editor.apply(&Key::Char(c));
+            if matches!(outcome, EditOutcome::Full) {
+                break;
+            }
+        }
+        outcome
+    }
+
     /// Draws a frame and hands it to the writer; while it holds one, the frame
     /// is drawn once that one is written.
     fn draw(&mut self) -> Result<(), ScreenError> {
+        self.conversation.learn(self.caller.names());
         let summary = self.caller.summary();
         let menu = self
             .editor
             .slash_prefix()
             .map(|prefix| self.caller.menu(prefix))
             .unwrap_or_default();
+        let aim = self.caller.aim(self.editor.text());
+        let listing = self.caller.listing();
+        let waiting = self.caller.waiting();
         let scene = Scene {
             banner: self.banner.as_ref(),
             facts: &self.facts,
@@ -385,6 +424,9 @@ impl<C: Caller> Driver<C> {
             viewport: &mut self.viewport,
             editor: &self.editor,
             menu: &menu,
+            aim: &aim,
+            listing: listing.as_ref(),
+            waiting: &waiting,
         };
         let view = &mut self.view;
         if self.screen.draw(|buf| view.draw(scene, buf))? {
@@ -556,11 +598,11 @@ mod tests {
         Model, Pty, Term, CHILD, FRAME_END, JOB, ORPHAN, PROMPTLY, WAIT,
     };
     use crate::screen::tui::theme::Depth;
-    use crate::screen::{HeaderState, MenuItem, Summary};
+    use crate::screen::{Aimed, HeaderState, ListRow, Listing, MenuItem, RowMark, Summary};
     use crate::tasking::session::SPIN_MS;
-    use crate::tasking::text::Words;
-    use maknae_client::{EntryId, TaskLine};
-    use maknae_proto::{BannerColor, TaskState};
+    use crate::tasking::text::{spin, Words};
+    use maknae_client::EntryId;
+    use maknae_proto::BannerColor;
     use nix::sys::signal::{kill, Signal};
     use nix::sys::termios::{tcgetattr, tcsetattr, SetArg};
     use nix::sys::wait::WaitStatus;
@@ -578,6 +620,9 @@ mod tests {
         submitted: Vec<String>,
         ticks: u32,
         leaves: u32,
+        dismissed: u32,
+        /// The list is open.
+        listed: bool,
     }
 
     struct Fake {
@@ -585,6 +630,7 @@ mod tests {
         on_tick: Step,
         seen: Arc<Mutex<Seen>>,
         refused_leaves: u32,
+        leave_on_dismiss: bool,
     }
 
     impl Fake {
@@ -596,6 +642,7 @@ mod tests {
                     on_tick,
                     seen: Arc::clone(&seen),
                     refused_leaves: 0,
+                    leave_on_dismiss: false,
                 },
                 seen,
             )
@@ -603,26 +650,61 @@ mod tests {
     }
 
     impl Commands for Fake {
-        /// While animating, task #1 runs and its spinner turns once a tick.
         fn summary(&self) -> Summary {
-            let ticks = self.seen.lock().unwrap().ticks;
             Summary {
                 state: HeaderState::Connected,
-                counts: None,
+                agents: None,
+                tasks: None,
+                held: 0,
+                inbox: 0,
                 reports_waiting: 0,
                 notice_waiting: false,
-                newest: (self.pace == Pace::Animating).then_some(TaskLine {
-                    number: 1,
-                    state: Some(TaskState::Working),
-                    elapsed_secs: 0,
-                    running: true,
-                }),
-                at_ms: u64::from(ticks) * SPIN_MS,
+                stale: false,
+                nothing_waiting: false,
             }
         }
 
         fn menu(&self, _prefix: &str) -> Vec<MenuItem> {
             Vec::new()
+        }
+
+        fn aim(&self, _line: &str) -> Aimed {
+            Aimed::Agent {
+                name: "hobi".into(),
+                standing: None,
+                sends: true,
+            }
+        }
+
+        /// While animating, task #1 runs in the open list and its spinner
+        /// turns once a tick.
+        fn listing(&self) -> Option<Listing> {
+            let seen = self.seen.lock().unwrap();
+            let running = self.pace == Pace::Animating;
+            (seen.listed || running).then(|| Listing {
+                title: "Tasks".into(),
+                rows: vec![ListRow {
+                    mark: Some(RowMark::Running(spin(u64::from(seen.ticks) * SPIN_MS))),
+                    text: if running {
+                        "#1 working".into()
+                    } else {
+                        "sentinel-887-list-row".into()
+                    },
+                }],
+                more: "",
+            })
+        }
+
+        fn waiting(&self) -> Vec<(String, u32)> {
+            Vec::new()
+        }
+
+        fn complete(&self, line: &str) -> Option<String> {
+            crate::screen::complete(line, ["/help", "/tasks", "/stop", "/status"])
+        }
+
+        fn names(&self) -> &[String] {
+            &[]
         }
     }
 
@@ -645,8 +727,22 @@ mod tests {
         }
 
         fn submit(&mut self, text: Zeroizing<String>, _conversation: &mut Conversation) -> Step {
-            self.seen.lock().unwrap().submitted.push(text.to_string());
+            let mut seen = self.seen.lock().unwrap();
+            seen.listed |= text.as_str() == "/tasks";
+            seen.submitted.push(text.to_string());
             Step::Changed
+        }
+
+        fn dismiss(&mut self) -> Step {
+            let mut seen = self.seen.lock().unwrap();
+            seen.dismissed += 1;
+            if self.leave_on_dismiss {
+                Step::Leave
+            } else if std::mem::take(&mut seen.listed) {
+                Step::Changed
+            } else {
+                Step::Unchanged
+            }
         }
 
         fn leave(&mut self, _conversation: &mut Conversation) -> Step {
@@ -664,8 +760,6 @@ mod tests {
 
     fn facts() -> Facts {
         Facts {
-            agent: "hobi".into(),
-            agents: Some(1),
             directory: String::new(),
             binds: Vec::new(),
         }
@@ -1017,6 +1111,95 @@ mod tests {
         pty.type_keys(b"\r\x04");
         assert_eq!(ended(&done), Ok(Exit::Bye));
         assert_eq!(seen.lock().unwrap().submitted, ["a", "b\nc", "d"]);
+    }
+
+    #[test]
+    fn tab_adds_what_the_caller_completes_at_the_end_of_the_input_and_a_pasted_tab_is_text() {
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let (caller, seen) = Fake::new(Pace::Idle, Step::Unchanged);
+        let (_events, done) = drive(&pty, caller);
+        let mut model = first(&mut pty);
+        pty.type_keys(b"/he\t");
+        assert!(model.until(&mut pty, showing("❯ /help")), "no completion");
+        pty.type_keys(b"\x15/he\x01\tX");
+        assert!(
+            model.until(&mut pty, showing("❯ X/he")),
+            "a Tab inside the line added something"
+        );
+        assert!(seen.lock().unwrap().submitted.is_empty(), "a Tab sent");
+        pty.type_keys(b"\x05\x15/help x");
+        assert!(model.until(&mut pty, showing("❯ /help x")));
+        pty.type_keys(b"\x1b[200~\t\x1b[201~\t\r");
+        pty.type_keys(b"/s\t");
+        assert!(model.until(&mut pty, showing("❯ /st")), "no shared part");
+        pty.type_keys(b"a\t\t");
+        assert!(model.until(&mut pty, showing("❯ /status ")), "no command");
+        assert_eq!(seen.lock().unwrap().submitted, ["/help x\t"]);
+        pty.type_keys(b"y\r\x04");
+        assert_eq!(ended(&done), Ok(Exit::Bye));
+        assert_eq!(seen.lock().unwrap().submitted, ["/help x\t", "/status y"]);
+    }
+
+    #[test]
+    fn escape_and_an_edit_dismiss_the_list_and_a_scroll_key_does_not() {
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let (caller, seen) = Fake::new(Pace::Idle, Step::Unchanged);
+        let (_events, done) = drive(&pty, caller);
+        let mut model = first(&mut pty);
+        let listed = showing("sentinel-887-list-row");
+        let closed = |t: &Term| !showing("sentinel-887-list-row")(t);
+        pty.type_keys(b"/tasks\r");
+        assert!(model.until(&mut pty, &listed), "no list");
+        let dismissed = seen.lock().unwrap().dismissed;
+        pty.type_keys(b"\x1b[5~\x1b[6~\x1b[D");
+        assert!(model.until(&mut pty, &listed));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            seen.lock().unwrap().dismissed,
+            dismissed,
+            "a scroll key dismissed"
+        );
+        pty.type_keys(b"\x1b");
+        assert!(model.until(&mut pty, closed), "Esc left the list open");
+        pty.type_keys(b"/tasks\r");
+        assert!(model.until(&mut pty, &listed), "no list again");
+        pty.type_keys(b"a");
+        assert!(model.until(&mut pty, closed), "an edit left the list open");
+        pty.type_keys(b"\x03\x04");
+        assert_eq!(ended(&done), Ok(Exit::Bye));
+    }
+
+    #[test]
+    fn escape_disarms_an_armed_leave() {
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let (caller, _seen) = Fake::new(Pace::Idle, Step::Unchanged);
+        let (_events, done) = drive(&pty, caller);
+        assert!(pty.out.wait_for(FRAME_END), "no first frame");
+        pty.type_keys(b"\x03\x1b");
+        std::thread::sleep(Duration::from_millis(300));
+        pty.type_keys(b"\x03");
+        assert!(
+            done.recv_timeout(Duration::from_millis(500)).is_err(),
+            "a Ctrl-C after Esc left"
+        );
+        pty.type_keys(b"\x03");
+        assert_eq!(ended(&done), Ok(Exit::Bye));
+    }
+
+    #[test]
+    fn a_dismiss_that_asks_to_leave_ends_the_session() {
+        let _one = one_session();
+        let mut pty = pty(24, 80);
+        let (mut caller, seen) = Fake::new(Pace::Idle, Step::Unchanged);
+        caller.leave_on_dismiss = true;
+        let (_events, done) = drive(&pty, caller);
+        assert!(pty.out.wait_for(FRAME_END), "no first frame");
+        pty.type_keys(b"a");
+        assert_eq!(ended(&done), Ok(Exit::Bye));
+        assert_eq!(seen.lock().unwrap().dismissed, 1);
     }
 
     #[test]

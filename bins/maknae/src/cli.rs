@@ -90,7 +90,8 @@ pub(crate) fn cli_config_specs() -> [SectionSpec; 3] {
 #[derive(Parser, Debug)]
 #[command(
     name = "maknae",
-    about = "CLI for maknaed: filesystem operations, daemon queries, and enrollment",
+    about = "CLI for maknaed: filesystem operations, daemon queries, and enrollment. On a \
+             terminal, `maknae` alone opens a session with every agent you may task",
     args_conflicts_with_subcommands = true,
     arg_required_else_help = true
 )]
@@ -137,6 +138,11 @@ fn route(cli: Cli) -> Option<Route> {
         (None, Some(command)) => Some(Route::Command(command)),
         (Some(_), Some(_)) | (None, None) => None,
     }
+}
+
+/// `maknae` with no argument, on a terminal: the session over every agent.
+fn bare(args: usize, terminals: bool) -> bool {
+    args == 1 && terminals
 }
 
 #[cfg(test)]
@@ -300,8 +306,8 @@ enum Command {
     /// Your agent message board: list its posts, mark them seen, watch for new ones, show or
     /// change its settings, or clear it.
     Board(BoardArgs),
-    /// The agents you may task (`maknae agent list`), and a session with one
-    /// (`maknae agent <NAME>`).
+    /// The agents you may task (`maknae agent list`), and the session with every
+    /// agent, addressed to one (`maknae agent <NAME>`).
     Agent(AgentArgs),
     /// Log in to Vault as your local account; stores only the token.
     Login,
@@ -346,7 +352,8 @@ enum Command {
 struct AgentArgs {
     #[command(subcommand)]
     sub: Option<AgentCommand>,
-    /// The agent to open a session with; `maknae agent list` names them.
+    /// Open the session addressed to NAME; `maknae agent list` names them. Without a
+    /// terminal the session keeps to this one agent.
     #[arg(required = true)]
     name: Option<String>,
     /// Without a terminal: after the input ends, keep polling until every task
@@ -2202,6 +2209,12 @@ pub(crate) fn print_payload_for_verb(verb: Verb, payload: Payload) -> Result<(),
 /// (`ping`/`whoami`) or `enroll`/`enroll-helper`, map the outcome to an exit
 /// code. Fail-closed — any error prints to stderr and exits non-zero.
 pub async fn run_cli() -> ExitCode {
+    if bare(
+        std::env::args_os().len(),
+        crate::screen::term::both_terminals(),
+    ) {
+        return crate::agent_session::run_bare().await;
+    }
     let Some(route) = route(Cli::parse()) else {
         errln!("maknae: give -p <PROMPT> or a command; see maknae --help");
         return ExitCode::from(2);
@@ -2478,6 +2491,31 @@ mod tests {
         assert_eq!(agent_exit(Err("boom".into()), &mut err), ExitCode::from(1));
         assert_eq!(err, b"maknae: boom\n");
         assert_eq!(agent_exit(Ok(2), &mut ClosedStderr), ExitCode::from(2));
+    }
+
+    #[test]
+    fn bare_is_only_the_program_name_on_a_terminal() {
+        assert!(bare(1, true));
+        assert!(!bare(1, false), "off a terminal clap prints the help");
+        assert!(!bare(2, true));
+        assert!(!bare(0, true));
+    }
+
+    #[test]
+    fn the_help_says_plain_maknae_on_a_terminal_opens_the_session() {
+        let mut cli = <Cli as clap::CommandFactory>::command();
+        let help = cli.render_help().to_string();
+        assert!(
+            help.contains("On a terminal, `maknae` alone opens a session with every agent"),
+            "{help}"
+        );
+        let agent = cli
+            .find_subcommand_mut("agent")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(agent.contains("addressed to NAME"), "{agent}");
+        assert!(agent.contains("keeps to this one agent"), "{agent}");
     }
 
     fn board_sub(args: &[&str]) -> BoardSub {

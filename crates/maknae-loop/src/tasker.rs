@@ -255,7 +255,8 @@ impl<D: Dial> TaskerClient<D> {
         self.collect_from(agent, after, Some(task.clone())).await
     }
 
-    async fn collect_from(
+    /// [`Self::collect_one`] with a task, [`Self::collect`] without.
+    pub async fn collect_from(
         &self,
         agent: &AgentId,
         after: Option<TaskCursor>,

@@ -16,6 +16,7 @@ mod login;
 mod policy_sync;
 mod reseed;
 mod screen;
+mod session_screen;
 mod stderr;
 mod tasking;
 mod tools;

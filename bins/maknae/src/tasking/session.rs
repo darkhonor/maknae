@@ -1,10 +1,12 @@
 use super::text::{self, Words};
-use crate::screen::{Counts, HeaderState, Summary};
 use maknae_client::{Answer, Book, Conversation, Entered, Failure, Link, Op, Standing};
 use maknae_proto::BoardUnseen;
 use zeroize::Zeroizing;
 
 pub(crate) const SPIN_MS: u64 = 100;
+
+#[cfg(test)]
+mod book_tests;
 
 /// The only way the terminal reaches the task book, and the words the
 /// terminal shows for what the book holds.
@@ -37,39 +39,6 @@ impl Session {
         &self.words
     }
 
-    /// The tasks shown, newest last.
-    #[cfg(test)]
-    pub(crate) fn tasks(&self) -> Vec<maknae_client::TaskLine> {
-        self.book.tasks()
-    }
-
-    pub(crate) fn summary(&self) -> Summary {
-        let state = match (self.book.stopped(), self.book.link(), self.book.standing()) {
-            (true, _, _) => HeaderState::LoginEnded,
-            (_, Link::Unreachable, _) => HeaderState::Unreachable,
-            (_, Link::Unreadable, _) => HeaderState::Unreadable,
-            (_, Link::Clock, _) => HeaderState::Clock,
-            (_, _, Standing::Removed) => HeaderState::Removed,
-            (_, _, Standing::Contained) => HeaderState::Contained,
-            (_, _, Standing::Withdrawn) => HeaderState::Withdrawn,
-            (_, Link::Connecting, Standing::Enrolled) => HeaderState::Connecting,
-            (_, Link::Connected, Standing::Enrolled) => HeaderState::Connected,
-        };
-        let tasks = self.book.tasks();
-        let counts = self.book.list_read().then(|| Counts {
-            tasks: tasks.len(),
-            held: self.book.held().len(),
-        });
-        Summary {
-            state,
-            counts,
-            reports_waiting: self.book.reports_waiting(),
-            notice_waiting: self.book.notices_waiting() > 0,
-            newest: tasks.into_iter().max_by_key(|task| task.number),
-            at_ms: self.now,
-        }
-    }
-
     /// The connection as the header names it.
     pub(crate) fn link(&self) -> &'static str {
         match self.book.link() {
@@ -92,10 +61,6 @@ impl Session {
         entered
     }
 
-    pub(crate) fn leave(&mut self, conv: &mut Conversation) -> Entered {
-        self.book.leave(conv)
-    }
-
     pub(crate) fn next_op(&mut self, now: u64, conv: &Conversation) -> Option<Op> {
         self.book.next_op(now, conv)
     }
@@ -114,40 +79,18 @@ impl Session {
         self.book.unseen(unseen, conv);
     }
 
-    /// True when the screen changed: what the book's tick says, or a running
-    /// task's indicator turned.
+    /// True when the screen changed.
     pub(crate) fn tick(&mut self, now: u64, conv: &mut Conversation) -> bool {
-        let changed = self.book.tick(now, conv);
-        let turned = now / SPIN_MS != self.now / SPIN_MS;
         self.now = now;
-        changed || turned && self.book.tasks().iter().any(|t| t.running)
+        self.book.tick(now, conv)
     }
 
     pub(crate) fn stop(&mut self, conv: &mut Conversation) {
         self.book.signed_out(conv);
     }
 
-    pub(crate) fn animating(&self) -> bool {
-        self.book.animating()
-    }
-
     pub(crate) fn stopped(&self) -> bool {
         self.book.stopped()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn in_flight(&self) -> bool {
-        self.book.in_flight()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn unanswered(&self) -> usize {
-        self.book.unanswered()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn queued(&self) -> usize {
-        self.book.queued()
     }
 
     pub(crate) fn busy(&self) -> bool {
@@ -176,59 +119,5 @@ impl Session {
 
     pub(crate) fn hurry(&mut self) {
         self.book.hurry();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use maknae_proto::{TaskCursor, TaskId, TaskRef, TaskReportPage, TaskState, TaskView};
-
-    fn session_with(state: TaskState) -> (Session, Conversation) {
-        let mut conv = Conversation::new(1 << 20, 4096);
-        let mut session = Session::new("hobi", Standing::Enrolled, false);
-        let _ = session.next_op(0, &conv);
-        let none = TaskReportPage {
-            entries: vec![],
-            next: None,
-        };
-        session.done(Ok(Answer::Reports(none)), 0, &mut conv);
-        let _ = session.next_op(0, &conv);
-        let view = TaskView {
-            task: TaskRef::from_id(&TaskId([1; 16])),
-            agent: "hobi".into(),
-            state,
-            close: None,
-            submitted_secs: 0,
-            elapsed_secs: 0,
-            actions: 0,
-            last_action_secs: None,
-            cursor: TaskCursor::from_seq(1),
-            bindings: vec![],
-            reach: vec![],
-        };
-        session.done(Ok(Answer::Tasks(vec![view])), 0, &mut conv);
-        (session, conv)
-    }
-
-    #[test]
-    fn a_tick_with_only_a_held_task_is_false_though_the_spinner_would_turn() {
-        let (mut session, mut conv) = session_with(TaskState::Held);
-        let newest = session.summary().newest.unwrap();
-        assert_eq!(
-            (text::task_words(&newest), newest.running),
-            ("#1 held 0:00".into(), false)
-        );
-        assert!(!session.tick(SPIN_MS, &mut conv));
-        let (mut session, mut conv) = session_with(TaskState::Working);
-        assert!(session.tick(SPIN_MS, &mut conv));
-    }
-
-    #[test]
-    fn a_tick_is_true_only_when_the_spinner_reaches_its_next_step() {
-        let (mut session, mut conv) = session_with(TaskState::Working);
-        assert!(session.tick(3 * SPIN_MS, &mut conv));
-        assert!(!session.tick(3 * SPIN_MS + SPIN_MS / 2, &mut conv));
-        assert!(session.tick(4 * SPIN_MS, &mut conv));
     }
 }
