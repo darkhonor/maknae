@@ -458,7 +458,7 @@ impl<'p> Text<'p> {
             };
             let cols = width.saturating_sub(layout.prefix_cols(line));
             let pieces = layout.text(line);
-            let next = lines[i + 1..].iter().find(|next| next.at > line.at);
+            let next = lines[i..].iter().find(|next| next.at > line.at);
             let own = line.at as usize..next.map_or(usize::MAX, |next| next.at as usize);
             let mut passed = start.piece as usize;
             let mut place = |r: &Row| {
