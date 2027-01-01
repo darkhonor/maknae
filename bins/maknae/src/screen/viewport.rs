@@ -769,6 +769,57 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_resized_or_moved_since_a_switch_takes_a_fresh_place() {
+        let (mut conv, id) = report_page(&bold_paragraph());
+        let rows = conv.item_rows(id, 40);
+        let mut moved = 0;
+        for row in 0..rows {
+            let mut v = fitted(40, 4);
+            v.anchor = Some(Hold {
+                item: id,
+                at: At::Text(row),
+            });
+            let kept = conv.place(id, 40, row);
+            switch(&mut v, &mut conv);
+            let Some((_, At::Text(at))) = held(&v) else {
+                panic!("{:?}", held(&v));
+            };
+            v.fit(60, 4);
+            let place = conv.place(id, 60, at);
+            switch(&mut v, &mut conv);
+            let fresh = conv.row_at(id, 60, place);
+            assert_eq!(held(&v), Some((id, At::Text(fresh))), "row {row}");
+            moved += usize::from(fresh != conv.row_at(id, 60, kept));
+        }
+        assert!(moved > 0, "no row tells a fresh place from the one kept");
+
+        let mut conv = page(Conversation::new(2048, 2048));
+        conv.set_formatted(true);
+        let id = push_report(&mut conv.store, &bold_paragraph());
+        let note = conv.store.push_note("after").unwrap();
+        let mut v = fitted(40, 1);
+        let row = conv.item_rows(id, 40) - 2;
+        v.anchor = Some(Hold {
+            item: id,
+            at: At::Text(row),
+        });
+        switch(&mut v, &mut conv);
+        conv.store.seen(id, note);
+        conv.store.push_note(&"n".repeat(1500)).unwrap();
+        assert!(!conv.has_item(id));
+        let first = conv.first_item().unwrap();
+        assert_eq!(
+            v.top(&mut conv),
+            Some(Pos {
+                item: first,
+                row: 0
+            })
+        );
+        switch(&mut v, &mut conv);
+        assert_eq!(held(&v), Some((first, At::Text(0))));
+    }
+
+    #[test]
     fn a_change_that_changes_no_row_leaves_the_view_alone() {
         let md = "```\nfirst\n\nsecond\n\nthird\n```\n\n---\n\nlast";
         let (mut conv, id) = report_page(md);
