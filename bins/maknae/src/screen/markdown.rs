@@ -3330,6 +3330,9 @@ mod tests {
         assert!(table(21_000).len() < FORMAT_SOURCE_MAX);
         assert_eq!(aligned(&table(21_000)), 0);
         assert_eq!(aligned(&table(10)), 12);
+        let fitted = |wide: usize| format!("|{}|\n|-|\n{}", "a".repeat(wide), "bb\n".repeat(30));
+        assert_eq!(32 * 715, Limits::of(fitted(715).len()).aligned);
+        assert_eq!((aligned(&fitted(715)), aligned(&fitted(716))), (32, 0));
         let tables = aligned(&(table(10) + "\n\n").repeat(40)) / 12;
         assert!((2..40).contains(&tables), "{tables}");
     }
