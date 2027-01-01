@@ -541,7 +541,7 @@ mod tests {
         for cluster in clusters {
             for lead in 0..=8 {
                 let text = format!("{}{}", "x".repeat(lead), cluster.repeat(200));
-                for width in (8..=40).chain([110]) {
+                for width in (8..=40).chain([110, 1020]) {
                     rows_for(&text, width, &mut spans);
                     assert_eq!(spans[0].start, 0, "{cluster:?}");
                     assert_eq!(spans[spans.len() - 1].end, text.len(), "{cluster:?}");

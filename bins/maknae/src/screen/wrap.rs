@@ -537,7 +537,7 @@ mod tests {
         let mut seed = 0x9e37_79b9_7f4a_7c15;
         for case in 0..150 {
             let text = random_text(&mut seed, 40 + case % 200);
-            for width in (1..=40).chain([110]) {
+            for width in (1..=40).chain([110, 1020]) {
                 let mut spans = Vec::new();
                 rows_for(&text, width, &mut spans);
                 assert_eq!(spans, reference(&text, width), "{width} {text:?}");

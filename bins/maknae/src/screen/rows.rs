@@ -1062,7 +1062,7 @@ mod tests {
             let id = page.store.push_note(&text).unwrap();
             let full = shown_text(&page.store, id);
             let mut out = Vec::new();
-            for width in (1..=40).chain([110]) {
+            for width in (1..=40).chain([110, 1020]) {
                 let mut want = Vec::new();
                 rows_for(&full, width, &mut want);
                 let total = page.item_rows(id, width);

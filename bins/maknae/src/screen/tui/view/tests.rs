@@ -297,7 +297,7 @@ fn each_region_sits_on_its_rows_at_the_agreed_sizes() {
         assert!(row(&buf, bottom).starts_with(" TASK "), "{at}");
         let (top, x) = input_top(&buf);
         assert_eq!(x, 0, "{at}");
-        assert_eq!(box_cols(&buf, x, top), w.min(130), "{at}");
+        assert_eq!(box_cols(&buf, x, top), w, "{at}");
         assert_eq!(top + 2, bottom - 1, "{at}");
         assert!(row(&buf, top + 1).contains("hello"), "{at}");
         assert_eq!(
@@ -315,15 +315,15 @@ fn each_region_sits_on_its_rows_at_the_agreed_sizes() {
     let (buf, _) = f.draw(200, 46);
     let note = has_row(&buf, "a note").unwrap();
     assert_eq!(cells(&buf, 0, note, 20), " · a note");
-    for (w, col) in [(129, 129), (130, 130), (131, 130), (1024, 130)] {
+    for w in [129, 130, 131, 1024] {
         let (buf, _) = f.draw(w, 24);
         let (top, at) = input_top(&buf);
-        assert_eq!((at, box_cols(&buf, at, top)), (0, col), "{w}");
+        assert_eq!((at, box_cols(&buf, at, top)), (0, w), "{w}");
     }
 }
 
 #[test]
-fn on_a_wide_window_everything_of_the_conversation_stays_in_the_left_130_columns() {
+fn on_a_wide_window_the_conversation_reaches_both_edges() {
     let mut f = Fixture::new(TRUE);
     for i in 0..60 {
         f.page.store.push_note(&format!("note {i}")).unwrap();
@@ -333,6 +333,7 @@ fn on_a_wide_window_everything_of_the_conversation_stays_in_the_left_130_columns
     f.shown(200, 46);
     f.page.store.push_note("newest").unwrap();
     f.menu(&["/stop"]);
+    f.typed(&"y".repeat(194));
     let (buf, _) = f.draw(200, 46);
     let menu = has_row(&buf, "Commands").unwrap();
     assert_eq!(buf[(0, menu)].symbol(), "╭");
@@ -340,12 +341,25 @@ fn on_a_wide_window_everything_of_the_conversation_stays_in_the_left_130_columns
     assert_eq!(tag, menu - 1);
     let text = row(&buf, tag);
     let text = text.trim();
-    let at = (130 - text.chars().count() as u16 - 2) / 2;
-    assert_eq!(cells(&buf, at + 1, tag, 130 - at - 1), text);
+    let at = (200 - text.chars().count() as u16 - 2) / 2;
+    assert_eq!(cells(&buf, at + 1, tag, 200 - at - 1), text);
     let region = rule(&buf) + 1;
-    assert!((region..tag).all(|y| buf[(129, y)].symbol() != " "));
-    for y in region..input_top(&buf).0 + 3 {
-        assert_eq!(cells(&buf, 130, y, 70), "", "{y}");
+    assert!((region..tag).all(|y| buf[(199, y)].symbol() != " "));
+    let (top, _) = input_top(&buf);
+    assert_eq!(buf[(197, top + 1)].symbol(), "y");
+    assert_eq!(buf[(199, top + 1)].symbol(), "│");
+}
+
+#[test]
+fn text_fills_a_window_of_any_width_before_it_wraps() {
+    for w in [40, 130, 200, 1024] {
+        let mut f = Fixture::new(TRUE);
+        let cols = usize::from(w) - 4;
+        f.page.store.push_note(&"x".repeat(cols + 1)).unwrap();
+        let (buf, _) = f.draw(w, 24);
+        let first = rule(&buf) + 1;
+        assert_eq!(cells(&buf, 3, first, w - 4), "x".repeat(cols), "{w}");
+        assert_eq!(cells(&buf, 3, first + 1, w - 4), "x", "{w}");
     }
 }
 
@@ -1721,7 +1735,7 @@ fn refused(store: &mut Conversation, text: &str) -> (EntryId, EntryId) {
 
 /// The text column of row `y`.
 fn text(buf: &Buffer, y: u16) -> String {
-    cells(buf, 3, y, (buf.area.width - 4).min(TEXT_COLS_MAX))
+    cells(buf, 3, y, buf.area.width - 4)
 }
 
 /// The rows from the rule to the first region below the conversation, whole.
@@ -2322,8 +2336,8 @@ fn reading_down_from_the_top_sees_every_report_whatever_changes_between_frames()
 }
 
 #[test]
-fn a_change_of_the_text_column_starts_the_count_over_and_a_wider_window_at_110_columns_does_not() {
-    for (before, after, kept) in [(80, 100, false), (140, 200, true)] {
+fn a_change_of_the_width_starts_the_count_over_at_any_width() {
+    for (before, after) in [(80, 100), (140, 200)] {
         let (mut f, id) = tall();
         f.shown(before, 12);
         f.scroll(Scroll::PageUp);
@@ -2334,7 +2348,7 @@ fn a_change_of_the_text_column_starts_the_count_over_and_a_wider_window_at_110_c
             f.scroll(Scroll::PageUp);
             f.shown(after, 12);
         }
-        assert_eq!(seen(&f, id), Some(kept), "{before} {after}");
+        assert_eq!(seen(&f, id), Some(false), "{before} {after}");
         for _ in 0..20 {
             f.scroll(Scroll::PageDown);
             f.shown(after, 12);
