@@ -191,14 +191,6 @@ impl Layout {
     }
 }
 
-fn empty(what: &What) -> bool {
-    match what {
-        What::Source(at) | What::Decoded(at) => at.is_empty(),
-        What::Pad(n) => *n == 0,
-        What::Maknae(_) | What::Rule => false,
-    }
-}
-
 /// The columns a prefix piece takes: a prefix holds Maknae's words, padding
 /// and an ordered list's ASCII marker.
 fn piece_cols(what: &What) -> u16 {
@@ -1742,9 +1734,6 @@ impl<'s> Build<'s> {
     }
 
     fn push(&mut self, what: What, face: Face, at: usize) -> Option<()> {
-        if empty(&what) {
-            return Some(());
-        }
         if let Some(table) = &mut self.table {
             if table.zone == Zone::Cell {
                 let shown = match &what {
