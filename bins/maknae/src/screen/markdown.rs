@@ -191,6 +191,14 @@ impl Layout {
     }
 }
 
+fn empty(what: &What) -> bool {
+    match what {
+        What::Source(at) | What::Decoded(at) => at.is_empty(),
+        What::Pad(n) => *n == 0,
+        What::Maknae(_) | What::Rule => false,
+    }
+}
+
 /// The columns a prefix piece takes: a prefix holds Maknae's words, padding
 /// and an ordered list's ASCII marker.
 fn piece_cols(what: &What) -> u16 {
@@ -528,8 +536,6 @@ struct Build<'s> {
     table: Option<Table>,
     /// The last line takes more pieces.
     line_open: bool,
-    /// That line holds text of a gap between blocks, one source line of it.
-    standalone: bool,
     /// A line ending was passed since the last piece.
     broke: bool,
     /// An empty source line was passed since the last line began, inside this many open tags.
@@ -543,7 +549,6 @@ struct Build<'s> {
     after_item: bool,
     shown: bool,
     last_at: u32,
-    line_start: (usize, usize),
 }
 
 fn build(src: &str, marks: Marks, limits: Limits) -> Option<(Layout, Build<'_>)> {
@@ -563,7 +568,6 @@ fn build(src: &str, marks: Marks, limits: Limits) -> Option<(Layout, Build<'_>)>
         decoded: FixedText::with_capacity(8 * amps),
         table: None,
         line_open: false,
-        standalone: false,
         broke: false,
         blank: None,
         line_empty: true,
@@ -572,7 +576,6 @@ fn build(src: &str, marks: Marks, limits: Limits) -> Option<(Layout, Build<'_>)>
         after_item: false,
         shown: false,
         last_at: 0,
-        line_start: (0, 0),
     };
     build.markers()?;
     #[cfg(test)]
@@ -781,15 +784,13 @@ impl<'s> Build<'s> {
             Tag::Link {
                 link_type,
                 dest_url,
-                title,
                 ..
-            } => self.link(link_type, &dest_url, &title, at, false),
+            } => self.link(link_type, &dest_url, at, false),
             Tag::Image {
                 link_type,
                 dest_url,
-                title,
                 ..
-            } => self.link(link_type, &dest_url, &title, at, true),
+            } => self.link(link_type, &dest_url, at, true),
             Tag::Table(aligns) => {
                 self.block(at.start)?;
                 self.table = Some(Table {
@@ -1043,7 +1044,7 @@ impl<'s> Build<'s> {
                 .take_while(|b| b.is_ascii_digit())
                 .count();
             let delimiter = bytes.get(off + digits);
-            ((1..=9).contains(&digits) && matches!(delimiter, Some(b'.' | b')')))
+            matches!(delimiter, Some(b'.' | b')'))
                 .then(|| Marker::Ordered(off..off + digits + 1))?
         } else {
             matches!(bytes.get(off), Some(b'-' | b'+' | b'*')).then_some(Marker::Bullet)?
@@ -1081,8 +1082,7 @@ impl<'s> Build<'s> {
                 .rposition(|&b| !is_white(b))?
             + 1;
         let diff = info.split_ascii_whitespace().next() == Some("diff");
-        let slice = offset_in(self.src, info).filter(|&a| a >= run && a + info.len() <= line_end);
-        match slice {
+        match offset_in(self.src, info) {
             Some(a) if self.marks.surface && !info.is_empty() => {
                 self.take(run)?;
                 self.gap(a, false)?;
@@ -1108,7 +1108,6 @@ impl<'s> Build<'s> {
         &mut self,
         link_type: LinkType,
         dest: &str,
-        title: &str,
         at: Range<usize>,
         image: bool,
     ) -> Option<()> {
@@ -1118,10 +1117,10 @@ impl<'s> Build<'s> {
         self.gap(at.start, false)?;
         let bytes = self.src.as_bytes();
         let tail = match link_type {
-            LinkType::Autolink | LinkType::Email => (bytes[at.start] == b'<'
-                && bytes.get(at.end.checked_sub(1)?) == Some(&b'>'))
-            .then_some(Tail::Auto)?,
-            LinkType::Inline => match self.inline_tail(dest, title, &at) {
+            LinkType::Autolink | LinkType::Email => {
+                (bytes.get(at.end.checked_sub(1)?) == Some(&b'>')).then_some(Tail::Auto)?
+            }
+            LinkType::Inline => match self.inline_tail(dest, &at) {
                 Some(tail) => tail,
                 None => return self.whole(at),
             },
@@ -1152,30 +1151,18 @@ impl<'s> Build<'s> {
         Some(())
     }
 
-    fn inline_tail(&self, dest: &str, title: &str, at: &Range<usize>) -> Option<Tail> {
+    /// An inline link's destination, and what its tail holds after it, which is
+    /// shown as typed.
+    fn inline_tail(&self, dest: &str, at: &Range<usize>) -> Option<Tail> {
         let bytes = self.src.as_bytes();
         let a = offset_in(self.src, dest).filter(|_| !dest.is_empty())?;
         let end = a + dest.len();
-        (a > at.start && end < at.end && bytes[at.end - 1] == b')').then_some(())?;
-        let after = if bytes[end] == b'>' && bytes[a - 1] == b'<' {
-            end + 1
-        } else {
-            end
-        };
-        let rest = self.src.get(after..at.end - 1)?;
-        let typed = rest.trim_matches([' ', '\t', '\r', '\n']);
-        let title = if typed.is_empty() {
-            title.is_empty().then_some(None)?
-        } else {
-            let quoted = matches!(
-                (typed.as_bytes()[0], typed.as_bytes()[typed.len() - 1]),
-                (b'"', b'"') | (b'\'', b'\'') | (b'(', b')')
-            );
-            (typed.len() >= 2 && quoted && typed.get(1..typed.len() - 1) == Some(title))
-                .then_some(())?;
-            let start = after + rest.len() - rest.trim_start_matches([' ', '\t', '\r', '\n']).len();
-            Some(start..start + typed.len())
-        };
+        let close = at.end.checked_sub(1).filter(|&c| bytes[c] == b')')?;
+        let after = end + usize::from(bytes.get(end) == Some(&b'>'));
+        let title = self.src.get(after..close)?.trim_matches(WHITE);
+        let title = offset_in(self.src, title)
+            .filter(|_| !title.is_empty())
+            .map(|start| start..start + title.len());
         Some(Tail::Inline {
             dest: a..end,
             title,
@@ -1205,11 +1192,12 @@ impl<'s> Build<'s> {
             Tail::Inline { dest, title } => {
                 let bracket = self.label_end(at.end, image)?;
                 let bytes = self.src.as_bytes();
-                let opening = dest.start - usize::from(bytes[dest.start - 1] == b'<');
-                (bytes.get(bracket + 1) == Some(&b'(')
-                    && opening >= bracket + 2
-                    && bytes[bracket + 2..opening].iter().all(|&b| is_white(b)))
-                .then_some(())?;
+                let pointy = dest.start.checked_sub(1).and_then(|p| bytes.get(p)) == Some(&b'<');
+                let opening = self
+                    .src
+                    .get(bracket + 1..dest.start - usize::from(pointy))?;
+                matches!(opening.strip_prefix('('), Some(white) if white.bytes().all(is_white))
+                    .then_some(())?;
                 self.address(dest, bracket)?;
                 if let Some(title) = title {
                     self.push(What::Maknae(Word::Space), DIM, bracket)?;
@@ -1218,12 +1206,7 @@ impl<'s> Build<'s> {
             }
             Tail::Reference { dest } => {
                 let bracket = self.label_end(at.end, image)?;
-                let bytes = self.src.as_bytes();
-                let label = bracket + 1..at.end;
-                if !label.is_empty() {
-                    (bytes[label.start] == b'[' && bytes[label.end - 1] == b']').then_some(())?;
-                    self.typed(label, DIM)?;
-                }
+                self.typed(bracket + 1..at.end, DIM)?;
                 self.address(dest, bracket)?;
             }
         }
@@ -1234,7 +1217,6 @@ impl<'s> Build<'s> {
         let text = self.src.as_bytes().get(self.cursor..end)?;
         let bracket = self.cursor + text.iter().position(|&b| b == b']')?;
         self.gap(bracket, false)?;
-        self.take(bracket + 1)?;
         if image {
             self.push(What::Maknae(Word::ImageClose), DIM, bracket)?;
         }
@@ -1426,67 +1408,51 @@ impl<'s> Build<'s> {
         Some(())
     }
 
+    /// A text the parser sends as a slice of the source has exactly its range.
     fn text_leaf(&mut self, text: &str, at: Range<usize>) -> Option<()> {
-        let pad = (at.is_empty() && !text.is_empty() && text.bytes().all(|b| b == b' '))
-            .then(|| u16::try_from(text.len()).ok());
-        if let Some(Kind::Code { .. }) = self.open.last().map(|open| &open.kind) {
-            return match pad {
-                Some(pad) => {
-                    if !self.joins_line() {
-                        self.code_line(at.start, None)?;
-                    }
-                    self.push(What::Pad(pad?), TEXT, at.start)
+        let code = matches!(
+            self.open.last().map(|open| &open.kind),
+            Some(Kind::Code { .. })
+        );
+        let face = if code { TEXT } else { self.face() };
+        if offset_in(self.src, text).is_none() {
+            if at.is_empty() && text.bytes().all(|b| b == b' ') {
+                if code && !self.joins_line() {
+                    self.code_line(at.start, None)?;
                 }
-                None => self.typed_lines(at, TEXT, true),
-            };
+                return self.push(What::Pad(u16::try_from(text.len()).ok()?), face, at.start);
+            }
+            if let Some(end) = self.entity(&at) {
+                if text.contains(['\n', '\r']) {
+                    self.push(What::Maknae(Word::Space), face, at.start)?;
+                } else {
+                    let start = self.decoded.len();
+                    self.decoded.push_str(text).ok()?;
+                    self.push(
+                        What::Decoded(range(start..self.decoded.len())),
+                        face,
+                        at.start,
+                    )?;
+                }
+                return self.marked(end..at.end, false);
+            }
         }
-        let face = self.face();
-        let bytes = self.src.as_bytes();
-        match offset_in(self.src, text) {
-            Some(a) if a >= at.start && a + text.len() <= at.end => {
-                let around = bytes[at.start..a]
-                    .iter()
-                    .chain(&bytes[a + text.len()..at.end]);
-                if around.copied().all(is_white) {
-                    self.push(What::Source(range(a..a + text.len())), face, a)
-                } else {
-                    self.typed(at, face)
-                }
-            }
-            Some(_) => self.typed(at, face),
-            None => {
-                if let Some(end) = self.entity(text, &at) {
-                    if text.contains(['\n', '\r']) {
-                        self.push(What::Maknae(Word::Space), face, at.start)?;
-                    } else {
-                        let start = self.decoded.len();
-                        self.decoded.push_str(text).ok()?;
-                        self.push(
-                            What::Decoded(range(start..self.decoded.len())),
-                            face,
-                            at.start,
-                        )?;
-                    }
-                    self.marked(end..at.end, false)
-                } else if let Some(pad) = pad {
-                    self.push(What::Pad(pad?), face, at.start)
-                } else {
-                    self.typed(at, face)
-                }
-            }
+        if code {
+            self.typed_lines(at, face, true)
+        } else {
+            self.typed(at, face)
         }
     }
 
-    /// Where the entity `&…;` at the start of `at` ends, when `text` is what it decodes to.
-    fn entity(&self, text: &str, at: &Range<usize>) -> Option<usize> {
+    /// Where the entity `&…;` at the start of `at` ends.
+    fn entity(&self, at: &Range<usize>) -> Option<usize> {
         let typed = &self.src[at.clone()];
         let semi = typed.find(';')?;
         let name = typed.get(1..semi)?;
         (typed.starts_with('&')
             && !name.is_empty()
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'#')
-            && text.chars().count() <= 2)
-            .then_some(at.start + semi + 1)
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'#'))
+        .then_some(at.start + semi + 1)
     }
 
     fn code_span(&mut self, text: &str, at: Range<usize>) -> Option<()> {
@@ -1495,23 +1461,20 @@ impl<'s> Build<'s> {
             tone: Tone::Code,
             ..self.face()
         };
-        let bytes = self.src.as_bytes();
-        let marks = |span: Range<usize>| bytes[span].iter().all(|&b| b == b'`' || b == b' ');
-        match offset_in(self.src, text) {
-            Some(a)
-                if !text.is_empty()
-                    && a >= at.start
-                    && a + text.len() <= at.end
-                    && marks(at.start..a)
-                    && marks(a + text.len()..at.end) =>
+        let marks = |span: Option<&str>| {
+            span.is_some_and(|span| span.bytes().all(|b| b == b'`' || b == b' '))
+        };
+        match offset_in(self.src, text).map(|a| a..a + text.len()) {
+            Some(inner)
+                if marks(self.src.get(at.start..inner.start))
+                    && marks(self.src.get(inner.end..at.end)) =>
             {
-                let end = a + text.len();
                 if !self.marks.surface {
-                    self.push(What::Source(range(at.start..a)), DIM, at.start)?;
+                    self.push(What::Source(range(at.start..inner.start)), DIM, at.start)?;
                 }
-                self.push(What::Source(range(a..end)), face, a)?;
+                self.push(What::Source(range(inner.clone())), face, inner.start)?;
                 if !self.marks.surface {
-                    self.push(What::Source(range(end..at.end)), DIM, end)?;
+                    self.push(What::Source(range(inner.end..at.end)), DIM, inner.end)?;
                 }
                 Some(())
             }
@@ -1543,7 +1506,7 @@ impl<'s> Build<'s> {
                     self.code_line(line.start, first)?;
                 }
                 let face = match self.open.last().map(|open| &open.kind) {
-                    Some(Kind::Code { tone, .. }) if code => Face {
+                    Some(Kind::Code { tone, .. }) => Face {
                         tone: *tone,
                         ..face
                     },
@@ -1597,27 +1560,19 @@ impl<'s> Build<'s> {
         lines
     }
 
-    /// Shows what `at` holds but white space and, with `backslash`, a backslash.
+    /// Shows what `at` holds but white space and, with `backslash`, a backslash,
+    /// as one piece: the parser ends the range at its line ending.
     fn marked(&mut self, at: Range<usize>, backslash: bool) -> Option<()> {
         let bytes = self.src.as_bytes();
-        let face = self.face();
-        let mut run: Option<Range<usize>> = None;
-        for i in at {
-            let b = bytes[i];
-            if is_white(b) || (backslash && b == b'\\') {
-                if b == b'\n' || b == b'\r' || b == b'\\' {
-                    if let Some(shown) = run.take() {
-                        self.push(What::Source(range(shown.clone())), face, shown.start)?;
-                    }
-                }
-                continue;
+        let shown = |i: &usize| !is_white(bytes[*i]) && !(backslash && bytes[*i] == b'\\');
+        let first = at.clone().find(shown);
+        let last = at.rev().find(shown);
+        match first.zip(last) {
+            Some((first, last)) => {
+                self.push(What::Source(range(first..last + 1)), self.face(), first)
             }
-            run = Some(run.map_or(i..i + 1, |shown| shown.start..i + 1));
+            None => Some(()),
         }
-        if let Some(shown) = run {
-            self.push(What::Source(range(shown.clone())), face, shown.start)?;
-        }
-        Some(())
     }
 
     fn quote_depth(&self) -> usize {
@@ -1727,7 +1682,7 @@ impl<'s> Build<'s> {
         }
         let joins = self.joins_line();
         let bytes = self.src.as_bytes();
-        let inline = (joins && !self.standalone)
+        let inline = joins
             || self.open.last().is_some_and(|open| {
                 !matches!(
                     open.kind,
@@ -1747,14 +1702,10 @@ impl<'s> Build<'s> {
                 .count();
             shown.start - before..shown.end + after
         } else {
-            if !self.standalone {
-                self.line_open = false;
-            }
+            self.line_open = false;
             shown
         };
-        self.push(What::Source(range(shown.clone())), DIM, shown.start)?;
-        self.standalone = !inline;
-        Some(())
+        self.push(What::Source(range(shown.clone())), DIM, shown.start)
     }
 
     fn face(&self) -> Face {
@@ -1788,10 +1739,8 @@ impl<'s> Build<'s> {
     }
 
     fn push(&mut self, what: What, face: Face, at: usize) -> Option<()> {
-        if let What::Source(span) | What::Decoded(span) = &what {
-            if span.is_empty() {
-                return Some(());
-            }
+        if empty(&what) {
+            return Some(());
         }
         if let Some(table) = &mut self.table {
             if table.zone == Zone::Cell {
@@ -1870,7 +1819,6 @@ impl<'s> Build<'s> {
         self.new_line(at, ground, table, true, self.open.len())?;
         self.place_items();
         self.line_open = true;
-        self.standalone = false;
         self.broke = false;
         Some(())
     }
@@ -1963,20 +1911,12 @@ impl<'s> Build<'s> {
     /// The start of the source line holding `at`, never before the last line's.
     fn line_at(&mut self, at: usize) -> u32 {
         let bytes = self.src.as_bytes();
-        let at = at.min(bytes.len());
-        let (scanned, start) = self.line_start;
-        let (from, known) = if at >= scanned {
-            (scanned, start)
-        } else {
-            (0, 0)
-        };
-        let start = bytes[from..at]
+        let start = bytes
+            .get(..at)
+            .unwrap_or(bytes)
             .iter()
             .rposition(|&b| b == b'\n' || b == b'\r')
-            .map_or(known, |p| from + p + 1);
-        if at >= scanned {
-            self.line_start = (at, start);
-        }
+            .map_or(0, |p| p + 1);
         self.last_at = self.last_at.max(start as u32);
         self.last_at
     }
@@ -2103,6 +2043,7 @@ pub(crate) fn hostile_markdown(seed: u64, bytes: usize) -> String {
         "&#10;",
         "&#13;",
         "&NewLine;",
+        "&#32;",
         "#tag\n===\n",
         "## ] #",
         "|**a**|*b*|\n|-|-|\n",
@@ -2299,6 +2240,23 @@ mod tests {
                 &["{d:diff}", "▒{+:+a}", "▒{-:-b}"],
             ),
             ("#tag\n===", &["{b:#tag}"]),
+            ("####### seven\n===", &["{b:####### seven}"]),
+            ("#\tx\n\n#", &["{b:x}", "", "{d:#}"]),
+            ("[a](<b>)", &["{u:a}{d: <b>}"]),
+            ("[a](  b)", &["{u:a}{d: <b>}"]),
+            ("[a](b  \"t\")", &["{u:a}{d: <b> \"t\"}"]),
+            ("[a](<b c> \"t\")", &["{u:a}{d: <b c> \"t\"}"]),
+            ("![i](<p q> 't')", &["{d:[image: i] <p q> 't'}"]),
+            ("[a\n  ](b)", &["{u:a }{d: <b>}"]),
+            ("`` `a` ``", &["{ck:`a`}"]),
+            ("````\n```\n", &["▒```"]),
+            ("\\* and \\q", &["* and \\q"]),
+            ("[a]: b \t\n\ntext", &["{d:[a]: b}", "", "text"]),
+            ("> \t<!-- x", &["{l:▎ }{d:  <!-- x}"]),
+            (
+                "<div>\r\nhi\r\n</div>",
+                &["{d:<div>}", "{d:hi}", "{d:</div>}"],
+            ),
             (
                 "- ```\n  if x:\n\treturn 1\n  ```",
                 &["▒• if x:", "▒    return 1"],
@@ -2387,6 +2345,22 @@ mod tests {
     }
 
     #[test]
+    fn each_line_is_placed_at_the_start_of_its_source_line() {
+        for (src, at) in [
+            ("a\nb\n\nc", &[0, 5, 5][..]),
+            ("> a\n>\n> b", &[0, 6, 6]),
+            ("```\nx\ny\n```", &[4, 6]),
+            ("a\r\n\r\nb", &[0, 5, 5]),
+            ("a\rb\r\rc", &[0, 5, 5]),
+            ("# h\n\n|a|\n|-|\n|c|", &[0, 5, 5, 5, 9, 9, 13, 13]),
+        ] {
+            let layout = formatted(src, SHOWN);
+            let placed: Vec<u32> = layout.lines().iter().map(|line| line.at).collect();
+            assert_eq!(placed, at, "{src:?}");
+        }
+    }
+
+    #[test]
     fn a_layout_holds_no_empty_piece() {
         for src in ["## ] #", "# a #", "a\n\n&amp;", "[a]()"] {
             let layout = formatted(src, SHOWN);
@@ -2396,14 +2370,6 @@ mod tests {
             );
         }
         assert_eq!(plain("## ] #"), ["]"]);
-    }
-
-    fn empty(what: &What) -> bool {
-        match what {
-            What::Source(at) | What::Decoded(at) => at.is_empty(),
-            What::Pad(n) => *n == 0,
-            What::Maknae(_) | What::Rule => false,
-        }
     }
 
     /// Every line of both forms of every table, joined.
@@ -2491,6 +2457,7 @@ mod tests {
             "&\u{1b}"
         );
         assert_eq!(formatted("no entity", SHOWN).decoded.allocated(), 0);
+        assert_eq!(formatted("a&#32;b", SHOWN).decoded.as_str(), " ");
     }
 
     #[test]
@@ -3231,9 +3198,14 @@ mod tests {
         }
     }
 
-    fn bounded(src: &str, layout: &Layout) {
+    /// Every bound holds, and the peak each was checked at covers what the layout holds.
+    fn bounded(src: &str, marks: Marks, layout: &Layout) {
         let (len, amps) = (src.len(), src.matches('&').count());
         let limits = Limits::of(len);
+        let peak = cost(src, marks).unwrap();
+        let placed =
+            layout.lines.len() * size_of::<Line>() + layout.pieces.len() * size_of::<Piece>();
+        assert!(peak.layout >= placed, "{src:?}");
         assert!(layout.bytes() <= limits.layout + 8 * amps, "{src:?}");
         let held = layout.lines.len() * size_of::<Line>()
             + layout.pieces.len() * size_of::<Piece>()
@@ -3269,7 +3241,7 @@ mod tests {
                 }
             }
         }
-        assert!(text <= limits.text, "{src:?}");
+        assert!(text <= limits.text && text <= peak.text, "{src:?}");
     }
 
     #[test]
@@ -3287,7 +3259,7 @@ mod tests {
                 if let Some(layout) = layout(&src, marks) {
                     formatted += 1;
                     accounted_for(&src, marks, &layout);
-                    bounded(&src, &layout);
+                    bounded(&src, marks, &layout);
                 }
             }
         }
@@ -3297,7 +3269,7 @@ mod tests {
             if let Some(layout) = layout(&src, SHOWN) {
                 formatted += 1;
                 accounted_for(&src, SHOWN, &layout);
-                bounded(&src, &layout);
+                bounded(&src, SHOWN, &layout);
             }
         }
         assert!(
