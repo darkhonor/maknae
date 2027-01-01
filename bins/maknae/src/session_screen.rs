@@ -203,7 +203,7 @@ pub(crate) async fn full_screen<T: Tasker, S: TokenSupply>(
     let mut conversation = Conversation::for_prompt_ceiling(maknae_config::PROMPT_MAX_CEILING);
     let (entries, undecided) = desk::roster(roster.entries, roster.undecided);
     if let Some(note) = skin.note {
-        // Nothing is stored yet, so there is room.
+        // Only a note larger than a whole conversation finds no room.
         let _ = conversation.push_note(&note);
     }
     let desk = Desk::new(&entries, undecided, address);
