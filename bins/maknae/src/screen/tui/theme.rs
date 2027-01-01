@@ -155,26 +155,37 @@ fn standard(color: BannerColor) -> u32 {
     }
 }
 
-/// The background nearest in hue that a console has with no palette loaded: of
-/// a 24-bit colour it keeps one bit a channel, so a dark one turns black.
+/// The background of a 24-bit colour's hue that a console has with no palette
+/// loaded: it keeps one bit a channel itself, so a dark colour turns black.
 fn console_ground(color: BannerColor) -> BannerColor {
-    use BannerColor::{Black, Blue, Cyan, Green, Magenta, Red, White, Yellow};
     let BannerColor::Rgb(r, g, b) = color else {
         return color;
     };
-    let rgb = [r, g, b].map(u32::from);
-    let most = u32::from(r.max(g).max(b));
-    let least = u32::from(r.min(g).min(b));
-    if 4 * (most - least) < most || most == 0 {
-        return if most < 0x55 { Black } else { White };
+    let [r, g, b] = [r, g, b].map(i32::from);
+    let most = r.max(g).max(b);
+    let spread = most - r.min(g).min(b);
+    if most < 0x30 {
+        return BannerColor::Black;
     }
-    let far = |named: &BannerColor| {
-        let [_, held @ ..] = standard(*named).to_be_bytes();
-        let apart = |(held, c): (u8, u32)| u32::from(held).abs_diff(c * 0xaa / most).pow(2);
-        held.into_iter().zip(rgb).map(apart).sum::<u32>()
+    if 4 * spread < most {
+        return match most < 0x55 {
+            true => BannerColor::Black,
+            false => BannerColor::White,
+        };
+    }
+    let degrees = match most {
+        m if m == r => (60 * (g - b)).div_euclid(spread),
+        m if m == g => 120 + (60 * (b - r)).div_euclid(spread),
+        _ => 240 + (60 * (r - g)).div_euclid(spread),
     };
-    let hues = [Red, Green, Yellow, Blue, Magenta, Cyan];
-    hues.into_iter().min_by_key(far).unwrap_or(White)
+    match degrees.rem_euclid(360) {
+        15..75 => BannerColor::Yellow,
+        75..150 => BannerColor::Green,
+        150..215 => BannerColor::Cyan,
+        215..255 => BannerColor::Blue,
+        255..330 => BannerColor::Magenta,
+        _ => BannerColor::Red,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -820,7 +831,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_console_shows_a_banner_in_its_nearest_colour_and_the_text_stays_readable() {
+    fn a_bare_console_shows_a_banner_in_the_colour_of_its_hue() {
         let bare: Vec<Look> = off_a_loaded_console()
             .into_iter()
             .filter(|look| look.console)
@@ -837,19 +848,41 @@ mod tests {
             (of(0x7f7f7f), Color::Gray, Color::Black),
             (of(0x0078d7), Color::Cyan, Color::Black),
             (of(0xc8102e), Color::Red, Color::White),
+            (of(0xff4444), Color::Red, Color::White),
+            (of(0xf44336), Color::Red, Color::White),
+            (of(0xffaaaa), Color::Red, Color::White),
             (of(0x502b85), Color::Magenta, Color::White),
             (of(0xff8c00), Color::Yellow, Color::Black),
             (of(0xfce83a), Color::Yellow, Color::Black),
+            (of(0xffff00), Color::Yellow, Color::Black),
+            (of(0x00ff00), Color::Green, Color::Black),
+            (of(0x00ffff), Color::Cyan, Color::Black),
+            (of(0x0000ff), Color::Blue, Color::White),
+            (of(0xff00ff), Color::Magenta, Color::White),
             (of(0x003a10), Color::Green, Color::Black),
-            (of(0xffe0e0), Color::Gray, Color::Black),
+            (of(0x0d1117), Color::Black, Color::White),
+            (of(0x1a1a2e), Color::Black, Color::White),
+            (of(0x00002f), Color::Black, Color::White),
+            (of(0x000030), Color::Blue, Color::White),
             (of(0x404040), Color::Black, Color::White),
-            (of(0x000000), Color::Black, Color::White),
-            (of(0x604860), Color::Magenta, Color::White),
-            (of(0x604960), Color::Gray, Color::Black),
             (of(0x545454), Color::Black, Color::White),
             (of(0x555555), Color::Gray, Color::Black),
-            (of(0xaa00b0), Color::Magenta, Color::White),
-            (of(0x0a0a0a), Color::Black, Color::White),
+            (of(0xffe0e0), Color::Gray, Color::Black),
+            (of(0x604860), Color::Magenta, Color::White),
+            (of(0x604960), Color::Gray, Color::Black),
+            (of(0x000000), Color::Black, Color::White),
+            (of(0xff4000), Color::Yellow, Color::Black),
+            (of(0xff3f00), Color::Red, Color::White),
+            (of(0xbfff00), Color::Green, Color::Black),
+            (of(0xc0ff00), Color::Yellow, Color::Black),
+            (of(0x00ff80), Color::Cyan, Color::Black),
+            (of(0x00ff7f), Color::Green, Color::Black),
+            (of(0x006aff), Color::Blue, Color::White),
+            (of(0x006bff), Color::Cyan, Color::Black),
+            (of(0x4000ff), Color::Magenta, Color::White),
+            (of(0x3f00ff), Color::Blue, Color::White),
+            (of(0xff007f), Color::Red, Color::White),
+            (of(0xff0080), Color::Magenta, Color::White),
         ] {
             for look in &bare {
                 let style = look.banner(Some(color));

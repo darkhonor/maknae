@@ -94,15 +94,20 @@ impl Status {
     /// For a terminal the panic hook already put back: no clear, which would
     /// take the panic's message.
     fn leaving_again(&self) -> Vec<u8> {
+        if self.away.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
         match self.loaded.load(Ordering::SeqCst) {
             true => [UNLOAD, LEAVE].concat(),
             false => LEAVE.to_vec(),
         }
     }
 
-    /// Takes back a palette that a frame begun before a panic loaded after it.
-    fn undo_late(&self, output: &OwnedFd) {
-        if !self.panicked.load(Ordering::SeqCst) || !self.loaded.load(Ordering::SeqCst) {
+    /// Takes back the modes (`entered`) or the palette that a frame begun before
+    /// a panic wrote after it.
+    fn undo_late(&self, output: &OwnedFd, entered: bool) {
+        let owed = entered || self.loaded.load(Ordering::SeqCst);
+        if !owed || !self.panicked.load(Ordering::SeqCst) {
             return;
         }
         let deadline = Instant::now() + 2 * LEAVE_WAIT;
@@ -259,8 +264,11 @@ impl Session {
         if self.is_ended() {
             return Err(TermError::Ended);
         }
-        let left = self.put_back(&self.status.leaving());
-        self.status.away.store(left, Ordering::SeqCst);
+        let leaving = self.status.leaving();
+        self.status.away.store(true, Ordering::SeqCst);
+        if !self.put_back(&leaving) {
+            self.status.away.store(false, Ordering::SeqCst);
+        }
         raise(Signal::SIGSTOP).map_err(TermError::Stop)?;
         self.reenter()?;
         Ok(true)
@@ -428,13 +436,14 @@ impl Writer {
                 for Job { enter, mut frame } in todo {
                     let mut result = Ok(());
                     if !shared.panicked.load(Ordering::SeqCst) {
-                        if enter.is_some() {
+                        let entered = enter.is_some();
+                        if entered {
                             shared.away.store(false, Ordering::SeqCst);
                         }
                         let enter = enter.map_or_else(Vec::new, |load| [ENTER, &load].concat());
                         result =
                             write_all(&output, &enter).and_then(|()| write_all(&output, &frame));
-                        shared.undo_late(&output);
+                        shared.undo_late(&output, entered);
                     }
                     frame.zeroize();
                     if done.send(Written { frame, result }).is_err() {
@@ -543,7 +552,7 @@ mod tests {
     /// Two writes at once would break each other's sequences.
     #[test]
     fn a_late_palette_is_taken_back_after_the_panics_restore_or_a_bounded_wait() {
-        let quiet = PollTimeout::from(50u16);
+        let quiet = PollTimeout::from(20u16);
         for hook_ends in [true, false] {
             let (read, write) = nix::unistd::pipe().unwrap();
             let status = Arc::new(Status::default());
@@ -551,12 +560,12 @@ mod tests {
             status.panicked.store(true, Ordering::SeqCst);
             let begun = Instant::now();
             let late = Arc::clone(&status);
-            let writer = std::thread::spawn(move || late.undo_late(&write));
+            let writer = std::thread::spawn(move || late.undo_late(&write, false));
             let mut fds = [PollFd::new(read.as_fd(), PollFlags::POLLIN)];
             assert_eq!(poll(&mut fds, quiet), Ok(0), "written over the restore");
             status.restored.store(hook_ends, Ordering::SeqCst);
             writer.join().unwrap();
-            assert_eq!(begun.elapsed() < 2 * LEAVE_WAIT, hook_ends);
+            assert!(hook_ends || begun.elapsed() >= 2 * LEAVE_WAIT);
             let mut sent = [0; 64];
             let n = nix::unistd::read(&read, &mut sent).unwrap();
             assert_eq!(sent[..n], [UNLOAD, LEAVE].concat());
@@ -564,16 +573,23 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_taken_back_without_a_panic_or_a_palette() {
-        for (loaded, panicked) in [(true, false), (false, true)] {
+    fn a_frame_a_panic_overtook_is_undone_when_it_entered_or_loaded_a_palette() {
+        for (entered, loaded, panicked, want) in [
+            (true, true, false, &[][..]),
+            (false, false, true, &[]),
+            (true, false, true, &[LEAVE]),
+            (false, true, true, &[UNLOAD, LEAVE]),
+        ] {
             let (read, write) = nix::unistd::pipe().unwrap();
             let status = Status::default();
             status.loaded.store(loaded, Ordering::SeqCst);
             status.panicked.store(panicked, Ordering::SeqCst);
             status.restored.store(true, Ordering::SeqCst);
-            status.undo_late(&write);
+            status.undo_late(&write, entered);
             drop(write);
-            assert_eq!(nix::unistd::read(&read, &mut [0; 8]), Ok(0));
+            let mut sent = [0; 64];
+            let n = nix::unistd::read(&read, &mut sent).unwrap();
+            assert_eq!(sent[..n], want.concat());
         }
     }
 

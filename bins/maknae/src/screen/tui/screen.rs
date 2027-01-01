@@ -665,6 +665,7 @@ mod tests {
         while open.session.away().load(Ordering::SeqCst) && Instant::now() < deadline {
             std::thread::yield_now();
         }
+        let begun = !open.session.away().load(Ordering::SeqCst);
         panic_elsewhere();
         let ended = open.session.is_ended();
         resumed(&open.pty);
@@ -673,7 +674,7 @@ mod tests {
         } = open;
         drop(session);
         std::panic::set_hook(original);
-        assert!(drawn && ended);
+        assert!(drawn && begun && ended);
         assert!(pty.out.wait_for(LOAD), "the frame was never written");
         assert!(pty.out.wait_for(LEFT_AGAIN), "the palette was left");
         pty.out.arriving_within(Duration::from_millis(300));

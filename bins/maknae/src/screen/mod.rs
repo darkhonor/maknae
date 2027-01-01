@@ -713,7 +713,13 @@ pub(crate) mod testing {
             use std::os::unix::process::CommandExt;
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command
-                .args(["--ignored", "--exact", test, "--test-threads=1"])
+                .args([
+                    "--ignored",
+                    "--exact",
+                    test,
+                    "--test-threads=1",
+                    "--color=never",
+                ])
                 .env(CHILD, mode)
                 .stdin(pty.slave())
                 .stdout(pty.slave());
