@@ -107,7 +107,7 @@ pub(crate) fn palette_words(name: &str) -> &'static str {
         "dark" => "Maknae's purple and gold",
         "light" => "dark text on a light background",
         "contrast" => "the strongest contrast",
-        "seoul-night" => "navy, neon pink and river blue",
+        "seoul-night" => "navy, violet, pink and river blue",
         "catppuccin" => "soft pastels",
         "gruvbox" => "warm and retro",
         "system" => "your terminal's own colours",

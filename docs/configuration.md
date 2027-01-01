@@ -864,7 +864,7 @@ theme: light
 | `dark` | Maknae's purple and gold on a dark background |
 | `light` | dark text on a light background |
 | `contrast` | the strongest contrast: text at 7:1 or more, on black |
-| `seoul-night` | deep navy, neon pink and river blue |
+| `seoul-night` | deep navy, violet, neon pink and river blue |
 | `catppuccin` | soft pastels, after Catppuccin Mocha |
 | `gruvbox` | warm and retro, after Gruvbox dark, with three shades lightened so they can be read |
 | `system` | the terminal's own 16 colours and its own background; how well it reads depends on the terminal |

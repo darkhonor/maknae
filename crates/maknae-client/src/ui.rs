@@ -58,13 +58,13 @@ pub const SEOUL_NIGHT: Colours = Colours {
     text: 0xe6ebff,
     dim: 0xa3aed0,
     line: 0x7480ad,
-    accent: 0xff8ac6,
+    accent: 0xd9a0ff,
     agent: 0x6fd3ff,
     good: 0x7fe3b0,
     warn: 0xffc266,
     bad: 0xff7d6e,
     pill_text: 0x0c1226,
-    logo: [0xff6fb5, 0xee83c6, 0xd49ad8, 0xb4afe8, 0x92c1f5, 0x6fd3ff],
+    logo: [0xff7cc0, 0xdc84ec, 0xb58aff, 0x9c9eff, 0x84b9ff, 0x6fd3ff],
 };
 
 /// After Catppuccin Mocha.
