@@ -141,8 +141,9 @@ impl Viewport {
     }
 
     /// Runs `change` on the page and keeps a hold on the same text. The place
-    /// taken is used again while the hold stays where it put it, or was let go
-    /// of and is still on screen, so switching back and forth never drifts.
+    /// taken is used again while the hold stays where it put it, or, once the
+    /// hold was let go of, while that row is on screen, until a scroll: so
+    /// switching back and forth never drifts, whatever frames came between.
     pub(crate) fn keep(&mut self, conv: &mut Page, change: impl FnOnce(&mut Page)) {
         let view = conv.view();
         let held = match (self.anchor, self.kept) {
@@ -978,5 +979,68 @@ mod tests {
         switch(&mut v, &mut conv);
         framed(&mut v, &mut conv);
         assert!(v.following());
+    }
+
+    #[test]
+    fn a_kept_place_does_not_depend_on_the_frames_between_two_switches() {
+        type Between = fn(&mut Viewport, &mut Page);
+        let between: [Between; 6] = [
+            |v, _| v.shown(),
+            |v, conv| {
+                v.top(conv);
+                v.not_shown();
+                framed(v, conv);
+            },
+            |v, conv| {
+                v.fit(200, 0);
+                framed(v, conv);
+                v.fit(200, 20);
+                framed(v, conv);
+            },
+            |v, conv| {
+                v.fit(200, 3);
+                framed(v, conv);
+                v.fit(200, 20);
+                framed(v, conv);
+            },
+            |v, conv| {
+                framed(v, conv);
+                v.fit(200, 1);
+                framed(v, conv);
+                v.fit(200, 20);
+                framed(v, conv);
+            },
+            |v, conv| {
+                v.fit(200, 15);
+                framed(v, conv);
+                v.fit(200, 20);
+                v.top(conv);
+            },
+        ];
+        for (k, between) in between.into_iter().enumerate() {
+            let (mut conv, mut v, _) = held_as_sent();
+            let hold = held(&v);
+            v.top(&mut conv);
+            switch(&mut v, &mut conv);
+            between(&mut v, &mut conv);
+            switch(&mut v, &mut conv);
+            v.shown();
+            framed(&mut v, &mut conv);
+            assert_eq!(held(&v), hold, "{k}");
+        }
+    }
+
+    #[test]
+    fn a_view_never_scrolled_follows_over_every_switch() {
+        let (mut conv, mut v, _) = held_as_sent();
+        v.scroll(&mut conv, Scroll::Bottom);
+        for height in [20, 3, 0, 60, 20] {
+            v.fit(200, height);
+            framed(&mut v, &mut conv);
+            switch(&mut v, &mut conv);
+            conv.store.push_note("newest").unwrap();
+            framed(&mut v, &mut conv);
+            assert!(v.following(), "{height}");
+        }
     }
 }
