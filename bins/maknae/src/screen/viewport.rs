@@ -140,33 +140,34 @@ impl Viewport {
         self.bottom(conv)
     }
 
-    /// Runs `change` on the page and keeps a hold on a text row on the same
-    /// text. The place taken is used again while the hold stays where it put
-    /// it, so switching back and forth never drifts.
+    /// Runs `change` on the page and keeps a hold on the same text. The place
+    /// taken is used again while the hold stays where it put it, or was let go
+    /// of and is still on screen, so switching back and forth never drifts.
     pub(crate) fn keep(&mut self, conv: &mut Page, change: impl FnOnce(&mut Page)) {
         let view = conv.view();
-        let held = match self.anchor {
-            Some(
-                hold @ Hold {
-                    item,
-                    at: At::Text(row),
+        let held = match (self.anchor, self.kept) {
+            (Some(hold), Some(kept)) if kept.hold == hold && kept.width == self.width => {
+                Some((hold, kept.place))
+            }
+            (Some(hold), _) => Some((
+                hold,
+                match hold.at {
+                    At::Text(row) => conv.place(hold.item, self.width, row),
+                    At::Lead(_) => 0,
                 },
-            ) => Some(match self.kept {
-                Some(kept) if kept.hold == hold && kept.width == self.width => (item, kept.place),
-                _ => (item, conv.place(item, self.width, row)),
-            }),
-            Some(_) | None => None,
+            )),
+            (None, Some(kept)) => self
+                .on_screen(conv, kept.hold, kept.place)
+                .then_some((kept.hold, kept.place)),
+            (None, None) => None,
         };
         change(conv);
         if conv.view() == view {
             return;
         }
         self.released = None;
-        self.kept = held.map(|(item, place)| {
-            let hold = Hold {
-                item,
-                at: At::Text(conv.row_at(item, self.width, place)),
-            };
+        self.kept = held.map(|(hold, place)| {
+            let hold = self.moved(conv, hold, place);
             self.anchor = Some(hold);
             Kept {
                 hold,
@@ -174,6 +175,26 @@ impl Viewport {
                 width: self.width,
             }
         });
+    }
+
+    /// `hold` on the row that now has `place`.
+    fn moved(&self, conv: &mut Page, hold: Hold, place: usize) -> Hold {
+        let at = match hold.at {
+            At::Text(_) => At::Text(conv.row_at(hold.item, self.width, place)),
+            At::Lead(n) => At::Lead(n),
+        };
+        Hold { at, ..hold }
+    }
+
+    /// Whether a following view shows the row of `hold` that has `place`.
+    fn on_screen(&self, conv: &mut Page, hold: Hold, place: usize) -> bool {
+        if !conv.has_item(hold.item) {
+            return false;
+        }
+        let rows = self.rows();
+        let hold = self.moved(conv, hold, place);
+        let pos = rows.pos(conv, hold);
+        !rows.overflows(conv, pos, u32::from(self.height))
     }
 
     /// The frame drawn was shown as drawn: a hold it let go of is gone.
@@ -878,5 +899,84 @@ mod tests {
         let mut empty = lines(0);
         assert_eq!(v.top(&mut empty), None);
         assert!(!v.following());
+    }
+
+    fn framed(v: &mut Viewport, conv: &mut Page) -> Vec<String> {
+        let rows = region(v, conv);
+        v.shown();
+        rows
+    }
+
+    /// Lines that join into a few rows when formatted, held above the last
+    /// page as sent.
+    fn held_as_sent() -> (Page, Viewport, EntryId) {
+        let text: String = (0..60).map(|i| format!("line{i:02} lorem\n")).collect();
+        let mut conv = page(Conversation::new(1 << 20, 4096));
+        conv.store.push_note("before").unwrap();
+        let id = push_report(&mut conv.store, &text);
+        let mut v = fitted(200, 20);
+        v.scroll(&mut conv, Scroll::PageUp);
+        framed(&mut v, &mut conv);
+        assert!(!v.following());
+        (conv, v, id)
+    }
+
+    #[test]
+    fn a_hold_let_go_of_because_the_other_view_fits_is_taken_again() {
+        let (mut conv, mut v, id) = held_as_sent();
+        let (top, hold) = (framed(&mut v, &mut conv)[0].clone(), held(&v));
+        assert!(top.contains("line"), "{top:?}");
+        for _ in 0..3 {
+            switch(&mut v, &mut conv);
+            framed(&mut v, &mut conv);
+            assert!(v.following());
+            switch(&mut v, &mut conv);
+            assert_eq!(framed(&mut v, &mut conv)[0], top);
+            assert_eq!(held(&v), hold);
+        }
+
+        switch(&mut v, &mut conv);
+        framed(&mut v, &mut conv);
+        v.fit(150, 20);
+        framed(&mut v, &mut conv);
+        conv.store.push_note("after").unwrap();
+        framed(&mut v, &mut conv);
+        assert!(v.following());
+        switch(&mut v, &mut conv);
+        assert_eq!(framed(&mut v, &mut conv)[0], top);
+
+        v.anchor = Some(Hold {
+            item: id,
+            at: At::Lead(1),
+        });
+        v.kept = None;
+        switch(&mut v, &mut conv);
+        framed(&mut v, &mut conv);
+        assert!(v.following());
+        switch(&mut v, &mut conv);
+        framed(&mut v, &mut conv);
+        assert_eq!(held(&v), Some((id, At::Lead(1))));
+    }
+
+    #[test]
+    fn a_hold_let_go_of_is_forgotten_once_off_screen_or_scrolled() {
+        let (mut conv, mut v, _) = held_as_sent();
+        switch(&mut v, &mut conv);
+        framed(&mut v, &mut conv);
+        for i in 0..40 {
+            conv.store.push_note(&format!("after {i}")).unwrap();
+        }
+        framed(&mut v, &mut conv);
+        switch(&mut v, &mut conv);
+        framed(&mut v, &mut conv);
+        assert!(v.following());
+
+        let (mut conv, mut v, _) = held_as_sent();
+        switch(&mut v, &mut conv);
+        framed(&mut v, &mut conv);
+        v.scroll(&mut conv, Scroll::Bottom);
+        switch(&mut v, &mut conv);
+        framed(&mut v, &mut conv);
+        assert!(v.following());
     }
 }

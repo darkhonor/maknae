@@ -284,6 +284,8 @@ struct Limits {
     prefix: usize,
     layout: usize,
     text: usize,
+    /// The columns the aligned rows of every table take; a table past it has only its source form.
+    aligned: usize,
 }
 
 impl Limits {
@@ -296,6 +298,7 @@ impl Limits {
             prefix: usize::from(PREFIX_COLS_MAX),
             layout: placed_bytes_max(len),
             text: 4 * len + 4096,
+            aligned: 8 * len + 16_384,
         }
     }
 
@@ -308,6 +311,7 @@ impl Limits {
         prefix: usize::MAX,
         layout: usize::MAX,
         text: usize::MAX,
+        aligned: usize::MAX,
     };
 
     fn of_bound(&self, bound: Bound) -> usize {
@@ -536,6 +540,8 @@ struct Build<'s> {
     pieces: Vec<Piece>,
     decoded: FixedText,
     table: Option<Table>,
+    /// The columns the aligned rows take so far.
+    aligned: usize,
     /// The last line takes more pieces.
     line_open: bool,
     /// A line ending was passed since the last piece.
@@ -569,6 +575,7 @@ fn build(src: &str, marks: Marks, limits: Limits) -> Option<(Layout, Build<'_>)>
         pieces: Vec::new(),
         decoded: FixedText::with_capacity(8 * amps),
         table: None,
+        aligned: 0,
         line_open: false,
         broke: false,
         blank: None,
@@ -1245,6 +1252,8 @@ impl<'s> Build<'s> {
         let cols = widths.iter().sum::<u32>() + 2 * (columns as u32).saturating_sub(1);
         table.source_only |= cols > u32::from(MAX_COLS);
         let lines = self.table_lines(&table, at.end)?;
+        let aligned = self.aligned + cols as usize * lines.len();
+        table.source_only |= aligned > self.limits.aligned;
         if !table.source_only {
             for row in &table.rows {
                 let mut measure = Measure::new();
@@ -1253,6 +1262,7 @@ impl<'s> Build<'s> {
                 }
                 table.source_only |= measure.finish() != cols;
             }
+            self.aligned = aligned;
         }
         self.blank = table.blank;
         self.blank_line(at.start)?;
@@ -3305,5 +3315,22 @@ mod tests {
             formatted * 20 >= tried * 19,
             "{formatted} of {tried} formatted"
         );
+    }
+
+    #[test]
+    fn a_table_of_mostly_padding_has_only_its_source_form() {
+        let table = |rows: usize| format!("|{}|\n|-|\n{}", "a".repeat(1000), "bb\n".repeat(rows));
+        let aligned = |src: &str| {
+            let layout = layout(src, SHOWN).expect("formatted");
+            let lines = layout.lines().iter();
+            lines
+                .filter(|line| matches!(line.table, Some((_, Form::Aligned))))
+                .count()
+        };
+        assert!(table(21_000).len() < FORMAT_SOURCE_MAX);
+        assert_eq!(aligned(&table(21_000)), 0);
+        assert_eq!(aligned(&table(10)), 12);
+        let tables = aligned(&(table(10) + "\n\n").repeat(40)) / 12;
+        assert!((2..40).contains(&tables), "{tables}");
     }
 }

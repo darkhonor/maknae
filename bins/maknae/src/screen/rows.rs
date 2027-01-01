@@ -686,11 +686,16 @@ impl Page {
         self.view
     }
 
-    /// Forgets every wrap and the rows drawn of each entry not yet seen.
+    /// Forgets the wrap of each report that may be drawn formatted, and the rows
+    /// drawn of each entry not yet seen.
     fn changed(&mut self) {
         self.view = self.view.wrapping_add(1);
         for record in &mut self.records {
-            record.index = None;
+            if matches!(self.store.body(record.id), Some(Body::Report { .. }))
+                && self.store.text_len(record.id) <= FORMAT_SOURCE_MAX
+            {
+                record.index = None;
+            }
             record.drawn = None;
         }
     }
@@ -954,8 +959,14 @@ impl Page {
         if !self.is_report(id) {
             return u32::try_from(place).unwrap_or(u32::MAX);
         }
+        let from = self.index(id, width).map_or(0, |index| {
+            let places = &index.places;
+            let past = places.partition_point(|&p| p <= place);
+            let last = past.checked_sub(1).map_or(0, |at| places[at]);
+            places.partition_point(|&p| p < last).saturating_sub(1)
+        });
         let (mut at, mut last) = (0, None);
-        self.rows_from(id, width, 0, &mut |k, _, p| {
+        self.rows_from(id, width, from as u32 * CHECKPOINT_ROWS, &mut |k, _, p| {
             if p > place {
                 return Flow::Stop;
             }
@@ -2937,6 +2948,69 @@ mod tests {
                     assert_eq!(page.place(id, width, total), full[total as usize - 1]);
                     assert_eq!(page.place(id, width, u32::MAX), full[total as usize - 1]);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_switch_keeps_the_wrap_of_an_entry_it_cannot_change() {
+        let mut page = Page::new(Conversation::new(1 << 20, 4096), Words::new("hobi"));
+        let note = page.store.push_note("a note").unwrap();
+        let small = push_report(&mut page.store, "**small** report");
+        let large = push_report(
+            &mut page.store,
+            &"**x** y\n".repeat(FORMAT_SOURCE_MAX / 8 + 1),
+        );
+        for id in [note, small, large] {
+            page.item_rows(id, 40);
+        }
+        let kept = |page: &mut Page| {
+            [note, small, large].map(|id| {
+                let at = page.record_at(id).unwrap();
+                page.records[at].index.is_some()
+            })
+        };
+        page.set_formatted(true);
+        assert_eq!(kept(&mut page), [true, false, true]);
+        page.item_rows(small, 40);
+        page.set_marks(Marks {
+            console: true,
+            surface: false,
+            plain: true,
+        });
+        assert_eq!(kept(&mut page), [true, false, true]);
+    }
+
+    #[test]
+    fn a_row_is_found_from_a_checkpoint_as_from_the_first_row() {
+        let text = (0..120)
+            .map(|i| match i % 4 {
+                0 => format!("para{i} with *words* that wrap past the width\n\n"),
+                1 => "```\n\n\n\n```\n\n".into(),
+                2 => format!("- item{i}\n\n"),
+                _ => "---\n\n".to_string(),
+            })
+            .collect::<String>()
+            + "&NewLine;".repeat(300).as_str();
+        let mut page = Page::new(Conversation::new(1 << 20, 4096), Words::new("hobi"));
+        let id = push_report(&mut page.store, &text);
+        for on in [false, true] {
+            page.set_formatted(on);
+            let rows = page.item_rows(id, 20);
+            assert!(rows > 3 * CHECKPOINT_ROWS, "{rows}");
+            let mut places = Vec::new();
+            page.rows_from(id, 20, 0, &mut |_, _, place| {
+                places.push(place);
+                Flow::More
+            });
+            assert!(places.is_sorted());
+            for place in (0..text.len() + 2)
+                .step_by(61)
+                .chain(places.iter().copied())
+            {
+                let last = places[places.partition_point(|&p| p <= place).max(1) - 1];
+                let first = places.partition_point(|&p| p < last) as u32;
+                assert_eq!(page.row_at(id, 20, place), first, "{on} {place}");
             }
         }
     }
