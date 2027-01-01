@@ -1603,15 +1603,14 @@ fn the_first_screen_is_centred_in_the_space_between_the_rule_and_the_input() {
         let (top, _) = input_top(&buf);
         let height = top - region;
         heights.push(height);
-        let agent = TRUE.style(Role::Agent).fg.unwrap();
+        let gold = TRUE.style(Role::Logo(5)).fg.unwrap();
         let accent = TRUE.style(Role::Accent).fg.unwrap();
-        let pill = TRUE.style(Role::AgentPill);
-        assert_ne!(pill, TRUE.style(Role::Agent));
+        let pill = TRUE.style(Role::Glint);
         if w < 100 || height < 20 {
             let x = (w - 62.min(w)) / 2;
             let y = region + height.saturating_sub(6) / 2;
             assert_eq!(cells(&buf, x, y + 3, 11), STICK[3].trim_end(), "{w}x{h}");
-            assert_eq!(buf[(x + 3, y + 3)].fg, agent, "{w}x{h}");
+            assert_eq!(buf[(x + 3, y + 3)].fg, gold, "{w}x{h}");
             let sparkle = &buf[(x + 3, y + 1)];
             assert_eq!(
                 (sparkle.symbol(), sparkle.fg, sparkle.bg),
@@ -1631,7 +1630,7 @@ fn the_first_screen_is_centred_in_the_space_between_the_rule_and_the_input() {
             let y = region + (height - 12) / 2;
             let first = format!("{} {}", STICK[0], LARGE_LOGO[0]);
             assert_eq!(cells(&buf, x, y, 65), first.trim_end(), "{w}x{h}");
-            assert_eq!(buf[(x + 3, y + 3)].fg, agent, "{w}x{h}");
+            assert_eq!(buf[(x + 3, y + 3)].fg, gold, "{w}x{h}");
             let sparkle = &buf[(x + 3, y + 1)];
             assert_eq!(
                 (sparkle.symbol(), sparkle.fg, sparkle.bg),

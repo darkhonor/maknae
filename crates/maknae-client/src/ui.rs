@@ -34,7 +34,7 @@ pub const LIGHT: Colours = Colours {
     warn: 0x9c3f00,
     bad: 0xb0202a,
     pill_text: 0xffffff,
-    logo: [0x6a35c9, 0x7a3bb8, 0x8a429c, 0x8f4a72, 0x8a4f3c, 0x7a5200],
+    logo: [0x6a35c9, 0x8040b4, 0x984a90, 0xa85a5a, 0xac6a20, 0xad7a00],
 };
 
 /// The palettes a person can name, the default first.

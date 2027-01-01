@@ -38,6 +38,8 @@ pub(crate) enum Role {
     Bad,
     Surface,
     Logo(u8),
+    /// A glint on the lightstick, over the logo's last colour.
+    Glint,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -99,6 +101,7 @@ impl Look {
             Role::WarnPill => pill(c.warn),
             Role::Bad => fg(c.bad),
             Role::Surface => fg(c.text).bg(self.colour(c.surface)),
+            Role::Glint => pill(c.logo[5]),
             Role::Logo(at) => fg(c.logo[usize::from(at).min(c.logo.len() - 1)]),
         }
     }
@@ -208,7 +211,7 @@ mod tests {
         colours: PURPLE_GOLD,
     };
 
-    const ROLES: [Role; 19] = [
+    const ROLES: [Role; 20] = [
         Role::Text,
         Role::Dim,
         Role::Line,
@@ -228,6 +231,7 @@ mod tests {
         Role::Logo(3),
         Role::Logo(4),
         Role::Logo(5),
+        Role::Glint,
     ];
     /// Each glyph, as drawn and on a console.
     const GLYPHS: [(Glyph, &str, &str); 12] = [
@@ -327,6 +331,7 @@ mod tests {
             (Role::AccentPill, 0xc4a1ff),
             (Role::AgentPill, 0xf7cf5b),
             (Role::WarnPill, 0xff9f5a),
+            (Role::Glint, 0xfad355),
         ] {
             let style = TRUE.style(role);
             assert_eq!((style.fg, style.bg), (rgb(0x13111c), rgb(colour)));

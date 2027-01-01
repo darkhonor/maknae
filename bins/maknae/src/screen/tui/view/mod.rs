@@ -1304,9 +1304,9 @@ fn sparkle(c: char) -> bool {
 
 fn head(_: usize, _: usize, c: char) -> Role {
     if sparkle(c) {
-        Role::AgentPill
+        Role::Glint
     } else {
-        Role::Agent
+        Role::Logo(5)
     }
 }
 
