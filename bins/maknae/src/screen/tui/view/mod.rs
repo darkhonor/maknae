@@ -377,7 +377,7 @@ fn new_below(
 }
 
 /// An entry's rows in the frame, and the byte in the row buffer at which each
-/// face of the row being drawn ends.
+/// character of the row being drawn ends, with its face.
 #[derive(Default)]
 struct Drawing {
     rows: Vec<Row>,
@@ -1206,7 +1206,7 @@ impl Paint<'_, '_> {
     }
 
     /// Places the row buffer from (`x`, `y`) in `width` columns in `role`,
-    /// each run of `faces` in its face over it, and empties both.
+    /// each character noted in `faces` in its face over it, and empties both.
     fn faced(
         &mut self,
         x: u16,
@@ -1394,7 +1394,7 @@ fn push(line: &mut FixedText, c: char, piece: &mut [u8; DISPLAY_PIECE_MAX], widt
     Flow::More
 }
 
-/// Pushes what `c` shows as [`push`] does, noting that it ends a run of `face`.
+/// Pushes what `c` shows as [`push`] does, noting where it ends and its `face`.
 fn push_faced(
     line: &mut FixedText,
     faces: &mut Vec<(usize, Face)>,
@@ -1405,10 +1405,7 @@ fn push_faced(
 ) -> Flow {
     let flow = push(line, c, piece, width);
     if flow == Flow::More {
-        match faces.last_mut() {
-            Some((end, last)) if *last == face => *end = line.len(),
-            _ => faces.push((line.len(), face)),
-        }
+        faces.push((line.len(), face));
     }
     flow
 }

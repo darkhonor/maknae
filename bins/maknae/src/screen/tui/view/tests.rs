@@ -3349,6 +3349,19 @@ fn a_formatted_report_draws_each_style_in_its_cells() {
     each("+added", (good, surface, Modifier::empty()));
     each("-removed", (bad, surface, Modifier::empty()));
 
+    for last in ["codespan", "quotedtext", "-removed"] {
+        let (x, y) = spot(&buf, ys.clone(), last);
+        let after = x + u16::try_from(last.len()).unwrap();
+        let bg = if last == "-removed" { surface } else { ground };
+        for x in after..79 {
+            let cell = &buf[(x, y)];
+            assert_eq!(
+                (cell.fg, cell.bg, cell.modifier),
+                (text_fg, bg, Modifier::empty()),
+                "{last} {x}"
+            );
+        }
+    }
     let (_, quote) = spot(&buf, ys.clone(), "quotedtext");
     assert_eq!(cells(&buf, 3, quote, 2), "▎");
     assert_eq!(buf[(3, quote)].fg, line);
