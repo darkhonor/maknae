@@ -1,23 +1,9 @@
-//! The colour and glyph table (#887): the one place Maknae's colours are named.
+//! What each role is drawn in, from the interface graph's colours (#913), and the glyph table.
 use crate::tasking::text::SPINNER;
+use maknae_client::ui::Colours;
 use maknae_proto::{BannerColor, Contrast};
 use ratatui::style::{Color, Modifier, Style};
 use std::ffi::OsStr;
-
-const BACKGROUND: u32 = 0x13111c;
-const SURFACE: u32 = 0x231f33;
-const TEXT: u32 = 0xe9e6f2;
-const DIM: u32 = 0xaaa4bd;
-const LINE: u32 = 0x857ca3;
-/// The person and the controls.
-const ACCENT: u32 = 0xc4a1ff;
-const AGENT: u32 = 0xf7cf5b;
-const GOOD: u32 = 0x86dba3;
-/// Needs the person.
-const WARN: u32 = 0xff9f5a;
-const BAD: u32 = 0xff9d97;
-const PILL_TEXT: u32 = BACKGROUND;
-const LOGO: [u32; 6] = [0xa97bff, 0xbd8df5, 0xd49fd8, 0xe6b1a8, 0xf2c27a, 0xfad355];
 
 /// The levels of each channel in the 6×6×6 cube of the 256 colours.
 const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
@@ -32,6 +18,7 @@ pub(crate) enum Depth {
 pub(crate) struct Look {
     pub depth: Depth,
     pub console: bool,
+    pub colours: Colours,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,7 +57,11 @@ pub(crate) enum Glyph {
 }
 
 impl Look {
-    pub(crate) fn from_env(colorterm: Option<&OsStr>, term: Option<&OsStr>) -> Look {
+    pub(crate) fn from_env(
+        colorterm: Option<&OsStr>,
+        term: Option<&OsStr>,
+        colours: Colours,
+    ) -> Look {
         let depth = match colorterm.and_then(OsStr::to_str) {
             Some("truecolor" | "24bit") => Depth::True,
             _ => Depth::Indexed,
@@ -78,13 +69,15 @@ impl Look {
         Look {
             depth,
             console: term.is_some_and(|t| t == "linux"),
+            colours,
         }
     }
 
     pub(crate) fn style(self, role: Role) -> Style {
+        let c = self.colours;
         let fg = |rgb| Style::new().fg(self.colour(rgb));
         let pill = |rgb| {
-            let style = fg(PILL_TEXT).bg(self.colour(rgb));
+            let style = fg(c.pill_text).bg(self.colour(rgb));
             if self.console {
                 style
             } else {
@@ -92,21 +85,21 @@ impl Look {
             }
         };
         match role {
-            Role::Text => fg(TEXT).bg(self.colour(BACKGROUND)),
-            Role::Dim => fg(DIM),
-            Role::Line => fg(LINE),
-            Role::Accent => fg(ACCENT),
-            Role::AccentPill => pill(ACCENT),
-            Role::Agent => fg(AGENT),
-            Role::AgentStrong if self.console => fg(AGENT),
-            Role::AgentStrong => fg(AGENT).add_modifier(Modifier::BOLD),
-            Role::AgentPill => pill(AGENT),
-            Role::Good => fg(GOOD),
-            Role::Warn => fg(WARN),
-            Role::WarnPill => pill(WARN),
-            Role::Bad => fg(BAD),
-            Role::Surface => fg(TEXT).bg(self.colour(SURFACE)),
-            Role::Logo(at) => fg(LOGO[usize::from(at).min(LOGO.len() - 1)]),
+            Role::Text => fg(c.text).bg(self.colour(c.background)),
+            Role::Dim => fg(c.dim),
+            Role::Line => fg(c.line),
+            Role::Accent => fg(c.accent),
+            Role::AccentPill => pill(c.accent),
+            Role::Agent => fg(c.agent),
+            Role::AgentStrong if self.console => fg(c.agent),
+            Role::AgentStrong => fg(c.agent).add_modifier(Modifier::BOLD),
+            Role::AgentPill => pill(c.agent),
+            Role::Good => fg(c.good),
+            Role::Warn => fg(c.warn),
+            Role::WarnPill => pill(c.warn),
+            Role::Bad => fg(c.bad),
+            Role::Surface => fg(c.text).bg(self.colour(c.surface)),
+            Role::Logo(at) => fg(c.logo[usize::from(at).min(c.logo.len() - 1)]),
         }
     }
 
@@ -202,14 +195,17 @@ fn nearest(rgb: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maknae_client::ui::{LIGHT, PALETTES, PURPLE_GOLD};
 
     const TRUE: Look = Look {
         depth: Depth::True,
         console: false,
+        colours: PURPLE_GOLD,
     };
     const CONSOLE: Look = Look {
         depth: Depth::Indexed,
         console: true,
+        colours: PURPLE_GOLD,
     };
 
     const ROLES: [Role; 19] = [
@@ -250,7 +246,7 @@ mod tests {
     ];
 
     fn look(colorterm: Option<&str>, term: Option<&str>) -> Look {
-        Look::from_env(colorterm.map(OsStr::new), term.map(OsStr::new))
+        Look::from_env(colorterm.map(OsStr::new), term.map(OsStr::new), PURPLE_GOLD)
     }
 
     fn rgb(value: u32) -> Option<Color> {
@@ -293,7 +289,7 @@ mod tests {
         // f7cf5b is nearest (255, 215, 95): 16 + 36*5 + 6*4 + 1.
         let indexed = Look {
             depth: Depth::Indexed,
-            console: false,
+            ..TRUE
         };
         assert_eq!(indexed.style(Role::Accent).fg, Some(Color::Indexed(183)));
         assert_eq!(indexed.style(Role::Agent).fg, Some(Color::Indexed(221)));
@@ -410,6 +406,85 @@ mod tests {
                 (Some(Color::Reset), Some(Color::Reset))
             );
             assert_eq!(style.add_modifier, Modifier::REVERSED);
+        }
+    }
+
+    fn luminance(rgb: [u8; 3]) -> f64 {
+        let [r, g, b] = rgb.map(|c| {
+            let c = f64::from(c) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// The 256 colours move each colour, so they are measured as drawn.
+    #[test]
+    fn every_palette_can_still_be_read_and_told_apart_in_256_colours() {
+        for (name, colours) in PALETTES {
+            let look = Look {
+                depth: Depth::Indexed,
+                colours,
+                ..TRUE
+            };
+            let drawn = |colour: Option<Color>| match colour {
+                Some(Color::Indexed(index)) => palette(index),
+                other => panic!("{other:?}"),
+            };
+            let ink = |role| drawn(look.style(role).fg);
+            let (ground, surface) = (
+                drawn(look.style(Role::Text).bg),
+                drawn(look.style(Role::Surface).bg),
+            );
+            let words = [Role::Text, Role::Dim, Role::Accent];
+            let marks = [Role::Accent, Role::Agent, Role::Good, Role::Warn, Role::Bad];
+            for role in words.into_iter().chain(marks) {
+                let got = contrast(ink(role), ground);
+                assert!(got >= 4.5, "{name} {role:?}: {got}");
+            }
+            for role in words {
+                let got = contrast(ink(role), surface);
+                assert!(got >= 4.5, "{name} {role:?} on the bottom row: {got}");
+            }
+            for role in [Role::AccentPill, Role::AgentPill, Role::WarnPill] {
+                let got = contrast(ink(role), drawn(look.style(role).bg));
+                assert!(got >= 4.5, "{name} {role:?}: {got}");
+            }
+            for role in (0..6).map(Role::Logo).chain([Role::Line]) {
+                let got = contrast(ink(role), ground);
+                assert!(got >= 3.0, "{name} {role:?}: {got}");
+            }
+            for (i, a) in marks.into_iter().enumerate() {
+                for b in &marks[i + 1..] {
+                    assert_ne!(ink(a), ink(*b), "{name} {a:?} {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_palette_changes_every_role_and_never_the_banner() {
+        let light = Look {
+            colours: LIGHT,
+            ..TRUE
+        };
+        for role in ROLES {
+            assert_ne!(light.style(role), TRUE.style(role), "{role:?}");
+        }
+        for color in [
+            None,
+            Some(BannerColor::Green),
+            Some(BannerColor::Rgb(1, 2, 3)),
+        ] {
+            assert_eq!(light.banner(color), TRUE.banner(color), "{color:?}");
         }
     }
 }

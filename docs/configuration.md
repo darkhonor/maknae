@@ -221,13 +221,14 @@ The user side, `~/.maknae` (or `$MAKNAE_CONFIG_DIR`):
 ├── providers.yaml              # written by the user: the providers they use (§6.1.1)
 ├── sensitive.yaml              # optional, written by the user: paths of their own to protect (§2.5)
 ├── forges.yaml                 # optional, written by the user: git servers of their own to bind (§6.6.1)
+├── ui.yaml                     # optional, written by the user: the colours of their sessions (§2.13)
 ├── maknae-vault-token.cred     # Linux, systemd 256 or later: the `maknae login` token, a `systemd-creds --user` file
 └── maknae-vault-token          # Linux, older systemd: the same token in a 0600 file
 ```
 
 On macOS `maknae login` keeps the token in the default keychain instead (service `maknae-cli`, account `maknae-vault-token`), and neither token file exists (`crates/maknae-vault/src/token_record.rs`, `keychain_policy.rs`).
 
-**Sections versus standalone documents.** `maknae.yaml` and `config.d/*.yaml` contribute **registered sections** and are merged section-by-section by this loader. `authz.yaml`, `bindings.yaml`, `sensitive.yaml`, `tools.yaml`, `banner.yaml` and `egress-bounds.yaml` are **standalone documents with their own readers**: each is opened by path (`<config-dir>/authz.yaml`, `<config-dir>/bindings.yaml`, `<config-dir>/sensitive.yaml`, `<config-dir>/tools.yaml`, `<config-dir>/banner.yaml`, `<config-dir>/egress-bounds.yaml`), never merged, never shadowed, and putting any of them inside `config.d/` does not work. `providers.yaml`, the personal `sensitive.yaml` and the personal `forges.yaml` are likewise standalone documents, read by the CLI from its own directory.
+**Sections versus standalone documents.** `maknae.yaml` and `config.d/*.yaml` contribute **registered sections** and are merged section-by-section by this loader. `authz.yaml`, `bindings.yaml`, `sensitive.yaml`, `tools.yaml`, `banner.yaml` and `egress-bounds.yaml` are **standalone documents with their own readers**: each is opened by path (`<config-dir>/authz.yaml`, `<config-dir>/bindings.yaml`, `<config-dir>/sensitive.yaml`, `<config-dir>/tools.yaml`, `<config-dir>/banner.yaml`, `<config-dir>/egress-bounds.yaml`), never merged, never shadowed, and putting any of them inside `config.d/` does not work. `providers.yaml`, the personal `sensitive.yaml`, the personal `forges.yaml` and `ui.yaml` are likewise standalone documents, read by the CLI from its own directory.
 
 - **`maknae.yaml`** — the **base** file. Required: it is the deployment's anchor, the
   one file that must exist even if empty. A missing base is an error. An empty base is
@@ -257,7 +258,7 @@ path involved is checked: **no world/other permission bits at all** (`mode & 0o0
 | Path | Recommended modes | Rejected |
 |---|---|---|
 | `maknae.yaml`, `config.d/*.yaml` | `640`, `600`, root-owned | not owned by root, or group- or other-writable (e.g. `660`), or any world/other bit (e.g. `644`) |
-| `~/.maknae/providers.yaml`, `~/.maknae/sensitive.yaml`, `~/.maknae/forges.yaml` | `600`, `640`, the user's own | anything with a world/other bit — **`egress-bounds.yaml` is a root artifact that is `0644` by design (§6.1.3)** |
+| `~/.maknae/providers.yaml`, `~/.maknae/sensitive.yaml`, `~/.maknae/forges.yaml`, `~/.maknae/ui.yaml` | `600`, `640`, the user's own | anything with a world/other bit — **`egress-bounds.yaml` is a root artifact that is `0644` by design (§6.1.3)** |
 | `<config-dir>` | `750`, owned by root (`root:_maknae 0750` as packaged) | not owned by root, or group- or other-writable (e.g. `770`, `775`) |
 | `config.d/` | `750`, `700`, owned by root | not owned by root, or group- or other-writable (e.g. `770`, `775`) |
 
@@ -845,6 +846,22 @@ tls:
 The file must be a regular file owned by root and not writable by group or other. Every package installs it and first start writes it, so an absent file was removed, and is refused like any other: ``<path>: it does not exist; run `sudo maknae first-start`, which writes it again from the tls section of maknae.yaml``. First start does not need it, because it writes it. A file that is there must name all five: an empty file, a missing value, a file that cannot be read, any other key at either level, and a value of the wrong type refuse it. It holds no secret.
 
 Each process reads it once, at its own start: the CLI wherever it reaches the kernel or Vault (`maknae login` and `maknae enroll` included), each Agent Daemon, the Egress Daemon, the forward proxy, both tool runners and every launch helper, a person's and an agent's. Each installs `tls.external` for its connections to services outside Maknae and builds its connections to other components under `tls.internal`. A refused file stops that process from starting, and its refusal names the file and ends ``run `sudo maknae first-start`, which writes it again from the tls section of maknae.yaml``. `maknae first-start` and `maknae ca renew` do not read it: they install `tls.external` from the `tls` section they read. A change takes a restart of each process. `maknaed` reads the file at its start and installs `tls.external` for its connection to Vault, which it opens only when Vault is the internal CA. It builds its own connections under the `tls` section of `maknae.yaml`, and refuses to start on a file it refuses or one that does not hold that section's values (§6.10). `maknae status` prints the sides it started under as `external_at_start     ca=<ca> profile=<name> refuse_256_bit_curves=<true|false>` and `internal_at_start` likewise, or `not reported` from a kernel that does not report them.
+
+### 2.13 `ui.yaml` (#913)
+
+`~/.maknae/ui.yaml` says how your full-screen sessions look. It is optional, and you write it yourself:
+
+```yaml
+theme: light
+```
+
+| Key | Type | Required | Meaning |
+|---|---|---|---|
+| `theme` | string | no; without it `purple-gold` | The palette, by name: `purple-gold` (light text on a dark background) or `light` (dark text on a light background). |
+
+There is no setting for a single colour or for a width: a session uses the window's whole width. The operator's banner keeps its own colours under every palette ([2.7](#27-banneryaml-630)). A terminal that announces 24-bit colour (`COLORTERM` is `truecolor` or `24bit`) gets the palette's exact colours, and any other gets the nearest of the 256.
+
+The file is read once, when a full-screen session opens. A session without a terminal has no colours and does not read it. **A file that cannot be used never stops a session:** it opens in `purple-gold`, and its first line names the file and the reason, for example `~/.maknae/ui.yaml: no palette is named lilac; there are purple-gold and light. The colours are purple-gold.` That covers a name there is no palette for, any key but `theme`, YAML that does not parse, and a file other accounts can read (§2.2).
 
 ## 3. Sections and precedence
 
@@ -1875,6 +1892,7 @@ and `providers.yaml` is read by the CLI. One name below is not the config crate'
 | `maknae.yaml`, any `config.d/` member, `<config-dir>` or `config.d/` not root-owned, or group/other-writable: `<path> must be owned by root and not group- or world-writable, as must every maknae.yaml and config.d source and the directories that hold them` | `SourceNotRootOwned` |
 | `core.handling.policy` names a system the build does not carry: `core.handling.policy names a classification system this build does not carry: '<name>'` | `UnknownClassificationPolicy` |
 | `providers.yaml` (§6.1.1) malformed, or no entry selectable: `providers.yaml: <reason>` | `UserProviders` |
+| `ui.yaml` (§2.13): not a mapping, or a `theme` that is not 1 to 32 ASCII letters, digits and `-`. Reads `ui.yaml: <reason>`; any other key is `UnknownKey`. The session opens all the same, with the default palette and the reason as its first line | `InvalidUi` |
 | `sensitive.yaml` (§2.5), host or personal: a missing `sensitive:` key, a `schema_version` other than `1`, an entry that is not a quoted string, or an entry that is relative, uses `~name`, or has a `.` or `..` component. An unknown key reads `sensitive.yaml: unknown key '<key>' in 'sensitive.yaml'`, and every other cause `sensitive.yaml: <reason>`. A missing host file is `NotFound` and refuses start | `InvalidSensitive` |
 | `tools.yaml` (§2.8): a document that does not parse or is not a mapping, a `schema_version` other than `1`, a top-level key other than `schema_version`, `credential_classes` and `tools`, or a credential class named `none`. Reads `tools.yaml: <reason>`. A missing file is an empty catalog, and an entry that fails its own checks is disabled alone | `ToolsError` (`Invalid`, or `Config` wrapping the loader's error, such as `UnknownKey`) |
 | `audit.readers` not a list of strings, an entry outside `^[a-z_][a-z0-9_-]{0,30}[$]?$`, or a name listed twice (§6.3) | `InvalidAudit` |

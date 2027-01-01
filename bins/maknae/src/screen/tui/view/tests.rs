@@ -19,10 +19,12 @@ use zeroize::Zeroizing;
 const TRUE: Look = Look {
     depth: Depth::True,
     console: false,
+    colours: maknae_client::ui::PURPLE_GOLD,
 };
 const CONSOLE: Look = Look {
     depth: Depth::Indexed,
     console: true,
+    colours: maknae_client::ui::PURPLE_GOLD,
 };
 const STATES: [HeaderState; 6] = [
     HeaderState::LoginEnded,
@@ -3222,4 +3224,38 @@ fn a_cut_message_at_full_width_keeps_the_directory_and_the_binds_off_it() {
     let warn = TRUE.style(Role::WarnPill).bg.unwrap();
     assert_ne!(buf[(82, 9)].bg, warn, "{bottom:?}");
     assert_eq!(buf[(83, 9)].bg, warn, "{bottom:?}");
+}
+
+#[test]
+fn a_light_screen_has_no_cell_in_the_terminals_own_background() {
+    let light = Look {
+        colours: maknae_client::ui::LIGHT,
+        ..TRUE
+    };
+    let roles = [
+        Role::Text,
+        Role::Surface,
+        Role::AccentPill,
+        Role::AgentPill,
+        Role::WarnPill,
+    ];
+    let grounds = roles.map(|role| light.style(role).bg);
+    for (w, h) in [(40, 20), (80, 24), (200, 46)] {
+        let mut f = Fixture::said(light);
+        let text = "a✌b 라이트 \u{1f469}\u{200d}\u{1f4bb} c";
+        f.page.store.push_note(text).unwrap();
+        f.facts.directory = "길".repeat(200);
+        f.typed("✌ 라이트");
+        let mut listing = task_list(3);
+        listing.rows[0].text = "✌길".repeat(60);
+        f.listing = Some(listing);
+        let (buf, _) = f.draw(w, h);
+        assert!(buf.content.iter().any(|cell| cell.symbol() == "…"), "{w}");
+        for y in 0..h {
+            for x in 0..w {
+                let bg = Some(buf[(x, y)].bg);
+                assert!(grounds.contains(&bg), "{w}x{h} {x},{y}: {bg:?}");
+            }
+        }
+    }
 }

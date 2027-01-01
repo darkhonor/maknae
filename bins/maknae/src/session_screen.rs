@@ -11,8 +11,9 @@ use crate::stderr::errln;
 use crate::tasking::desk;
 use crate::tasking::text::{self, Words};
 use maknae_agent::hints::{choose, ChooseBound};
+use maknae_client::ui::{compile, Colours, UiSettings, PALETTES};
 use maknae_client::{Call, Conversation, Desk, Failure, Untrusted, Went, Who};
-use maknae_config::AgentId;
+use maknae_config::{AgentId, ConfigError};
 use maknae_loop::tasker::AgentRoster;
 use maknae_proto::BindingRequest;
 use std::path::Path;
@@ -194,12 +195,17 @@ pub(crate) async fn full_screen<T: Tasker, S: TokenSupply>(
     input_cap: usize,
     facts: Facts,
     enter: Enter,
+    skin: Skin,
 ) -> (End, Left) {
     let (ask_tx, ask_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::channel(4);
     let start = Instant::now();
     let mut conversation = Conversation::for_prompt_ceiling(maknae_config::PROMPT_MAX_CEILING);
     let (entries, undecided) = desk::roster(roster.entries, roster.undecided);
+    if let Some(note) = skin.note {
+        // Nothing is stored yet, so there is room.
+        let _ = conversation.push_note(&note);
+    }
     let desk = Desk::new(&entries, undecided, address);
     if let (Some(name), None) = (address, desk.addressed()) {
         errln!("{}", text::past_the_list(name));
@@ -211,6 +217,7 @@ pub(crate) async fn full_screen<T: Tasker, S: TokenSupply>(
     let look = Look::from_env(
         std::env::var_os("COLORTERM").as_deref(),
         std::env::var_os("TERM").as_deref(),
+        skin.colours,
     );
     let driver = match Driver::new(
         enter,
@@ -255,6 +262,36 @@ pub(crate) fn screen_end(result: Result<Exit, ScreenError>, stopped: bool) -> En
     }
 }
 
+/// The session's colours, and what to say when the person's settings could not be used.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Skin {
+    colours: Colours,
+    note: Option<String>,
+}
+
+/// Reads `ui.yaml` in `dir`. A file that cannot be used leaves the default and a note.
+pub(crate) fn skin(dir: &Path, home: Option<&str>) -> Skin {
+    let (settings, refused) = match maknae_config::load_ui(dir) {
+        Ok(file) => (UiSettings { theme: file.theme }, None),
+        Err(ConfigError::InvalidUi(why)) => (UiSettings::default(), Some(why)),
+        Err(e) => (UiSettings::default(), Some(e.to_string())),
+    };
+    let interface = compile(&settings);
+    let unknown = settings.theme.filter(|_| interface.unknown_theme());
+    let why = refused.or_else(|| {
+        let names = PALETTES.map(|(name, _)| name).join(" and ");
+        unknown.map(|theme| format!("no palette is named {theme}; there are {names}"))
+    });
+    let palette = interface.palette();
+    Skin {
+        colours: palette.colours,
+        note: why.map(|why| {
+            let file = crate::agent::shown(&dir.join(maknae_config::UI_FILE), home);
+            format!("{file}: {why}. The colours are {}.", palette.name)
+        }),
+    }
+}
+
 /// What the screen says of where the session runs: the working directory with
 /// the home as `~`, and the repositories a request sent now would ask to bind.
 pub(crate) fn facts(cwd: Option<&Path>, home: Option<&Path>, hints: &Hints) -> Facts {
@@ -283,8 +320,55 @@ pub(crate) fn facts(cwd: Option<&Path>, home: Option<&Path>, hints: &Hints) -> F
 }
 
 #[cfg(test)]
+pub(crate) mod testing {
+    #![allow(clippy::disallowed_methods)]
+    use super::{skin, Skin};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A home of its own, with `.maknae/ui.yaml` in it.
+    pub(crate) struct Home(PathBuf);
+
+    impl Home {
+        pub(crate) fn with_ui(yaml: &str) -> Home {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let home = std::env::temp_dir().join(format!(
+                "maknae-ui-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let dir = home.join(".maknae");
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(maknae_config::UI_FILE);
+            std::fs::write(&file, yaml).unwrap();
+            for (path, mode) in [(&dir, 0o700), (&file, 0o600)] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            Home(home)
+        }
+
+        pub(crate) fn skin(&self) -> Skin {
+            self.skin_at(self.0.to_str().unwrap())
+        }
+
+        pub(crate) fn skin_at(&self, home: &str) -> Skin {
+            skin(&self.0.join(".maknae"), Some(home))
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::testing::Home;
     use super::*;
+    use maknae_client::ui::{LIGHT, PURPLE_GOLD};
     use maknae_client::{Answer, Body, Notice, Op};
     use maknae_proto::{
         AgentEntry, AgentStanding, TaskCursor, TaskId, TaskRef, TaskState, TaskView,
@@ -457,5 +541,48 @@ mod tests {
         assert_eq!(screen.complete("@j"), Some("i".into()));
         assert_eq!(screen.complete("/ag"), Some("ents ".into()));
         assert_eq!(screen.complete("ho"), None);
+    }
+
+    #[test]
+    fn a_named_palette_is_worn_and_nothing_is_said() {
+        let worn = |colours| Skin {
+            colours,
+            note: None,
+        };
+        for (yaml, colours) in [
+            ("", PURPLE_GOLD),
+            ("theme: purple-gold\n", PURPLE_GOLD),
+            ("theme: light\n", LIGHT),
+        ] {
+            assert_eq!(Home::with_ui(yaml).skin(), worn(colours), "{yaml:?}");
+        }
+        let absent = skin(Path::new("/nonexistent/sentinel-913"), None);
+        assert_eq!(absent, worn(PURPLE_GOLD));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_used_wears_the_default_and_names_the_file_read() {
+        for (yaml, why) in [
+            (
+                "theme: sentinel-913\n",
+                "no palette is named sentinel-913; there are purple-gold and light",
+            ),
+            (
+                "theme: 7\n",
+                "'theme' must be the name of a palette: 1 to 32 ASCII letters, digits and '-'",
+            ),
+        ] {
+            let home = Home::with_ui(yaml);
+            let skin = home.skin();
+            assert_eq!(skin.colours, PURPLE_GOLD, "{yaml:?}");
+            let want = format!("~/.maknae/ui.yaml: {why}. The colours are purple-gold.");
+            assert_eq!(skin.note, Some(want));
+            let note = home.skin_at("/home/sentinel-913").note.unwrap();
+            assert!(note.starts_with('/'), "{note}");
+            assert!(note.contains("/.maknae/ui.yaml: "), "{note}");
+        }
+        let policy = Home::with_ui("theme: light\npolicy: {}\n").skin();
+        assert_eq!(policy.colours, PURPLE_GOLD);
+        assert!(policy.note.unwrap().contains("unknown key 'policy'"));
     }
 }

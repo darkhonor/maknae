@@ -1,7 +1,7 @@
 use super::measure::{first_unit, widest_char, Fill, Unit};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Position;
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use unicode_width::UnicodeWidthChar;
 
 /// Ends a row whose text did not all fit.
@@ -46,6 +46,7 @@ pub(crate) fn place_row(
         };
     }
     let mut row = Row {
+        ground: buf[(x, y)].bg,
         buf,
         x,
         y,
@@ -92,6 +93,8 @@ pub(super) fn unsure(symbol: &str) -> bool {
 
 struct Row<'b> {
     buf: &'b mut Buffer,
+    /// The background under the row, kept where its text leaves a cell empty.
+    ground: Color,
     x: u16,
     y: u16,
     style: Style,
@@ -115,15 +118,21 @@ impl Row<'_> {
             .set_symbol(unit.symbol)
             .set_style(self.style);
         for k in 1..unit.cols {
-            self.buf[(x + k, self.y)].reset();
+            self.clear(x + k, self.style.bg.unwrap_or(self.ground));
         }
         true
+    }
+
+    fn clear(&mut self, x: u16, background: Color) {
+        let cell = &mut self.buf[(x, self.y)];
+        cell.reset();
+        cell.bg = background;
     }
 
     /// Takes back the units after `room`, the last fill that [`CUT`] fits, then puts it.
     fn cut(mut self, room: Fill) -> Placed {
         for k in room.cols()..self.fill.cols() {
-            self.buf[(self.x + k, self.y)].reset();
+            self.clear(self.x + k, self.ground);
         }
         self.fill = room;
         let marked = self.put(&CUT_UNIT);
@@ -142,7 +151,7 @@ mod tests {
     use crate::screen::wrap::rows_for;
     use ratatui::buffer::{Cell, CellWidth};
     use ratatui::layout::Rect;
-    use ratatui::style::{Color, Modifier};
+    use ratatui::style::Modifier;
     use unicode_segmentation::UnicodeSegmentation;
 
     fn row(cols: u16) -> Buffer {
@@ -594,5 +603,22 @@ mod tests {
             }
         );
         assert_eq!(shown(&buf, 2), format!("      abc{CUT}"));
+    }
+
+    #[test]
+    fn a_cell_left_empty_keeps_the_ground_and_a_wide_unit_its_own_background() {
+        let ground = Style::new().bg(Color::Blue);
+        let pill = Style::new().fg(Color::White).bg(Color::Red);
+        let grounds = |text, style| {
+            let mut buf = row(6);
+            buf.set_style(buf.area, ground);
+            place_row(&mut buf, 0, 0, 5, text, style);
+            buf.content.iter().map(|cell| cell.bg).collect::<Vec<_>>()
+        };
+        use Color::{Blue, Red};
+        assert_eq!(grounds("길a", pill), [Red, Red, Red, Blue, Blue, Blue]);
+        assert_eq!(grounds("길a", Style::new()), [Blue; 6]);
+        // The cut takes the second wide unit back and marks its first column.
+        assert_eq!(grounds("a길길b", pill), [Red, Red, Red, Red, Blue, Blue]);
     }
 }

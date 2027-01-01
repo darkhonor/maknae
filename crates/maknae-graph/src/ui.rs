@@ -36,10 +36,15 @@ pub static SCHEMA: Schema = Schema {
     forbidden_targets: &[],
 };
 
-/// One set of colours, each `0xRRGGBB`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Palette {
     pub name: String,
+    pub colours: Colours,
+}
+
+/// Each `0xRRGGBB`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Colours {
     pub background: u32,
     pub surface: u32,
     pub text: u32,
@@ -59,8 +64,8 @@ pub struct Palette {
 
 const COLOURS: usize = 17;
 
-impl Palette {
-    fn colours(&self) -> [(&'static str, u32); COLOURS] {
+impl Colours {
+    fn named(self) -> [(&'static str, u32); COLOURS] {
         let [l0, l1, l2, l3, l4, l5] = self.logo;
         [
             ("background", self.background),
@@ -83,23 +88,22 @@ impl Palette {
         ]
     }
 
-    fn attrs(&self) -> Attrs {
-        self.colours()
+    fn attrs(self) -> Attrs {
+        self.named()
             .into_iter()
             .map(|(name, rgb)| (name.to_owned(), AttrValue::U64(rgb.into())))
             .collect()
     }
 
-    fn of(node: &NodeRecord) -> Option<Self> {
-        let colour = |name: &str| match node.attrs.get(name)? {
+    fn of(attrs: &Attrs) -> Option<Self> {
+        let colour = |name: &str| match attrs.get(name)? {
             AttrValue::U64(rgb) => u32::try_from(*rgb).ok().filter(|rgb| *rgb <= RGB_MAX),
             AttrValue::Str(_) => None,
         };
-        if node.attrs.len() != COLOURS {
+        if attrs.len() != COLOURS {
             return None;
         }
         Some(Self {
-            name: node.key.clone(),
             background: colour("background")?,
             surface: colour("surface")?,
             text: colour("text")?,
@@ -136,7 +140,13 @@ fn builder(palette: &Palette) -> GraphBuilder {
     };
     GraphBuilder::new(SPACE, REVISION)
         .node(node(1, INTERFACE, INTERFACE_KEY, "Interface", Attrs::new()))
-        .node(node(2, PALETTE, &palette.name, "Palette", palette.attrs()))
+        .node(node(
+            2,
+            PALETTE,
+            &palette.name,
+            "Palette",
+            palette.colours.attrs(),
+        ))
         .edge(EdgeRecord {
             id: EdgeId(1),
             space: SPACE,
@@ -179,7 +189,10 @@ pub fn palette(g: &Graph) -> Option<Palette> {
     let mut worn = g.out_edges(interface.id, WEARS);
     let palette = g.node(worn.next()?.to)?;
     match worn.next() {
-        None => Palette::of(palette),
+        None => Some(Palette {
+            name: palette.key.clone(),
+            colours: Colours::of(&palette.attrs)?,
+        }),
         Some(_) => None,
     }
 }
@@ -191,18 +204,20 @@ mod tests {
     fn sample() -> Palette {
         Palette {
             name: "sentinel-913".into(),
-            background: 1,
-            surface: 2,
-            text: 3,
-            dim: 4,
-            line: 5,
-            accent: 6,
-            agent: 7,
-            good: 8,
-            warn: 9,
-            bad: 10,
-            pill_text: 11,
-            logo: [12, 13, 14, 15, 16, RGB_MAX],
+            colours: Colours {
+                background: 1,
+                surface: 2,
+                text: 3,
+                dim: 4,
+                line: 5,
+                accent: 6,
+                agent: 7,
+                good: 8,
+                warn: 9,
+                bad: 10,
+                pill_text: 11,
+                logo: [12, 13, 14, 15, 16, RGB_MAX],
+            },
         }
     }
 
@@ -237,7 +252,7 @@ mod tests {
     fn one_palette_has_one_encoding_and_another_a_different_one() {
         assert_eq!(encode(&sample()).unwrap(), encode(&sample()).unwrap());
         let mut other = sample();
-        other.bad += 1;
+        other.colours.bad += 1;
         assert_ne!(encode(&sample()).unwrap(), encode(&other).unwrap());
     }
 
@@ -274,7 +289,7 @@ mod tests {
             label: label.into(),
             provenance: PROVENANCE,
             revision: REVISION,
-            attrs: sample().attrs(),
+            attrs: sample().colours.attrs(),
         };
         let wears_it = EdgeRecord {
             id: EdgeId(2),
