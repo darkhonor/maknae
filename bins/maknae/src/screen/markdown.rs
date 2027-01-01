@@ -2132,6 +2132,7 @@ mod tests {
                 "**strong** and *em* and `code`",
                 &["{b:strong} and {i:em} and {ck:code}"],
             ),
+            ("_em_ and __strong__", &["{i:em} and {b:strong}"]),
             ("> quoted", &["{l:▎ }{d:quoted}"]),
             ("- a\n  - b\n- c", &["• a", "  • b", "• c"]),
             ("- a\n\n> q", &["• a", "", "{l:▎ }{d:q}"]),
@@ -2145,6 +2146,7 @@ mod tests {
             ("a  \nb", &["a", "b"]),
             ("a\\\nb", &["a", "b"]),
             ("```rust\nfn x() {}\n```", &["{d:rust}", "▒fn x() {}"]),
+            ("```\nx\n```\n\n~~~\ny\n~~~", &["▒x", "", "▒y"]),
             (
                 "```diff\n+add\n-del\n ctx\n```",
                 &["{d:diff}", "▒{+:+add}", "▒{-:-del}", "▒ ctx"],
@@ -2209,6 +2211,10 @@ mod tests {
             ("a \u{b}\u{c}\n\nb", &["\u{b}\u{c}"]),
             ("#\n\ntext", &["#"]),
             ("[a](x\\_y)", &["[a](x\\_y)"]),
+            (
+                "[![i](p)](x\\_y) and [b](c)",
+                &["[![i](p)](x\\_y) and b <c>"],
+            ),
             ("`a\nb`", &["`a b`"]),
             ("Title\n=====", &["Title"]),
         ] {
@@ -2220,6 +2226,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_text_reaching_past_the_source_is_not_a_slice_of_it() {
+        let buffer = "abcdef";
+        let source = &buffer[..4];
+        assert_eq!(super::offset_in(source, &buffer[1..4]), Some(1));
+        assert_eq!(super::offset_in(source, &buffer[4..4]), Some(4));
+        assert_eq!(super::offset_in(source, &buffer[3..6]), None);
+        assert_eq!(super::offset_in(&buffer[2..], &buffer[..3]), None);
     }
 
     #[test]
@@ -2743,6 +2759,10 @@ mod tests {
         let (len, amps) = (src.len(), src.matches('&').count());
         let limits = Limits::of(len);
         assert!(layout.bytes() <= limits.layout + 8 * amps, "{src:?}");
+        let held = layout.lines.len() * size_of::<Line>()
+            + layout.pieces.len() * size_of::<Piece>()
+            + layout.decoded.capacity();
+        assert!(layout.bytes() >= held, "{src:?}");
         assert_eq!(layout.decoded.capacity(), 8 * amps);
         let (mut text, mut at) = (0, 0);
         for line in layout.lines() {
