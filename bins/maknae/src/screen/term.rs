@@ -540,6 +540,43 @@ mod tests {
     use nix::sys::termios::{tcgetattr, InputFlags, LocalFlags, OutputFlags};
     use std::sync::{Arc, Mutex};
 
+    /// Two writes at once would break each other's sequences.
+    #[test]
+    fn a_late_palette_is_taken_back_after_the_panics_restore_or_a_bounded_wait() {
+        let quiet = PollTimeout::from(50u16);
+        for hook_ends in [true, false] {
+            let (read, write) = nix::unistd::pipe().unwrap();
+            let status = Arc::new(Status::default());
+            status.loaded.store(true, Ordering::SeqCst);
+            status.panicked.store(true, Ordering::SeqCst);
+            let begun = Instant::now();
+            let late = Arc::clone(&status);
+            let writer = std::thread::spawn(move || late.undo_late(&write));
+            let mut fds = [PollFd::new(read.as_fd(), PollFlags::POLLIN)];
+            assert_eq!(poll(&mut fds, quiet), Ok(0), "written over the restore");
+            status.restored.store(hook_ends, Ordering::SeqCst);
+            writer.join().unwrap();
+            assert_eq!(begun.elapsed() < 2 * LEAVE_WAIT, hook_ends);
+            let mut sent = [0; 64];
+            let n = nix::unistd::read(&read, &mut sent).unwrap();
+            assert_eq!(sent[..n], [UNLOAD, LEAVE].concat());
+        }
+    }
+
+    #[test]
+    fn nothing_is_taken_back_without_a_panic_or_a_palette() {
+        for (loaded, panicked) in [(true, false), (false, true)] {
+            let (read, write) = nix::unistd::pipe().unwrap();
+            let status = Status::default();
+            status.loaded.store(loaded, Ordering::SeqCst);
+            status.panicked.store(panicked, Ordering::SeqCst);
+            status.restored.store(true, Ordering::SeqCst);
+            status.undo_late(&write);
+            drop(write);
+            assert_eq!(nix::unistd::read(&read, &mut [0; 8]), Ok(0));
+        }
+    }
+
     #[test]
     fn entering_and_dropping_restores_the_exact_termios_and_modes() {
         let _one = one_session();
