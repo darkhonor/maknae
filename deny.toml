@@ -34,6 +34,8 @@ deny = [
   { name = "ratatui", wrappers = ["maknae"] },
   { name = "ratatui-core", wrappers = ["maknae", "ratatui", "ratatui-widgets"] },
   { name = "ratatui-widgets", wrappers = ["ratatui"] },
+  # The Markdown parser for reports stays in the session that formats them (#888).
+  { name = "pulldown-cmark", wrappers = ["maknae"] },
   # The screen's widths and cuts are Ratatui's only while both link one copy of each (#886).
   { name = "unicode-width", deny-multiple-versions = true },
   { name = "unicode-segmentation", deny-multiple-versions = true },
@@ -53,6 +55,11 @@ deny = ["aws_lc_rs", "aws-lc-rs", "fips", "ring"]
 [[bans.features]]
 crate = "rustls-webpki"
 deny = ["aws-lc-rs", "aws-lc-rs-fips", "ring"]
+
+# `simd` lifts pulldown-cmark's `forbid(unsafe_code)`; the HTML writer, `getopts` and the test generator are not used (#888).
+[[bans.features]]
+crate = "pulldown-cmark"
+deny = ["simd", "html", "getopts", "gen-tests"]
 
 [licenses]
 # OpenSSL: AWS-LC (aws-lc-fips-sys).

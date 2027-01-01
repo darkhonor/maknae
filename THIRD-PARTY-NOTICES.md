@@ -187,6 +187,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | powerfmt | 0.2.0 | MIT OR Apache-2.0 |
 | prettyplease | 0.3.0 | MIT OR Apache-2.0 |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
+| pulldown-cmark | 0.13.6 | MIT |
 | quote | 1.0.47 | MIT OR Apache-2.0 |
 | ratatui | 0.30.2 | MIT |
 | ratatui-core | 0.1.2 | MIT |
@@ -255,6 +256,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | tracing-attributes | 0.1.31 | MIT |
 | tracing-core | 0.1.36 | MIT |
 | try-lock | 0.2.5 | MIT |
+| unicase | 2.10.0 | MIT OR Apache-2.0 |
 | unicode-ident | 1.0.24 | MIT OR Apache-2.0 OR Unicode-3.0 |
 | unicode-segmentation | 1.14.0 | MIT OR Apache-2.0 |
 | unicode-truncate | 2.0.1 | MIT OR Apache-2.0 |

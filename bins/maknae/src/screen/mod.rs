@@ -1,10 +1,11 @@
 //! The session screen (#630), over `maknae-client`'s conversation: key decoding,
-//! the line editor, rows and which of them were drawn, escaping, wrapping, the
+//! the line editor, reports as Markdown, rows and which of them were drawn, escaping, wrapping, the
 //! viewport, the Ratatui screen and the terminal driver, with the plain-line
 //! reader and writer for a session without a terminal.
 pub(crate) mod editor;
 pub(crate) mod escape;
 pub(crate) mod keys;
+pub(crate) mod markdown;
 pub(crate) mod plain;
 pub(crate) mod rows;
 pub(crate) mod run;
