@@ -2649,6 +2649,7 @@ mod tests {
 
     #[test]
     fn a_report_past_a_bound_is_not_formatted() {
+        assert_eq!(layout_bytes_max(1_000), 52_096);
         assert!(layout(&"a".repeat(FORMAT_SOURCE_MAX), SHOWN).is_some());
         assert!(layout(&"a".repeat(FORMAT_SOURCE_MAX + 1), SHOWN).is_none());
 

@@ -458,8 +458,8 @@ impl<'p> Text<'p> {
             };
             let cols = width.saturating_sub(layout.prefix_cols(line));
             let pieces = layout.text(line);
-            let own =
-                line.at as usize..lines.get(i + 1).map_or(usize::MAX, |next| next.at as usize);
+            let next = lines[i + 1..].iter().find(|next| next.at > line.at);
+            let own = line.at as usize..next.map_or(usize::MAX, |next| next.at as usize);
             let mut passed = start.piece as usize;
             let mut place = |r: &Row| {
                 let at = r.from.piece as usize;
@@ -2835,6 +2835,9 @@ mod tests {
         let above = format!("{definition}\n{refs}");
         let entities = "&#54620;&#44544; ".repeat(90);
         let decoded = "&#54620;&#44544;&#32;".repeat(90);
+        let words = "some words on the line that opens a fence ".repeat(12);
+        let cut_short = format!("before\n\n```{words}");
+        let empty_fence = format!("> ~~~ {words}\n> ~~~\nafter\n");
         let mut page = formatted_page();
         let mut moved = Vec::new();
         for (case, (md, widths)) in [
@@ -2842,6 +2845,8 @@ mod tests {
             (&inline, &[76, 100]),
             (&entities, &[40]),
             (&decoded, &[40]),
+            (&cut_short, &[40]),
+            (&empty_fence, &[40]),
         ]
         .into_iter()
         .enumerate()
