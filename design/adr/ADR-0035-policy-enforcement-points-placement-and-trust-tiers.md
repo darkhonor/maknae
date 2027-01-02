@@ -7,6 +7,7 @@
 - **Amends:** [ADR-0005](ADR-0005-enforcement-locus-tcb-boundary.md) (the MVP collapse of the PDP and the sole PEP into one process); [ADR-0006](ADR-0006-client-authentication-model.md) decision 10 (the front ends' role)
 - **Amended:** 2026-11-25 by [#674](https://github.com/darkhonor/maknae/issues/674) PR 3a: the forward class is built as a tool-call-only discharge. See the banner at decision 3.
 - **Amended:** 2026-11-27 by maintainer ruling ([#481](https://github.com/darkhonor/maknae/issues/481)): the launch helper joins the tiers as a launch PEP, with its claim stated per platform; the `MaknaeRuntimeClass`. See the amendment after decision 2's table.
+- **Amended:** 2027-01-02 by maintainer ruling ([#942](https://github.com/darkhonor/maknae/issues/942), [ADR-0044](ADR-0044-component-policy-graphs.md)): during an outage of `maknaed` the proxy may repeat a connection it was already told to admit. See the amendment in decision 5.
 
 ## Context
 
@@ -56,6 +57,8 @@ During the design session an identity scheme was proposed: a hash built into eac
    The guarantee is stated per platform. No document may claim the strongest row's property for a platform that has only a weaker one.
 
 5. **Every connection is decided.** A network PEP asks `maknaed` about each connection it carries; for `maknae-proxy` that is each `CONNECT` tunnel. Pushing a per-invocation grant to the proxy, so it could decide connections on its own, was considered and rejected: it is a cache of a decision, and [#147](https://github.com/darkhonor/maknae/issues/147) ruling 1 requires egress to be evaluated at every request. The connection's data never passes through the kernel; only the decision does.
+
+   **Amended 2027-01-02 ([#942](https://github.com/darkhonor/maknae/issues/942), [ADR-0044](ADR-0044-component-policy-graphs.md) decision 5, maintainer ruling): one exception, not built yet.** While `maknaed` is down, for at most 90 seconds after the control connection last confirmed the policy, the proxy may repeat a connection `maknaed` already admitted: the same tool, connecting uid, host, port and method, unless a stop it holds covers the work. It records each one before it opens it, and closes it when the 90 seconds end unless `maknaed` has returned and accepted the record. A new destination still waits for `maknaed`, so a grant the proxy could decide new connections from stays rejected, for the reason above. While `maknaed` answers, every connection is decided by it, as this decision says.
 
 6. **The PEP is wherever the resource is.** A front end on another host is a PEP there, identified by its workload certificate. On Kubernetes, admission control is a PEP that a front end cannot bypass, and the runtime is another. This placement rule is the same on one host, across hosts and in a cluster; only the tier changes.
 
