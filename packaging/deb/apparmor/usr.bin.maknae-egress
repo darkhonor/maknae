@@ -19,9 +19,9 @@ profile maknae-egress /usr/bin/maknae-egress {
   /usr/bin/maknae-egress                 mr,
 
   # The deputy's operating bounds, and NOTHING else under /etc/maknae. It reads
-  # no policy, no provider registry and no identity map: the kernel decided all
-  # of that long before a frame reached this process. Contrast maknaed, which
-  # needs `/etc/maknae/** r` — the narrower grant here is the point.
+  # no policy file: its policy graph comes from maknaed over the control
+  # connection (ADR-0044). Contrast maknaed, which needs `/etc/maknae/** r` —
+  # the narrower grant here is the point.
   /etc/maknae/                           r,
   /etc/maknae/egress-bounds.yaml         r,
   /etc/maknae-external/                  r,

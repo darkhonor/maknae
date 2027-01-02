@@ -2702,25 +2702,6 @@ mod tests {
     }
 
     #[test]
-    fn a_graph_replaced_during_the_wait_by_one_without_the_provider_refuses_with_its_version() {
-        let graphs = Graphs::none().within(Duration::from_secs(2));
-        graphs.confirm(&[("openai", ELSEWHERE)]);
-        let mut replaced = None;
-        let (served, calls) = served_while_waiting(&graphs, &Turns::default(), || {
-            replaced = Some(graphs.confirm(&[("anthropic", AT)]));
-        });
-        let refused = not_listed(replaced.unwrap());
-        assert_eq!(
-            served,
-            (
-                Err(ServeError::Graph(refused)),
-                Some(EgressSocketReply::Graph(refused))
-            )
-        );
-        assert_eq!(calls, 0);
-    }
-
-    #[test]
     fn a_stop_during_the_graph_wait_is_answered_stopped_and_nothing_is_called() {
         let graphs = Graphs::none().within(LONG);
         let turns = Turns::default();

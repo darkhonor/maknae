@@ -7,11 +7,8 @@
 //! What is re-checked here and what is not: the key path is held inside
 //! `user_prefix` or `agent_prefix`, defence in depth that names a kernel bug (the binding bound is
 //! the unsealed wrapping token's creation-path check, which the seal's AAD also
-//! binds); the endpoint's
-//! scheme and host are NOT re-checked — that decision is the kernel's, the
-//! PDP, over root-owned configuration (`maknae-config`'s
-//! `endpoint_is_acceptable`: HTTPS anywhere, HTTP to loopback only), and the
-//! deputy originates nothing (ADR-0023 decision 3).
+//! binds). The provider's name and endpoint must equal an entry of the Egress Daemon's policy graph
+//! (ADR-0044). The endpoint's scheme is the kernel's check (`endpoint_is_acceptable`).
 
 use crate::unseal::{open_request, OpenRequest, DESTINATION_PREFIX};
 use maknae_config::EgressBounds;

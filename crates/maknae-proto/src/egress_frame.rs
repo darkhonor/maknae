@@ -1,9 +1,8 @@
 //! The `maknaed` ↔ `maknae-egress` socket frames (#240a).
 //!
 //! The kernel resolves `provider:<name>` and puts the RESOLVED record on the
-//! frame (#240a D1): egress parses no provider registry and therefore cannot
-//! drift from the kernel's view of it. One parser, one source of truth — the
-//! failure that created `maknae-io` was each site re-implementing the checks.
+//! frame (#240a D1). Egress parses no provider configuration: the list it checks
+//! the frame against is the policy graph the kernel signs for it (ADR-0044).
 //!
 //! `destination` rides on EVERY request and is never process-global (#240a
 //! I1). The kernel already computes it per request, and per-request selection
