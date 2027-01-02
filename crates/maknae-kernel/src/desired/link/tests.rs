@@ -7,10 +7,13 @@ use crate::enrollment::{EnrollmentView, FixedEnrollment};
 use crate::launch_order::{HelperTarget, LaunchError, LaunchTarget, RunnerTarget};
 use crate::task::{CutCause, NewCut, StopFacts};
 
+use crate::desired::graphs::Built;
 use maknae_config::AgentId;
-use maknae_proto::desired::{CrlPart, CRL_PART_MAX};
+use maknae_proto::desired::{CrlPart, GraphReport, GraphVersion, CRL_PART_MAX};
 use maknae_proto::desired::{TaskRun, CONTROL_MISSED_MAX};
 use maknae_proto::{TaskClose, TaskId};
+use maknae_vault::graph_sig::{check_graph, SignedGraph};
+use maknae_vault::test_pki::{TestCa, TRUST_DOMAIN};
 use maknae_vault::Audience;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, DuplexStream};
@@ -835,6 +838,328 @@ async fn a_graph_report_leaves_the_session_open() {
     write_framed(&mut m.io, &report).await.unwrap();
     m.beat().await;
     m.beat().await;
+}
+
+const KEY: maknae_crypto::plane_key::PlaneKey = maknae_crypto::plane_key::PlaneKey::MlDsa87;
+
+/// `name`'s graph at policy `n`, whose endpoint alone is `len` bytes long.
+fn graph_named(name: &str, n: u8, len: usize) -> Built {
+    Built::of(
+        maknae_graph::component::encode(&maknae_graph::component::ComponentGraph {
+            component: name.into(),
+            host: TRUST_DOMAIN.into(),
+            policy: [n; 48],
+            providers: vec![maknae_graph::component::Provider {
+                name: "openai".into(),
+                endpoint: format!("https://api.example.test/{}", "a".repeat(len)),
+            }],
+            tools: Vec::new(),
+        })
+        .unwrap(),
+    )
+}
+
+/// Egress's graph at policy `n`, three parts or more once signed.
+fn egress_graph(n: u8) -> Built {
+    graph_named("maknae-egress", n, 10_000)
+}
+
+/// The kernel's identity as the links sign with it, which the test may replace.
+struct Signer {
+    ca: TestCa,
+    slot: Arc<Mutex<Option<maknae_vault::PlaneIdentity>>>,
+}
+
+impl Signer {
+    fn over(k: &Kit) -> Signer {
+        let ca = TestCa::new(KEY);
+        let slot = Arc::new(Mutex::new(Some(ca.kernel(KEY, None))));
+        let held = Arc::clone(&slot);
+        k.desired
+            .graphs()
+            .sign_with(Arc::new(move || held.lock().unwrap().clone()));
+        Signer { ca, slot }
+    }
+
+    fn renew(&self) -> maknae_vault::PlaneIdentity {
+        let identity = self.ca.kernel(KEY, None);
+        *self.slot.lock().unwrap() = Some(identity.clone());
+        identity
+    }
+
+    /// The whole as `component` checks it.
+    fn checked(&self, whole: &[u8], component: &str) -> SignedGraph {
+        let signed = SignedGraph::from_wire(whole).unwrap();
+        check_graph(
+            &self.ca.trust(),
+            TRUST_DOMAIN,
+            component,
+            &signed,
+            maknae_io::now_since_epoch().unwrap(),
+        )
+        .unwrap();
+        signed
+    }
+}
+
+fn named(graph: Option<GraphVersion>) -> StandingDown {
+    StandingDown::Beat {
+        epoch: EPOCH,
+        generation: 0,
+        graph,
+    }
+}
+
+impl Member {
+    async fn graph_part(&mut self) -> CrlPart {
+        match self.down().await {
+            StandingDown::GraphPart(part) => part,
+            other => panic!("{other:?} where a graph part was due"),
+        }
+    }
+
+    /// Graph parts from `first` on, to the last, put back together.
+    async fn rest_of_graph(&mut self, first: CrlPart) -> Vec<u8> {
+        let mut part = first;
+        let mut whole = Vec::new();
+        loop {
+            whole.extend_from_slice(&part.bytes.0);
+            if part.last {
+                return whole;
+            }
+            let next = self.graph_part().await;
+            assert_eq!(next.index, part.index + 1);
+            part = next;
+        }
+    }
+
+    /// The next graph part, past beats only.
+    async fn next_graph_part(&mut self) -> CrlPart {
+        loop {
+            match self.down().await {
+                StandingDown::GraphPart(part) => return part,
+                StandingDown::Beat { .. } => {}
+                other => panic!("{other:?} where a beat or a graph part was due"),
+            }
+        }
+    }
+
+    async fn report(&mut self, received: Option<GraphVersion>, applied: Option<GraphVersion>) {
+        let up = StandingUp::Graph(GraphReport { received, applied });
+        write_framed(&mut self.io, &up).await.unwrap();
+    }
+
+    /// Only beats until `until`.
+    async fn only_beats_until(&mut self, until: Instant) {
+        while Instant::now() < until {
+            match self.down().await {
+                StandingDown::Beat { .. } => {}
+                other => panic!("{other:?} where only beats were due"),
+            }
+        }
+    }
+}
+
+/// Egress linked over a pipe of `buf` bytes, wanting `built`, and read to its state.
+async fn egress_wanting(buf: usize, built: Built) -> (Kit, Signer, Member) {
+    let (dial, mut rx) = Dial::sized(buf);
+    let k = kit(&[(Component::Egress, dial)]);
+    let signer = Signer::over(&k);
+    k.desired.graphs().publish(&Component::Egress, Some(built));
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(m.state().await.generation, 0);
+    (k, signer, m)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_names_the_version_at_once_then_sends_the_graph_in_parts() {
+    let built = egress_graph(1);
+    let v = built.version;
+    let (_k, signer, mut m) = egress_wanting(1 << 16, built).await;
+    let at = Instant::now();
+    assert_eq!(m.down().await, named(Some(v)));
+    assert_eq!(Instant::now(), at, "named at once, not at the next beat");
+    let first = m.graph_part().await;
+    assert_eq!((first.index, first.last), (0, false));
+    let whole = m.rest_of_graph(first).await;
+    let signed = signer.checked(&whole, "maknae-egress");
+    assert_eq!(GraphVersion::from(signed.version()), v);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_published_while_a_graph_is_being_sent_goes_out_before_the_next_part() {
+    let built = egress_graph(1);
+    let v = built.version;
+    let (k, signer, mut m) = egress_wanting(64, built).await;
+    assert_eq!(m.down().await, named(Some(v)));
+    let StandingDown::GraphPart(first) = m.down_split(|| k.site()).await else {
+        panic!("part 0 was due");
+    };
+    assert_eq!(first.index, 0);
+    let s = m.state().await;
+    assert_eq!(
+        s.stopped,
+        vec![Resource::Site],
+        "the stop goes before the next part"
+    );
+    let next = m.graph_part().await;
+    assert_eq!(next.index, 1, "the graph goes on where it was");
+    assert!(!next.last, "three parts or more");
+    let mut whole = first.bytes.0.to_vec();
+    whole.extend(m.rest_of_graph(next).await);
+    signer.checked(&whole, "maknae-egress");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_graph_built_while_another_is_being_sent_is_named_at_once_and_starts_at_part_0() {
+    let (older, newer) = (egress_graph(1), egress_graph(2));
+    let (v1, v2) = (older.version, newer.version);
+    let (k, signer, mut m) = egress_wanting(64, older).await;
+    assert_eq!(m.down().await, named(Some(v1)));
+    let graphs = Arc::clone(k.desired.graphs());
+    let mut newer = Some(newer);
+    let StandingDown::GraphPart(first) = m
+        .down_split(|| graphs.publish(&Component::Egress, newer.take()))
+        .await
+    else {
+        panic!("part 0 was due");
+    };
+    assert_eq!(first.index, 0);
+    assert_eq!(
+        m.down().await,
+        named(Some(v2)),
+        "the newer graph is named at once"
+    );
+    let restart = m.graph_part().await;
+    assert_eq!(restart.index, 0, "the newer graph starts at part 0");
+    let whole = m.rest_of_graph(restart).await;
+    let signed = signer.checked(&whole, "maknae-egress");
+    assert_eq!(GraphVersion::from(signed.version()), v2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_beat_names_the_version_and_none_when_no_graph_can_be_built() {
+    let built = egress_graph(1);
+    let v = built.version;
+    let (k, _signer, mut m) = egress_wanting(1 << 16, built).await;
+    let at = Instant::now();
+    assert_eq!(m.down().await, named(Some(v)));
+    let first = m.graph_part().await;
+    m.rest_of_graph(first).await;
+    m.report(Some(v), Some(v)).await;
+    assert_eq!(m.down().await, named(Some(v)));
+    assert_eq!(Instant::now(), at + CONTROL_POLL_EVERY);
+    k.desired.graphs().publish(&Component::Egress, None);
+    let at = Instant::now();
+    assert_eq!(m.down().await, named(None));
+    assert_eq!(
+        Instant::now(),
+        at,
+        "a graph that cannot be built is unnamed at once"
+    );
+    assert_eq!(m.down().await, named(None));
+    assert_eq!(m.down().await, named(None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_whose_report_does_not_match_is_sent_the_graph_again_after_5_then_10_seconds() {
+    let built = egress_graph(1);
+    let v = built.version;
+    let (_k, signer, mut m) = egress_wanting(1 << 16, built).await;
+    assert_eq!(m.down().await, named(Some(v)));
+    let first = m.graph_part().await;
+    let once = m.rest_of_graph(first).await;
+    let sent = Instant::now();
+    let again = m.next_graph_part().await;
+    assert_eq!(again.index, 0);
+    assert_eq!(Instant::now(), sent + Duration::from_secs(5));
+    let twice = m.rest_of_graph(again).await;
+    let sent = Instant::now();
+    let third = m.next_graph_part().await;
+    assert_eq!(third.index, 0);
+    assert_eq!(Instant::now(), sent + Duration::from_secs(10));
+    assert_eq!(once, twice, "the same leaf's signature is sent again");
+    signer.checked(&twice, "maknae-egress");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_matching_report_ends_the_resends() {
+    let built = egress_graph(1);
+    let v = built.version;
+    let (_k, _signer, mut m) = egress_wanting(256, built).await;
+    assert_eq!(m.down().await, named(Some(v)));
+    assert_eq!(m.graph_part().await.index, 0);
+    m.report(Some(v), Some(v)).await;
+    let in_flight = m.graph_part().await;
+    assert_eq!(in_flight.index, 1);
+    assert!(!in_flight.last, "parts were still owed");
+    m.only_beats_until(Instant::now() + Duration::from_secs(300))
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_graph_is_signed_with_the_identity_held_when_it_is_sent() {
+    let built = egress_graph(1);
+    let v = built.version;
+    let (_k, signer, mut m) = egress_wanting(1 << 16, built).await;
+    assert_eq!(m.down().await, named(Some(v)));
+    let first = m.graph_part().await;
+    let once = signer.checked(&m.rest_of_graph(first).await, "maknae-egress");
+    let renewed = signer.renew();
+    let again = m.next_graph_part().await;
+    let twice = signer.checked(&m.rest_of_graph(again).await, "maknae-egress");
+    assert_eq!(
+        twice.signature.leaf.0.as_slice(),
+        maknae_vault::test_pki::identity_leaf_der(&renewed).as_slice()
+    );
+    assert_ne!(twice.signature.leaf, once.signature.leaf);
+    assert_eq!(twice.version(), once.version());
+    m.report(Some(v), Some(v)).await;
+    signer.renew();
+    m.only_beats_until(Instant::now() + Duration::from_secs(300))
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_no_identity_held_nothing_is_sent_and_the_send_is_tried_again() {
+    let (dial, mut rx) = Dial::new();
+    let k = kit(&[(Component::Egress, dial)]);
+    let built = egress_graph(1);
+    let v = built.version;
+    k.desired.graphs().publish(&Component::Egress, Some(built));
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    let at = Instant::now();
+    m.state().await;
+    assert_eq!(m.down().await, named(Some(v)));
+    m.only_beats_until(at + Duration::from_secs(10)).await;
+    let signer = Signer::over(&k);
+    let first = m.next_graph_part().await;
+    assert_eq!(first.index, 0);
+    assert_eq!(
+        Instant::now(),
+        at + Duration::from_secs(15),
+        "at the next retry"
+    );
+    signer.checked(&m.rest_of_graph(first).await, "maknae-egress");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_part_goes_before_a_graph_part() {
+    let der = listing(0, 600);
+    let built = egress_graph(1);
+    let v = built.version;
+    let (k, _signer, mut m) = egress_wanting(64, built).await;
+    assert_eq!(m.down().await, named(Some(v)));
+    let StandingDown::GraphPart(first) = m.down_split(|| k.crl.install(&der).unwrap()).await else {
+        panic!("graph part 0 was due");
+    };
+    assert_eq!(first.index, 0);
+    let list = m.part().await;
+    assert_eq!(list.index, 0);
+    assert_eq!(m.rest_of_list(list).await, der);
+    assert_eq!(m.graph_part().await.index, 1);
 }
 
 #[tokio::test(start_paused = true)]

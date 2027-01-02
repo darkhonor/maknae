@@ -20,6 +20,7 @@ use crate::task_store::StoreError;
 
 #[cfg(any(test, feature = "test-support"))]
 mod for_test;
+pub(crate) mod graphs;
 pub(crate) mod guard;
 pub(crate) mod link;
 pub(crate) mod notice;
@@ -792,6 +793,7 @@ pub struct Desired {
     /// Rung when an opening is marked recorded.
     marked: tokio::sync::Notify,
     status: Arc<Status>,
+    graphs: Arc<graphs::Graphs>,
     site: std::sync::atomic::AtomicBool,
 }
 
@@ -874,6 +876,7 @@ impl Desired {
             asked: tokio::sync::Notify::new(),
             marked: tokio::sync::Notify::new(),
             status: Arc::default(),
+            graphs: Arc::default(),
             site: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -1481,6 +1484,10 @@ impl Desired {
 
     pub fn status(&self) -> &Arc<Status> {
         &self.status
+    }
+
+    pub(crate) fn graphs(&self) -> &Arc<graphs::Graphs> {
+        &self.graphs
     }
 
     /// What a request from `agent` other than its poll, on a connection opened at `opened`,

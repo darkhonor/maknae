@@ -10564,7 +10564,11 @@ where
     }
 
     /// The board installs and marks in one hold of its memory lock (ADR-0040 decision 3).
-    fn install_and_reconcile(&self, snapshot: Option<Arc<maknae_authz_basic::snapshot::Snapshot>>) {
+    fn install_and_reconcile(
+        &self,
+        snapshot: Option<Arc<maknae_authz_basic::snapshot::Snapshot>>,
+        runs: Option<&maknae_config::BaselineSections>,
+    ) {
         let view = crate::enrollment::SnapshotEnrollment(Arc::clone(&self.authorizer));
         match snapshot {
             Some(snapshot) => {
@@ -10585,6 +10589,9 @@ where
         );
         self.links.follow();
         self.revocation.revoke_departed(&view);
+        self.desired
+            .graphs()
+            .accepted(self.authorizer.policy_read(), runs.cloned());
     }
 
     /// Records and performs the closes `install_and_reconcile` marked, in a session of its
@@ -10818,7 +10825,7 @@ where
             self.authorizer.baseline().principal().uid,
             crate::identity_report::transition_problems(&released),
         );
-        self.install_and_reconcile(Some(snapshot));
+        self.install_and_reconcile(Some(snapshot), None);
         self.identity.publish(published);
         *self
             .applied_source
@@ -11310,7 +11317,7 @@ where
         drop(guard);
         let reconciled = applied.is_ok() && held_live;
         if reconciled {
-            self.install_and_reconcile(None);
+            self.install_and_reconcile(None, Some(&plan.proposed));
         }
         drop(turn);
         if reconciled {
@@ -12480,7 +12487,7 @@ where
             crate::identity_report::transition_problems(&candidate.released),
         );
         self.reloader
-            .install_and_reconcile(Some(candidate.snapshot));
+            .install_and_reconcile(Some(candidate.snapshot), None);
         drop(
             self.removing
                 .lock()
@@ -14616,7 +14623,7 @@ async fn boot_after_sink(
     )
     .await?;
     booted.status.baseline = crate::baseline::BaselineStatus::new(crate::baseline::BaselineState {
-        accepted: run,
+        accepted: run.clone(),
         pending: pending.clone(),
     });
     let applied_source = Arc::new(source.clone());
@@ -14735,6 +14742,9 @@ async fn boot_after_sink(
         notes,
         Arc::clone(&crl),
     ));
+    desired
+        .graphs()
+        .serve(&trust_domain, run, authorizer.policy_read());
     boot_control(
         &links,
         &tasks,
@@ -15184,6 +15194,11 @@ where
         trust_domain,
         &transport,
     )?;
+    let signer = Arc::clone(client);
+    reloader
+        .desired
+        .graphs()
+        .sign_with(Arc::new(move || signer.current_identity()));
     reloader.links.dial(Arc::new(member_dials(
         &members,
         &agents.launching,
@@ -28712,6 +28727,120 @@ mod baseline_accept_tests {
 
     fn principal_uid(fx: &Fx) -> u32 {
         fx.composition().baseline().principal().uid
+    }
+
+    struct Nowhere;
+
+    impl crate::desired::link::StandingDial for Nowhere {
+        fn open(
+            &self,
+        ) -> crate::launch_order::BoxFuture<'_, Result<crate::desired::link::StandingIo, String>>
+        {
+            Box::pin(async { Err("sentinel-944-nowhere".into()) })
+        }
+    }
+
+    /// The Egress Daemon held and dialled nowhere, its graphs served from the fixture's boot.
+    async fn with_egress(tag: &str, tail: &str) -> Fx {
+        let egress: Arc<dyn crate::desired::link::StandingDial> = Arc::new(Nowhere);
+        let opts = Opts {
+            authz: "schema_version: 1\nroles:\n  admin:\n    allow: [\"admin.contain\", \"admin.release\"]\n",
+            env: TestEnv::with_bounds(),
+            tail,
+            dials: [(crate::desired::Component::Egress, egress)].into(),
+            ..Opts::default()
+        };
+        let fx = fixture_with(tag, opts).await;
+        fx.reloader.links.follow();
+        let runs = fx.reloader.baseline.current().accepted.clone();
+        fx.reloader
+            .desired
+            .graphs()
+            .serve("h", runs, fx.composition().policy_read());
+        fx
+    }
+
+    fn graph_of(fx: &Fx, c: &crate::desired::Component) -> maknae_graph::component::ComponentGraph {
+        let built = fx
+            .reloader
+            .desired
+            .graphs()
+            .wanted(c)
+            .unwrap()
+            .borrow()
+            .clone();
+        maknae_graph::component::decode(&built.expect("a graph is wanted").bytes).unwrap()
+    }
+
+    async fn built(fx: &Fx) -> [u8; 48] {
+        assert_eq!(
+            fx.reloader.desired.graphs().build_pending().await,
+            Vec::<String>::new()
+        );
+        let built = fx
+            .reloader
+            .desired
+            .graphs()
+            .wanted(&crate::desired::Component::Egress)
+            .unwrap()
+            .borrow()
+            .clone();
+        built.expect("the Egress Daemon wants a graph").version.0 .0
+    }
+
+    fn contained(a: &ContainAnswer) {
+        assert!(matches!(a, ContainAnswer::View { .. }), "{a:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_a_containment_and_a_live_accept_each_replace_the_graphs() {
+        let one = "providers:\n  - name: openai\n    endpoint: https://api.example.test/v1\n    models: [m]\n";
+        let two = "providers:\n  - name: openai\n    endpoint: https://api.example.test/v1\n    models: [m]\n  - name: other\n    endpoint: https://sentinel-944.example.test/v1\n    models: [n]\n";
+        let fx = with_egress("graphs-replaced", one).await;
+        let mut seen = vec![built(&fx).await];
+        fx.write_bindings(ROOT_ADMIN_OTHER);
+        tokio::time::timeout(Duration::from_secs(30), fx.reloader.run())
+            .await
+            .expect("the reload finishes")
+            .unwrap();
+        seen.push(built(&fx).await);
+        let target = maknae_proto::ContainTarget::Uid(4242);
+        contained(&fx.contain(target.clone(), 0, "r").await);
+        seen.push(built(&fx).await);
+        contained(&fx.release(target, 0).await);
+        seen.push(built(&fx).await);
+        fx.write_yaml("", two);
+        let shown = fx.show().await;
+        assert_eq!(shown.apply, "live");
+        accepted(fx.accept(&shown.hash).await);
+        seen.push(built(&fx).await);
+        for pair in seen.windows(2) {
+            assert_ne!(pair[0], pair[1], "{seen:?}");
+        }
+        let endpoints: Vec<String> = graph_of(&fx, &crate::desired::Component::Egress)
+            .providers
+            .into_iter()
+            .map(|p| p.endpoint)
+            .collect();
+        assert!(
+            endpoints.contains(&"https://sentinel-944.example.test/v1".to_owned()),
+            "{endpoints:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_class_accept_keeps_every_graph_version() {
+        let fx = with_egress("graphs-restart", "").await;
+        let before = built(&fx).await;
+        let running = graph_of(&fx, &crate::desired::Component::Egress).policy;
+        fx.write_yaml("", RESTART);
+        let shown = fx.show().await;
+        assert_eq!(shown.apply, "restart");
+        accepted(fx.accept(&shown.hash).await);
+        let person = crate::desired::Component::PersonHelper(4343);
+        let _seat = fx.reloader.links.seat(4343);
+        assert_eq!(built(&fx).await, before);
+        assert_eq!(graph_of(&fx, &person).policy, running);
     }
 
     fn ceiling_name(fx: &Fx) -> String {

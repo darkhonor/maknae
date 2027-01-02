@@ -130,6 +130,7 @@ files = [
   # #875: the standing link to each member and which of them still answer; a wrong arm
   # drops a link that still owes a cut, or reports a silent member as answering.
   "crates/maknae-kernel/src/desired/link.rs",
+  "crates/maknae-kernel/src/desired/graphs.rs",
   "crates/maknae-kernel/src/desired/status.rs",
   # #775: the stop notices and containment incidents; a wrong arm leaves work that did not stop
   # unreported, or clears a report whose opening was never recorded.

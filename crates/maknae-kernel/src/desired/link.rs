@@ -18,6 +18,7 @@ use maknae_vault::framed::{read_framed, write_framed};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::time::Instant;
 
+use super::graphs::{replaced, Sending};
 use super::notice::RaisedFor;
 use super::status::{ControlTrail, Note, Notes};
 use super::{Acked, Component, Desired};
@@ -419,7 +420,11 @@ impl Listing {
         seen: &mut tokio::sync::watch::Receiver<u64>,
     ) -> Option<Self> {
         seen.borrow_and_update();
-        crl.bytes().map(|bytes| Self { bytes, next: 0 })
+        crl.bytes().map(Self::whole)
+    }
+
+    pub(crate) fn whole(bytes: Arc<[u8]>) -> Self {
+        Self { bytes, next: 0 }
     }
 }
 
@@ -450,8 +455,19 @@ impl Drop for Open<'_> {
     }
 }
 
+fn beat(
+    state: &State<Resource>,
+    graph: Option<maknae_proto::desired::GraphVersion>,
+) -> StandingDown {
+    StandingDown::Beat {
+        epoch: state.epoch,
+        generation: state.generation,
+        graph,
+    }
+}
+
 /// One session on an open connection: the opening frame, the whole state, then each change,
-/// and a beat or the state again each `CONTROL_POLL_EVERY`.
+/// and a beat or the state again each `CONTROL_POLL_EVERY`; the graph goes out behind them.
 async fn session(
     c: &Component,
     io: StandingIo,
@@ -475,12 +491,18 @@ async fn session(
     if !send(&mut w, &whole(&state)).await {
         return Ended::Silent;
     }
+    let mut sending = Sending::new(desired.graphs(), c);
+    let mut wanted = desired.graphs().wanted(c);
+    sending.want(wanted.as_mut().and_then(|w| w.borrow_and_update().clone()));
+    if sending.named().is_some() && !send(&mut w, &beat(&state, sending.named())).await {
+        return Ended::Silent;
+    }
     let mut heard = false;
     let mut resend = false;
     let mut reading = Box::pin(read_one(r));
-    let mut beat =
+    let mut ticks =
         tokio::time::interval_at(Instant::now() + CONTROL_POLL_EVERY, CONTROL_POLL_EVERY);
-    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let ended = |heard| if heard { Ended::Heard } else { Ended::Silent };
     loop {
         tokio::select! {
@@ -496,7 +518,11 @@ async fn session(
                         Acked::Refused => return Ended::Heard,
                         Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => {}
                     },
-                    StandingUp::Graph(_) => {}
+                    StandingUp::Graph(report) => {
+                        if let Some(line) = sending.reported(report) {
+                            eprintln!("{line}");
+                        }
+                    }
                 }
                 reading = Box::pin(read_one(r));
             }
@@ -510,16 +536,18 @@ async fn session(
                     return ended(heard);
                 }
             }
-            _ = beat.tick() => {
+            _ = ticks.tick() => {
                 let down = match std::mem::take(&mut resend) {
                     true => whole(&state),
-                    false => StandingDown::Beat {
-                        epoch: state.epoch,
-                        generation: state.generation,
-                        graph: None,
-                    },
+                    false => beat(&state, sending.named()),
                 };
                 if !send(&mut w, &down).await {
+                    return ended(heard);
+                }
+            }
+            built = replaced(&mut wanted) => {
+                sending.want(built);
+                if !send(&mut w, &beat(&state, sending.named())).await {
                     return ended(heard);
                 }
             }
@@ -529,6 +557,11 @@ async fn session(
                     if !send(&mut w, &StandingDown::CrlPart(part)).await {
                         return ended(heard);
                     }
+                }
+            }
+            part = sending.part() => {
+                if !send(&mut w, &StandingDown::GraphPart(part)).await {
+                    return ended(heard);
                 }
             }
         }
@@ -712,6 +745,7 @@ impl Links {
             .cloned()
             .chain(seated.keys().map(|uid| Component::PersonHelper(*uid)))
             .collect();
+        self.desired.graphs().hold(&all);
         let changes = self.desired.reconcile(all);
         super::ring(&self.tasks, &changes);
     }
@@ -759,13 +793,14 @@ impl Links {
     }
 }
 
-/// The tasks that keep the links: the ticker, and the recorder.
+/// The tasks that keep the links: the ticker, the recorder, and the graph builder.
 pub(crate) struct Running {
     _ticker: AbortOnDrop,
     _recorder: AbortOnDrop,
+    _builder: AbortOnDrop,
 }
 
-/// Starts the ticker and the recorder for `links`, writing through `trail`.
+/// Starts the ticker, the recorder and the graph builder for `links`, writing through `trail`.
 pub(crate) fn run<E: AuditEmit + Send + Sync + 'static>(
     links: &Arc<Links>,
     trail: Arc<ControlTrail<E>>,
@@ -795,6 +830,7 @@ pub(crate) fn run<E: AuditEmit + Send + Sync + 'static>(
     Running {
         _ticker: ticker,
         _recorder: recorder,
+        _builder: AbortOnDrop::spawn(Arc::clone(links.desired.graphs()).build()),
     }
 }
 
