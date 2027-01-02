@@ -13,7 +13,7 @@ use maknae_graph::catalog::{
     CatalogSlot, CatalogSlotAt,
 };
 use maknae_proto::{CatalogDigest, CredentialRef, TOOL_CATALOG_MAX_BYTES};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const GIT_BINDING: &str = "git";
@@ -42,29 +42,21 @@ pub(crate) fn input(
     forges: &ForgeSet,
     budget: usize,
 ) -> Result<CatalogInput, CatalogError> {
-    let role = match lp.roles.role_for(uid, principal_uid) {
-        Resolution::Role(Role::Adversary) | Resolution::NoRole => {
-            return Ok(CatalogInput::default())
+    let Some(entries) = granted_entries(lp, uid, principal_uid, |granted| {
+        let mut spent = 0usize;
+        let mut entries = Vec::new();
+        for entry in granted {
+            spent = spent.saturating_add(graph_text(&entry));
+            if spent > budget {
+                return Err(CatalogError::TooLarge);
+            }
+            entries.push(entry);
         }
-        Resolution::Role(role @ (Role::Admin | Role::User | Role::Guest)) => role,
+        Ok(entries)
+    }) else {
+        return Ok(CatalogInput::default());
     };
-    let lists = effective_lists(lp, uid, Some(role.key()));
-    let stages: Vec<&Stage<'_>> = lists.right.iter().chain([&lists.floored]).collect();
-    let agent = lp.agents.get(uid).is_some();
-    let mut spent = 0usize;
-    let mut entries = Vec::new();
-    for entry in lp
-        .tools
-        .entries()
-        .filter(|e| !agent || reach_checked(e, &lp.tools))
-        .filter_map(|e| granted(e, &stages))
-    {
-        spent = spent.saturating_add(graph_text(&entry));
-        if spent > budget {
-            return Err(CatalogError::TooLarge);
-        }
-        entries.push(entry);
-    }
+    let entries = entries?;
     let forges = forges
         .iter()
         .map(|f| CatalogForge {
@@ -75,6 +67,47 @@ pub(crate) fn input(
         })
         .collect();
     Ok(CatalogInput { entries, forges })
+}
+
+/// The entries and programs `uid`'s grants reach, whatever their size.
+pub(crate) fn offered(
+    lp: &LoadedPolicy,
+    uid: u32,
+    principal_uid: u32,
+) -> BTreeMap<String, BTreeSet<String>> {
+    granted_entries(lp, uid, principal_uid, |granted| {
+        granted
+            .map(|e| {
+                let listed = e.programs.into_iter().map(|(program, _)| program);
+                let shaped = e.shapes.into_iter().map(|(program, _)| program);
+                (e.name, listed.chain(shaped).chain(e.open).collect())
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// `None` for a uid that holds no role or is contained.
+fn granted_entries<T>(
+    lp: &LoadedPolicy,
+    uid: u32,
+    principal_uid: u32,
+    take: impl FnOnce(&mut dyn Iterator<Item = CatalogEntry>) -> T,
+) -> Option<T> {
+    let role = match lp.roles.role_for(uid, principal_uid) {
+        Resolution::Role(Role::Adversary) | Resolution::NoRole => return None,
+        Resolution::Role(role @ (Role::Admin | Role::User | Role::Guest)) => role,
+    };
+    let lists = effective_lists(lp, uid, Some(role.key()));
+    let stages: Vec<&Stage<'_>> = lists.right.iter().chain([&lists.floored]).collect();
+    let agent = lp.agents.get(uid).is_some();
+    Some(take(
+        &mut lp
+            .tools
+            .entries()
+            .filter(|e| !agent || reach_checked(e, &lp.tools))
+            .filter_map(|e| granted(e, &stages)),
+    ))
 }
 
 /// The forge credentials of agent `uid`'s granted, enabled entries that bind `git`, as each
@@ -1449,6 +1482,9 @@ mod tests {
         let s = snap(&site(&grants, &[]), &tools);
         let got = s.catalog_for(ALICE, PRINCIPAL, &forges(), test_digest);
         assert_eq!(got, Err(CatalogError::TooLarge));
+        let offered = s.offered(ALICE, PRINCIPAL);
+        assert_eq!(offered.len(), 80);
+        assert!(offered.values().all(|programs| programs.iter().eq(["run"])));
         assert_eq!(
             s.catalog_for(ALICE, PRINCIPAL, &forges(), test_digest),
             Err(CatalogError::TooLarge)

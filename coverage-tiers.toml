@@ -696,6 +696,9 @@ files = [
   "crates/maknae-kernel/src/tls_start.rs",
   # #490: what an accept swaps in for the next request; a stale copy serves a baseline that is no longer accepted.
   "crates/maknae-kernel/src/live.rs",
+  # #943: what each component's graph holds and the policy version it names; a wrong arm gives a
+  # component another's portion, or a version a policy change does not move.
+  "crates/maknae-kernel/src/component_graph.rs",
   # #491: which section the daemon enforces after a root edit and what the mirror proposes; a wrong arm releases a contained subject.
   "crates/maknae-kernel/src/sync.rs",
   # #165: the contain checks and the containment record vocabulary; a wrong branch contains the wrong subject or none.

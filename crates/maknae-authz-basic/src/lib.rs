@@ -10028,6 +10028,18 @@ mod tests {
         }
 
         #[test]
+        fn subject_names_lists_each_resolved_subject_and_each_enrolled_agents_account() {
+            let authz = format!(
+                "{SHIPPED}subjects:\n  ursula:\n    actions:\n      allow: [\"fs.read\"]\n  gone:\n    actions:\n      allow: [\"fs.read\"]\n"
+            );
+            let hosts = [("ursula", URSULA)];
+            let snap =
+                compiled(&try_source(&authz, None, &hosts, load(vec![hobi()], &[])).unwrap());
+            let want = [(URSULA, "ursula".into()), (HOBI, "hobi-svc".into())];
+            assert_eq!(snap.subject_names(), want.into());
+        }
+
+        #[test]
         fn an_enrolled_agents_board_switch_is_compiled_and_only_enrolled_agents_count() {
             let suga = enrollment("suga", "suga-svc", SUGA, AgentRole::User);
             let src = source(
