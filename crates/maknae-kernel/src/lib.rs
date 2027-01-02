@@ -14,6 +14,7 @@ mod boot;
 mod boot_gate;
 mod ceiling_authz;
 pub mod classification;
+pub mod component_graph;
 mod component_socket;
 mod composition;
 mod containment;

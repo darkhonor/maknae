@@ -17,7 +17,7 @@ use maknae_graph::record::{
 };
 use maknae_graph::schema::CompiledSet;
 use maknae_security::RuleCitation;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -166,6 +166,18 @@ impl Snapshot {
 
     pub fn agents(&self) -> BTreeMap<u32, String> {
         self.loaded.agents.0.clone()
+    }
+
+    /// The tool entries and programs `uid`'s grants reach; none for a uid that holds no role or is
+    /// contained.
+    pub fn offered(&self, uid: u32, principal_uid: u32) -> BTreeMap<String, BTreeSet<String>> {
+        crate::catalog::offered(&self.loaded, uid, principal_uid)
+    }
+
+    /// The account of each `subjects:` name that resolved and of each enrolled agent, by uid.
+    pub fn subject_names(&self) -> BTreeMap<u32, String> {
+        let entries = self.loaded.subjects.0.iter();
+        entries.map(|(uid, e)| (*uid, e.name.clone())).collect()
     }
 
     pub fn agent_of(&self, uid: u32) -> Option<&str> {

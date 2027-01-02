@@ -17,6 +17,7 @@ test-support = ["maknae-crypto/test-support"]
 [dependencies]
 maknae-config = { path = "../maknae-config" }
 maknae-proto = { path = "../maknae-proto" }
+maknae-graph = { path = "../maknae-graph" }
 
 # vaultrs 0.8.0 (reqwest 0.13, rustify 0.7). `rustls-no-provider`, NOT `rustls`: from
 # reqwest 0.13 the `rustls` feature installs the non-FIPS aws-lc-rs provider as the

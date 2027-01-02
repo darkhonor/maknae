@@ -9,6 +9,11 @@ pub const COMPONENT_FRAME_MAX: usize = 1024;
 /// Room for a person's state or one part of the kernel's revocation list.
 pub const COMPONENT_REPLY_MAX: usize = COMPONENT_FRAME_MAX + desired::CRL_PART_MAX;
 pub const COMPONENT_SOCKET: &str = "/run/maknae/component.sock";
+pub const GRAPH_SIGNING_CONTEXT: &[u8] = b"maknae.component.graph.v1\0";
+
+pub fn graph_signing_bytes(graph: &[u8]) -> Vec<u8> {
+    [GRAPH_SIGNING_CONTEXT, graph].concat()
+}
 
 /// At most [`REPORT_TEXT_MAX`] bytes with no control character; it renders `{:?}`.
 #[derive(Clone, Default, PartialEq, Eq, Serialize)]
@@ -330,6 +335,24 @@ mod tests {
                 ciborium::from_reader::<RuntimeStep, _>(body.as_slice()).unwrap(),
                 step
             );
+        }
+    }
+
+    #[test]
+    fn the_signing_bytes_are_the_context_then_the_graph() {
+        let graph = b"sentinel-943-graph";
+        let bytes = graph_signing_bytes(graph);
+        assert_eq!(bytes.strip_prefix(GRAPH_SIGNING_CONTEXT), Some(&graph[..]));
+        let contexts = [
+            GRAPH_SIGNING_CONTEXT,
+            crate::TASK_SIGNING_CONTEXT,
+            crate::TASK_ADDENDUM_SIGNING_CONTEXT,
+            crate::launch::LAUNCH_SIGNING_CONTEXT,
+        ];
+        for (i, a) in contexts.iter().enumerate() {
+            for b in &contexts[i + 1..] {
+                assert!(!a.starts_with(b) && !b.starts_with(a), "{a:?} {b:?}");
+            }
         }
     }
 }
