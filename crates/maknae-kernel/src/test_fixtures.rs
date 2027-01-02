@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::enrollment::EnrollmentView;
+use crate::issue_socket::{Registered, Registry};
 use crate::workspace::{DecidesPinned, MountDecision, MountMode, PinnedPolicy, SubjectFacts};
 
 const US: &BasicPolicy = &BasicPolicy;
@@ -938,4 +939,13 @@ pub(crate) fn write_issuer(
     std::fs::write(&key_file, key).unwrap();
     std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     maknae_vault::resolve_issuer_key_source(Some(&creds), config_dir).unwrap()
+}
+
+/// A registry that cannot be read.
+pub(crate) struct NoKeys;
+
+impl Registry for NoKeys {
+    fn registered(&self, _: &str) -> Registered {
+        Registered::Unreadable
+    }
 }

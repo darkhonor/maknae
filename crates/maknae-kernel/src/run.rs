@@ -27663,7 +27663,7 @@ mod reload_fixture {
             crate::issuer::KernelIssuer::from_parts(cert, key, "dev-01").unwrap(),
             Arc::clone(&desired),
             Arc::new(|| None),
-            Arc::new(crate::issue_socket::NoKeys),
+            Arc::new(crate::test_fixtures::NoKeys),
         );
         let links = Arc::new(crate::desired::link::Links::new(
             Arc::clone(&desired),
@@ -36049,7 +36049,7 @@ mod revocation_tests {
             issuer(),
             Desired::over(&MemControl::with_layer(mem.layer()), 2).unwrap(),
             Arc::new(|| None),
-            Arc::new(crate::issue_socket::NoKeys),
+            Arc::new(crate::test_fixtures::NoKeys),
         );
         let from = mark();
         r.publish().unwrap();
@@ -36088,7 +36088,7 @@ mod revocation_tests {
             Arc::clone(&issuer),
             Arc::clone(&desired),
             Arc::new(move || Some(shown.clone())),
-            Arc::new(crate::issue_socket::NoKeys),
+            Arc::new(crate::test_fixtures::NoKeys),
         );
         desired.revoke(vec![0x0c; 16], now + 3_600, Initiator::Person);
         let from = mark();
@@ -36118,7 +36118,7 @@ mod revocation_tests {
             issuer,
             desired,
             Arc::new(|| None),
-            Arc::new(crate::issue_socket::NoKeys),
+            Arc::new(crate::test_fixtures::NoKeys),
         );
         let from = mark();
         none.publish().unwrap();
@@ -36136,7 +36136,7 @@ mod revocation_tests {
             Arc::clone(&issuer),
             Arc::clone(&desired),
             Arc::new(|| None),
-            Arc::new(crate::issue_socket::NoKeys),
+            Arc::new(crate::test_fixtures::NoKeys),
         );
         let key = maknae_vault::identity_public_from_hex(
             &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
@@ -36358,7 +36358,7 @@ mod revocation_tests {
             issuer(),
             Desired::in_memory(1).unwrap(),
             Arc::new(|| None),
-            Arc::new(crate::issue_socket::NoKeys),
+            Arc::new(crate::test_fixtures::NoKeys),
         );
         let key = maknae_vault::identity_public_from_hex(
             &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
@@ -36422,7 +36422,7 @@ mod revocation_tests {
             issuer(),
             Desired::in_memory(1).unwrap(),
             Arc::new(|| None),
-            Arc::new(crate::issue_socket::NoKeys),
+            Arc::new(crate::test_fixtures::NoKeys),
         );
         let (seq, au3) = (Seq::new(), serde_json::json!({}));
         let ctx = BootCtx {
@@ -36480,7 +36480,7 @@ mod revocation_tests {
             issuer(),
             Desired::in_memory(1).unwrap(),
             Arc::new(|| None),
-            Arc::new(crate::issue_socket::NoKeys),
+            Arc::new(crate::test_fixtures::NoKeys),
         );
         let (seq, au3) = (Seq::new(), serde_json::json!({}));
         let ctx = BootCtx {
@@ -36553,7 +36553,7 @@ mod revocation_tests {
             issuer(),
             Desired::in_memory(1).unwrap(),
             Arc::new(|| None),
-            Arc::new(crate::issue_socket::NoKeys),
+            Arc::new(crate::test_fixtures::NoKeys),
         );
         let (seq, au3) = (Seq::new(), serde_json::json!({}));
         let ctx = BootCtx {
@@ -36623,7 +36623,7 @@ mod revocation_tests {
             issuer(),
             Desired::in_memory(1).unwrap(),
             Arc::new(|| None),
-            Arc::new(crate::issue_socket::NoKeys),
+            Arc::new(crate::test_fixtures::NoKeys),
         );
         let (seq, au3) = (Seq::new(), serde_json::json!({}));
         let ctx = BootCtx {
@@ -36689,7 +36689,7 @@ mod revocation_tests {
             issuer(),
             Arc::clone(&desired),
             Arc::new(|| None),
-            Arc::new(crate::issue_socket::NoKeys),
+            Arc::new(crate::test_fixtures::NoKeys),
         );
         let (entered_tx, entered) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel();
@@ -43593,7 +43593,7 @@ mod task_sweep_tests {
             super::revocation_tests::issuer(),
             Arc::clone(&b.desired),
             Arc::new(|| None),
-            Arc::new(crate::issue_socket::NoKeys),
+            Arc::new(crate::test_fixtures::NoKeys),
         );
         b.boot(&Trail::new(0)).await;
         let mut egress = tokio::time::timeout(Duration::from_secs(10), members.recv())
@@ -45305,7 +45305,7 @@ mod cert_tests {
             Arc::clone(&r.issuer),
             Arc::clone(&r.desired),
             presenting,
-            Arc::new(crate::issue_socket::NoKeys),
+            Arc::new(crate::test_fixtures::NoKeys),
         );
         let (seq, au3) = (Seq::new(), serde_json::json!({}));
         let ctx = BootCtx {
@@ -45404,7 +45404,7 @@ mod cert_tests {
             Arc::clone(&r.issuer),
             Arc::clone(&r.desired),
             Arc::clone(&presenter) as Arc<dyn Presenting>,
-            Arc::new(crate::issue_socket::NoKeys),
+            Arc::new(crate::test_fixtures::NoKeys),
         );
         let (seq, au3) = (Seq::new(), serde_json::json!({}));
         let answer = revocation
@@ -45451,7 +45451,7 @@ mod cert_tests {
     /// and the revocation that presents it.
     async fn kernel_signed_by(
         fx: &Fx,
-        ca: &Arc<crate::issuer::outside_ca::TestCa>,
+        ca: &Arc<crate::outside_ca::TestCa>,
     ) -> (Arc<PlaneClient>, Arc<Revocation>) {
         let r = &fx.reloader.revocation;
         let issuer = ca.issuer_over(TD, r.desired.leaves());
@@ -45475,7 +45475,7 @@ mod cert_tests {
             issuer,
             Arc::clone(&r.desired),
             Arc::clone(&kernel) as Arc<dyn Presenting>,
-            Arc::new(crate::issue_socket::NoKeys),
+            Arc::new(crate::test_fixtures::NoKeys),
         );
         (kernel, revocation)
     }
@@ -45490,7 +45490,7 @@ mod cert_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_revocation_of_the_kernels_own_leaf_is_recorded_before_its_new_one_is_signed() {
-        use crate::issuer::outside_ca::{Answer, Gate, TestCa};
+        use crate::outside_ca::{Answer, Gate, TestCa};
         let fx = revoking("cert-revoke-own-outside").await;
         let ca = TestCa::at(unix_now());
         let (kernel, revocation) = kernel_signed_by(&fx, &ca).await;
@@ -45550,7 +45550,7 @@ mod cert_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_new_own_leaf_not_made_in_time_is_answered_as_still_being_made() {
-        use crate::issuer::outside_ca::{Answer, Gate, TestCa};
+        use crate::outside_ca::{Answer, Gate, TestCa};
         let fx = revoking("cert-revoke-own-waiting").await;
         let ca = TestCa::at(unix_now());
         let (kernel, revocation) = kernel_signed_by(&fx, &ca).await;

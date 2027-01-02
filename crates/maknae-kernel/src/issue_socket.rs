@@ -185,17 +185,6 @@ impl Registry for FileRegistry {
     }
 }
 
-/// A registry that cannot be read.
-#[cfg(test)]
-pub(crate) struct NoKeys;
-
-#[cfg(test)]
-impl Registry for NoKeys {
-    fn registered(&self, _: &str) -> Registered {
-        Registered::Unreadable
-    }
-}
-
 /// Who a proved request is for, the SHA-384 of the registered key that proved it, the key the
 /// leaf is for, and the request.
 #[derive(Debug, PartialEq, Eq)]
@@ -658,8 +647,8 @@ mod tests {
     use super::*;
     use crate::desired::{Desired, MemControl};
     use crate::enrollment::FixedEnrollment;
-    use crate::issuer::outside_ca::{Answer, Gate, TestCa};
     use crate::issuer::{IssueTrail, KernelIssuer, KernelLeaves, ISSUE_ACTION};
+    use crate::outside_ca::{Answer, Gate, TestCa};
     use maknae_audit_append::{AuditError, AuditRecord, SessionIds};
     use maknae_config::AgentId;
     use maknae_crypto::rustls;
