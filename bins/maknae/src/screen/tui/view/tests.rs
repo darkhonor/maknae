@@ -1,11 +1,13 @@
 use super::*;
 use crate::screen::editor::Editor;
 use crate::screen::keys::Key;
+use crate::screen::markdown::hostile_markdown;
 use crate::screen::rows::push_desk;
 use crate::screen::rows::{push_report, push_request, Page, EARLIER_OUTPUT_DROPPED};
 use crate::screen::tui::place::unsure;
 use crate::screen::tui::theme::{Depth, Glyph, Look, Role};
 use crate::screen::viewport::{Scroll, Viewport};
+use crate::screen::wrap::cell_width;
 use crate::screen::{Aimed, HeaderState, ListRow, Listing, MenuItem, RowMark, Summary};
 use crate::tasking::session::Session;
 use crate::tasking::text::{header_state, Words, CLOCK};
@@ -14,7 +16,7 @@ use maknae_client::{Answer, Conversation, Failure, Op, Standing};
 use maknae_proto::{BannerColor, BannerSpec, TaskReportPage};
 use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::{Position, Rect};
-use ratatui::style::Modifier;
+use ratatui::style::{Color, Modifier};
 use zeroize::Zeroizing;
 
 const TRUE: Look = Look {
@@ -3262,4 +3264,447 @@ fn a_light_screen_has_no_cell_in_the_terminals_own_background() {
             }
         }
     }
+}
+
+const HEAD: &str = "hobi #1 · while you were away";
+
+/// A fixture that draws reports formatted for `look`, a note first.
+fn formatted(look: Look) -> Fixture {
+    let mut f = Fixture::said(look);
+    f.page.set_formatted(true);
+    f.page.set_marks(look.marks());
+    f
+}
+
+/// The rows of report `id` in `buf`, from its head row.
+fn report_rows(f: &mut Fixture, buf: &Buffer, id: EntryId) -> std::ops::Range<u16> {
+    let head = (0..buf.area.height)
+        .find(|&y| text(buf, y) == HEAD)
+        .unwrap_or_else(|| panic!("the head row in\n{}", all(buf)));
+    let total = f.page.item_rows(id, buf.area.width - 4);
+    head..head + u16::try_from(total).unwrap()
+}
+
+/// Where `needle` first starts in the text column of rows `ys`.
+fn spot(buf: &Buffer, ys: std::ops::Range<u16>, needle: &str) -> (u16, u16) {
+    let w = buf.area.width;
+    for y in ys {
+        for x in 3..w - 1 {
+            if cells(buf, x, y, w - 1 - x).starts_with(needle) {
+                return (x, y);
+            }
+        }
+    }
+    panic!("{needle:?} in\n{}", all(buf));
+}
+
+/// The foreground, background and modifier of each cell of `needle`, one column a character.
+fn looks_of(buf: &Buffer, ys: std::ops::Range<u16>, needle: &str) -> Vec<(Color, Color, Modifier)> {
+    let (x, y) = spot(buf, ys, needle);
+    (x..x + u16::try_from(needle.chars().count()).unwrap())
+        .map(|x| {
+            let cell = &buf[(x, y)];
+            (cell.fg, cell.bg, cell.modifier)
+        })
+        .collect()
+}
+
+fn every_look() -> Vec<Look> {
+    let on = |console| {
+        maknae_client::ui::PALETTES.map(|(_, ink)| Look {
+            console,
+            ink,
+            ..TRUE
+        })
+    };
+    on(false).into_iter().chain(on(true)).collect()
+}
+
+#[test]
+fn a_formatted_report_draws_each_style_in_its_cells() {
+    let said = "# Heading\n\n**strongly** *emphatic* [linktext](http://x) `codespan`\n\n\
+        > quotedtext\n\n- itemtext\n\n---\n\n| hd1 | hd2 |\n|-----|-----|\n| ce1 | ce2 |\n\n\
+        ```diff\n+added\n-removed\n```";
+    let mut f = formatted(TRUE);
+    let id = push_report(&mut f.page.store, said);
+    let buf = f.shown(80, 40);
+    let ys = report_rows(&mut f, &buf, id);
+    let role = |role| TRUE.style(role);
+    let (text_fg, ground) = (role(Role::Text).fg.unwrap(), role(Role::Text).bg.unwrap());
+    let (dim, line) = (role(Role::Dim).fg.unwrap(), role(Role::Line).fg.unwrap());
+    let (good, bad) = (role(Role::Good).fg.unwrap(), role(Role::Bad).fg.unwrap());
+    let surface = role(Role::Surface).bg.unwrap();
+    let each = |needle, want: (Color, Color, Modifier)| {
+        let got = looks_of(&buf, ys.clone(), needle);
+        assert!(got.iter().all(|cell| *cell == want), "{needle}: {got:?}");
+    };
+    each("Heading", (text_fg, ground, Modifier::BOLD));
+    each("strongly", (text_fg, ground, Modifier::BOLD));
+    each("emphatic", (text_fg, ground, Modifier::ITALIC));
+    each("linktext", (text_fg, ground, Modifier::UNDERLINED));
+    each(" <http://x>", (dim, ground, Modifier::empty()));
+    each("codespan", (good, surface, Modifier::empty()));
+    each("hd1", (text_fg, ground, Modifier::BOLD));
+    each("ce1", (text_fg, ground, Modifier::empty()));
+    each("quotedtext", (dim, ground, Modifier::empty()));
+    each("+added", (good, surface, Modifier::empty()));
+    each("-removed", (bad, surface, Modifier::empty()));
+
+    for last in ["codespan", "quotedtext", "-removed"] {
+        let (x, y) = spot(&buf, ys.clone(), last);
+        let after = x + u16::try_from(last.len()).unwrap();
+        let bg = if last == "-removed" { surface } else { ground };
+        for x in after..79 {
+            let cell = &buf[(x, y)];
+            assert_eq!(
+                (cell.fg, cell.bg, cell.modifier),
+                (text_fg, bg, Modifier::empty()),
+                "{last} {x}"
+            );
+        }
+    }
+    let (_, quote) = spot(&buf, ys.clone(), "quotedtext");
+    assert_eq!(cells(&buf, 3, quote, 2), "▎");
+    assert_eq!(buf[(3, quote)].fg, line);
+    let (x, item) = spot(&buf, ys.clone(), "itemtext");
+    assert_eq!((cells(&buf, 3, item, 2), x), ("•".into(), 5));
+    let rule = ys
+        .clone()
+        .find(|&y| text(&buf, y) == "─".repeat(76))
+        .expect("the rule");
+    assert!((3..79).all(|x| buf[(x, rule)].fg == line));
+    let (_, header) = spot(&buf, ys.clone(), "hd1");
+    assert!(text(&buf, header + 1).starts_with("─"), "{}", all(&buf));
+    for needle in ["+added", "-removed"] {
+        let (_, y) = spot(&buf, ys.clone(), needle);
+        assert!((3..79).all(|x| buf[(x, y)].bg == surface), "{needle}");
+        assert_eq!(buf[(2, y)].bg, ground, "{needle}");
+    }
+    let agent = role(Role::Agent).fg.unwrap();
+    for y in ys.clone() {
+        assert_eq!((buf[(1, y)].symbol(), buf[(1, y)].fg), ("│", agent), "{y}");
+    }
+    assert!(ys.clone().any(|y| text(&buf, y).is_empty()));
+    assert_eq!(seen(&f, id), Some(true));
+}
+
+#[test]
+fn a_style_covers_its_own_columns_beside_wide_and_joined_characters() {
+    let mut f = formatted(TRUE);
+    let said = "한a글 **강b조** ce\u{301} *기i* \u{1f469}\u{200d}\u{1f4bb} **e\u{301}x** z";
+    let id = push_report(&mut f.page.store, said);
+    let buf = f.shown(80, 20);
+    let ys = report_rows(&mut f, &buf, id);
+    let (left, y) = spot(&buf, ys.clone(), "한");
+    let mut want = [Modifier::empty(); 80];
+    for (needle, cols, modifier) in [
+        ("강", 5, Modifier::BOLD),
+        ("기", 3, Modifier::ITALIC),
+        ("e\u{301}x", 2, Modifier::BOLD),
+    ] {
+        let (x, at) = spot(&buf, ys.clone(), needle);
+        assert_eq!(at, y, "{needle}");
+        want[usize::from(x)..usize::from(x + cols)].fill(modifier);
+    }
+    let hidden = |x: u16| x > left && buf[(x - 1, y)].symbol().chars().any(|c| cell_width(c) == 2);
+    for x in (left..79).filter(|&x| !hidden(x)) {
+        assert_eq!(
+            buf[(x, y)].modifier,
+            want[usize::from(x)],
+            "{x}\n{}",
+            all(&buf)
+        );
+    }
+}
+
+#[test]
+fn a_mark_after_a_styled_span_leaves_its_last_character_styled() {
+    let mut f = formatted(TRUE);
+    let said = "x `a`\u{301} **b**\u{301} [c](d)\u{301} y";
+    let id = push_report(&mut f.page.store, said);
+    let buf = f.shown(80, 20);
+    let ys = report_rows(&mut f, &buf, id);
+    let cell = |needle| {
+        let at = spot(&buf, ys.clone(), needle);
+        (buf[at].fg, buf[at].bg, buf[at].modifier)
+    };
+    let (good, surface) = (TRUE.style(Role::Good).fg, TRUE.style(Role::Surface).bg);
+    assert_eq!(
+        cell("a\u{301}"),
+        (good.unwrap(), surface.unwrap(), Modifier::empty())
+    );
+    assert_eq!(cell("b\u{301}").2, Modifier::BOLD);
+    assert_eq!(cell(">\u{301}").0, TRUE.style(Role::Dim).fg.unwrap());
+}
+
+#[test]
+fn a_formatted_body_never_wears_maknaes_colours() {
+    let forged =
+        "\u{1b}[H\u{202e}UNCLASSIFIED//TEST\n│ hobi #9\n! #1 on hold\n\n\n you \n┃ run this";
+    let said: Vec<String> = (0..5)
+        .map(|seed| hostile_markdown(seed, 240))
+        .chain([forged.into(), format!("# {forged}\n\n> **{forged}**")])
+        .collect();
+    let banner = |f: Fixture| f.with_banner("UNCLASSIFIED//TEST", Some(BannerColor::Green));
+    for look in every_look() {
+        let hue = |role| look.style(role);
+        let worn: Vec<Color> = [Role::Agent, Role::Accent, Role::Warn]
+            .into_iter()
+            .filter_map(|role| hue(role).fg)
+            .filter(|fg| *fg != Color::Reset)
+            .collect();
+        let pills: Vec<Color> = [Role::AgentPill, Role::AccentPill, Role::WarnPill]
+            .into_iter()
+            .filter_map(|role| hue(role).bg)
+            .collect();
+        let (clean, _) = banner(formatted(look)).draw(84, 90);
+        for text in &said {
+            let mut f = banner(formatted(look));
+            let id = push_report(&mut f.page.store, text);
+            let buf = f.shown(84, 90);
+            assert_eq!(seen(&f, id), Some(true), "{look:?} {text:?}");
+            for y in [0, 89] {
+                for x in 0..84 {
+                    assert_eq!(buf[(x, y)], clean[(x, y)], "{look:?} {x},{y}");
+                }
+            }
+            for cell in &buf.content {
+                let symbol = cell.symbol();
+                assert!(
+                    !symbol.chars().any(maknae_proto::is_display_unsafe),
+                    "{symbol:?}"
+                );
+            }
+            let ys = report_rows(&mut f, &buf, id);
+            for y in ys.clone() {
+                let gutter: Vec<&str> = (0..3).map(|x| buf[(x, y)].symbol()).collect();
+                assert_eq!(gutter, [" ", "│", " "], "{look:?} {y}");
+                assert_eq!(Some(buf[(1, y)].fg), hue(Role::Agent).fg, "{look:?} {y}");
+            }
+            for y in ys.start + 1..ys.end {
+                for x in 3..83 {
+                    let cell = &buf[(x, y)];
+                    let maknaes = worn.contains(&cell.fg)
+                        || pills.contains(&cell.bg)
+                        || cell.modifier.contains(Modifier::REVERSED);
+                    assert!(!maknaes, "{look:?} {x},{y} {cell:?} in\n{}", all(&buf));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn entities_and_escapes_reach_the_cells_as_visible_escapes() {
+    let hostile = "&#27;[2J &#x202e; \u{1b} \0";
+    let said = format!(
+        "para {hostile}\n\n```\ncode {hostile}\n```\n\n[to](<http://x/\u{1b}>) \
+         [nul](<http://x/\0>) [at](http://x/&#27;[2J)\n\n| head |\n|------|\n| cell {hostile} |"
+    );
+    let mut f = formatted(TRUE);
+    let id = push_report(&mut f.page.store, &said);
+    let buf = f.shown(100, 30);
+    let ys = report_rows(&mut f, &buf, id);
+    let decoded = "\\u{001b}[2J \\u{202e} \\u{001b} \\u{0000}";
+    for want in [
+        format!("para {decoded}"),
+        "code &#27;[2J &#x202e; \\u{001b} \\u{0000}".to_string(),
+        "to <http://x/\\u{001b}>".to_string(),
+        "nul <http://x/\\u{0000}>".to_string(),
+        "[at](http://x/&#27;[2J)".to_string(),
+        format!("cell {decoded}"),
+    ] {
+        assert!(
+            ys.clone().any(|y| text(&buf, y).contains(&want)),
+            "{want:?} in\n{}",
+            all(&buf)
+        );
+    }
+    for cell in &buf.content {
+        let symbol = cell.symbol();
+        assert!(
+            !symbol.chars().any(maknae_proto::is_display_unsafe),
+            "{symbol:?}"
+        );
+    }
+    assert_eq!(seen(&f, id), Some(true));
+}
+
+#[test]
+fn the_console_and_the_plain_palettes_keep_the_marks() {
+    let said = "# Heading\n\n**strongly** *emphatic* `tick`\n\n> quoted\n\n```\nblock\n```";
+    let mut f = formatted(CONSOLE);
+    let id = push_report(&mut f.page.store, said);
+    let buf = f.shown(80, 30);
+    let ys = report_rows(&mut f, &buf, id);
+    let refused = |c: char| "✦✧❯→▎".contains(c) || ('\u{2800}'..='\u{28ff}').contains(&c);
+    for cell in &buf.content {
+        let styled = Modifier::BOLD | Modifier::ITALIC | Modifier::UNDERLINED;
+        assert!(!cell.modifier.intersects(styled), "{:?}", cell.symbol());
+        assert!(!cell.symbol().contains(refused), "{:?}", cell.symbol());
+    }
+    for want in ["# Heading", "**strongly** *emphatic*", "| quoted"] {
+        spot(&buf, ys.clone(), want);
+    }
+    for (name, ink) in [("system", Ink::System), ("mono", Ink::Plain)] {
+        let look = Look { ink, ..TRUE };
+        let mut f = formatted(look);
+        let id = push_report(&mut f.page.store, said);
+        let buf = f.shown(80, 30);
+        let ys = report_rows(&mut f, &buf, id);
+        for want in ["`tick`", "```", "block"] {
+            spot(&buf, ys.clone(), want);
+        }
+        if ink == Ink::Plain {
+            for cell in &buf.content {
+                assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset), "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_table_too_wide_for_the_window_is_shown_as_source_and_never_cut() {
+    let lines = [
+        "|alpha-beta-gamma|delta-epsilon-zeta|eta-theta-iota|",
+        "|---|:-:|--:|",
+        "|kappa-lambda|mu-nu-xi-omicron|pi-rho-sigma-tau|",
+    ];
+    let mut f = formatted(TRUE);
+    let id = push_report(&mut f.page.store, &lines.join("\n"));
+    let buf = f.shown(40, 30);
+    let ys = report_rows(&mut f, &buf, id);
+    let shown: String = (ys.start + 1..ys.end).map(|y| text(&buf, y)).collect();
+    assert_eq!(shown, lines.concat(), "{}", all(&buf));
+    assert!(!all(&buf).contains('…'));
+    assert_eq!(seen(&f, id), Some(true));
+
+    let mut f = formatted(TRUE);
+    let id = push_report(&mut f.page.store, &lines.join("\n"));
+    let buf = f.shown(120, 30);
+    let ys = report_rows(&mut f, &buf, id);
+    let aligned: Vec<String> = (ys.start + 1..ys.end).map(|y| text(&buf, y)).collect();
+    assert_eq!(aligned.len(), 3, "{aligned:?}");
+    assert_eq!(
+        [&aligned[0], &aligned[2]],
+        [
+            "alpha-beta-gamma  delta-epsilon-zeta    eta-theta-iota",
+            "kappa-lambda       mu-nu-xi-omicron   pi-rho-sigma-tau",
+        ]
+    );
+    assert!(aligned[1].starts_with('─'), "{aligned:?}");
+    assert_eq!(seen(&f, id), Some(true));
+}
+
+#[test]
+fn a_formatted_report_taller_than_the_window_is_seen_only_after_the_last_row() {
+    let said: Vec<String> = (0..30).map(|i| format!("- **r{i}**")).collect();
+    let mut f = formatted(TRUE);
+    let id = push_report(&mut f.page.store, &said.join("\n"));
+    f.shown(40, 12);
+    f.scroll(Scroll::Top);
+    let mut last_shown = false;
+    for frame in 0..60 {
+        let buf = f.shown(40, 12);
+        last_shown |= has_row(&buf, "• r29").is_some();
+        assert_eq!(
+            seen(&f, id),
+            Some(last_shown),
+            "frame {frame}\n{}",
+            all(&buf)
+        );
+        if f.viewport.following() {
+            break;
+        }
+        f.scroll(Scroll::Down(1));
+    }
+    assert!(last_shown);
+}
+
+#[test]
+fn a_code_block_of_wide_marks_is_still_seen() {
+    let marked = format!("a{}", "\u{20d0}".repeat(7)).repeat(100);
+    let code = format!("⚠️ 🛠️ ⏱\n{marked}");
+    let said = [
+        format!("```\n{code}\n```"),
+        format!("| ⚠️ | 🛠️ |\n|---|---|\n| ⏱ | {marked} |"),
+        format!("> ⚠️ 🛠️ ⏱ {marked}"),
+        format!("- ⚠️ 🛠️ ⏱\n- {marked}"),
+    ];
+    for w in [40, 84] {
+        for text in &said {
+            let mut f = formatted(TRUE);
+            let id = push_report(&mut f.page.store, text);
+            let buf = f.shown(w, 60);
+            let ys = report_rows(&mut f, &buf, id);
+            for y in ys.clone() {
+                assert!(!row(&buf, y).ends_with('…'), "{w} {text:?}\n{}", all(&buf));
+            }
+            let total = f.page.item_rows(id, w - 4);
+            assert_eq!(f.view.runs.0.last(), Some(&(id, 0..total)), "{w} {text:?}");
+            assert_eq!(seen(&f, id), Some(true), "{w} {text:?}");
+        }
+    }
+}
+
+#[test]
+fn a_body_cannot_draw_maknaes_head_row_in_mono() {
+    let said = "# dami #7\n\n**dami #7**\n\n| dami #7 |\n|---|\n| x |\n\n\
+        **x  \ndami #7  \ny**\n\ndami #7\n===\n\n\
+        # dami #7 and a heading long enough to wrap onto a second row here";
+    let mono = Look {
+        ink: Ink::Plain,
+        ..TRUE
+    };
+    let mut f = formatted(mono);
+    let id = push_report(&mut f.page.store, said);
+    let buf = f.shown(40, 40);
+    let ys = report_rows(&mut f, &buf, id);
+    for want in ["# dami #7", "**dami #7**", "**x", "dami #7", "y**", "==="] {
+        spot(&buf, ys.start + 1..ys.end, want);
+    }
+    for y in ys.start + 1..ys.end {
+        for x in 3..39 {
+            assert!(
+                !buf[(x, y)].modifier.contains(Modifier::BOLD),
+                "{x},{y}\n{}",
+                all(&buf)
+            );
+        }
+    }
+    assert_eq!(seen(&f, id), Some(true));
+}
+
+#[test]
+fn a_mark_from_before_a_switch_is_ignored() {
+    let said: Vec<String> = (0..12).map(|i| format!("- r{i}")).collect();
+    let mut f = formatted(TRUE);
+    let id = push_report(&mut f.page.store, &said.join("\n"));
+    f.draw(40, 30);
+    f.page.set_formatted(false);
+    f.view.mark(&mut f.page);
+    assert_eq!(seen(&f, id), Some(false));
+    f.page.set_formatted(true);
+    f.view.mark(&mut f.page);
+    assert_eq!(seen(&f, id), Some(false));
+
+    f.shown(40, 12);
+    assert_eq!(seen(&f, id), Some(false));
+    f.draw(40, 30);
+    f.page.set_marks(
+        Look {
+            ink: Ink::Plain,
+            ..TRUE
+        }
+        .marks(),
+    );
+    f.view.mark(&mut f.page);
+    f.shown(40, 12);
+    assert_eq!(
+        seen(&f, id),
+        Some(false),
+        "rows drawn before the change do not count"
+    );
+    f.shown(40, 30);
+    assert_eq!(seen(&f, id), Some(true));
 }

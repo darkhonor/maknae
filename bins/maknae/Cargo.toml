@@ -80,6 +80,11 @@ ratatui = { version = "=0.30.2", default-features = false }
 ratatui-core = { version = "=0.1.2", default-features = false }
 # `ratatui-core`'s `Buffer::set_stringn` segments with it, so rows are cut where Ratatui would cut.
 unicode-segmentation = "1"
+# The session's Markdown parser for reports (#888). Exact pin: the formatter accounts for every
+# source byte by this release's events and offsets, so a new release is a reviewed change. No
+# default features: they bring `getopts` and the HTML writer; `simd` lifts the crate's
+# `forbid(unsafe_code)`.
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 # The program's global allocator (#886): every heap block it frees is wiped first, so
 # text a third-party crate held is not left in freed memory (ADR-0026).
 maknae-sys = { path = "../../crates/maknae-sys" }
@@ -90,7 +95,7 @@ maknae-sys = { path = "../../crates/maknae-sys" }
 # maknae-graph (`tools.rs` walks the catalog `maknae tools` prints, #674), maknae-forge
 # (`forge.rs`), maknae-client (the session screen), clap, tokio, nix, zeroize,
 # yaml-rust2, rpassword, maknae-crypto (policy_sync.rs's digest, the TLS provider),
-# unicode-width, ratatui, ratatui-core and unicode-segmentation (the session screen) and maknae-sys
+# unicode-width, ratatui, ratatui-core, unicode-segmentation and pulldown-cmark (the session screen) and maknae-sys
 # (the wiping allocator) — no maknae-mcp either. maknae-agent is non-privileged;
 # it is the loop's decision code and its direct deps are maknae-proto, maknae-forge, serde, serde_json, zeroize and url. No gate
 # enforces this set, so this comment IS the record.
