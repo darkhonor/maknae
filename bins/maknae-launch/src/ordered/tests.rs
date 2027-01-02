@@ -6,6 +6,7 @@ use maknae_crypto::rcgen::{self, PKCS_ML_DSA_87};
 use maknae_launch_gate::suite::rig_in;
 use maknae_proto::component::{ReportText, RuntimeStep};
 use maknae_proto::run_order::NotStartedStep;
+use maknae_vault::agent_enroll::AgentId;
 use maknae_vault::test_pki::{IssueAnswer, TestCa, TRUST_DOMAIN};
 use maknae_vault::{Audience, IdentityKey, Plane, PlaneConnector, SanRule};
 use std::os::unix::fs::PermissionsExt;
@@ -128,6 +129,7 @@ fn serving(
         (
             maknae_vault::KernelOnly::new(maknae_io::effective_uid(), false),
             maknae_vault::Crl::none(),
+            GraphHold::new(int.trust(), DOMAIN, &people().identity_name()),
         ),
         Arc::new(held),
         Arc::new(maknae_io::RamLocks::process().clone()),
@@ -779,10 +781,31 @@ async fn applied(
     }
 }
 
+#[test]
+fn a_members_holder_takes_only_its_own_subjects_graph() {
+    let rig = MemberRig::new();
+    let (member, _hearing) = rig.member();
+    let helper = |id: &str| PlaneSubject::Helper(AgentId::parse(id).unwrap());
+    let hobi = graph_hold(&member, &helper("hobi"));
+    let runner = PlaneSubject::Fixed(Plane::Runner(Audience::Agents));
+    for other in [helper("jin"), runner] {
+        let (whole, v) = rig.ca.kernel_graph(&other.identity_name(), TRUST_DOMAIN, 1);
+        let why = hobi.take(hobi.check(&whole));
+        assert_eq!(why, Some("it is another component's graph"), "{other:?}");
+        assert_eq!(hobi.report().received, Some(v));
+        assert_eq!(hobi.report().applied, None);
+    }
+    let own = helper("hobi").identity_name();
+    let (whole, v) = rig.ca.kernel_graph(&own, TRUST_DOMAIN, 1);
+    assert_eq!(hobi.take(hobi.check(&whole)), None);
+    assert_eq!(hobi.report().applied, Some(v));
+}
+
 #[tokio::test]
 async fn a_member_with_no_identity_key_does_not_start() {
     let rig = MemberRig::new();
     let (member, _hearing) = rig.member();
+    let graph = graph_hold(&member, &people());
     let credentials = private_dir();
     let control = rig.ca.trust();
     let client = || {
@@ -800,6 +823,7 @@ async fn a_member_with_no_identity_key_does_not_start() {
         member,
         kernel_here(),
         rig.sockets(),
+        graph,
         client,
         move || {
             telling.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -844,6 +868,7 @@ async fn a_member_serves_its_order_socket_on_the_leaf_it_was_issued() {
     let rig = MemberRig::new();
     let _kernel = rig.kernel_issuing(vec![IssueAnswer::Issue]);
     let (member, _hearing) = rig.member();
+    let graph = graph_hold(&member, &people());
     let (told, was_told) = tokio::sync::oneshot::channel();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (served, ()) = tokio::time::timeout(WAIT, async {
@@ -852,6 +877,7 @@ async fn a_member_serves_its_order_socket_on_the_leaf_it_was_issued() {
                 member,
                 kernel_here(),
                 rig.sockets(),
+                graph,
                 || rig.client(),
                 move || {
                     let _ = told.send(());
@@ -884,6 +910,7 @@ async fn a_member_refused_its_leaf_asks_again_and_tells_systemd_it_is_ready_only
     let rig = MemberRig::new();
     let _kernel = rig.kernel_issuing(vec![IssueAnswer::Refuse, IssueAnswer::Issue]);
     let (member, _hearing) = rig.member();
+    let graph = graph_hold(&member, &people());
     let said = Arc::clone(&rig.said);
     let (told, was_told) = tokio::sync::oneshot::channel();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -893,6 +920,7 @@ async fn a_member_refused_its_leaf_asks_again_and_tells_systemd_it_is_ready_only
                 member,
                 kernel_here(),
                 rig.sockets(),
+                graph,
                 || rig.client(),
                 move || {
                     let _ = told.send(said.lock().unwrap().clone());
@@ -928,6 +956,7 @@ async fn a_stop_while_a_member_waits_for_its_leaf_ends_it_cleanly() {
     let rig = MemberRig::new();
     let _kernel = rig.kernel_issuing(vec![IssueAnswer::Refuse]);
     let (member, mut hearing) = rig.member();
+    let graph = graph_hold(&member, &people());
     let say = Arc::clone(&member.say);
     let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let telling = Arc::clone(&told);
@@ -938,6 +967,7 @@ async fn a_stop_while_a_member_waits_for_its_leaf_ends_it_cleanly() {
                 member,
                 kernel_here(),
                 rig.sockets(),
+                graph,
                 || rig.client(),
                 move || {
                     telling.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -978,6 +1008,7 @@ async fn a_kernel_leaf_the_kernel_lists_is_refused_at_the_members_order_socket()
     let rig = MemberRig::new();
     let _kernel = rig.kernel_issuing(vec![IssueAnswer::Issue]);
     let (member, _hearing) = rig.member();
+    let graph = graph_hold(&member, &people());
     let (told, was_told) = tokio::sync::oneshot::channel();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (served, ()) = tokio::time::timeout(WAIT, async {
@@ -986,6 +1017,7 @@ async fn a_kernel_leaf_the_kernel_lists_is_refused_at_the_members_order_socket()
                 member,
                 kernel_here(),
                 rig.sockets(),
+                graph,
                 || rig.client(),
                 move || {
                     let _ = told.send(());

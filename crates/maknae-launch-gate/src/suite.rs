@@ -117,6 +117,12 @@ pub struct Rig {
     euid: u32,
 }
 
+/// A holder over a CA of its own, for a kit that sends no graph.
+pub fn no_graph() -> Arc<maknae_vault::graph_hold::GraphHold> {
+    let name = maknae_proto::component::person_graph_name(maknae_io::effective_uid());
+    maknae_vault::graph_hold::GraphHold::new(TestCa::new(KEY).trust(), TRUST_DOMAIN, &name)
+}
+
 pub fn rig() -> Rig {
     rig_in(&std::env::temp_dir())
 }
@@ -416,6 +422,7 @@ impl FakeKernel {
             Arc::new(|_: &str| {}),
             Arc::new(stops),
             maknae_vault::Crl::none(),
+            no_graph(),
             crate::report::served_by(maknae_io::effective_uid()),
         );
         let link = tokio::spawn(async move {

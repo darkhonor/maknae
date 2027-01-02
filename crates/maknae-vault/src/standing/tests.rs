@@ -1,6 +1,9 @@
 #![cfg(test)]
 use super::*;
 use crate::framed::{read_framed, write_framed};
+use crate::test_pki::{TestCa, TRUST_DOMAIN};
+use maknae_crypto::plane_key::PlaneKey;
+use maknae_proto::desired::{GraphVersion, GRAPH_VALID_FOR};
 use maknae_proto::launch_wire::encode_frame;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use tokio::io::{AsyncWriteExt, DuplexStream};
@@ -14,6 +17,8 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(120);
 const E: u64 = 0x5eed;
 const E2: u64 = 0x5eed + 1;
 const T: TaskId = TaskId([7; 16]);
+const GRAPH_KEY: PlaneKey = PlaneKey::MlDsa87;
+const MEMBER: &str = "maknae-egress";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Seen {
@@ -128,11 +133,35 @@ fn session_on(seat: &Arc<Seat>, fake: &Arc<Fake>, buffer: usize) -> Kernel {
     session_revoking(seat, fake, buffer, Crl::none())
 }
 
+fn graph_ca() -> &'static TestCa {
+    static CA: std::sync::OnceLock<TestCa> = std::sync::OnceLock::new();
+    CA.get_or_init(|| TestCa::new(GRAPH_KEY))
+}
+
+fn holder() -> Arc<GraphHold> {
+    GraphHold::new(graph_ca().trust(), TRUST_DOMAIN, MEMBER)
+}
+
 fn session_revoking(seat: &Arc<Seat>, fake: &Arc<Fake>, buffer: usize, crl: Arc<Crl>) -> Kernel {
+    session_full(seat, fake, buffer, crl, holder())
+}
+
+fn session_holding(seat: &Arc<Seat>, fake: &Arc<Fake>, graph: &Arc<GraphHold>) -> Kernel {
+    session_full(seat, fake, 1 << 20, Crl::none(), Arc::clone(graph))
+}
+
+fn session_full(
+    seat: &Arc<Seat>,
+    fake: &Arc<Fake>,
+    buffer: usize,
+    crl: Arc<Crl>,
+    graph: Arc<GraphHold>,
+) -> Kernel {
     let (io, member) = tokio::io::duplex(buffer);
     let seat = seat.clone();
     let apply: Arc<dyn Apply> = fake.clone();
-    let session = tokio::spawn(async move { serve_standing(member, &seat, apply, &crl, IO).await });
+    let session =
+        tokio::spawn(async move { serve_standing(member, &seat, apply, &crl, &graph, IO).await });
     Kernel { io, session }
 }
 
@@ -203,6 +232,26 @@ impl Kernel {
         match up {
             StandingUp::Ack(ack) => ack,
             StandingUp::Graph(report) => panic!("{report:?}"),
+        }
+    }
+
+    async fn up(&mut self) -> StandingUp {
+        timeout(ANSWER_WITHIN, read_framed::<StandingUp, _>(&mut self.io))
+            .await
+            .expect("the member answered")
+            .unwrap()
+    }
+
+    async fn report(&mut self) -> GraphReport {
+        match self.up().await {
+            StandingUp::Graph(report) => report,
+            StandingUp::Ack(ack) => panic!("{ack:?}"),
+        }
+    }
+
+    async fn send_all(&mut self, parts: &[StandingDown]) {
+        for part in parts {
+            self.send(part.clone()).await;
         }
     }
 
@@ -1214,4 +1263,247 @@ fn a_dropped_list_is_named_once_at_its_last_part_and_a_restart_is_not() {
     let why = said(&garbage).unwrap();
     assert!(why.contains("the revocation list was refused"), "{why}");
     assert!(crl.lists(&serial(1)));
+}
+
+/// A graph for `component` with policy `n`, in the parts the kernel sends, and its version.
+fn graph_for(component: &str, n: u8) -> (Vec<StandingDown>, GraphVersion) {
+    let (whole, version) = graph_ca().kernel_graph(component, TRUST_DOMAIN, n);
+    let parts: Vec<StandingDown> = (0..)
+        .map_while(|i| CrlPart::of(&whole, i))
+        .map(StandingDown::GraphPart)
+        .collect();
+    assert!(parts.len() > 1, "{}", parts.len());
+    (parts, version)
+}
+
+fn graph_v(n: u8) -> (Vec<StandingDown>, GraphVersion) {
+    graph_for(MEMBER, n)
+}
+
+fn naming(version: GraphVersion) -> StandingDown {
+    StandingDown::Beat {
+        epoch: E,
+        generation: 0,
+        graph: Some(version),
+    }
+}
+
+fn held_as(received: GraphVersion, applied: GraphVersion) -> GraphReport {
+    GraphReport {
+        received: Some(received),
+        applied: Some(applied),
+    }
+}
+
+/// Nothing is owed but the beat's acknowledgement.
+async fn only_the_ack(k: &mut Kernel) {
+    k.send(beat()).await;
+    assert!(matches!(k.up().await, StandingUp::Ack(_)));
+    settle().await;
+    k.send(beat()).await;
+    assert!(matches!(k.up().await, StandingUp::Ack(_)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_graph_sent_in_parts_is_held_and_reported() {
+    let (seat, fake, graph) = (Arc::new(Seat::new()), Fake::new(), holder());
+    let mut k = session_holding(&seat, &fake, &graph);
+    let (parts, v) = graph_v(1);
+    assert_eq!(k.exchange(naming(v)).await, ack(0, 0, Applied::Nothing));
+    assert_eq!(graph.valid(), None);
+    k.send_all(&parts).await;
+    assert_eq!(k.report().await, held_as(v, v));
+    assert_eq!(
+        graph.valid().map(|g| g.component.clone()).as_deref(),
+        Some(MEMBER)
+    );
+    only_the_ack(&mut k).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_graph_is_reported_received_and_not_applied() {
+    let (seat, fake, graph) = (Arc::new(Seat::new()), Fake::new(), holder());
+    let mut k = session_holding(&seat, &fake, &graph);
+    let (parts, old) = graph_v(1);
+    k.send_all(&parts).await;
+    assert_eq!(k.report().await, held_as(old, old));
+    k.exchange(naming(old)).await;
+    let (theirs, refused) = graph_for("maknae-proxy", 2);
+    k.send_all(&theirs).await;
+    assert_eq!(k.report().await, held_as(refused, old));
+    only_the_ack(&mut k).await;
+    k.exchange(naming(old)).await;
+    assert_eq!(
+        graph.valid().map(|g| g.component.clone()).as_deref(),
+        Some(MEMBER)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn parts_out_of_order_or_past_the_cap_report_nothing() {
+    let (seat, fake, graph) = (Arc::new(Seat::new()), Fake::new(), holder());
+    let mut k = session_holding(&seat, &fake, &graph);
+    let (parts, old) = graph_v(1);
+    k.send_all(&parts).await;
+    assert_eq!(k.report().await, held_as(old, old));
+    let (next, _) = graph_v(2);
+    let mut gapped = next.clone();
+    gapped.remove(1);
+    let mut swapped = next.clone();
+    swapped.swap(0, 1);
+    let cap = maknae_proto::component::SIGNED_GRAPH_MAX + 4;
+    let over = vec![0x5a; cap + 1];
+    let oversize: Vec<StandingDown> = (0..)
+        .map_while(|i| CrlPart::of(&over, i))
+        .map(StandingDown::GraphPart)
+        .collect();
+    for sent in [gapped, swapped, next[1..].to_vec(), oversize] {
+        k.send_all(&sent).await;
+    }
+    only_the_ack(&mut k).await;
+    assert_eq!(graph.report(), held_as(old, old));
+    k.exchange(naming(old)).await;
+    assert_eq!(
+        graph.valid().map(|g| g.component.clone()).as_deref(),
+        Some(MEMBER)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newer_graphs_first_part_abandons_the_one_before_it() {
+    let (seat, fake, graph) = (Arc::new(Seat::new()), Fake::new(), holder());
+    let mut k = session_holding(&seat, &fake, &graph);
+    let (first, _) = graph_v(1);
+    let (second, v2) = graph_v(2);
+    k.send_all(&first[..first.len() - 1]).await;
+    k.send_all(&second).await;
+    assert_eq!(k.report().await, held_as(v2, v2));
+    only_the_ack(&mut k).await;
+
+    let (third, _) = graph_v(3);
+    let (fourth, _) = graph_v(4);
+    k.send_all(&third).await;
+    k.send(fourth[0].clone()).await;
+    only_the_ack(&mut k).await;
+    assert_eq!(
+        graph.report(),
+        held_as(v2, v2),
+        "the check in flight was abandoned"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_state_between_two_graph_parts_is_acknowledged_as_without_a_graph() {
+    let without = {
+        let (seat, fake) = (Arc::new(Seat::new()), Fake::new());
+        let mut k = session(&seat, &fake);
+        k.send(state(E, 1)).await;
+        [k.ack().await, k.ack().await]
+    };
+    let (seat, fake, graph) = (Arc::new(Seat::new()), Fake::new(), holder());
+    let mut k = session_holding(&seat, &fake, &graph);
+    let (parts, v) = graph_v(1);
+    k.send(parts[0].clone()).await;
+    k.send(state(E, 1)).await;
+    k.send_all(&parts[1..]).await;
+    let mut acks = Vec::new();
+    let mut reports = Vec::new();
+    while acks.len() < 2 || reports.is_empty() {
+        match k.up().await {
+            StandingUp::Ack(ack) => acks.push(ack),
+            StandingUp::Graph(report) => {
+                assert!(
+                    !acks.is_empty(),
+                    "a report before the state's acknowledgement"
+                );
+                reports.push(report);
+            }
+        }
+    }
+    assert_eq!(acks, without);
+    assert_eq!(reports, [held_as(v, v)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_graph_outlives_its_session_and_is_reported_when_the_next_opens() {
+    let (seat, fake, graph) = (Arc::new(Seat::new()), Fake::new(), holder());
+    let mut k = session_holding(&seat, &fake, &graph);
+    let (parts, v) = graph_v(1);
+    k.exchange(naming(v)).await;
+    k.send_all(&parts).await;
+    assert_eq!(k.report().await, held_as(v, v));
+    let Kernel { io, session } = k;
+    drop(io);
+    assert_eq!(session.await.unwrap(), StandingEnd::Closed);
+    tokio::time::advance(GRAPH_VALID_FOR / 2).await;
+
+    let mut k = session_holding(&seat, &fake, &graph);
+    assert_eq!(k.report().await, held_as(v, v));
+    assert!(graph.valid().is_some());
+    tokio::time::advance(GRAPH_VALID_FOR / 2).await;
+    assert_eq!(
+        graph.valid(),
+        None,
+        "validity counts from the first session's beat"
+    );
+    k.exchange(naming(v)).await;
+    assert!(graph.valid().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_state_read_while_a_report_waits_to_be_written_is_acknowledged_first() {
+    let (seat, fake, graph) = (Arc::new(Seat::new()), Fake::new(), holder());
+    let mut k = session_full(&seat, &fake, 256, Crl::none(), Arc::clone(&graph));
+    for _ in 0..32 {
+        k.send(beat()).await;
+    }
+    let (parts, v) = graph_v(1);
+    k.send_all(&parts).await;
+    while graph.report() != held_as(v, v) {
+        settle().await;
+    }
+    k.send(state(E, 1)).await;
+    settle().await;
+    let mut seen = Vec::new();
+    while !matches!(seen.last(), Some(StandingUp::Graph(_))) {
+        seen.push(k.up().await);
+    }
+    let before = &seen[seen.len() - 2];
+    assert!(
+        matches!(before, StandingUp::Ack(ack) if ack.epoch == E),
+        "{seen:?}"
+    );
+    assert_eq!(seen.last(), Some(&StandingUp::Graph(held_as(v, v))));
+}
+
+#[test]
+fn a_dropped_graph_is_named_once_at_its_last_part_and_a_restart_is_not() {
+    let parts: Vec<CrlPart> = graph_v(1)
+        .0
+        .into_iter()
+        .map(|down| match down {
+            StandingDown::GraphPart(part) => part,
+            StandingDown::State(_) | StandingDown::Beat { .. } | StandingDown::CrlPart(_) => {
+                unreachable!()
+            }
+        })
+        .collect();
+    assert!(parts.len() > 2, "{}", parts.len());
+    let (last, first) = parts.split_last().unwrap();
+    let mut gathering = GraphParts::default();
+    let mut said = |part: &CrlPart| gather_graph(&mut gathering, part);
+    assert_eq!(said(&parts[0]), Ok(None));
+    assert_eq!(
+        said(last),
+        Err("its parts did not arrive in order or within its cap"),
+        "a gap is named at the last part"
+    );
+    assert_eq!(said(&parts[1]), Ok(None), "and nothing after it");
+    assert_eq!(said(&parts[0]), Ok(None));
+    assert_eq!(said(&parts[0]), Ok(None), "a restart drops nothing to name");
+    for part in &first[1..] {
+        assert_eq!(said(part), Ok(None));
+    }
+    let whole: Vec<u8> = parts.iter().flat_map(|p| p.bytes.0.to_vec()).collect();
+    assert_eq!(said(last), Ok(Some(whole)));
 }

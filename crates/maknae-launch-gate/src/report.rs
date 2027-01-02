@@ -4,6 +4,7 @@ use maknae_proto::component::{ComponentReply, ComponentUp, COMPONENT_FRAME_MAX};
 use maknae_proto::desired::{StandingDown, StandingUp};
 use maknae_proto::launch_wire::{decode_frame, encode_frame, frame_len};
 use maknae_vault::framed::read_framed;
+use maknae_vault::graph_hold::GraphHold;
 use maknae_vault::standing::{serve_standing, Apply, Seat};
 use maknae_vault::Crl;
 use std::path::PathBuf;
@@ -37,17 +38,19 @@ pub struct Standing {
 impl Standing {
     /// Connects to the component socket at `path` at once and holds the connection, applying
     /// the stop state the kernel sends on it through `apply`; must be called within a Tokio
-    /// runtime. Each revocation list the kernel sends is installed in `crl`. A connection
-    /// whose listener `serves` does not vouch for is closed before anything on it is read.
+    /// runtime. Each revocation list the kernel sends is installed in `crl`, and each policy
+    /// graph in `graph`. A connection whose listener `serves` does not vouch for is closed before
+    /// anything on it is read.
     pub fn connect(
         path: PathBuf,
         say: Say,
         apply: Arc<dyn Apply>,
         crl: Arc<Crl>,
+        graph: Arc<GraphHold>,
         serves: Serves,
     ) -> Self {
         Self {
-            _task: crate::AbortOnDrop::spawn(hold_forever(path, say, apply, crl, serves)),
+            _task: crate::AbortOnDrop::spawn(hold_forever(path, say, apply, crl, graph, serves)),
         }
     }
 }
@@ -59,6 +62,7 @@ async fn hold_forever(
     say: Say,
     apply: Arc<dyn Apply>,
     crl: Arc<Crl>,
+    graph: Arc<GraphHold>,
     serves: Serves,
 ) {
     let seat = Arc::new(Seat::new());
@@ -76,7 +80,7 @@ async fn hold_forever(
             Err(_) => Err("it cannot be connected to (timed out)".to_string()),
         };
         let heard = match reached {
-            Ok(stream) => hold(stream, &seat, &apply, &crl).await,
+            Ok(stream) => hold(stream, &seat, &apply, &crl, &graph).await,
             Err(why) => {
                 unconnected(&mut journaled, &say, &path, &why);
                 false
@@ -117,15 +121,22 @@ async fn write_up<W: AsyncWrite + Unpin>(w: &mut W, up: &ComponentUp) -> bool {
 }
 
 /// One connection, until it closes or its standing session ends. Whether the kernel sent anything.
-async fn hold<S>(stream: S, seat: &Arc<Seat>, apply: &Arc<dyn Apply>, crl: &Arc<Crl>) -> bool
+async fn hold<S>(
+    stream: S,
+    seat: &Arc<Seat>,
+    apply: &Arc<dyn Apply>,
+    crl: &Arc<Crl>,
+    graph: &Arc<GraphHold>,
+) -> bool
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
     let (session, member) = tokio::io::duplex(COMPONENT_FRAME_MAX);
     let _standing = {
-        let (seat, apply, crl) = (Arc::clone(seat), Arc::clone(apply), Arc::clone(crl));
+        let (seat, apply) = (Arc::clone(seat), Arc::clone(apply));
+        let (crl, graph) = (Arc::clone(crl), Arc::clone(graph));
         crate::AbortOnDrop::spawn(async move {
-            serve_standing(member, &seat, apply, &crl, REPORT_IO_TIMEOUT).await;
+            serve_standing(member, &seat, apply, &crl, &graph, REPORT_IO_TIMEOUT).await;
         })
     };
     bridge(stream, session).await
@@ -250,6 +261,7 @@ async fn read_session<R: AsyncRead + Unpin>(mut from_session: R, ups: mpsc::Send
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
+    use crate::suite::no_graph;
     use maknae_proto::component::COMPONENT_REPLY_MAX;
     use maknae_proto::desired::{
         self, Ack, Applied, ApplyFailure, CrlPart, GraphReport, GraphVersion, State, APPLY_WITHIN,
@@ -311,7 +323,7 @@ mod tests {
     }
 
     fn standing(path: PathBuf, say: Say) -> Standing {
-        Standing::connect(path, say, fake(), Crl::none(), vouched())
+        Standing::connect(path, say, fake(), Crl::none(), no_graph(), vouched())
     }
 
     fn stop_state(generation: u64) -> State<desired::Resource> {
@@ -434,6 +446,38 @@ mod tests {
         assert_eq!(read_up(&mut kernel).await, Some(ComponentUp::Ack(ack)));
     }
 
+    #[tokio::test]
+    async fn a_persons_helper_holds_the_graph_the_kernel_sends() {
+        let rig = crate::suite::rig();
+        let name = maknae_proto::component::person_graph_name(maknae_io::effective_uid());
+        let graph = GraphHold::new(rig.trust(), rig.trust_domain(), &name);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("component.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (say, lines) = recording();
+        let _standing =
+            Standing::connect(path, say, fake(), Crl::none(), Arc::clone(&graph), mine());
+        let mut conn = accepted(&listener).await;
+        let (whole, v) = rig.ca().kernel_graph(&name, rig.trust_domain(), 1);
+        let beat = ComponentReply::Beat {
+            epoch: 9,
+            generation: 0,
+            graph: Some(v),
+        };
+        send_down(&mut conn, &beat).await;
+        read_ack(&mut conn).await;
+        for part in (0..).map_while(|i| CrlPart::of(&whole, i)) {
+            send_down(&mut conn, &ComponentReply::GraphPart(part)).await;
+        }
+        let held = GraphReport {
+            received: Some(v),
+            applied: Some(v),
+        };
+        assert_eq!(read_up(&mut conn).await, Some(ComponentUp::Graph(held)));
+        assert_eq!(graph.valid().map(|g| g.component.clone()), Some(name));
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
     async fn applied(stream: &mut UnixStream, generation: u64) -> Ack {
         send_down(stream, &ComponentReply::State(stop_state(generation))).await;
         loop {
@@ -511,7 +555,7 @@ mod tests {
         let path = dir.path().join("component.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let (say, lines) = recording();
-        let _standing = Standing::connect(path, say, fake(), Arc::clone(&crl), mine());
+        let _standing = Standing::connect(path, say, fake(), Arc::clone(&crl), no_graph(), mine());
         let mut conn = accepted(&listener).await;
         applied(&mut conn, 1).await;
         let signed = rig.signed(1, None);
@@ -579,6 +623,7 @@ mod tests {
                 say,
                 Arc::clone(&apply) as Arc<dyn Apply>,
                 Arc::clone(&crl),
+                no_graph(),
                 serves,
             );
             let mut conn = accepted(&listener).await;
@@ -622,6 +667,7 @@ mod tests {
             say,
             Arc::clone(&apply) as Arc<dyn Apply>,
             Crl::none(),
+            no_graph(),
             mine(),
         );
         let mut conn = accepted(&listener).await;
@@ -673,6 +719,7 @@ mod tests {
             say,
             Arc::clone(&apply) as Arc<dyn Apply>,
             Crl::none(),
+            no_graph(),
             mine(),
         );
         for garbage in [
@@ -720,6 +767,7 @@ mod tests {
             say,
             Arc::clone(&apply) as Arc<dyn Apply>,
             Crl::none(),
+            no_graph(),
             mine(),
         );
         let mut conn = accepted(&listener).await;
@@ -753,7 +801,9 @@ mod tests {
         let (mut kernel, member) = tokio::io::duplex(4096);
         let applying: Arc<dyn Apply> = Arc::clone(&apply) as Arc<dyn Apply>;
         let holding =
-            tokio::spawn(async move { hold(member, &seat, &applying, &Crl::none()).await });
+            tokio::spawn(
+                async move { hold(member, &seat, &applying, &Crl::none(), &no_graph()).await },
+            );
         send_down(&mut kernel, &ComponentReply::State(stop_state(2))).await;
         assert_eq!(read_ack(&mut kernel).await.applied, Applied::Nothing);
         let began = tokio::time::Instant::now();

@@ -3393,6 +3393,7 @@ mod tests {
                             &seat,
                             apply,
                             &maknae_vault::Crl::none(),
+                            &crate::test_frames::Rig::new().graph(),
                             Duration::from_secs(5),
                         )
                         .await

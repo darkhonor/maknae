@@ -127,6 +127,12 @@ impl Pki {
         self.trust_over(maknae_vault::Crl::none())
     }
 
+    /// A holder of the proxy's graph under this issuer.
+    pub(crate) fn graph(&self) -> Arc<maknae_vault::graph_hold::GraphHold> {
+        let name = maknae_vault::Plane::Proxy.identity_name();
+        maknae_vault::graph_hold::GraphHold::new(self.trust(), DOMAIN, name)
+    }
+
     pub(crate) fn trust_over(
         &self,
         crl: Arc<maknae_vault::Crl>,
@@ -187,6 +193,26 @@ impl Session {
         maknae_vault::framed::write_framed(&mut self.0, down)
             .await
             .unwrap();
+    }
+
+    /// The next graph report, or `None` once the session has ended or 10 s have passed.
+    pub(crate) async fn report(&mut self) -> Option<maknae_proto::desired::GraphReport> {
+        let read =
+            maknae_vault::framed::read_framed::<maknae_proto::desired::StandingUp, _>(&mut self.0);
+        match tokio::time::timeout(Duration::from_secs(10), read).await {
+            Ok(Ok(maknae_proto::desired::StandingUp::Graph(report))) => Some(report),
+            Ok(Ok(maknae_proto::desired::StandingUp::Ack(ack))) => panic!("{ack:?}"),
+            Ok(Err(_)) | Err(_) => None,
+        }
+    }
+
+    /// Sends the signed graph `whole` in its parts.
+    pub(crate) async fn send_graph(&mut self, whole: &[u8]) {
+        let parts = (0..).map_while(|i| maknae_proto::desired::CrlPart::of(whole, i));
+        for part in parts {
+            self.send(&maknae_proto::desired::StandingDown::GraphPart(part))
+                .await;
+        }
     }
 
     /// The next answer, or `None` once the member has closed the session or 10 s have passed.

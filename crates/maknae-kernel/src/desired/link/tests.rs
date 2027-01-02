@@ -1627,18 +1627,14 @@ async fn passed_ahead_returns_at_its_number() {
     let seat = Arc::new(Seat::new());
     let recorded = Arc::new(Recorded::default());
     let apply: Arc<dyn Apply> = Arc::clone(&recorded) as _;
+    let trust = crate::test_fixtures::client_issuer().trust();
+    let graph = maknae_vault::graph_hold::GraphHold::new(trust, "d", "maknae-egress");
     let (kernel, member) = tokio::io::duplex(1 << 16);
     let earlier = tokio::spawn({
-        let (seat, apply) = (Arc::clone(&seat), Arc::clone(&apply));
+        let (seat, apply, graph) = (Arc::clone(&seat), Arc::clone(&apply), Arc::clone(&graph));
         async move {
-            serve_standing(
-                member,
-                &seat,
-                apply,
-                &maknae_vault::Crl::none(),
-                LINK_IO_WITHIN,
-            )
-            .await
+            let crl = maknae_vault::Crl::none();
+            serve_standing(member, &seat, apply, &crl, &graph, LINK_IO_WITHIN).await
         }
     });
     let mut earlier_kernel = Member {
@@ -1666,10 +1662,11 @@ async fn passed_ahead_returns_at_its_number() {
             while let Some(mut io) = rx.recv().await {
                 let opening: EgressOrder = read_framed(&mut io).await.unwrap();
                 assert_eq!(opening, EgressOrder::Control);
-                let (seat, apply) = (Arc::clone(&seat), Arc::clone(&apply));
+                let (seat, apply, graph) =
+                    (Arc::clone(&seat), Arc::clone(&apply), Arc::clone(&graph));
                 tokio::spawn(async move {
-                    serve_standing(io, &seat, apply, &maknae_vault::Crl::none(), LINK_IO_WITHIN)
-                        .await
+                    let crl = maknae_vault::Crl::none();
+                    serve_standing(io, &seat, apply, &crl, &graph, LINK_IO_WITHIN).await
                 });
             }
         }

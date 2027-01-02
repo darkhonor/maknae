@@ -8,6 +8,7 @@ use maknae_launch_gate::accept::accepted;
 use maknae_launch_gate::throttle::{self, PerUid};
 use maknae_proto::{EgressOrder, EgressOrderReply, MintRefusal, RevokeReply, RevokeRequest};
 use maknae_vault::framed::{read_framed, write_framed};
+use maknae_vault::graph_hold::GraphHold;
 use maknae_vault::standing::{serve_standing, Apply, Seat};
 use maknae_vault::{
     AuthenticatedStream, CaBundle, ControlTrust, IdentityKey, KernelOnly, PeerCreds, PlaneClient,
@@ -40,6 +41,8 @@ pub struct Plane {
     pub kernel: SanRule,
     /// The issuer's list `trust` checks against, which the kernel's standing session fills.
     pub crl: Arc<maknae_vault::Crl>,
+    /// The daemon's policy graph, which the kernel's standing session fills.
+    pub graph: Arc<GraphHold>,
 }
 
 /// The issuer pin in `ca_dir`, `owner`'s from `from` down, the identity key and the plane client
@@ -78,11 +81,13 @@ fn plane_over(
     let issuer = SocketIssuer::new(issue_socket, SUBJECT, key, Arc::clone(&trust), trust_domain);
     let client = PlaneClient::with_source(SUBJECT, trust_domain, Arc::new(issuer))
         .map_err(|e| format!("the plane client: {e}"))?;
+    let graph = GraphHold::new(Arc::clone(&trust), trust_domain, &SUBJECT.identity_name());
     Ok(Plane {
         client: Arc::new(client),
         trust,
         kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, trust_domain),
         crl,
+        graph,
     })
 }
 
@@ -154,6 +159,7 @@ pub async fn start<S: std::future::Future<Output = ()> + Unpin>(
 pub struct Control {
     kernel: KernelOnly,
     crl: Arc<maknae_vault::Crl>,
+    graph: Arc<GraphHold>,
     mint: Option<Arc<dyn MintFrames>>,
     seat: Seat,
     apply: Arc<dyn Apply>,
@@ -271,9 +277,10 @@ async fn retired(client: &PlaneClient, failed: Option<String>, say: &Say) -> i32
 }
 
 impl Control {
-    /// The kernel's standing session installs each list it sends in `crl`.
+    /// The kernel's standing session installs each list it sends in `crl`, and each graph in
+    /// `graph`.
     pub fn new(
-        (kernel, crl): (KernelOnly, Arc<maknae_vault::Crl>),
+        (kernel, crl, graph): (KernelOnly, Arc<maknae_vault::Crl>, Arc<GraphHold>),
         mint: Option<Arc<dyn MintFrames>>,
         turns: Turns,
         say: Say,
@@ -282,6 +289,7 @@ impl Control {
         Self {
             kernel,
             crl,
+            graph,
             mint,
             seat: Seat::new(),
             apply: Arc::new(turns),
@@ -319,7 +327,15 @@ impl Control {
         let (reply, _slot) = match order {
             EgressOrder::Control => {
                 let apply = Arc::clone(&self.apply);
-                let end = serve_standing(stream, &self.seat, apply, &self.crl, self.within).await;
+                let standing = serve_standing(
+                    stream,
+                    &self.seat,
+                    apply,
+                    &self.crl,
+                    &self.graph,
+                    self.within,
+                );
+                let end = standing.await;
                 return (self.say)(&format!("control session ended: {end:?}"));
             }
             EgressOrder::Revoke(req) => {
@@ -890,7 +906,11 @@ mod tests {
 
         let me = maknae_io::effective_uid();
         let control = Arc::new(Control::new(
-            (KernelOnly::new(me, false), Arc::clone(&plane.crl)),
+            (
+                KernelOnly::new(me, false),
+                Arc::clone(&plane.crl),
+                Arc::clone(&plane.graph),
+            ),
             None,
             Turns::default(),
             say,
@@ -917,6 +937,100 @@ mod tests {
                 .unwrap(),
             EgressOrderReply::Revoke(RevokeReply::Refused(MintRefusal::Request))
         );
+    }
+
+    #[tokio::test]
+    async fn the_egress_daemon_holds_only_the_graph_named_for_it() {
+        use maknae_proto::desired::{CrlPart, GraphReport};
+        maknae_crypto::init().unwrap();
+        let ca = TestCa::new(PlaneKey::MlDsa87);
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let issue = dir.path().join("issue.sock");
+        let _kernel = ca.serve_issue(
+            &issue,
+            ca.kernel(PlaneKey::MlDsa87, None),
+            vec![IssueAnswer::Issue],
+        );
+        let plane = plane_over(
+            issue,
+            TRUST_DOMAIN,
+            &ca.pin(),
+            IdentityKey::generate().unwrap(),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap();
+        let (say, _said) = said();
+        let path = dir.path().join("control.sock");
+        let socket = ControlSocket::Bound {
+            path: path.clone(),
+            group: nix::unistd::getegid(),
+        };
+        let listener = listening(&plane, socket, &say).await.unwrap();
+        let me = maknae_io::effective_uid();
+        let control = Arc::new(Control::new(
+            (
+                KernelOnly::new(me, false),
+                Arc::clone(&plane.crl),
+                Arc::clone(&plane.graph),
+            ),
+            None,
+            Turns::default(),
+            say,
+            Duration::from_secs(10),
+        ));
+        let _serving = tokio::spawn(serve(listener, control));
+        let (chain, key) = ca.leaf_der(
+            &maknae_vault::Plane::Kernel.uri_san(TRUST_DOMAIN),
+            &maknae_crypto::rcgen::PKCS_ML_DSA_87,
+        );
+        let mut session = maknae_vault::PlaneConnector::connect_control_as_for_test(
+            &path,
+            chain,
+            key,
+            &ca.trust(),
+            SanRule::for_plane(maknae_vault::Plane::Egress, TRUST_DOMAIN),
+        )
+        .await
+        .unwrap();
+        write_framed(&mut session, &EgressOrder::Control)
+            .await
+            .unwrap();
+        let sent = |whole: Vec<u8>| -> Vec<StandingDown> {
+            (0..)
+                .map_while(|i| CrlPart::of(&whole, i))
+                .map(StandingDown::GraphPart)
+                .collect()
+        };
+        let (proxy, theirs) = ca.kernel_graph("maknae-proxy", TRUST_DOMAIN, 1);
+        for part in sent(proxy) {
+            write_framed(&mut session, &part).await.unwrap();
+        }
+        let refused = GraphReport {
+            received: Some(theirs),
+            applied: None,
+        };
+        let up = read_framed::<StandingUp, _>(&mut session).await.unwrap();
+        assert_eq!(up, StandingUp::Graph(refused));
+        let (egress, own) = ca.kernel_graph("maknae-egress", TRUST_DOMAIN, 1);
+        for part in sent(egress) {
+            write_framed(&mut session, &part).await.unwrap();
+        }
+        let held = GraphReport {
+            received: Some(own),
+            applied: Some(own),
+        };
+        let up = read_framed::<StandingUp, _>(&mut session).await.unwrap();
+        assert_eq!(up, StandingUp::Graph(held));
+        let beat = StandingDown::Beat {
+            epoch: 7,
+            generation: 0,
+            graph: Some(own),
+        };
+        write_framed(&mut session, &beat).await.unwrap();
+        let up = read_framed::<StandingUp, _>(&mut session).await.unwrap();
+        assert!(matches!(up, StandingUp::Ack(_)), "{up:?}");
+        let component = plane.graph.valid().map(|g| g.component.clone());
+        assert_eq!(component.as_deref(), Some("maknae-egress"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -989,6 +1103,7 @@ mod tests {
                 .unwrap(),
                 kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN),
                 crl: maknae_vault::Crl::none(),
+                graph: rig.graph(),
             }
         };
         rt.block_on(async {
@@ -1371,6 +1486,7 @@ mod tests {
                 (
                     KernelOnly::new(rig.kernel_uid, false),
                     maknae_vault::Crl::none(),
+                    rig.graph(),
                 ),
                 None,
                 Turns::default(),
@@ -1463,7 +1579,11 @@ mod tests {
             )
             .unwrap();
             let control = Arc::new(Control::new(
-                (KernelOnly::new(me, false), maknae_vault::Crl::none()),
+                (
+                    KernelOnly::new(me, false),
+                    maknae_vault::Crl::none(),
+                    rig.graph(),
+                ),
                 Some(Arc::new(Gone(deploy()))),
                 Turns::default(),
                 Arc::new(|_: &str| {}),
@@ -1532,7 +1652,7 @@ mod tests {
             )
             .unwrap();
             let control = Arc::new(Control::new(
-                (KernelOnly::new(me, false), Arc::clone(&crl)),
+                (KernelOnly::new(me, false), Arc::clone(&crl), rig.graph()),
                 None,
                 Turns::default(),
                 Arc::new(|_: &str| {}),

@@ -28,6 +28,7 @@ pub(super) type Hooks = std::sync::Mutex<
 >;
 
 const TD: &str = "d";
+const RUNNER: &str = "maknae-tool-run-people";
 const WITHIN: Duration = Duration::from_millis(600);
 const PULL: &str = "0874abcd0874abcd0874abcd0874abcd0874abcd0874abcd0874abcd08740002";
 const IDENT: &str = "5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe0874";
@@ -233,6 +234,7 @@ struct H {
     relay_path: std::path::PathBuf,
     server: Arc<OrderServer>,
     held: Arc<HeldStore>,
+    graph: Arc<GraphHold>,
     fake: Arc<Fake>,
     said: Arc<Mutex<Vec<String>>>,
 }
@@ -305,9 +307,10 @@ async fn harness(o: Options) -> H {
             ))
         }) as RelayPeer,
     };
+    let graph = GraphHold::new(Arc::clone(&pki.member), TD, RUNNER);
     let server = OrderServer::new(
         Arc::clone(&fake) as Arc<dyn Orders>,
-        (o.kernel, Arc::clone(&pki.crl)),
+        (o.kernel, Arc::clone(&pki.crl), Arc::clone(&graph)),
         Arc::clone(&held),
         Arc::new(RamLocks::process().clone()),
         Arc::new(move |line: &str| journal.lock().unwrap().push(line.to_owned())),
@@ -339,6 +342,7 @@ async fn harness(o: Options) -> H {
         relay_path,
         server,
         held,
+        graph,
         fake,
         said,
     }
@@ -1747,7 +1751,9 @@ async fn a_hold_that_cannot_be_written_still_answers_a_waiting_reattach() {
     h.until(|h| h.server.running_ids().is_empty()).await;
 }
 
-use maknae_proto::desired::{Ack, Applied, StandingDown, StandingUp, TaskRun};
+use maknae_proto::desired::{
+    Ack, Applied, CrlPart, GraphReport, StandingDown, StandingUp, TaskRun,
+};
 
 const LONG: Duration = Duration::from_secs(30);
 
@@ -1880,6 +1886,39 @@ impl H {
         }
         held
     }
+}
+
+#[tokio::test]
+async fn an_order_servers_control_session_fills_its_holder() {
+    let h = harness(Options {
+        within: LONG,
+        ..Options::default()
+    })
+    .await;
+    let mut control = h.control().await;
+    let (whole, v) = h.pki.int.kernel_graph(RUNNER, TD, 1);
+    let beat = StandingDown::Beat {
+        epoch: 7,
+        generation: 0,
+        graph: Some(v),
+    };
+    write_framed(&mut control, &beat).await.unwrap();
+    ack(&mut control).await;
+    for part in (0..).map_while(|i| CrlPart::of(&whole, i)) {
+        write_framed(&mut control, &StandingDown::GraphPart(part))
+            .await
+            .unwrap();
+    }
+    let up = tokio::time::timeout(LONG, read_framed::<StandingUp, _>(&mut control));
+    let held = GraphReport {
+        received: Some(v),
+        applied: Some(v),
+    };
+    assert_eq!(up.await.unwrap().unwrap(), StandingUp::Graph(held));
+    assert_eq!(
+        h.graph.valid().map(|g| g.component.clone()).as_deref(),
+        Some(RUNNER)
+    );
 }
 
 #[tokio::test]

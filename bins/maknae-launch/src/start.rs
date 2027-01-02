@@ -188,6 +188,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
         };
         return ordered::serve_from_systemd(&runtime, member, subject);
     };
+    let graph = person_graph(control, &inputs.trust_domain, uid);
     let idle = dirs.idle;
     let stops = stops.ok_or("a person's helper opened no feed for the kernel's stop state")?;
     let kernel_uid = match maknae_io::user_by_name(KERNEL_ACCOUNT) {
@@ -213,6 +214,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
             Arc::new(|line: &str| eprintln!("maknae-launch: {line}")),
             Arc::new(stops),
             crl,
+            graph,
             maknae_launch_gate::report::served_by(kernel_uid),
         );
         crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
@@ -224,6 +226,16 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
 
 const OWN_CONTEXT: &str = "/proc/self/attr/current";
 const KERNEL_ACCOUNT: &str = "_maknae";
+
+/// The holder of the policy graph the kernel signs for the person at `uid`.
+fn person_graph(
+    control: Arc<maknae_vault::ControlTrust>,
+    trust_domain: &str,
+    uid: u32,
+) -> Arc<maknae_vault::graph_hold::GraphHold> {
+    let name = maknae_proto::component::person_graph_name(uid);
+    maknae_vault::graph_hold::GraphHold::new(control, trust_domain, &name)
+}
 
 /// The trust anchored on `ca` under `internal`, and the revocation list it checks against.
 fn control_trust(
@@ -239,6 +251,22 @@ fn control_trust(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_persons_holder_takes_only_the_graph_named_for_its_uid() {
+        maknae_crypto::init().unwrap();
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let domain = maknae_vault::test_pki::TRUST_DOMAIN;
+        let hold = person_graph(ca.trust(), domain, 1000);
+        let (theirs, v) = ca.kernel_graph("person-1001", domain, 1);
+        let why = hold.take(hold.check(&theirs));
+        assert_eq!(why, Some("it is another component's graph"));
+        assert_eq!(hold.report().received, Some(v));
+        assert_eq!(hold.report().applied, None);
+        let (own, v) = ca.kernel_graph("person-1000", domain, 1);
+        assert_eq!(hold.take(hold.check(&own)), None);
+        assert_eq!(hold.report().applied, Some(v));
+    }
 
     #[test]
     fn the_launch_helper_anchors_under_the_setting_it_is_given() {
