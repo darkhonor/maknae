@@ -1920,9 +1920,10 @@ The same line then says which components hold the policy graph `maknaed` sent th
 | Line | Meaning |
 |---|---|
 | `maknaed: graph: <name> cannot be built for policy <12 hex>: <error>` | the graph cannot be built, for example because it is over 1 MiB; `maknaed` names no version to that component until the next accepted change |
+| `maknaed: graph: <name> cannot be signed: <why>` | `maknaed` holds no certificate yet, or signing failed; it tries again, waiting up to 300 seconds |
 | `maknaed: graph: <name> received graph <12 hex> and did not apply it` | the component refused the graph; its own journal says why, as `maknae-vault: the kernel's policy graph was dropped (<why>); the graph held stays` |
 
-Here `<name>` is `maknae-egress`, `maknae-proxy`, `maknae-tool-run-people`, `maknae-tool-run-agents`, `maknae-helper-<id>` or `person-<uid>`. Each line is written once for each component and version.
+Here `<name>` is `maknae-egress`, `maknae-proxy`, `maknae-tool-run-people`, `maknae-tool-run-agents`, `maknae-helper-<id>` or `person-<uid>`. A line is not repeated while its cause stays the same.
 
 ```bash
 sudo jq -c 'select(.event=="control") | {ts, action, reason: .outcome.reason, control}' /var/log/maknae/audit.jsonl | tail -n 20

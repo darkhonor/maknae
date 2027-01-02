@@ -493,7 +493,10 @@ async fn session(
     }
     let mut sending = Sending::new(desired.graphs(), c);
     let mut wanted = desired.graphs().wanted(c);
-    sending.want(wanted.as_mut().and_then(|w| w.borrow_and_update().clone()));
+    let now = wanted.as_mut().and_then(|w| w.borrow_and_update().clone());
+    if let Some(line) = sending.want(now) {
+        crate::run::journal(line);
+    }
     if sending.named().is_some() && !send(&mut w, &beat(&state, sending.named())).await {
         return Ended::Silent;
     }
@@ -536,18 +539,20 @@ async fn session(
                     return ended(heard);
                 }
             }
+            built = replaced(&mut wanted) => {
+                if let Some(line) = sending.want(built) {
+                    crate::run::journal(line);
+                }
+                if !send(&mut w, &beat(&state, sending.named())).await {
+                    return ended(heard);
+                }
+            }
             _ = ticks.tick() => {
                 let down = match std::mem::take(&mut resend) {
                     true => whole(&state),
                     false => beat(&state, sending.named()),
                 };
                 if !send(&mut w, &down).await {
-                    return ended(heard);
-                }
-            }
-            built = replaced(&mut wanted) => {
-                sending.want(built);
-                if !send(&mut w, &beat(&state, sending.named())).await {
                     return ended(heard);
                 }
             }
@@ -609,6 +614,8 @@ struct Held {
 pub(crate) struct HelperSeat {
     pub(crate) id: u64,
     pub(crate) displaced: Arc<tokio::sync::Notify>,
+    /// Its graph session, given with the seat so a displaced connection never takes it back.
+    pub(crate) graph: u64,
 }
 
 /// Owns one link task per dialled component and the set of components `Desired` holds.
@@ -763,19 +770,19 @@ impl Links {
         self.desired.refresh(&self.tasks, &*self.view);
         let mut held = self.lock();
         held.seats += 1;
-        let seat = HelperSeat {
-            id: held.seats,
-            displaced: Arc::default(),
-        };
-        if let Some((_, older)) = held
-            .seated
-            .insert(uid, (seat.id, Arc::clone(&seat.displaced)))
-        {
+        let id = held.seats;
+        let displaced = Arc::default();
+        if let Some((_, older)) = held.seated.insert(uid, (id, Arc::clone(&displaced))) {
             older.notify_one();
         }
         self.settle(&mut held);
-        self.desired.opened(&Component::PersonHelper(uid), true);
-        seat
+        let c = Component::PersonHelper(uid);
+        self.desired.opened(&c, true);
+        HelperSeat {
+            id,
+            displaced,
+            graph: self.desired.graphs().opened(&c),
+        }
     }
 
     pub(crate) fn unseat(&self, uid: u32, seat: u64) {

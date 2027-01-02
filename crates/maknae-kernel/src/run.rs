@@ -10564,11 +10564,7 @@ where
     }
 
     /// The board installs and marks in one hold of its memory lock (ADR-0040 decision 3).
-    fn install_and_reconcile(
-        &self,
-        snapshot: Option<Arc<maknae_authz_basic::snapshot::Snapshot>>,
-        runs: Option<&maknae_config::BaselineSections>,
-    ) {
+    fn install_and_reconcile(&self, snapshot: Option<Arc<maknae_authz_basic::snapshot::Snapshot>>) {
         let view = crate::enrollment::SnapshotEnrollment(Arc::clone(&self.authorizer));
         match snapshot {
             Some(snapshot) => {
@@ -10580,6 +10576,9 @@ where
             }
             None => self.board.mark(&view),
         }
+        self.desired
+            .graphs()
+            .accepted(self.authorizer.policy_read(), None);
         self.tasks.mark_unenrolled(&view);
         self.liveness.keep_only(
             crate::enrollment::EnrollmentView::agents(&view)
@@ -10589,9 +10588,6 @@ where
         );
         self.links.follow();
         self.revocation.revoke_departed(&view);
-        self.desired
-            .graphs()
-            .accepted(self.authorizer.policy_read(), runs.cloned());
     }
 
     /// Records and performs the closes `install_and_reconcile` marked, in a session of its
@@ -10825,7 +10821,7 @@ where
             self.authorizer.baseline().principal().uid,
             crate::identity_report::transition_problems(&released),
         );
-        self.install_and_reconcile(Some(snapshot), None);
+        self.install_and_reconcile(Some(snapshot));
         self.identity.publish(published);
         *self
             .applied_source
@@ -11300,6 +11296,9 @@ where
                 };
                 match installed {
                     Ok(()) => {
+                        self.desired
+                            .graphs()
+                            .accepted(self.authorizer.policy_read(), Some(plan.proposed.clone()));
                         if principal != before {
                             self.republish_principal_admin(&ctx, principal).await;
                         }
@@ -11317,7 +11316,7 @@ where
         drop(guard);
         let reconciled = applied.is_ok() && held_live;
         if reconciled {
-            self.install_and_reconcile(None, Some(&plan.proposed));
+            self.install_and_reconcile(None);
         }
         drop(turn);
         if reconciled {
@@ -12487,7 +12486,7 @@ where
             crate::identity_report::transition_problems(&candidate.released),
         );
         self.reloader
-            .install_and_reconcile(Some(candidate.snapshot), None);
+            .install_and_reconcile(Some(candidate.snapshot));
         drop(
             self.removing
                 .lock()

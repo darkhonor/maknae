@@ -1163,6 +1163,21 @@ async fn a_list_part_goes_before_a_graph_part() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_beat_due_with_a_policy_change_never_names_the_graph_before_it() {
+    let built = egress_graph(1);
+    let v = built.version;
+    let (k, _signer, mut m) = egress_wanting(64, built).await;
+    assert_eq!(m.down().await, named(Some(v)));
+    for index in 0..2 {
+        assert_eq!(m.graph_part().await.index, index);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    k.desired.graphs().publish(&Component::Egress, None);
+    assert_eq!(m.graph_part().await.index, 2, "the part being written");
+    assert_eq!(m.down().await, named(None));
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_this_runs_answer_for_the_generation_last_received_can_be_late() {
     let (mut k, _dial, mut m, s) = egress_with_a_cut().await;
     let earlier = s.generation;

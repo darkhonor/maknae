@@ -95,6 +95,7 @@ struct Held {
     members: BTreeMap<Component, Entry>,
     unbuildable: BTreeMap<String, [u8; 48]>,
     refused: BTreeMap<String, GraphVersion>,
+    unsigned: BTreeSet<String>,
     identity: Option<HeldIdentity>,
     sessions: u64,
 }
@@ -204,22 +205,38 @@ impl Graphs {
 
     /// `built` signed with the identity held now, as one frame; blocking. A graph is signed
     /// again only under another leaf.
-    pub(crate) fn signed(&self, built: &Built) -> Option<Arc<[u8]>> {
-        let held_now = self.lock().identity.clone()?;
-        let identity = held_now()?;
-        let leaf = maknae_vault::task_sig::identity_fingerprint(&identity).ok()?;
+    pub(crate) fn signed(&self, built: &Built) -> Result<Arc<[u8]>, String> {
+        let held_now = self.lock().identity.clone();
+        let identity = held_now
+            .and_then(|now| now())
+            .ok_or("no certificate is held")?;
+        let leaf =
+            maknae_vault::task_sig::identity_fingerprint(&identity).map_err(|e| e.to_string())?;
         // Replaced whole, so a poisoned guard still holds a signature and its leaf.
         let mut kept = built.signed.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((by, whole)) = kept.as_ref() {
             if *by == leaf {
-                return Some(Arc::clone(whole));
+                return Ok(Arc::clone(whole));
             }
         }
         let whole = maknae_vault::graph_sig::sign_graph(&identity, built.bytes.to_vec())
             .and_then(|signed| signed.to_wire())
-            .ok()?;
+            .map_err(|e| e.to_string())?;
         *kept = Some((leaf, Arc::clone(&whole)));
-        Some(whole)
+        Ok(whole)
+    }
+
+    /// The journal line the first time `c`'s graph cannot be signed since it last was.
+    fn unsigned(&self, c: &Component, why: Option<&str>) -> Option<String> {
+        let name = name_of(c)?;
+        let mut held = self.lock();
+        let Some(why) = why else {
+            held.unsigned.remove(&name);
+            return None;
+        };
+        held.unsigned
+            .insert(name.clone())
+            .then(|| format!("maknaed: graph: {name} cannot be signed: {why}"))
     }
 
     /// One pass over every held member not yet built from the latest read, one at a time off
@@ -336,7 +353,8 @@ impl Graphs {
         self.lock().members.get(c)?.session.map(|(_, r)| r)
     }
 
-    fn opened(&self, c: &Component) -> u64 {
+    /// `c`'s newest session from now on, by the token that `Sending` closes it with.
+    pub(crate) fn opened(&self, c: &Component) -> u64 {
         let mut held = self.lock();
         held.sessions += 1;
         let token = held.sessions;
@@ -394,6 +412,7 @@ pub(crate) struct Sending {
     graphs: Arc<Graphs>,
     c: Component,
     token: u64,
+    report: GraphReport,
     wanted: Option<Arc<Built>>,
     signing: Option<Signing>,
     going: Option<Listing>,
@@ -403,10 +422,16 @@ pub(crate) struct Sending {
 
 impl Sending {
     pub(crate) fn new(graphs: &Arc<Graphs>, c: &Component) -> Self {
+        Self::of(graphs, c, graphs.opened(c))
+    }
+
+    /// For the session [`Graphs::opened`] gave `token`.
+    pub(crate) fn of(graphs: &Arc<Graphs>, c: &Component, token: u64) -> Self {
         Self {
             graphs: Arc::clone(graphs),
             c: c.clone(),
-            token: graphs.opened(c),
+            token,
+            report: GraphReport::default(),
             wanted: None,
             signing: None,
             going: None,
@@ -415,11 +440,13 @@ impl Sending {
         }
     }
 
-    /// Names `built` from now on, dropping what was being signed or sent for the one before.
-    pub(crate) fn want(&mut self, built: Option<Arc<Built>>) {
+    /// Names `built` from now on, dropping what was being signed or sent for the one before. A
+    /// journal line as [`Sending::reported`] returns it.
+    pub(crate) fn want(&mut self, built: Option<Arc<Built>>) -> Option<String> {
         self.wanted = built;
         self.settle();
         self.sign();
+        self.judge()
     }
 
     pub(crate) fn named(&self) -> Option<GraphVersion> {
@@ -427,15 +454,24 @@ impl Sending {
     }
 
     /// Stores the report; a journal line the first time it names the wanted version received
-    /// and not applied. One naming it applied ends the sends.
+    /// and not applied. One naming it applied ends the sends, and one that no longer does
+    /// starts them again after the first wait.
     pub(crate) fn reported(&mut self, report: GraphReport) -> Option<String> {
         self.graphs.reported(&self.c, self.token, report);
+        self.report = report;
+        self.judge()
+    }
+
+    fn judge(&mut self) -> Option<String> {
         let wanted = self.named()?;
-        if report.applied == Some(wanted) {
+        if self.report.applied == Some(wanted) {
             self.settle();
             return None;
         }
-        if report.received != Some(wanted) {
+        if self.signing.is_none() && self.going.is_none() && self.retry.is_none() {
+            self.arm();
+        }
+        if self.report.received != Some(wanted) {
             return None;
         }
         self.graphs.refused(&self.c, wanted)
@@ -452,12 +488,17 @@ impl Sending {
         let Some(built) = self.wanted.clone() else {
             return;
         };
-        let graphs = Arc::clone(&self.graphs);
+        let (graphs, c) = (Arc::clone(&self.graphs), self.c.clone());
         self.signing = Some(Box::pin(async move {
             let permit = Arc::clone(&graphs.signing).acquire_owned().await.ok()?;
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                graphs.signed(&built)
+                let signed = graphs.signed(&built);
+                let why = signed.as_ref().err().map(String::as_str);
+                if let Some(line) = graphs.unsigned(&c, why) {
+                    crate::run::journal(line);
+                }
+                signed.ok()
             })
             .await
             .ok()
@@ -888,11 +929,8 @@ mod tests {
         assert_ne!(checks(&ca, &next, "maknae-egress").graph, signed.graph);
         assert_eq!(fx.graphs.signed(&newer).unwrap(), next);
         *slot.lock().unwrap() = None;
-        assert_eq!(
-            fx.graphs.signed(&newer),
-            None,
-            "no identity held signs nothing"
-        );
+        let none = Err("no certificate is held".to_owned());
+        assert_eq!(fx.graphs.signed(&newer), none);
     }
 
     fn refused(v: GraphVersion) -> GraphReport {
@@ -915,7 +953,7 @@ mod tests {
             line,
             format!(
                 "maknaed: graph: maknae-egress received graph {} and did not apply it",
-                short(&built.version.0 .0)
+                &hex(&built.version.0 .0)[..12]
             )
         );
         assert_eq!(sending.reported(refused(built.version)), None);
@@ -938,6 +976,77 @@ mod tests {
         fx.graphs.hold(&others);
         assert_eq!(fx.built_all().await, Vec::<String>::new());
         assert!(fx.graphs.wanted(&egress).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_running_links_build_a_seated_persons_graph_and_hear_their_newest_session() {
+        let fx = Fx::new("running");
+        let desired = crate::desired::Desired::in_memory(7).unwrap();
+        desired
+            .graphs()
+            .serve(TRUST_DOMAIN, fx.runs.clone(), fx.read());
+        let view = Arc::new(crate::enrollment::FixedEnrollment(Default::default()));
+        let tasks = Arc::new(crate::task::TaskStore::new());
+        let control =
+            crate::desired::control_for_test(tasks, view, Arc::clone(&desired), BTreeMap::new());
+        let person = Component::PersonHelper(PERSON);
+        control.links.seat(PERSON);
+        let mut wanted = desired.graphs().wanted(&person).unwrap();
+        tokio::time::timeout(Duration::from_secs(60), wanted.wait_for(Option::is_some))
+            .await
+            .expect("the links' builder builds it")
+            .unwrap();
+        let older = control.links.seat(PERSON);
+        let newer = control.links.seat(PERSON);
+        let mut held = Sending::of(desired.graphs(), &person, newer.graph);
+        let displaced = Sending::of(desired.graphs(), &person, older.graph);
+        let report = applied(wanted.borrow().as_ref().unwrap().version);
+        held.reported(report);
+        drop(displaced);
+        assert_eq!(desired.graphs().report(&person), Some(report));
+    }
+
+    #[test]
+    fn a_graph_that_cannot_be_signed_is_journalled_once_until_it_is() {
+        let fx = Fx::new("unsigned");
+        let line = |why| fx.graphs.unsigned(&Component::Proxy, why);
+        let first = "maknaed: graph: maknae-proxy cannot be signed: sentinel-944";
+        assert_eq!(line(Some("sentinel-944")).as_deref(), Some(first));
+        assert_eq!(line(Some("sentinel-944")), None);
+        assert_eq!(line(None), None);
+        assert_eq!(line(Some("sentinel-944")).as_deref(), Some(first));
+    }
+
+    async fn sends_nothing(sending: &mut Sending, within: Duration) -> bool {
+        tokio::time::timeout(within, sending.part()).await.is_err()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_report_made_before_its_graph_is_wanted_counts_once_it_is() {
+        let fx = Fx::new("early");
+        fx.built_all().await;
+        let ca = TestCa::new(KEY);
+        let slot = Arc::new(Mutex::new(Some(ca.kernel(KEY, None))));
+        fx.graphs.sign_with(identity_in(&slot));
+        let egress = Component::Egress;
+        let built = fx.built(&egress).unwrap();
+        let hour = Duration::from_secs(3600);
+
+        let mut holds = Sending::new(&fx.graphs, &egress);
+        assert_eq!(holds.want(None), None);
+        assert_eq!(holds.reported(applied(built.version)), None);
+        assert_eq!(holds.want(Some(Arc::clone(&built))), None);
+        assert!(sends_nothing(&mut holds, hour).await);
+
+        assert_eq!(holds.reported(GraphReport::default()), None);
+        assert!(sends_nothing(&mut holds, Duration::from_millis(4999)).await);
+        assert!(!sends_nothing(&mut holds, Duration::from_secs(1)).await);
+
+        let mut refuses = Sending::new(&fx.graphs, &egress);
+        refuses.reported(refused(built.version));
+        let line = refuses.want(Some(built)).unwrap();
+        assert!(line.ends_with("and did not apply it"), "{line}");
+        assert!(!sends_nothing(&mut refuses, hour).await);
     }
 
     #[tokio::test(start_paused = true)]

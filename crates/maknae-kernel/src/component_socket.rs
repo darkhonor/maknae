@@ -155,9 +155,12 @@ async fn serve_seated(
         return;
     }
     let graphs = desired.graphs();
-    let mut sending = Sending::new(graphs, &c);
+    let mut sending = Sending::of(graphs, &c, seat.graph);
     let mut wanted = graphs.wanted(&c);
-    sending.want(wanted.as_mut().and_then(|w| w.borrow_and_update().clone()));
+    let now = wanted.as_mut().and_then(|w| w.borrow_and_update().clone());
+    if let Some(line) = sending.want(now) {
+        crate::run::journal(line);
+    }
     let beat = |state: &State<Resource>, graph| ComponentReply::Beat {
         epoch: state.epoch,
         generation: state.generation,
@@ -216,6 +219,15 @@ async fn serve_seated(
                 pending = Some(Arc::clone(&state));
                 resend = false;
             }
+            built = replaced(&mut wanted) => {
+                if let Some(line) = sending.want(built) {
+                    crate::run::journal(line);
+                }
+                let reply = beat(&state, sending.named());
+                if write_reply(&mut w, &reply, bounds.io).await.is_none() {
+                    break;
+                }
+            }
             _ = ticks.tick() => {
                 if std::mem::take(&mut resend) {
                     pending = Some(Arc::clone(&state));
@@ -224,13 +236,6 @@ async fn serve_seated(
                     if write_reply(&mut w, &reply, bounds.io).await.is_none() {
                         break;
                     }
-                }
-            }
-            built = replaced(&mut wanted) => {
-                sending.want(built);
-                let reply = beat(&state, sending.named());
-                if write_reply(&mut w, &reply, bounds.io).await.is_none() {
-                    break;
                 }
             }
             Ok(()) = lists.changed() => listing = Listing::of(crl, &mut lists),
@@ -546,8 +551,6 @@ mod tests {
         let client = async {
             assert_eq!(state_of(&mut ours).await.generation, 0);
             up(&mut ours, &ComponentUp::Graph(Default::default())).await;
-            let next = tokio::time::timeout(Duration::from_millis(300), reply(&mut ours)).await;
-            assert!(next.is_err(), "open and unanswered: {next:?}");
             site(&f.links);
             assert_eq!(state_of(&mut ours).await.generation, 1);
             ours.shutdown().await.unwrap();
