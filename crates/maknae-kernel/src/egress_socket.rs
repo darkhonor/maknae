@@ -403,7 +403,7 @@ pub enum ReachOutcome {
 pub enum Unanswered {
     /// The deputy answered the generic `AtCapacity` before reading the frame.
     AtCapacity,
-    /// Nothing reached the deputy: no socket, no deputy, or a peer that is not it.
+    /// Nothing was sent: no socket, no deputy, a peer that is not it, or a graph refusal.
     NotSent(String),
     /// The frame left and no reach reply came back.
     Unknown(String),
