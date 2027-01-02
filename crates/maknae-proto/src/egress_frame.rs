@@ -14,7 +14,7 @@
 //! carrier today (ADR-0024) and #241 owns closing that; a slot for an unbuilt
 //! mechanism is the ADR-0023 failure.
 
-use crate::desired::WorkScope;
+use crate::desired::{GraphVersion, WorkScope};
 use serde::{Deserialize, Serialize};
 
 /// What the kernel hands the egress deputy for one decided `session.prompt`.
@@ -162,6 +162,18 @@ pub enum EgressSocketReply {
     Stopped,
     /// A stop cut the frame's work after provider or forge I/O may have begun.
     StoppedInFlight,
+    /// The Egress Daemon's own policy graph refused the frame, before any Vault, provider or
+    /// forge I/O.
+    Graph(GraphRefusal),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphRefusal {
+    /// A valid graph that does not list the frame's provider at its endpoint.
+    NotListed { graph: GraphVersion },
+    /// No valid graph; `held` is the version held, if any.
+    Unconfirmed { held: Option<GraphVersion> },
 }
 
 pub const MINT_MAX_SETS: usize = 8;
@@ -1377,6 +1389,45 @@ mod tests {
         let mut tag_only = Vec::new();
         ciborium::into_writer(&"stopped", &mut tag_only).unwrap();
         assert_eq!(&buf[..], &tag_only[..]);
+    }
+
+    #[test]
+    fn each_graph_refusal_round_trips_with_its_version() {
+        use crate::desired::GraphVersion;
+        use ciborium::Value;
+        let v = GraphVersion::from([0x5a; 48]);
+        let bytes = Value::Bytes(vec![0x5a; 48]);
+        let tagged = |variant: &str, field: &str, value: Value| {
+            Value::Map(vec![(
+                Value::Text("graph".into()),
+                Value::Map(vec![(
+                    Value::Text(variant.into()),
+                    Value::Map(vec![(Value::Text(field.into()), value)]),
+                )]),
+            )])
+        };
+        for (refusal, wire) in [
+            (
+                GraphRefusal::NotListed { graph: v },
+                tagged("not_listed", "graph", bytes.clone()),
+            ),
+            (
+                GraphRefusal::Unconfirmed { held: Some(v) },
+                tagged("unconfirmed", "held", bytes),
+            ),
+            (
+                GraphRefusal::Unconfirmed { held: None },
+                tagged("unconfirmed", "held", Value::Null),
+            ),
+        ] {
+            let r = EgressSocketReply::Graph(refusal);
+            let buf =
+                crate::encode_egress_socket_reply(&r, EGRESS_REPLY_FRAME_ENCODE_BYTES).unwrap();
+            assert_eq!(crate::decode_egress_socket_reply(&buf).unwrap(), r);
+            let mut want = Vec::new();
+            ciborium::into_writer(&wire, &mut want).unwrap();
+            assert_eq!(&buf[..], &want[..], "{refusal:?}");
+        }
     }
 
     #[test]

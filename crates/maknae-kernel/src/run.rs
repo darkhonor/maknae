@@ -3789,6 +3789,7 @@ async fn serve_connection<S, E, P>(
                 }
             };
             let mut unavailable = false;
+            let mut graph = None;
             let (send_outcome, reply) = match sent {
                 Err(outcome) => (outcome, None),
                 Ok(Ok(Ok(Ok(r)))) => {
@@ -3836,6 +3837,7 @@ async fn serve_connection<S, E, P>(
                 }
                 Ok(Ok(Ok(Err(f)))) => {
                     stopped = crate::egress::stop_cause(&f);
+                    graph = crate::egress::graph_refusal(&f);
                     if f == crate::egress::EgressFailure::DeputyAtCapacity
                         && egress_breaker
                             .lock()
@@ -3945,6 +3947,10 @@ async fn serve_connection<S, E, P>(
             if let Some(by) = stopped {
                 outcome.outcome.reason = by.into();
                 outcome.outcome.posture = "stopped".into();
+            }
+            if let Some((reason, posture)) = graph {
+                outcome.outcome.reason = reason;
+                outcome.outcome.posture = posture.into();
             }
             let appended =
                 emit_or_report(&emit, &outcome, "egress outcome", peer_uid, session_id).await;
