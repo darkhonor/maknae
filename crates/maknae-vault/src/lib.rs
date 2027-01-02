@@ -25,6 +25,7 @@ mod error;
 mod external;
 pub mod framed;
 mod graph_key_io;
+pub mod graph_sig;
 mod http;
 #[cfg(unix)]
 mod issue;

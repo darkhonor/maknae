@@ -252,6 +252,8 @@ files = [
   "crates/maknae-vault/src/task_sig.rs",
   # #771: the launch obligation's signature; a defect lets agentd forge or edit a launch.
   "crates/maknae-vault/src/launch_sig.rs",
+  # #943: a component graph's signature and check; a wrong arm lets a component hold an altered or foreign graph.
+  "crates/maknae-vault/src/graph_sig.rs",
   "crates/maknae-vault/src/plane.rs",
   "crates/maknae-vault/src/config.rs",
   # #874: who a control-plane endpoint admits: kernel_only_holds, member_end_holds and the root-owned
