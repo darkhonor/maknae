@@ -8,6 +8,7 @@ use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rcgen;
 use maknae_crypto::rustls::pki_types::pem::PemObject;
 use maknae_crypto::rustls::pki_types::CertificateDer;
+use maknae_proto::desired::GraphVersion;
 use maknae_proto::issue::{IssueReply, IssueUp};
 use std::path::Path;
 use std::sync::Arc;
@@ -235,6 +236,23 @@ impl TestCa {
 
     pub fn kernel(&self, alg: PlaneKey, years: Option<Years>) -> PlaneIdentity {
         self.leaf(&Plane::Kernel.uri_san(TRUST_DOMAIN), alg, years)
+    }
+
+    /// A graph for `component` on `host` whose policy digest is `policy` repeated, whole as this
+    /// CA's kernel signs and sends it, and its version.
+    pub fn kernel_graph(&self, component: &str, host: &str, policy: u8) -> (Vec<u8>, GraphVersion) {
+        let graph = maknae_graph::component::ComponentGraph {
+            component: component.into(),
+            host: host.into(),
+            policy: [policy; 48],
+            providers: Vec::new(),
+            tools: Vec::new(),
+        };
+        let bytes = maknae_graph::component::encode(&graph).unwrap();
+        let kernel = self.kernel(PlaneKey::MlDsa87, None);
+        let signed = crate::graph_sig::sign_graph(&kernel, bytes).unwrap();
+        let version = GraphVersion::from(signed.version());
+        (signed.to_wire().unwrap().to_vec(), version)
     }
 
     pub fn agent(&self, agent: &AgentId, alg: PlaneKey) -> PlaneIdentity {

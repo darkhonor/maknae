@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use maknae_config::AgentId;
 use maknae_graph::control::Revoked;
+use maknae_proto::component::person_graph_name;
 use maknae_proto::desired::{Ack, AgentResource, Applied, Resource, State, TaskRun};
 use maknae_proto::{TaskClose, TaskId};
 use maknae_vault::Audience;
@@ -19,6 +20,7 @@ use crate::task_store::StoreError;
 
 #[cfg(any(test, feature = "test-support"))]
 mod for_test;
+pub(crate) mod graphs;
 pub(crate) mod guard;
 pub(crate) mod link;
 pub(crate) mod notice;
@@ -86,7 +88,7 @@ impl Component {
             Component::Agent { agent, uid } => format!("agent-{}-{uid}", agent.as_str()),
             Component::Helper { agent, uid } => format!("helper-{}-{uid}", agent.as_str()),
             Component::Runner(audience) => format!("runner-{}", audience.as_str()),
-            Component::PersonHelper(uid) => format!("person-{uid}"),
+            Component::PersonHelper(uid) => person_graph_name(*uid),
             Component::Egress => "egress".into(),
             Component::Proxy => "proxy".into(),
         }
@@ -791,6 +793,7 @@ pub struct Desired {
     /// Rung when an opening is marked recorded.
     marked: tokio::sync::Notify,
     status: Arc<Status>,
+    graphs: Arc<graphs::Graphs>,
     site: std::sync::atomic::AtomicBool,
 }
 
@@ -873,6 +876,7 @@ impl Desired {
             asked: tokio::sync::Notify::new(),
             marked: tokio::sync::Notify::new(),
             status: Arc::default(),
+            graphs: Arc::default(),
             site: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -1480,6 +1484,17 @@ impl Desired {
 
     pub fn status(&self) -> &Arc<Status> {
         &self.status
+    }
+
+    pub(crate) fn graphs(&self) -> &Arc<graphs::Graphs> {
+        &self.graphs
+    }
+
+    /// `admin.status`'s control lines: the link counts, then the graph lines.
+    pub fn control_view(&self) -> Vec<String> {
+        let mut lines = self.status.view();
+        lines.extend(self.graphs.view());
+        lines
     }
 
     /// What a request from `agent` other than its poll, on a connection opened at `opened`,

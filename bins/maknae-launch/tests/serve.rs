@@ -1886,6 +1886,11 @@ mod ordered_874 {
             Arc::new(held),
             say,
             maknae_vault::Crl::none(),
+            maknae_vault::graph_hold::GraphHold::new(
+                Arc::clone(&trust),
+                rig.trust_domain(),
+                &maknae_vault::PlaneSubject::Helper(hobi()).identity_name(),
+            ),
         );
         let order = sockets.path().join("order.sock");
         let relay = sockets.path().join("relay.sock");

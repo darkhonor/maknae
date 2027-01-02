@@ -11,6 +11,7 @@ use std::time::Duration;
 use maknae_launch_gate::accept::accepted;
 use maknae_launch_gate::throttle::{self, PerUid};
 use maknae_proto::desired::{ApplyFailure, Resource, State, TaskRun};
+use maknae_vault::graph_hold::GraphHold;
 use maknae_vault::standing::{serve_standing, Apply, BoxFuture, Seat, StandingEnd};
 use maknae_vault::{
     AuthenticatedStream, CaBundle, ControlTrust, IdentityKey, KernelOnly, PeerCreds, PlaneClient,
@@ -40,6 +41,8 @@ pub struct Plane {
     kernel: SanRule,
     /// The issuer's list `trust` checks against, which the kernel's standing session fills.
     pub crl: Arc<maknae_vault::Crl>,
+    /// The proxy's policy graph, which the kernel's standing session fills.
+    pub graph: Arc<GraphHold>,
 }
 
 /// The issuer pin in `ca_dir`, `owner`'s from `from` down, the identity key and the plane client
@@ -78,11 +81,13 @@ fn plane_over(
     let issuer = SocketIssuer::new(issue_socket, SUBJECT, key, Arc::clone(&trust), trust_domain);
     let client = PlaneClient::with_source(SUBJECT, trust_domain, Arc::new(issuer))
         .map_err(|e| format!("the plane client: {e}"))?;
+    let graph = GraphHold::new(Arc::clone(&trust), trust_domain, &SUBJECT.identity_name());
     Ok(Plane {
         client: Arc::new(client),
         trust,
         kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, trust_domain),
         crl,
+        graph,
     })
 }
 
@@ -255,6 +260,7 @@ impl Apply for Stops {
 pub struct Control {
     kernel: KernelOnly,
     crl: Arc<maknae_vault::Crl>,
+    graph: Arc<GraphHold>,
     seat: Seat,
     stops: Arc<dyn Apply>,
     journal: Journal,
@@ -265,9 +271,10 @@ pub struct Control {
 }
 
 impl Control {
-    /// The kernel's standing session installs each list it sends in the list `kernel` names.
+    /// The kernel's standing session installs each list it sends in the list `kernel` names, and
+    /// each graph in its holder.
     pub fn new(
-        kernel: (KernelOnly, Arc<maknae_vault::Crl>),
+        kernel: (KernelOnly, Arc<maknae_vault::Crl>, Arc<GraphHold>),
         proxy: &Proxy,
         journal: Journal,
     ) -> Self {
@@ -275,13 +282,14 @@ impl Control {
     }
 
     pub(crate) fn over(
-        (kernel, crl): (KernelOnly, Arc<maknae_vault::Crl>),
+        (kernel, crl, graph): (KernelOnly, Arc<maknae_vault::Crl>, Arc<GraphHold>),
         tickets: Arc<Tickets>,
         journal: Journal,
     ) -> Self {
         Self {
             kernel,
             crl,
+            graph,
             seat: Seat::new(),
             stops: Arc::new(Stops(tickets)),
             journal,
@@ -310,7 +318,15 @@ impl Control {
             return;
         }
         let stops = Arc::clone(&self.stops);
-        let ended = match serve_standing(stream, &self.seat, stops, &self.crl, WRITE_WITHIN).await {
+        let standing = serve_standing(
+            stream,
+            &self.seat,
+            stops,
+            &self.crl,
+            &self.graph,
+            WRITE_WITHIN,
+        );
+        let ended = match standing.await {
             StandingEnd::Displaced => return,
             StandingEnd::Closed => "closed",
             StandingEnd::Undecodable => "sent a frame it could not read; every tunnel is closed",

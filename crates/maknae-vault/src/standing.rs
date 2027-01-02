@@ -1,10 +1,11 @@
 //! A member's end of the standing control session (#875): it applies the kernel's stop state
 //! beside the read loop and answers what it has read and applied.
 use crate::framed::write_framed;
-use crate::{Crl, CrlParts};
+use crate::graph_hold::{Checked, GraphHold};
+use crate::{Crl, CrlParts, GraphParts};
 use maknae_proto::desired::{
-    Ack, Applied, ApplyFailure, CrlPart, Resource, ResourceKind, StandingDown, StandingUp, State,
-    TaskRun, WorkScope, APPLY_WITHIN, CONTROL_MISSED_MAX, MEMBER_STOPPED_MAX,
+    Ack, Applied, ApplyFailure, CrlPart, GraphReport, Resource, ResourceKind, StandingDown,
+    StandingUp, State, TaskRun, WorkScope, APPLY_WITHIN, CONTROL_MISSED_MAX, MEMBER_STOPPED_MAX,
 };
 use maknae_proto::launch_wire::{decode_frame, frame_len};
 use maknae_proto::{TaskId, CONTROL_POLL_EVERY};
@@ -15,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{watch, OwnedMutexGuard};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
@@ -312,8 +314,12 @@ enum Wrote {
     Stalled,
 }
 
-async fn write_one<W: AsyncWrite + Unpin>(mut w: W, ack: Ack, within: Duration) -> (W, Wrote) {
-    let wrote = match timeout(within, write_framed(&mut w, &StandingUp::Ack(ack))).await {
+async fn write_one<W: AsyncWrite + Unpin>(
+    mut w: W,
+    up: StandingUp,
+    within: Duration,
+) -> (W, Wrote) {
+    let wrote = match timeout(within, write_framed(&mut w, &up)).await {
         Ok(Ok(())) => Wrote::Done,
         Ok(Err(_)) => Wrote::Closed,
         Err(_) => Wrote::Stalled,
@@ -359,6 +365,7 @@ enum Event<R, W> {
     Wrote(W, Wrote),
     Finished(Outcome),
     Read(R, Read),
+    Checked(Result<Checked, tokio::task::JoinError>),
 }
 
 /// Gathers `part` and installs the whole list into `crl`; why a list that cannot be gathered or
@@ -371,14 +378,26 @@ pub fn take_part(parts: &mut CrlParts, crl: &Crl, part: &CrlPart) -> Option<Stri
     }
 }
 
+/// Gathers `part` into `parts`: the whole at its last part, or why a graph that cannot be
+/// gathered is dropped, once, at its last part.
+fn gather_graph(parts: &mut GraphParts, part: &CrlPart) -> Result<Option<Vec<u8>>, &'static str> {
+    match parts.push(part.index, part.last, &part.bytes.0) {
+        Some(whole) => Ok(Some(whole)),
+        None if part.last => Err("its parts did not arrive in order or within its cap"),
+        None => Ok(None),
+    }
+}
+
 /// Serves one standing session on `seat` until it is displaced, closed, stalled or sent a frame
-/// it cannot read. The revocation list it is sent is installed into `crl`. Each write is bounded
-/// by `io_within`.
+/// it cannot read. The revocation list it is sent is installed into `crl`, and the policy graph
+/// into `graph`, whose report is sent whenever it changes and no acknowledgement is due. Each
+/// write is bounded by `io_within`.
 pub async fn serve_standing<S>(
     stream: S,
     seat: &Seat,
     apply: Arc<dyn Apply>,
     crl: &Crl,
+    graph: &Arc<GraphHold>,
     io_within: Duration,
 ) -> StandingEnd
 where
@@ -394,11 +413,24 @@ where
     let mut pending: Option<BoxFuture<'_, Outcome>> = None;
     let mut in_hand: Option<(u64, u64)> = None;
     let mut parts = CrlParts::default();
+    let mut graph_parts = GraphParts::default();
+    let mut checking: Option<JoinHandle<Checked>> = None;
+    let mut reported = GraphReport::default();
     loop {
-        if let Some(ack) = queued {
-            if let Some(w) = idle.take() {
-                writing = Some(Box::pin(write_one(w, ack, io_within)));
-                queued = None;
+        if let Some(w) = idle.take() {
+            let up = match queued.take() {
+                Some(ack) => Some(StandingUp::Ack(ack)),
+                None => {
+                    let report = graph.report();
+                    (report != reported).then(|| {
+                        reported = report;
+                        StandingUp::Graph(report)
+                    })
+                }
+            };
+            match up {
+                Some(up) => writing = Some(Box::pin(write_one(w, up, io_within))),
+                None => idle = Some(w),
             }
         }
         let event = tokio::select! {
@@ -407,6 +439,7 @@ where
             (w, wrote) = poll_some(&mut writing) => Event::Wrote(w, wrote),
             outcome = poll_some(&mut pending) => Event::Finished(outcome),
             (r, read) = &mut reading => Event::Read(r, read),
+            joined = poll_some(&mut checking) => Event::Checked(joined),
         };
         match event {
             Event::Wrote(w, Wrote::Done) => {
@@ -415,6 +448,16 @@ where
             }
             Event::Wrote(_, Wrote::Closed) => return StandingEnd::Closed,
             Event::Wrote(_, Wrote::Stalled) => return StandingEnd::Stalled,
+            Event::Checked(joined) => {
+                checking = None;
+                let checked = joined.unwrap_or(Err((None, "its check did not finish")));
+                if let Some(why) = graph.take(checked) {
+                    eprintln!(
+                        "maknae-vault: the kernel's policy graph was dropped ({why}); the graph \
+                         held stays"
+                    );
+                }
+            }
             Event::Finished(outcome) => {
                 pending = None;
                 in_hand = None;
@@ -466,7 +509,26 @@ where
                         }
                         continue;
                     }
-                    Read::Frame(StandingDown::Beat { .. }) => {
+                    Read::Frame(StandingDown::GraphPart(part)) => {
+                        if part.index == 0 {
+                            checking = None;
+                        }
+                        match gather_graph(&mut graph_parts, &part) {
+                            Ok(Some(whole)) => {
+                                let graph = Arc::clone(graph);
+                                checking =
+                                    Some(tokio::task::spawn_blocking(move || graph.check(&whole)));
+                            }
+                            Ok(None) => {}
+                            Err(why) => eprintln!(
+                                "maknae-vault: the kernel's policy graph was dropped ({why}); the \
+                                 graph held stays"
+                            ),
+                        }
+                        continue;
+                    }
+                    Read::Frame(StandingDown::Beat { graph: named, .. }) => {
+                        graph.named(named);
                         let running = match in_hand {
                             Some(_) => Some(None),
                             None => seat.still_running(id),
@@ -532,7 +594,7 @@ where
         (None, Some(w)) => w,
         (None, None) => return StandingEnd::Undecodable,
     };
-    let _ = write_one(w, failed, io_within).await;
+    let _ = write_one(w, StandingUp::Ack(failed), io_within).await;
     StandingEnd::Undecodable
 }
 

@@ -1555,8 +1555,10 @@ pub struct StatusView {
     /// `subjects=<n>` and `kernel_refused=<n>`: counts only, never a uid or name (#165).
     #[serde(default)]
     pub containment: Vec<String>,
-    /// The standing links (#875): `members=<n>`, `lost=<n>` and
-    /// `kernel_channel=<ok|lost>`; counts only, never a member's name.
+    /// The standing links (#875): `members=<n>`, `lost=<n>` and `kernel_channel=<ok|lost>`;
+    /// then the policy graphs (#944): `graph:<component>=<current|behind>` for each of `egress`,
+    /// `proxy`, `runner-people` and `runner-agents` that is held, then `graph_agents=<n>/<held>`
+    /// and `graph_people=<n>/<held>`. No agent or person is named.
     #[serde(default)]
     pub control: Vec<String>,
     /// What the replies released unrecorded leave instead (#881): one `<counter>=<n>` per

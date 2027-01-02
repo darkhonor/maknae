@@ -136,7 +136,7 @@ impl Status {
         self.lock().entries.get(c).map(|e| e.lost)
     }
 
-    /// `admin.status`'s control lines; counts only.
+    /// The link counts among `admin.status`'s control lines.
     pub fn view(&self) -> Vec<String> {
         let inner = self.lock();
         vec![

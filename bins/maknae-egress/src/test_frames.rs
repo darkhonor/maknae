@@ -330,6 +330,18 @@ impl Rig {
         self.as_plane(maknae_vault::Plane::Kernel)
     }
 
+    /// A holder of the daemon's graph under this issuer.
+    pub(crate) fn graph(&self) -> Arc<maknae_vault::graph_hold::GraphHold> {
+        let trust = ControlTrust::from_pin(
+            &self.int.pin(),
+            maknae_vault::Crl::none(),
+            maknae_crypto::Internal::default(),
+        )
+        .unwrap();
+        let name = maknae_vault::Plane::Egress.identity_name();
+        maknae_vault::graph_hold::GraphHold::new(trust, DOMAIN, name)
+    }
+
     /// Serves the endpoint, sends each order from its dialer on its own connection and
     /// returns each reply and what the endpoint journalled.
     pub(crate) fn ordered(
@@ -393,6 +405,7 @@ impl Rig {
             (
                 KernelOnly::new(self.kernel_uid, self.selinux),
                 maknae_vault::Crl::none(),
+                self.graph(),
             ),
             mint,
             turns,

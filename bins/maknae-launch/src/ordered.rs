@@ -12,6 +12,7 @@ use maknae_launch_gate::{Gate, ToolOutput};
 use maknae_proto::launch::SUBJECT_UID;
 use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{WireAttr, WireObligation};
+use maknae_vault::graph_hold::GraphHold;
 use maknae_vault::{
     ControlTrust, KernelOnly, PlaneClient, PlaneListener, PlaneSubject, ServerIdentity,
     SocketIssuer,
@@ -107,6 +108,7 @@ pub fn serve_from_systemd(
     let mut fds = listenfd::ListenFd::from_env();
     let sockets = inherited(names.as_deref(), |n| fds.take_unix_listener(n))?;
     let say = Arc::clone(&member.say);
+    let graph = graph_hold(&member, &subject);
     let (control, trust_domain) = (Arc::clone(&member.control), member.trust_domain);
     let client = move || {
         issued_client(
@@ -120,11 +122,20 @@ pub fn serve_from_systemd(
     let ready = || crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"));
     runtime.block_on(async move {
         let served = match stopped() {
-            Ok(stop) => serve_member(member, kernel, sockets, client, ready, stop).await,
+            Ok(stop) => serve_member(member, kernel, sockets, graph, client, ready, stop).await,
             Err(e) => Err(format!("cannot take SIGTERM or SIGINT: {e}")),
         };
         ended(served, &say)
     })
+}
+
+/// The holder of the policy graph the kernel signs for `subject` on the member's host.
+pub fn graph_hold(member: &Member<'_>, subject: &PlaneSubject) -> Arc<GraphHold> {
+    GraphHold::new(
+        Arc::clone(&member.control),
+        member.trust_domain,
+        &subject.identity_name(),
+    )
 }
 
 /// `subject`'s client: its identity key from its unit's credentials, each leaf asked of the
@@ -158,6 +169,7 @@ async fn serve_member(
     member: Member<'_>,
     kernel: KernelOnly,
     (order, relay): (OwnedFd, std::os::unix::net::UnixListener),
+    graph: Arc<GraphHold>,
     client: impl FnOnce() -> Result<PlaneClient, String>,
     ready: impl FnOnce() -> io::Result<bool>,
     stop: impl Future<Output = ()>,
@@ -165,7 +177,7 @@ async fn serve_member(
     let client = client()?;
     let say = Arc::clone(&member.say);
     let crl = member.control.crl();
-    let server = order_server(member.orders, kernel, member.held, member.say, crl);
+    let server = order_server(member.orders, kernel, member.held, member.say, crl, graph);
     tokio::pin!(stop);
     tokio::select! {
         biased;
@@ -244,10 +256,11 @@ pub fn order_server(
     held: Arc<HeldStore>,
     say: Say,
     crl: Arc<maknae_vault::Crl>,
+    graph: Arc<GraphHold>,
 ) -> Arc<OrderServer> {
     OrderServer::new(
         orders,
-        (kernel, crl),
+        (kernel, crl, graph),
         held,
         Arc::new(maknae_io::RamLocks::process().clone()),
         say,

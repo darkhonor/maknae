@@ -1305,6 +1305,7 @@ mod tests {
             (
                 maknae_vault::KernelOnly::new(me(), false),
                 maknae_vault::Crl::none(),
+                pki.graph(),
             ),
             &p,
             journal,

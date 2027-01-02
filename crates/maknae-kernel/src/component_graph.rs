@@ -10,6 +10,7 @@ use maknae_graph::component::{
     encode, ComponentError, ComponentGraph, Limit, Limits, Program, Provider, Tool,
 };
 use maknae_graph::identity::hex;
+use maknae_proto::component::person_graph_name;
 use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
 use maknae_security::{tool_launch as key, TOOL_MODE_OPEN, TOOL_MODE_POSITIONAL, TOOL_MODE_SHAPE};
 use maknae_vault::{Audience, Plane, PlaneSubject};
@@ -25,6 +26,7 @@ pub enum Component<'a> {
     Proxy,
     Runner(Audience),
     Helper(&'a AgentId),
+    Person(u32),
 }
 
 impl Component<'_> {
@@ -34,6 +36,7 @@ impl Component<'_> {
             Component::Proxy => PlaneSubject::Fixed(Plane::Proxy),
             Component::Runner(audience) => PlaneSubject::Fixed(Plane::Runner(*audience)),
             Component::Helper(agent) => PlaneSubject::Helper((*agent).clone()),
+            Component::Person(uid) => return person_graph_name(*uid).into(),
         };
         subject.identity_name()
     }
@@ -99,6 +102,7 @@ pub fn build(component: &Component<'_>, accepted: &Accepted<'_>) -> Result<Vec<u
             (Vec::new(), tools(accepted.snapshot.tools()))
         }
         Component::Helper(agent) => (Vec::new(), helper_tools(agent, accepted)?),
+        Component::Person(uid) => (Vec::new(), offered_tools(*uid, accepted)),
     };
     encode(&ComponentGraph {
         component: component.name().into_owned(),
@@ -141,19 +145,24 @@ fn tools(catalog: &ToolsCatalog) -> Vec<Tool> {
 }
 
 fn helper_tools(agent: &AgentId, accepted: &Accepted<'_>) -> Result<Vec<Tool>, BuildError> {
-    let snap = accepted.snapshot;
-    let uid = snap
+    let uid = accepted
+        .snapshot
         .agent_uid(agent.as_str())
         .ok_or(BuildError::NotEnrolled)?;
+    Ok(offered_tools(uid, accepted))
+}
+
+fn offered_tools(uid: u32, accepted: &Accepted<'_>) -> Vec<Tool> {
+    let snap = accepted.snapshot;
     let offered = snap.offered(uid, accepted.principal_uid);
-    Ok(tools(snap.tools())
+    tools(snap.tools())
         .into_iter()
         .filter_map(|mut tool| {
             let programs = offered.get(&tool.name)?;
             tool.programs.retain(|p| programs.contains(&p.name));
             Some(tool)
         })
-        .collect())
+        .collect()
 }
 
 fn text(value: impl Into<String>) -> Limit {
@@ -710,14 +719,21 @@ mod tests {
         let (hobi, jin) = (agent("hobi"), agent("jin"));
         let runner = build(&Component::Runner(Audience::People), &a).unwrap();
         assert!(contains(&runner, SENTINEL) && contains(&runner, "sentinel-943.example"));
-        for component in components(&hobi, &jin) {
-            let bytes = build(&component, &a).unwrap();
+        let bound = resolved(
+            &pdp,
+            &format!("schema_version: 1\nbindings:\n  user: [{PERSON}]\n"),
+            at_5001,
+        );
+        let mine = Component::Person(5001);
+        let person = build(&mine, &accepted(&bound, &pdp, &c)).unwrap();
+        assert!(contains(&person, "github-post"));
+        let graphs = components(&hobi, &jin)
+            .map(|component| (component.name(), build(&component, &a).unwrap()))
+            .into_iter()
+            .chain([(mine.name(), person)]);
+        for (name, bytes) in graphs {
             for sentinel in LEFT_OUT {
-                assert!(
-                    !contains(&bytes, sentinel),
-                    "{}: {sentinel}",
-                    component.name()
-                );
+                assert!(!contains(&bytes, sentinel), "{name}: {sentinel}");
             }
         }
     }
@@ -780,6 +796,81 @@ mod tests {
             &digests,
         )
         .unwrap()
+    }
+
+    const PEOPLE_POLICY: &str = concat!(
+        "schema_version: 1\n",
+        "permissions:\n",
+        "  allow: [\"Read(/srv/**)\"]\n",
+        "roles:\n",
+        "  admin:\n",
+        "    allow: [\"session.new\", \"tool.invoke\"]\n",
+        "    permissions:\n",
+        "      allow: [\"Tool(rust-build cargo build *)\"]\n",
+        "  user:\n",
+        "    allow: [\"session.new\", \"tool.invoke\"]\n",
+        "    permissions:\n",
+        "      allow: [\"Tool(github-post gh:pr.comment)\", \"Tool(github-issues-read gh:issue.*)\"]\n",
+    );
+    const CONTAINED_PERSON: &str = "sentinel-contained-943";
+
+    fn three(name: &str) -> Result<Option<u32>, i32> {
+        match name {
+            CONTAINED_PERSON => Ok(Some(5004)),
+            _ => both(name),
+        }
+    }
+
+    #[test]
+    fn a_persons_graph_holds_only_the_tools_that_persons_grants_reach() {
+        let (g, pdp) = homelab("person");
+        write_0640(&g.0.join("authz.yaml"), PEOPLE_POLICY);
+        reload(&pdp);
+        let snap = resolved(
+            &pdp,
+            &format!(
+                "schema_version: 1\nbindings:\n  admin: [{PERSON}, {CONTAINED_PERSON}]\n  user: [{OTHER}]\n  adversary: [{{uid: 5004}}]\n"
+            ),
+            three,
+        );
+        let c = standard();
+        let a = accepted(&snap, &pdp, &c);
+        let hobi = agent("hobi");
+        assert_eq!(
+            offered(&built(&Component::Helper(&hobi), &a).tools),
+            BTreeMap::from([
+                ("github-issues-write", vec!["gh"]),
+                ("github-post", vec!["gh"]),
+                ("github-read", vec!["git"]),
+                ("rust-scratch", vec!["cargo"]),
+            ])
+        );
+        assert_eq!(
+            offered(&built(&Component::Person(5002), &a).tools),
+            BTreeMap::from([
+                ("github-issues-read", vec!["gh"]),
+                ("github-post", vec!["gh"])
+            ])
+        );
+
+        let mine = built(&Component::Person(5001), &a);
+        assert_eq!(mine.component, "person-5001");
+        assert_eq!(Component::Person(5001).name(), "person-5001");
+        assert_eq!(mine.host, HOST);
+        assert_eq!(mine.policy, policy_version(&a));
+        assert!(mine.providers.is_empty());
+        assert_eq!(
+            offered(&mine.tools),
+            BTreeMap::from([("rust-build", vec!["cargo"])])
+        );
+
+        assert!(snap.no_role(5003, a.principal_uid));
+        assert!(snap.contained(5004, a.principal_uid));
+        for uid in [5003, 5004] {
+            let graph = built(&Component::Person(uid), &a);
+            assert_eq!(graph.component, format!("person-{uid}"));
+            assert!(graph.tools.is_empty(), "{uid}: {:?}", offered(&graph.tools));
+        }
     }
 
     #[test]

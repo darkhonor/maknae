@@ -2910,7 +2910,7 @@ async fn serve_connection<S, E, P>(
                         .as_ref()
                         .map(|k| k.containment.lines(k.identity.contained()))
                         .unwrap_or_default(),
-                    control: agents.desired.status().view(),
+                    control: agents.desired.control_view(),
                     liveness: agents.liveness.view(),
                     incidents: agents.desired.open_incidents(),
                     notices: agents.desired.open_notices(),
@@ -10576,6 +10576,9 @@ where
             }
             None => self.board.mark(&view),
         }
+        self.desired
+            .graphs()
+            .accepted(self.authorizer.policy_read(), None);
         self.tasks.mark_unenrolled(&view);
         self.liveness.keep_only(
             crate::enrollment::EnrollmentView::agents(&view)
@@ -11293,6 +11296,9 @@ where
                 };
                 match installed {
                     Ok(()) => {
+                        self.desired
+                            .graphs()
+                            .accepted(self.authorizer.policy_read(), Some(plan.proposed.clone()));
                         if principal != before {
                             self.republish_principal_admin(&ctx, principal).await;
                         }
@@ -14616,7 +14622,7 @@ async fn boot_after_sink(
     )
     .await?;
     booted.status.baseline = crate::baseline::BaselineStatus::new(crate::baseline::BaselineState {
-        accepted: run,
+        accepted: run.clone(),
         pending: pending.clone(),
     });
     let applied_source = Arc::new(source.clone());
@@ -14735,6 +14741,9 @@ async fn boot_after_sink(
         notes,
         Arc::clone(&crl),
     ));
+    desired
+        .graphs()
+        .serve(&trust_domain, run, authorizer.policy_read());
     boot_control(
         &links,
         &tasks,
@@ -15184,6 +15193,11 @@ where
         trust_domain,
         &transport,
     )?;
+    let signer = Arc::clone(client);
+    reloader
+        .desired
+        .graphs()
+        .sign_with(Arc::new(move || signer.current_identity()));
     reloader.links.dial(Arc::new(member_dials(
         &members,
         &agents.launching,
@@ -27275,6 +27289,88 @@ mod reload_fixture {
 
     pub(super) use crate::test_fixtures::write_0640;
 
+    /// The reply to `verb` asked by `uid` as `user` through the handler, the fixture's PDP and
+    /// its reload turn, and the request records.
+    pub(super) async fn asked(
+        fx: &Fx,
+        uid: u32,
+        user: &str,
+        verb: Verb,
+    ) -> (RespResult, Vec<AuditRecord>) {
+        let user = user.to_string();
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let body = maknae_proto::encode_request(&maknae_proto::Request {
+            task: None,
+            protocol_version: PROTOCOL_VERSION,
+            verb: verb.clone(),
+        })
+        .unwrap();
+        maknae_proto::write_frame(&mut client, maknae_proto::class_of(&verb), &body)
+            .await
+            .unwrap();
+        let emit = Arc::new(crate::desired::Kept::default());
+        let authorizer = Arc::clone(&fx.reloader.authorizer);
+        let backend = Arc::new(maknae_security::guarded_backend_name(&*authorizer));
+        let agents = fx.reloader.agent_admission(
+            Arc::new(crate::task::UnverifiedSigner),
+            crate::egress_socket::no_reach("no egress socket in this test"),
+            &maknae_config::ProxyConfig {
+                socket_path: maknae_config::default_proxy_socket_path(),
+                address: None,
+                max_identities: 64,
+                max_identities_per_subject: 64,
+            },
+        );
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            handle(
+                server,
+                Some("spiffe://d/plane/cli".to_string()),
+                SessionRecord::for_test(uid, Some(user.clone())).into(),
+                FactsGate::allow_as(Some(user), None),
+                Arc::clone(&emit),
+                maknae_config::transport_from_section(None).unwrap(),
+                serde_json::json!({}),
+                authorizer,
+                Arc::new(crate::live::LiveConfig::new(ConfigView::default(), None)),
+                backend,
+                Arc::new("US".to_string()),
+                Arc::new("ml-dsa-87".to_string()),
+                Arc::new(None),
+                crate::egress::unavailable_egress(),
+                Duration::from_secs(10),
+                maknae_io::DelegatedFds::new(1),
+                Arc::clone(&fx.reloader) as Arc<dyn AdminOps>,
+                Arc::new(crate::conversation::mem_store::MemStore::default()),
+                agents,
+            ),
+        )
+        .await
+        .expect("the request is served");
+        let caps = maknae_proto::FrameCaps {
+            control: 1 << 20,
+            attempt: 1 << 20,
+            prompt: 1 << 20,
+            launch_input: 0,
+        };
+        let (_, reply) = tokio::time::timeout(
+            Duration::from_secs(10),
+            maknae_proto::read_frame_zeroizing(&mut client, &caps),
+        )
+        .await
+        .expect("a reply in time")
+        .expect("a reply");
+        let records = emit
+            .records()
+            .into_iter()
+            .filter(|r| r.event == "request")
+            .collect();
+        (
+            maknae_proto::decode_response(&reply).unwrap().result,
+            records,
+        )
+    }
+
     pub(super) async fn fixture(tag: &str, authz: &str, bindings: Option<&str>) -> Fx {
         fixture_gated(tag, authz, bindings, None).await
     }
@@ -28712,6 +28808,120 @@ mod baseline_accept_tests {
 
     fn principal_uid(fx: &Fx) -> u32 {
         fx.composition().baseline().principal().uid
+    }
+
+    struct Nowhere;
+
+    impl crate::desired::link::StandingDial for Nowhere {
+        fn open(
+            &self,
+        ) -> crate::launch_order::BoxFuture<'_, Result<crate::desired::link::StandingIo, String>>
+        {
+            Box::pin(async { Err("sentinel-944-nowhere".into()) })
+        }
+    }
+
+    /// The Egress Daemon held and dialled nowhere, its graphs served from the fixture's boot.
+    async fn with_egress(tag: &str, tail: &str) -> Fx {
+        let egress: Arc<dyn crate::desired::link::StandingDial> = Arc::new(Nowhere);
+        let opts = Opts {
+            authz: "schema_version: 1\nroles:\n  admin:\n    allow: [\"admin.contain\", \"admin.release\"]\n",
+            env: TestEnv::with_bounds(),
+            tail,
+            dials: [(crate::desired::Component::Egress, egress)].into(),
+            ..Opts::default()
+        };
+        let fx = fixture_with(tag, opts).await;
+        fx.reloader.links.follow();
+        let runs = fx.reloader.baseline.current().accepted.clone();
+        fx.reloader
+            .desired
+            .graphs()
+            .serve("h", runs, fx.composition().policy_read());
+        fx
+    }
+
+    fn graph_of(fx: &Fx, c: &crate::desired::Component) -> maknae_graph::component::ComponentGraph {
+        let built = fx
+            .reloader
+            .desired
+            .graphs()
+            .wanted(c)
+            .unwrap()
+            .borrow()
+            .clone();
+        maknae_graph::component::decode(&built.expect("a graph is wanted").bytes).unwrap()
+    }
+
+    async fn built(fx: &Fx) -> [u8; 48] {
+        assert_eq!(
+            fx.reloader.desired.graphs().build_pending().await,
+            Vec::<String>::new()
+        );
+        let built = fx
+            .reloader
+            .desired
+            .graphs()
+            .wanted(&crate::desired::Component::Egress)
+            .unwrap()
+            .borrow()
+            .clone();
+        built.expect("the Egress Daemon wants a graph").version.0 .0
+    }
+
+    fn contained(a: &ContainAnswer) {
+        assert!(matches!(a, ContainAnswer::View { .. }), "{a:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_a_containment_and_a_live_accept_each_replace_the_graphs() {
+        let one = "providers:\n  - name: openai\n    endpoint: https://api.example.test/v1\n    models: [m]\n";
+        let two = "providers:\n  - name: openai\n    endpoint: https://api.example.test/v1\n    models: [m]\n  - name: other\n    endpoint: https://sentinel-944.example.test/v1\n    models: [n]\n";
+        let fx = with_egress("graphs-replaced", one).await;
+        let mut seen = vec![built(&fx).await];
+        fx.write_bindings(ROOT_ADMIN_OTHER);
+        tokio::time::timeout(Duration::from_secs(30), fx.reloader.run())
+            .await
+            .expect("the reload finishes")
+            .unwrap();
+        seen.push(built(&fx).await);
+        let target = maknae_proto::ContainTarget::Uid(4242);
+        contained(&fx.contain(target.clone(), 0, "r").await);
+        seen.push(built(&fx).await);
+        contained(&fx.release(target, 0).await);
+        seen.push(built(&fx).await);
+        fx.write_yaml("", two);
+        let shown = fx.show().await;
+        assert_eq!(shown.apply, "live");
+        accepted(fx.accept(&shown.hash).await);
+        seen.push(built(&fx).await);
+        for pair in seen.windows(2) {
+            assert_ne!(pair[0], pair[1], "{seen:?}");
+        }
+        let endpoints: Vec<String> = graph_of(&fx, &crate::desired::Component::Egress)
+            .providers
+            .into_iter()
+            .map(|p| p.endpoint)
+            .collect();
+        assert!(
+            endpoints.contains(&"https://sentinel-944.example.test/v1".to_owned()),
+            "{endpoints:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_class_accept_keeps_every_graph_version() {
+        let fx = with_egress("graphs-restart", "").await;
+        let before = built(&fx).await;
+        let running = graph_of(&fx, &crate::desired::Component::Egress).policy;
+        fx.write_yaml("", RESTART);
+        let shown = fx.show().await;
+        assert_eq!(shown.apply, "restart");
+        accepted(fx.accept(&shown.hash).await);
+        let person = crate::desired::Component::PersonHelper(4343);
+        let _seat = fx.reloader.links.seat(4343);
+        assert_eq!(built(&fx).await, before);
+        assert_eq!(graph_of(&fx, &person).policy, running);
     }
 
     fn ceiling_name(fx: &Fx) -> String {
@@ -42045,6 +42255,249 @@ mod agent_listener_tests {
             stop_listening(p.run).await;
         }
     }
+    mod graph_status {
+        use super::*;
+        use crate::desired::link::{StandingDial, StandingIo};
+        use crate::desired::Component;
+        use maknae_graph::component::decode;
+        use maknae_proto::desired::{ApplyFailure, Resource, State};
+        use maknae_vault::graph_hold::GraphHold;
+        use maknae_vault::standing::{serve_standing, Apply, Seat};
+        use maknae_vault::test_pki::{TestCa, TRUST_DOMAIN};
+
+        const KEY: maknae_crypto::plane_key::PlaneKey = maknae_crypto::plane_key::PlaneKey::MlDsa87;
+        const STATUS_TO_ADMIN: &str =
+            "schema_version: 1\nroles:\n  admin:\n    allow: [\"admin.status\"]\n";
+        const ROOT_ADMIN_OTHER: &str =
+            "schema_version: 1\nbindings:\n  admin: [\"root\"]\n  guest: []\n";
+
+        /// A member's stop state that takes every state it is given, and records what it stopped.
+        #[derive(Default)]
+        struct Takes(std::sync::Mutex<Vec<Vec<Resource>>>);
+
+        impl Apply for Takes {
+            fn apply(
+                &self,
+                state: State<Resource>,
+            ) -> maknae_vault::standing::BoxFuture<'_, Result<(), ApplyFailure>> {
+                self.0.lock().unwrap().push(state.stopped);
+                Box::pin(async { Ok(()) })
+            }
+
+            fn settled(&self) -> bool {
+                true
+            }
+
+            fn stop_everything(&self) -> maknae_vault::standing::BoxFuture<'_, ()> {
+                Box::pin(async {})
+            }
+
+            fn running(&self) -> Vec<maknae_proto::desired::TaskRun> {
+                Vec::new()
+            }
+        }
+
+        /// A member's end: each connection read past its opening, then served by a standing
+        /// session over the member's own holder.
+        struct Member {
+            egress: bool,
+            seat: Arc<Seat>,
+            apply: Arc<Takes>,
+            graph: Arc<GraphHold>,
+        }
+
+        impl StandingDial for Member {
+            fn open(&self) -> crate::launch_order::BoxFuture<'_, Result<StandingIo, String>> {
+                let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+                let egress = self.egress;
+                let seat = Arc::clone(&self.seat);
+                let apply: Arc<dyn Apply> = Arc::clone(&self.apply) as _;
+                let graph = Arc::clone(&self.graph);
+                tokio::spawn(async move {
+                    if egress {
+                        maknae_vault::framed::read_framed::<maknae_proto::EgressOrder, _>(
+                            &mut theirs,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    let crl = maknae_vault::Crl::none();
+                    serve_standing(theirs, &seat, apply, &crl, &graph, Duration::from_secs(5))
+                        .await;
+                });
+                Box::pin(async move { Ok(Box::new(ours) as StandingIo) })
+            }
+        }
+
+        fn member(c: &Component, trust: Arc<maknae_vault::ControlTrust>) -> Arc<Member> {
+            let name = match c {
+                Component::Egress => "maknae-egress",
+                Component::Proxy => "maknae-proxy",
+                other => panic!("no member end for {other:?}"),
+            };
+            Arc::new(Member {
+                egress: *c == Component::Egress,
+                seat: Arc::new(Seat::new()),
+                apply: Arc::default(),
+                graph: GraphHold::new(trust, TRUST_DOMAIN, name),
+            })
+        }
+
+        /// The fixture with `members` linked, its graphs served and signed by `ca`'s kernel.
+        async fn linked(tag: &str, members: &[(Component, Arc<Member>)], ca: &TestCa) -> Fx {
+            let dials = members
+                .iter()
+                .map(|(c, m)| (c.clone(), Arc::clone(m) as Arc<dyn StandingDial>))
+                .collect();
+            let fx = fixture_with(
+                tag,
+                Opts {
+                    authz: STATUS_TO_ADMIN,
+                    dials,
+                    ..Opts::default()
+                },
+            )
+            .await;
+            let kernel = ca.kernel(KEY, None);
+            let graphs = fx.reloader.desired.graphs();
+            graphs.sign_with(Arc::new(move || Some(kernel.clone())));
+            let runs = fx.reloader.baseline.current().accepted.clone();
+            graphs.serve(TRUST_DOMAIN, runs, fx.composition().policy_read());
+            fx.reloader.links.follow();
+            fx
+        }
+
+        async fn built(fx: &Fx) -> Vec<String> {
+            fx.reloader.desired.graphs().build_pending().await
+        }
+
+        fn wanted(fx: &Fx, c: &Component) -> Arc<crate::desired::graphs::Built> {
+            let wanted = fx.reloader.desired.graphs().wanted(c).unwrap();
+            let built = wanted.borrow().clone();
+            built.expect("a graph is wanted")
+        }
+
+        fn policy_of(fx: &Fx, c: &Component) -> [u8; 48] {
+            decode(&wanted(fx, c).bytes).unwrap().policy
+        }
+
+        fn holds(m: &Member, policy: [u8; 48]) -> bool {
+            m.graph.valid().is_some_and(|g| g.policy == policy)
+        }
+
+        async fn control(fx: &Fx) -> Vec<String> {
+            match asked(fx, 0, "root", Verb::AdminStatus).await.0 {
+                RespResult::Ok(Payload::Status(s)) => s.control,
+                other => panic!("not a status: {other:?}"),
+            }
+        }
+
+        fn shows(fx: &Fx, line: &str) -> bool {
+            fx.reloader.desired.control_view().iter().any(|l| l == line)
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_accepted_policy_change_reaches_each_member_and_status_shows_it() {
+            let ca = TestCa::new(KEY);
+            let egress = member(&Component::Egress, ca.trust());
+            let proxy = member(&Component::Proxy, ca.trust());
+            let fx = linked(
+                "graph-status-reaches",
+                &[
+                    (Component::Egress, Arc::clone(&egress)),
+                    (Component::Proxy, Arc::clone(&proxy)),
+                ],
+                &ca,
+            )
+            .await;
+            assert_eq!(built(&fx).await, Vec::<String>::new());
+            let boot = policy_of(&fx, &Component::Egress);
+            until("each member holds the boot graph", || {
+                holds(&egress, boot) && holds(&proxy, boot)
+            })
+            .await;
+            until("status shows each current", || {
+                shows(&fx, "graph:egress=current") && shows(&fx, "graph:proxy=current")
+            })
+            .await;
+            fx.write_bindings(ROOT_ADMIN_OTHER);
+            reload(&fx).await;
+            let lines = control(&fx).await;
+            for line in ["graph:egress=behind", "graph:proxy=behind"] {
+                assert!(lines.iter().any(|l| l == line), "{line}: {lines:?}");
+            }
+            assert_eq!(built(&fx).await, Vec::<String>::new());
+            let changed = policy_of(&fx, &Component::Egress);
+            assert_ne!(changed, boot);
+            until("each member holds the new graph", || {
+                holds(&egress, changed) && holds(&proxy, changed)
+            })
+            .await;
+            until("status shows each current again", || {
+                shows(&fx, "graph:egress=current") && shows(&fx, "graph:proxy=current")
+            })
+            .await;
+            let lines = control(&fx).await;
+            for line in ["graph:egress=current", "graph:proxy=current"] {
+                assert!(lines.iter().any(|l| l == line), "{line}: {lines:?}");
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_member_that_refuses_its_graph_is_shown_behind_and_journalled_once() {
+            let ca = TestCa::new(KEY);
+            let egress = member(&Component::Egress, TestCa::new(KEY).trust());
+            let fx = linked(
+                "graph-status-refused",
+                &[(Component::Egress, Arc::clone(&egress))],
+                &ca,
+            )
+            .await;
+            let (_, from) = journal_capture::since(usize::MAX, "");
+            assert_eq!(built(&fx).await, Vec::<String>::new());
+            let version = wanted(&fx, &Component::Egress).version;
+            let line = format!(
+                "maknaed: graph: maknae-egress received graph {} and did not apply it",
+                maknae_graph::identity::hex(&version.0 .0)
+                    .chars()
+                    .take(12)
+                    .collect::<String>()
+            );
+            until("the refusal is journalled", || {
+                !journal_capture::since(from, &line).0.is_empty()
+            })
+            .await;
+            assert_eq!(egress.graph.report().received, Some(version));
+            assert!(egress.graph.valid().is_none());
+            let lines = control(&fx).await;
+            assert!(
+                lines.iter().any(|l| l == "graph:egress=behind"),
+                "{lines:?}"
+            );
+            fx.reloader.desired.inject_site(true);
+            published(&fx);
+            let due = [(
+                Component::Egress,
+                fx.reloader.desired.generation(&Component::Egress),
+            )]
+            .into();
+            assert!(
+                fx.reloader
+                    .desired
+                    .applied_within(&due, Duration::from_secs(10))
+                    .await,
+                "the stop state is acknowledged"
+            );
+            assert!(egress
+                .apply
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|stopped| stopped.contains(&Resource::Site)));
+            assert_eq!(journal_capture::since(from, &line).0, [line]);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -43573,7 +44026,9 @@ mod task_sweep_tests {
             StandingDown::State(s) => {
                 assert_eq!(s.stopped, [Resource::Agent("hobi".into())]);
             }
-            other @ (StandingDown::Beat { .. } | StandingDown::CrlPart(_)) => panic!("{other:?}"),
+            other @ (StandingDown::Beat { .. }
+            | StandingDown::CrlPart(_)
+            | StandingDown::GraphPart(_)) => panic!("{other:?}"),
         }
     }
 
@@ -43630,7 +44085,8 @@ mod task_sweep_tests {
                         break list;
                     }
                 }
-                StandingDown::State(_) | StandingDown::Beat { .. } => {}
+                StandingDown::State(_) | StandingDown::Beat { .. } | StandingDown::GraphPart(_) => {
+                }
             }
         };
         assert_eq!(r.crl.bytes().as_deref(), Some(sent.as_slice()));
@@ -44800,81 +45256,10 @@ mod cert_tests {
     /// The reply to `serial` asked by `uid` through the handler, the fixture's PDP and its
     /// reload turn, and the request records.
     async fn ask(fx: &Fx, uid: u32, serial: &[u8]) -> (RespResult, Vec<AuditRecord>) {
-        let user = name_of(uid).to_string();
         let verb = Verb::AdminCertRevoke {
             serial: maknae_proto::Bytes::new(serial.to_vec().into()),
         };
-        let (mut client, server) = tokio::io::duplex(1 << 20);
-        let body = maknae_proto::encode_request(&maknae_proto::Request {
-            task: None,
-            protocol_version: PROTOCOL_VERSION,
-            verb: verb.clone(),
-        })
-        .unwrap();
-        maknae_proto::write_frame(&mut client, maknae_proto::class_of(&verb), &body)
-            .await
-            .unwrap();
-        let emit = Arc::new(crate::desired::Kept::default());
-        let authorizer = Arc::clone(&fx.reloader.authorizer);
-        let backend = Arc::new(maknae_security::guarded_backend_name(&*authorizer));
-        let agents = fx.reloader.agent_admission(
-            Arc::new(crate::task::UnverifiedSigner),
-            crate::egress_socket::no_reach("no egress socket in this test"),
-            &maknae_config::ProxyConfig {
-                socket_path: maknae_config::default_proxy_socket_path(),
-                address: None,
-                max_identities: 64,
-                max_identities_per_subject: 64,
-            },
-        );
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            handle(
-                server,
-                Some("spiffe://d/plane/cli".to_string()),
-                SessionRecord::for_test(uid, Some(user.clone())).into(),
-                FactsGate::allow_as(Some(user), None),
-                Arc::clone(&emit),
-                maknae_config::transport_from_section(None).unwrap(),
-                serde_json::json!({}),
-                authorizer,
-                Arc::new(crate::live::LiveConfig::new(ConfigView::default(), None)),
-                backend,
-                Arc::new("US".to_string()),
-                Arc::new("ml-dsa-87".to_string()),
-                Arc::new(None),
-                crate::egress::unavailable_egress(),
-                Duration::from_secs(10),
-                maknae_io::DelegatedFds::new(1),
-                Arc::clone(&fx.reloader) as Arc<dyn AdminOps>,
-                Arc::new(crate::conversation::mem_store::MemStore::default()),
-                agents,
-            ),
-        )
-        .await
-        .expect("the request is served");
-        let caps = maknae_proto::FrameCaps {
-            control: 1 << 20,
-            attempt: 1 << 20,
-            prompt: 1 << 20,
-            launch_input: 0,
-        };
-        let (_, reply) = tokio::time::timeout(
-            Duration::from_secs(10),
-            maknae_proto::read_frame_zeroizing(&mut client, &caps),
-        )
-        .await
-        .expect("a reply in time")
-        .expect("a reply");
-        let records = emit
-            .records()
-            .into_iter()
-            .filter(|r| r.event == "request")
-            .collect();
-        (
-            maknae_proto::decode_response(&reply).unwrap().result,
-            records,
-        )
+        asked(fx, uid, name_of(uid), verb).await
     }
 
     fn revoked_until(result: &RespResult) -> u64 {

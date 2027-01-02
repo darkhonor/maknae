@@ -23,6 +23,7 @@ use maknae_proto::run_order::{
 };
 use maknae_proto::{Bytes, InvocationId, ProxyIdentityHex, TaskId, WireAttr, WireObligation};
 use maknae_vault::framed::{read_framed, write_framed};
+use maknae_vault::graph_hold::GraphHold;
 use maknae_vault::standing::{serve_standing, Apply, Seat, StandingEnd, StopSet};
 use maknae_vault::{AuthenticatedStream, KernelOnly, PeerCreds, PlaneListener};
 use std::collections::{BTreeMap, BTreeSet};
@@ -204,6 +205,7 @@ pub struct OrderServer {
     relay_peer: RelayPeer,
     within: Duration,
     crl: Arc<maknae_vault::Crl>,
+    graph: Arc<GraphHold>,
     running: Mutex<Registry>,
     seat: Seat,
     tickets: Mutex<BTreeMap<InvocationId, Pending>>,
@@ -314,10 +316,10 @@ fn held_reply(outcome: &HeldLaunch) -> RunDown {
 
 impl OrderServer {
     /// `crl` is the revocation list the kernel's standing session fills, and the order listener's
-    /// trust checks the kernel's leaf against.
+    /// trust checks the kernel's leaf against; `graph` holds the policy graph it sends.
     pub fn new(
         orders: Arc<dyn Orders>,
-        (kernel, crl): (KernelOnly, Arc<maknae_vault::Crl>),
+        (kernel, crl, graph): (KernelOnly, Arc<maknae_vault::Crl>, Arc<GraphHold>),
         held: Arc<HeldStore>,
         locks: Arc<RamLocks>,
         say: Say,
@@ -333,6 +335,7 @@ impl OrderServer {
             relay_peer,
             within,
             crl,
+            graph,
             running: Mutex::default(),
             seat: Seat::new(),
             tickets: Mutex::default(),
@@ -552,7 +555,15 @@ impl OrderServer {
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
         let apply: Arc<dyn Apply> = Arc::clone(self) as Arc<dyn Apply>;
-        let end = serve_standing(stream, &self.seat, apply, &self.crl, self.within).await;
+        let end = serve_standing(
+            stream,
+            &self.seat,
+            apply,
+            &self.crl,
+            &self.graph,
+            self.within,
+        )
+        .await;
         (self.say)(&format!("the kernel's control session ended: {end:?}"));
         end
     }

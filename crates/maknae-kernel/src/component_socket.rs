@@ -7,11 +7,13 @@ use std::time::Duration;
 
 use maknae_launch_gate::throttle::{self, PerUid};
 use maknae_proto::component::{ComponentReply, ComponentUp};
+use maknae_proto::desired::{Resource, State};
 use maknae_proto::launch_wire::{decode_frame, encode_frame, frame_len};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::OwnedSemaphorePermit;
 
+use crate::desired::graphs::{replaced, Sending};
 use crate::desired::link::{next_part, Exchange, HelperSeat, Links, Listing};
 use crate::desired::{Acked, Component};
 
@@ -148,13 +150,36 @@ async fn serve_seated(
     let mut listing = Listing::of(crl, &mut lists);
     let mut state = Arc::clone(&states.borrow_and_update());
     let (r, mut w) = stream.into_split();
+    let reply = ComponentReply::State((*state).clone());
+    if write_reply(&mut w, &reply, bounds.io).await.is_none() {
+        return;
+    }
+    let graphs = desired.graphs();
+    let mut sending = Sending::of(graphs, &c, seat.graph);
+    let mut wanted = graphs.wanted(&c);
+    let now = wanted.as_mut().and_then(|w| w.borrow_and_update().clone());
+    if let Some(line) = sending.want(now) {
+        crate::run::journal(line);
+    }
+    let beat = |state: &State<Resource>, graph| ComponentReply::Beat {
+        epoch: state.epoch,
+        generation: state.generation,
+        graph,
+    };
+    if sending.named().is_some()
+        && write_reply(&mut w, &beat(&state, sending.named()), bounds.io)
+            .await
+            .is_none()
+    {
+        return;
+    }
     let reading = read_one(r, bounds);
     tokio::pin!(reading);
-    let mut pending = Some(Arc::clone(&state));
+    let mut pending = None;
     let mut resend = false;
     let every = maknae_proto::CONTROL_POLL_EVERY;
-    let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         if states.has_changed().unwrap_or(false) {
             state = Arc::clone(&states.borrow_and_update());
@@ -171,13 +196,18 @@ async fn serve_seated(
             biased;
             () = seat.displaced.notified() => break,
             (r, up) = &mut reading => {
-                let Some(ComponentUp::Ack(ack)) = up else {
-                    break;
-                };
-                match exchange.ack(desired, &ack) {
-                    Acked::Resend => resend = true,
-                    Acked::Refused => break,
-                    Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => {}
+                match up {
+                    Some(ComponentUp::Ack(ack)) => match exchange.ack(desired, &ack) {
+                        Acked::Resend => resend = true,
+                        Acked::Refused => break,
+                        Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => {}
+                    },
+                    Some(ComponentUp::Graph(report)) => {
+                        if let Some(line) = sending.reported(report) {
+                            crate::run::journal(line);
+                        }
+                    }
+                    None => break,
                 }
                 reading.set(read_one(r, bounds));
             }
@@ -189,11 +219,20 @@ async fn serve_seated(
                 pending = Some(Arc::clone(&state));
                 resend = false;
             }
-            _ = beat.tick() => {
+            built = replaced(&mut wanted) => {
+                if let Some(line) = sending.want(built) {
+                    crate::run::journal(line);
+                }
+                let reply = beat(&state, sending.named());
+                if write_reply(&mut w, &reply, bounds.io).await.is_none() {
+                    break;
+                }
+            }
+            _ = ticks.tick() => {
                 if std::mem::take(&mut resend) {
                     pending = Some(Arc::clone(&state));
                 } else {
-                    let reply = ComponentReply::Beat { epoch: state.epoch, generation: state.generation };
+                    let reply = beat(&state, sending.named());
                     if write_reply(&mut w, &reply, bounds.io).await.is_none() {
                         break;
                     }
@@ -206,6 +245,12 @@ async fn serve_seated(
                     if write_reply(&mut w, &reply, bounds.io).await.is_none() {
                         break;
                     }
+                }
+            }
+            part = sending.part() => {
+                let reply = ComponentReply::GraphPart(part);
+                if write_reply(&mut w, &reply, bounds.io).await.is_none() {
+                    break;
                 }
             }
         }
@@ -252,7 +297,12 @@ pub(crate) fn not_bound(path: &std::path::Path, why: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desired::graphs::Built;
     use crate::desired::{control_for_test, ControlForTest};
+    use maknae_proto::component::person_graph_name;
+    use maknae_proto::desired::{CrlPart, GraphVersion};
+    use maknae_vault::graph_sig::{check_graph, SignedGraph};
+    use maknae_vault::test_pki::{TestCa, TRUST_DOMAIN};
 
     fn nobody() -> u32 {
         nix::unistd::User::from_name("nobody")
@@ -490,6 +540,227 @@ mod tests {
             received: generation,
             applied: maknae_proto::desired::Applied::Through(generation),
         })
+    }
+
+    #[tokio::test]
+    async fn a_graph_report_leaves_the_session_open() {
+        let f = fixture();
+        let helper = as_helper(nobody());
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let serving = serve_connection(theirs, &f.channel, &helper, bounds(), &f.links, None);
+        let client = async {
+            assert_eq!(state_of(&mut ours).await.generation, 0);
+            up(&mut ours, &ComponentUp::Graph(Default::default())).await;
+            site(&f.links);
+            assert_eq!(state_of(&mut ours).await.generation, 1);
+            ours.shutdown().await.unwrap();
+        };
+        tokio::join!(serving, client);
+    }
+
+    const KEY: maknae_crypto::plane_key::PlaneKey = maknae_crypto::plane_key::PlaneKey::MlDsa87;
+
+    /// `uid`'s person graph, whose endpoint alone is `len` bytes, wanted of its helper, and the
+    /// CA whose kernel leaf signs it.
+    fn person_wanting(links: &Links, uid: u32, len: usize) -> (TestCa, GraphVersion) {
+        let ca = TestCa::new(KEY);
+        let kernel = ca.kernel(KEY, None);
+        let graphs = links.desired().graphs();
+        graphs.sign_with(Arc::new(move || Some(kernel.clone())));
+        let built = Built::of(
+            maknae_graph::component::encode(&maknae_graph::component::ComponentGraph {
+                component: person_graph_name(uid),
+                host: TRUST_DOMAIN.into(),
+                policy: [1; 48],
+                providers: vec![maknae_graph::component::Provider {
+                    name: "openai".into(),
+                    endpoint: format!("https://api.example.test/{}", "a".repeat(len)),
+                }],
+                tools: Vec::new(),
+            })
+            .unwrap(),
+        );
+        let v = built.version;
+        graphs.publish(&Component::PersonHelper(uid), Some(built));
+        (ca, v)
+    }
+
+    fn checked(ca: &TestCa, whole: &[u8], uid: u32) -> SignedGraph {
+        let signed = SignedGraph::from_wire(whole).unwrap();
+        check_graph(
+            &ca.trust(),
+            TRUST_DOMAIN,
+            &person_graph_name(uid),
+            &signed,
+            maknae_io::now_since_epoch().unwrap(),
+        )
+        .unwrap();
+        signed
+    }
+
+    fn graph_part(reply: ComponentReply) -> CrlPart {
+        match reply {
+            ComponentReply::GraphPart(part) => part,
+            other => panic!("{other:?} where a graph part was due"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_persons_helper_is_named_its_version_then_sent_its_graph() {
+        let f = fixture();
+        let uid = nobody();
+        let (ca, v) = person_wanting(&f.links, uid, 10_000);
+        let helper = as_helper(uid);
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let serving = serve_connection(theirs, &f.channel, &helper, bounds(), &f.links, None);
+        let client = async {
+            let state = state_of(&mut ours).await;
+            assert_eq!(
+                reply(&mut ours).await,
+                ComponentReply::Beat {
+                    epoch: state.epoch,
+                    generation: state.generation,
+                    graph: Some(v),
+                }
+            );
+            let mut whole = Vec::new();
+            for index in 0.. {
+                let part = graph_part(reply(&mut ours).await);
+                assert_eq!(part.index, index);
+                whole.extend_from_slice(&part.bytes.0);
+                if part.last {
+                    break;
+                }
+            }
+            assert_eq!(GraphVersion::from(checked(&ca, &whole, uid).version()), v);
+            ours.shutdown().await.unwrap();
+        };
+        tokio::join!(serving, client);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_for_a_person_goes_out_before_the_next_graph_part() {
+        use nix::sys::socket::{setsockopt, sockopt};
+        let f = fixture();
+        let uid = nobody();
+        let (ca, v) = person_wanting(&f.links, uid, 100_000);
+        let helper = as_helper(uid);
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        setsockopt(&theirs, sockopt::SndBuf, &4096).unwrap();
+        setsockopt(&ours, sockopt::RcvBuf, &4096).unwrap();
+        let serving = serve_connection(theirs, &f.channel, &helper, bounds(), &f.links, None);
+        let client = async {
+            state_of(&mut ours).await;
+            assert!(matches!(
+                reply(&mut ours).await,
+                ComponentReply::Beat { graph: Some(n), .. } if n == v
+            ));
+            let first = graph_part(reply(&mut ours).await);
+            assert_eq!(first.index, 0);
+            site(&f.links);
+            let mut whole = first.bytes.0.to_vec();
+            let mut last = first.index;
+            let mut stopped_before = None;
+            loop {
+                match reply(&mut ours).await {
+                    ComponentReply::GraphPart(part) => {
+                        assert_eq!(part.index, last + 1);
+                        last = part.index;
+                        whole.extend_from_slice(&part.bytes.0);
+                        if part.last {
+                            break;
+                        }
+                    }
+                    ComponentReply::State(s) => {
+                        assert_eq!(s.stopped, vec![maknae_proto::desired::Resource::Site]);
+                        stopped_before = Some(last + 1);
+                    }
+                    other => panic!("{other:?} where a part or the stop was due"),
+                }
+            }
+            let before = stopped_before.expect("the stop was sent");
+            assert!(
+                before <= last,
+                "the stop went out before part {before} of {last}"
+            );
+            checked(&ca, &whole, uid);
+            ours.shutdown().await.unwrap();
+        };
+        tokio::join!(serving, client);
+    }
+
+    /// A helper's stop state that takes every state it is given.
+    struct Takes;
+
+    impl maknae_vault::standing::Apply for Takes {
+        fn apply(
+            &self,
+            _: State<Resource>,
+        ) -> maknae_vault::standing::BoxFuture<'_, Result<(), maknae_proto::desired::ApplyFailure>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn settled(&self) -> bool {
+            true
+        }
+
+        fn stop_everything(&self) -> maknae_vault::standing::BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+
+        fn running(&self) -> Vec<maknae_proto::desired::TaskRun> {
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_persons_real_helper_holds_its_graph_and_status_says_current() {
+        let f = fixture();
+        let uid = nobody();
+        let (ca, v) = person_wanting(&f.links, uid, 10_000);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let _serving = maknae_launch_gate::AbortOnDrop::spawn(serve_component(
+            listener,
+            Arc::new(f.channel),
+            as_helper(uid),
+            bounds(),
+            4,
+            Arc::clone(&f.links),
+        ));
+        let name = person_graph_name(uid);
+        let graph = maknae_vault::graph_hold::GraphHold::new(ca.trust(), TRUST_DOMAIN, &name);
+        let _helper = maknae_launch_gate::report::Standing::connect(
+            path,
+            Arc::new(|line: &str| panic!("the helper said: {line}")),
+            Arc::new(Takes),
+            maknae_vault::Crl::none(),
+            Arc::clone(&graph),
+            maknae_launch_gate::report::served_by(maknae_io::effective_uid()),
+        );
+        let lines = || f.links.desired().control_view();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while graph.valid().is_none()
+                || lines().last().map(String::as_str) != Some("graph_people=1/1")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{:?} {:?}", graph.report(), lines()));
+        assert_eq!(graph.valid().map(|g| g.component.clone()), Some(name));
+        assert_eq!(graph.report().applied, Some(v));
+        assert_eq!(
+            lines(),
+            [
+                "members=0",
+                "lost=0",
+                "kernel_channel=ok",
+                "graph_people=1/1"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -821,7 +1092,8 @@ mod tests {
                 reply(&mut ours).await,
                 ComponentReply::Beat {
                     epoch: lost.epoch,
-                    generation: 1
+                    generation: 1,
+                    graph: None,
                 }
             );
             ours.shutdown().await.unwrap();

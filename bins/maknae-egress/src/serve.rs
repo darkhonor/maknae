@@ -3393,6 +3393,7 @@ mod tests {
                             &seat,
                             apply,
                             &maknae_vault::Crl::none(),
+                            &crate::test_frames::Rig::new().graph(),
                             Duration::from_secs(5),
                         )
                         .await
@@ -3413,6 +3414,7 @@ mod tests {
                 let beat = StandingDown::Beat {
                     epoch: 7,
                     generation: 1,
+                    graph: None,
                 };
                 let still = Applied::Failed {
                     generation: 1,

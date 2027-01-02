@@ -82,7 +82,7 @@ pub struct ControlForTest {
     pub desired: Arc<Desired>,
     pub status: Arc<Status>,
     pub records: Arc<Kept>,
-    links: Arc<Links>,
+    pub(crate) links: Arc<Links>,
     _running: link::Running,
     _refresher: maknae_launch_gate::AbortOnDrop,
 }

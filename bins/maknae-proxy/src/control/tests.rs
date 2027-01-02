@@ -3,7 +3,7 @@
 
 use std::sync::Mutex;
 
-use maknae_proto::desired::{Ack, Applied, Resource, StandingDown, TaskRun};
+use maknae_proto::desired::{Ack, Applied, GraphReport, Resource, StandingDown, TaskRun};
 use maknae_proto::{ScreenRule, TaskId};
 use microkosmos_proxy_engine::{Revocation, RevokeReason};
 use tokio::io::AsyncWriteExt;
@@ -46,7 +46,7 @@ fn served(pki: &Pki, kernel: KernelOnly, tickets: Arc<Tickets>, journal: Journal
     let path = dir.path().join("control.sock");
     let listener = pki.listener(&path);
     let control = Arc::new(Control::over(
-        (kernel, maknae_vault::Crl::none()),
+        (kernel, maknae_vault::Crl::none(), pki.graph()),
         tickets,
         journal,
     ));
@@ -313,6 +313,7 @@ fn a_lost_ack_is_answered_again_on_the_next_beat() {
             .send(&StandingDown::Beat {
                 epoch: 7,
                 generation: 4,
+                graph: None,
             })
             .await;
         answers.push(kernel.ack().await);
@@ -375,6 +376,7 @@ fn applied_waits_until_every_covered_ticket_is_released() {
             .send(&StandingDown::Beat {
                 epoch: 7,
                 generation: 1,
+                graph: None,
             })
             .await;
         assert_eq!(
@@ -471,7 +473,7 @@ fn a_fatal_accept_error_ends_the_endpoint() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let listener = pki.listener(&dir.path().join("c.sock"));
         let control = Arc::new(Control::over(
-            (kernel_here(), maknae_vault::Crl::none()),
+            (kernel_here(), maknae_vault::Crl::none(), pki.graph()),
             Arc::new(Tickets::default()),
             journal,
         ));
@@ -718,7 +720,11 @@ async fn the_proxy_refused_its_leaf_asks_again_and_listens_once_it_holds_one() {
     assert!(plane.client.current_identity().is_some());
 
     let control = Arc::new(Control::over(
-        (kernel_here(), Arc::clone(&plane.crl)),
+        (
+            kernel_here(),
+            Arc::clone(&plane.crl),
+            Arc::clone(&plane.graph),
+        ),
         Arc::new(Tickets::default()),
         journal,
     ));
@@ -742,6 +748,81 @@ async fn the_proxy_refused_its_leaf_asks_again_and_listens_once_it_holds_one() {
         kernel.applied(state(1, Vec::new())).await,
         Some(sentinel_ack(1))
     );
+}
+
+#[tokio::test]
+async fn the_proxy_holds_only_the_graph_named_for_it() {
+    let ca = issuing_ca();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let issue = dir.path().join("issue.sock");
+    let _kernel = ca.serve_issue(
+        &issue,
+        ca.kernel(PlaneKey::MlDsa87, None),
+        vec![IssueAnswer::Issue],
+    );
+    let plane = plane_over(
+        issue,
+        TRUST_DOMAIN,
+        &ca.pin(),
+        IdentityKey::generate().unwrap(),
+        maknae_crypto::Internal::default(),
+    )
+    .unwrap();
+    let (journal, _lines) = lines();
+    let path = dir.path().join("control.sock");
+    let socket = ControlSocket::Bound {
+        path: path.clone(),
+        group: nix::unistd::getegid(),
+    };
+    let listener = listening(&plane, socket, &journal).await.unwrap();
+    let control = Arc::new(Control::over(
+        (
+            kernel_here(),
+            Arc::clone(&plane.crl),
+            Arc::clone(&plane.graph),
+        ),
+        Arc::new(Tickets::default()),
+        journal,
+    ));
+    let _serving = tokio::spawn(serve(listener, control));
+    let (chain, key) = ca.leaf_der(
+        &maknae_vault::Plane::Kernel.uri_san(TRUST_DOMAIN),
+        &maknae_crypto::rcgen::PKCS_ML_DSA_87,
+    );
+    let mut kernel = Session(
+        maknae_vault::PlaneConnector::connect_control_as_for_test(
+            &path,
+            chain,
+            key,
+            &ca.trust(),
+            SanRule::for_plane(maknae_vault::Plane::Proxy, TRUST_DOMAIN),
+        )
+        .await
+        .unwrap(),
+    );
+    let (egress, theirs) = ca.kernel_graph("maknae-egress", TRUST_DOMAIN, 1);
+    kernel.send_graph(&egress).await;
+    let refused = GraphReport {
+        received: Some(theirs),
+        applied: None,
+    };
+    assert_eq!(kernel.report().await, Some(refused));
+    let (proxy, own) = ca.kernel_graph("maknae-proxy", TRUST_DOMAIN, 1);
+    kernel.send_graph(&proxy).await;
+    let held = GraphReport {
+        received: Some(own),
+        applied: Some(own),
+    };
+    assert_eq!(kernel.report().await, Some(held));
+    let beat = StandingDown::Beat {
+        epoch: 7,
+        generation: 0,
+        graph: Some(own),
+    };
+    kernel.send(&beat).await;
+    kernel.ack().await.unwrap();
+    let component = plane.graph.valid().map(|g| g.component.clone());
+    assert_eq!(component.as_deref(), Some("maknae-proxy"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -808,6 +889,7 @@ fn a_minted_leaf_listens_on_the_passed_or_the_bound_socket_and_the_start_keeps_i
             trust: pki.trust(),
             kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN),
             crl: maknae_vault::Crl::none(),
+            graph: pki.graph(),
         }
     };
     runtime().block_on(async {
@@ -1012,7 +1094,7 @@ fn a_member_given_a_crl_refuses_a_listed_kernel_leaf_at_its_next_handshake() {
         let crl = maknae_vault::Crl::none();
         let listener = pki.listener_over(&path, Arc::clone(&crl));
         let control = Arc::new(Control::over(
-            (kernel_here(), Arc::clone(&crl)),
+            (kernel_here(), Arc::clone(&crl), pki.graph()),
             Arc::new(Tickets::default()),
             journal,
         ));

@@ -2,6 +2,7 @@
 //! signs it: a holder takes it only from a kernel it has authenticated.
 use crate::VaultError;
 use arc_swap::ArcSwapOption;
+use maknae_proto::component::SIGNED_GRAPH_MAX;
 use maknae_proto::CERT_SERIAL_MAX_BYTES;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -146,24 +147,45 @@ impl CrlParts {
     /// Part 0 starts a list. A part out of order, or one that takes the list past
     /// [`CRL_MAX_BYTES`], drops what was gathered. The last part returns the whole list.
     pub fn push(&mut self, index: u32, last: bool, bytes: &[u8]) -> Option<Vec<u8>> {
-        if index == 0 {
-            self.0 = Some(Gathering {
-                next: 0,
-                bytes: Vec::new(),
-            });
-        }
-        let mut gathering = self.0.take()?;
-        if gathering.next != index || gathering.bytes.len() + bytes.len() > CRL_MAX_BYTES {
-            return None;
-        }
-        gathering.bytes.extend_from_slice(bytes);
-        if last {
-            return Some(gathering.bytes);
-        }
-        gathering.next = index.wrapping_add(1);
-        self.0 = Some(gathering);
-        None
+        gather(&mut self.0, CRL_MAX_BYTES, index, last, bytes)
     }
+}
+
+/// A signed graph arriving in parts on one session.
+#[derive(Debug, Default)]
+pub struct GraphParts(Option<Gathering>);
+
+impl GraphParts {
+    /// As [`CrlParts::push`], up to one signed graph's frame.
+    pub fn push(&mut self, index: u32, last: bool, bytes: &[u8]) -> Option<Vec<u8>> {
+        gather(&mut self.0, 4 + SIGNED_GRAPH_MAX, index, last, bytes)
+    }
+}
+
+fn gather(
+    held: &mut Option<Gathering>,
+    cap: usize,
+    index: u32,
+    last: bool,
+    bytes: &[u8],
+) -> Option<Vec<u8>> {
+    if index == 0 {
+        *held = Some(Gathering {
+            next: 0,
+            bytes: Vec::new(),
+        });
+    }
+    let mut gathering = held.take()?;
+    if gathering.next != index || gathering.bytes.len() + bytes.len() > cap {
+        return None;
+    }
+    gathering.bytes.extend_from_slice(bytes);
+    if last {
+        return Some(gathering.bytes);
+    }
+    gathering.next = index.wrapping_add(1);
+    *held = Some(gathering);
+    None
 }
 
 #[cfg(test)]
@@ -297,6 +319,35 @@ mod tests {
         assert_eq!(crl.bytes(), None);
         assert_eq!(*crl.changed().borrow(), 0);
         assert_eq!(format!("{crl:?}"), "Crl { listed: None }");
+    }
+
+    #[test]
+    fn graph_parts_gather_in_order_up_to_the_signed_graphs_cap() {
+        let mut parts = GraphParts::default();
+        assert_eq!(parts.push(0, false, b"ab"), None);
+        assert_eq!(parts.push(1, true, b"cd"), Some(b"abcd".to_vec()));
+
+        assert_eq!(parts.push(0, false, b"ab"), None);
+        assert_eq!(parts.push(2, true, b"cd"), None, "out of order");
+        assert_eq!(parts.push(1, true, b"cd"), None, "nothing is held");
+
+        assert_eq!(parts.push(0, false, b"first"), None);
+        assert_eq!(parts.push(0, false, b"sec"), None);
+        assert_eq!(parts.push(1, true, b"ond"), Some(b"second".to_vec()));
+
+        let cap = 4 + SIGNED_GRAPH_MAX;
+        let half = vec![7; cap / 2];
+        assert_eq!(parts.push(0, false, &half), None);
+        assert_eq!(
+            parts.push(1, true, &half).map(|whole| whole.len()),
+            Some(cap)
+        );
+        assert_eq!(parts.push(0, false, &half), None);
+        assert_eq!(parts.push(1, false, &half), None);
+        assert_eq!(parts.push(2, true, &[7]), None, "one byte past the cap");
+
+        let list = vec![7; CRL_MAX_BYTES];
+        assert_eq!(CrlParts::default().push(0, true, &list), Some(list));
     }
 
     #[test]

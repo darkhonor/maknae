@@ -3,9 +3,13 @@
 use crate::task_sig::{signature_over, verify_signed, TaskSignatureError};
 use crate::{ControlTrust, PlaneIdentity, VaultError};
 use maknae_graph::component::{decode, ComponentGraph, MAX_BYTES};
-use maknae_proto::component::graph_signing_bytes;
-use maknae_proto::TaskSignature;
+use maknae_proto::component::{graph_signing_bytes, SignedGraphFrame, SIGNED_GRAPH_MAX};
+use maknae_proto::launch_wire::{decode_frame, encode_frame};
+use maknae_proto::{Bytes, TaskSignature, TASK_SIGNATURE_MAX_BYTES};
+use std::sync::Arc;
 use std::time::Duration;
+
+const _: () = assert!(SIGNED_GRAPH_MAX == MAX_BYTES + TASK_SIGNATURE_MAX_BYTES + 128);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedGraph {
@@ -16,6 +20,25 @@ pub struct SignedGraph {
 impl SignedGraph {
     pub fn version(&self) -> [u8; 48] {
         maknae_crypto::sha384(&self.graph)
+    }
+
+    /// One length-prefixed [`SignedGraphFrame`].
+    pub fn to_wire(&self) -> Result<Arc<[u8]>, VaultError> {
+        let frame = SignedGraphFrame {
+            graph: Bytes::new(self.graph.clone().into()),
+            signature: self.signature.clone(),
+        };
+        let whole =
+            encode_frame(&frame).map_err(|e| VaultError::Crypto(format!("graph frame: {e}")))?;
+        Ok(whole.as_slice().into())
+    }
+
+    pub fn from_wire(whole: &[u8]) -> Option<Self> {
+        let mut frame = decode_frame::<SignedGraphFrame>(whole).ok()?;
+        Some(Self {
+            graph: std::mem::take(&mut *frame.graph.0),
+            signature: frame.signature,
+        })
     }
 }
 
@@ -119,6 +142,23 @@ mod tests {
         assert_eq!(s.graph, encode(&egress()).unwrap());
         assert_eq!(s.signature.alg, KEY.as_str());
         assert_eq!(check(&ca, &s), Ok(egress()));
+    }
+
+    #[test]
+    fn a_signed_graph_survives_its_wire_form_and_still_checks() {
+        let ca = TestCa::new(KEY);
+        let s = signed(&ca, &egress());
+        let whole = s.to_wire().unwrap();
+        let read = SignedGraph::from_wire(&whole).unwrap();
+        assert_eq!(read, s);
+        assert_eq!(check(&ca, &read), Ok(egress()));
+        assert_eq!(SignedGraph::from_wire(&whole[..whole.len() - 1]), None);
+        assert_eq!(SignedGraph::from_wire(&[&whole[..], &[0]].concat()), None);
+        let oversize = SignedGraph {
+            graph: vec![0; SIGNED_GRAPH_MAX],
+            ..s
+        };
+        assert!(matches!(oversize.to_wire(), Err(VaultError::Crypto(_))));
     }
 
     #[test]

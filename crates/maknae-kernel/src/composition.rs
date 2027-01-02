@@ -248,6 +248,16 @@ impl<B: Baseline> Composition<B> {
         [base, &self.ceiling, sensitive, &self.partition]
     }
 
+    /// The snapshot, principal and providers installed together, read in one live turn.
+    pub(crate) fn policy_read(&self) -> crate::desired::graphs::PolicyRead {
+        let _turn = self.baseline.live_turn().share();
+        crate::desired::graphs::PolicyRead {
+            snapshot: self.baseline.snapshot(),
+            principal_uid: self.baseline.principal().uid,
+            providers: self.live.providers(),
+        }
+    }
+
     /// The live operands, all over the one snapshot installed when the batch starts.
     fn on_live<R>(
         &self,
@@ -2701,6 +2711,36 @@ mod tests {
 
     fn other_uid() -> u32 {
         nix::unistd::geteuid().as_raw().wrapping_add(1)
+    }
+
+    #[test]
+    fn a_policy_read_returns_the_pair_installed_together() {
+        let (_g, basic) = fixture("policy-read", READ_POLICY, None);
+        let c = Composition::new(basic, ceiling(secret()));
+        let booted = c.policy_read();
+        assert_eq!(booted.principal_uid, nix::unistd::geteuid().as_raw());
+        assert!(booted.providers.is_none());
+        let providers = crate::provider_choice::ProviderAuthority {
+            set: maknae_config::ProviderSet::empty(),
+            user_prefix: "sentinel-944-prefix".into(),
+            agent_prefix: None,
+        };
+        c.install_live(crate::live::LiveValues {
+            principal: enrolled(other_uid()),
+            view: Default::default(),
+            providers: Some(providers),
+        })
+        .unwrap();
+        let read = c.policy_read();
+        assert_eq!(read.principal_uid, other_uid());
+        assert_eq!(
+            read.providers
+                .as_ref()
+                .as_ref()
+                .map(|p| p.user_prefix.as_str()),
+            Some("sentinel-944-prefix")
+        );
+        assert!(Arc::ptr_eq(&read.snapshot, &c.baseline().snapshot()));
     }
 
     #[test]

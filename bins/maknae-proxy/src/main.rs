@@ -112,7 +112,7 @@ fn main() {
             };
         eprintln!("maknae-proxy: listening on {:?}", file.listen);
         let ctl = Arc::new(control::Control::new(
-            (kernel, Arc::clone(&plane.crl)),
+            (kernel, Arc::clone(&plane.crl), Arc::clone(&plane.graph)),
             &proxy,
             Arc::clone(&journal),
         ));
