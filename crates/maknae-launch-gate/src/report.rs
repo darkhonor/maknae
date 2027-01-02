@@ -1,7 +1,7 @@
 //! A person's helper's standing session on the component socket (#875): the connection is held
 //! open, and the kernel's stop state that arrives on it is applied and acknowledged.
 use maknae_proto::component::{ComponentReply, ComponentUp, COMPONENT_FRAME_MAX};
-use maknae_proto::desired::{Ack, StandingDown, StandingUp};
+use maknae_proto::desired::{StandingDown, StandingUp};
 use maknae_proto::launch_wire::{decode_frame, encode_frame, frame_len};
 use maknae_vault::framed::read_framed;
 use maknae_vault::standing::{serve_standing, Apply, Seat};
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
@@ -116,28 +116,39 @@ async fn write_up<W: AsyncWrite + Unpin>(w: &mut W, up: &ComponentUp) -> bool {
     )
 }
 
-/// One connection, until it closes or its standing session ends, carrying each of the
-/// session's acks. Whether the kernel sent anything.
+/// One connection, until it closes or its standing session ends. Whether the kernel sent anything.
 async fn hold<S>(stream: S, seat: &Arc<Seat>, apply: &Arc<dyn Apply>, crl: &Arc<Crl>) -> bool
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
-    let (from_kernel, mut to_kernel) = tokio::io::split(stream);
     let (session, member) = tokio::io::duplex(COMPONENT_FRAME_MAX);
-    let (from_session, to_session) = tokio::io::split(session);
-    let heard = Arc::new(AtomicBool::new(false));
     let _standing = {
         let (seat, apply, crl) = (Arc::clone(seat), Arc::clone(apply), Arc::clone(crl));
         crate::AbortOnDrop::spawn(async move {
             serve_standing(member, &seat, apply, &crl, REPORT_IO_TIMEOUT).await;
         })
     };
+    bridge(stream, session).await
+}
+
+/// Carries the kernel's frames to `session` and its answers back. Whether the kernel sent anything.
+async fn bridge<S>(stream: S, session: DuplexStream) -> bool
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (from_kernel, mut to_kernel) = tokio::io::split(stream);
+    let (from_session, to_session) = tokio::io::split(session);
+    let heard = Arc::new(AtomicBool::new(false));
     let _reading =
         crate::AbortOnDrop::spawn(read_kernel(from_kernel, to_session, Arc::clone(&heard)));
-    let (acks_in, mut acks) = mpsc::channel(4);
-    let _answering = crate::AbortOnDrop::spawn(read_acks(from_session, acks_in));
-    while let Some(ack) = acks.recv().await {
-        if !write_up(&mut to_kernel, &ComponentUp::Ack(ack)).await {
+    let (ups_in, mut ups) = mpsc::channel(4);
+    let _answering = crate::AbortOnDrop::spawn(read_session(from_session, ups_in));
+    while let Some(up) = ups.recv().await {
+        let up = match up {
+            StandingUp::Ack(ack) => ComponentUp::Ack(ack),
+            StandingUp::Graph(report) => ComponentUp::Graph(report),
+        };
+        if !write_up(&mut to_kernel, &up).await {
             break;
         }
     }
@@ -177,9 +188,9 @@ async fn write_bounded<W: AsyncWrite + Unpin>(w: &mut W, frame: &[u8]) -> bool {
     )
 }
 
-/// The kernel's frames: a stop state or a beat is handed to the standing session. A frame that
-/// cannot be read is handed on as one, and ends the reading; the session reads the end of the
-/// kernel's frames as its close.
+/// The kernel's frames, each handed to the standing session. A frame that cannot be read is
+/// handed on as one, and ends the reading; the session reads the end of the kernel's frames as
+/// its close.
 async fn read_kernel<R, W>(from_kernel: R, mut to_session: W, heard: Arc<AtomicBool>)
 where
     R: AsyncRead + Unpin,
@@ -206,7 +217,16 @@ where
         heard.store(true, Ordering::SeqCst);
         let standing = match down {
             ComponentReply::State(state) => StandingDown::State(state),
-            ComponentReply::Beat { epoch, generation } => StandingDown::Beat { epoch, generation },
+            ComponentReply::Beat {
+                epoch,
+                generation,
+                graph,
+            } => StandingDown::Beat {
+                epoch,
+                generation,
+                graph,
+            },
+            ComponentReply::GraphPart(part) => StandingDown::GraphPart(part),
             ComponentReply::CrlPart(part) => StandingDown::CrlPart(part),
         };
         let Ok(frame) = encode_frame(&standing) else {
@@ -218,9 +238,9 @@ where
     }
 }
 
-async fn read_acks<R: AsyncRead + Unpin>(mut from_session: R, acks: mpsc::Sender<Ack>) {
-    while let Ok(StandingUp::Ack(ack)) = read_framed::<StandingUp, _>(&mut from_session).await {
-        if acks.send(ack).await.is_err() {
+async fn read_session<R: AsyncRead + Unpin>(mut from_session: R, ups: mpsc::Sender<StandingUp>) {
+    while let Ok(up) = read_framed::<StandingUp, _>(&mut from_session).await {
+        if ups.send(up).await.is_err() {
             return;
         }
     }
@@ -230,7 +250,12 @@ async fn read_acks<R: AsyncRead + Unpin>(mut from_session: R, acks: mpsc::Sender
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
-    use maknae_proto::desired::{self, Applied, ApplyFailure, State, APPLY_WITHIN};
+    use maknae_proto::component::COMPONENT_REPLY_MAX;
+    use maknae_proto::desired::{
+        self, Ack, Applied, ApplyFailure, CrlPart, GraphReport, GraphVersion, State, APPLY_WITHIN,
+        CRL_PART_MAX,
+    };
+    use maknae_vault::framed::write_framed;
     use maknae_vault::standing::BoxFuture;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
@@ -352,7 +377,62 @@ mod tests {
     const BEAT: ComponentReply = ComponentReply::Beat {
         epoch: 9,
         generation: 0,
+        graph: None,
     };
+
+    #[tokio::test]
+    async fn a_graph_part_and_the_beats_version_reach_the_session_and_a_report_reaches_the_kernel()
+    {
+        let (mut kernel, ours) = tokio::io::duplex(COMPONENT_REPLY_MAX);
+        let (session, mut member) = tokio::io::duplex(COMPONENT_REPLY_MAX);
+        let _bridging = crate::AbortOnDrop::spawn(async move {
+            bridge(ours, session).await;
+        });
+        let version = GraphVersion::from([7; 48]);
+        let part = CrlPart {
+            index: 0,
+            last: true,
+            bytes: maknae_proto::Bytes::new(vec![0xa5; CRL_PART_MAX].into()),
+        };
+        let beat = ComponentReply::Beat {
+            epoch: 9,
+            generation: 1,
+            graph: Some(version),
+        };
+        send_down(&mut kernel, &beat).await;
+        send_down(&mut kernel, &ComponentReply::GraphPart(part.clone())).await;
+        let mut carried = Vec::new();
+        for _ in 0..2 {
+            let down = read_framed::<StandingDown, _>(&mut member);
+            let down = tokio::time::timeout(REPORT_IO_TIMEOUT, down).await;
+            carried.push(down.expect("a frame").unwrap());
+        }
+        assert_eq!(
+            carried,
+            [
+                StandingDown::Beat {
+                    epoch: 9,
+                    generation: 1,
+                    graph: Some(version),
+                },
+                StandingDown::GraphPart(part),
+            ]
+        );
+        let report = GraphReport {
+            received: Some(version),
+            applied: None,
+        };
+        let ack = Ack {
+            epoch: 9,
+            received: 1,
+            applied: Applied::Through(1),
+        };
+        for up in [StandingUp::Graph(report), StandingUp::Ack(ack)] {
+            write_framed(&mut member, &up).await.unwrap();
+        }
+        assert_eq!(read_up(&mut kernel).await, Some(ComponentUp::Graph(report)));
+        assert_eq!(read_up(&mut kernel).await, Some(ComponentUp::Ack(ack)));
+    }
 
     async fn applied(stream: &mut UnixStream, generation: u64) -> Ack {
         send_down(stream, &ComponentReply::State(stop_state(generation))).await;
@@ -574,6 +654,7 @@ mod tests {
             let beat = ComponentReply::Beat {
                 epoch: 9,
                 generation: 4,
+                graph: None,
             };
             send_down(&mut conn, &beat).await;
             assert_eq!(read_ack(&mut conn).await, last);
@@ -679,6 +760,7 @@ mod tests {
         let beat = ComponentReply::Beat {
             epoch: 9,
             generation: 2,
+            graph: None,
         };
         let between = Duration::from_secs(7);
         for _ in 0..4 {

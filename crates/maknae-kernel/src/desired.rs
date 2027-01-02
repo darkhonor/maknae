@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use maknae_config::AgentId;
 use maknae_graph::control::Revoked;
+use maknae_proto::component::person_graph_name;
 use maknae_proto::desired::{Ack, AgentResource, Applied, Resource, State, TaskRun};
 use maknae_proto::{TaskClose, TaskId};
 use maknae_vault::Audience;
@@ -86,7 +87,7 @@ impl Component {
             Component::Agent { agent, uid } => format!("agent-{}-{uid}", agent.as_str()),
             Component::Helper { agent, uid } => format!("helper-{}-{uid}", agent.as_str()),
             Component::Runner(audience) => format!("runner-{}", audience.as_str()),
-            Component::PersonHelper(uid) => format!("person-{uid}"),
+            Component::PersonHelper(uid) => person_graph_name(*uid),
             Component::Egress => "egress".into(),
             Component::Proxy => "proxy".into(),
         }

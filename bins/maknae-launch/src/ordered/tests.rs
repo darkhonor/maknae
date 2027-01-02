@@ -767,7 +767,10 @@ async fn applied(
     loop {
         let StandingUp::Ack(ack) = read_framed::<StandingUp, _>(stream)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+        else {
+            return Err("a graph report from a member sent no graph".into());
+        };
         match ack.applied {
             Applied::Through(g) if g == generation => return Ok(()),
             Applied::Nothing | Applied::Through(_) => {}

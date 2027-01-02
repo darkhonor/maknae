@@ -171,13 +171,14 @@ async fn serve_seated(
             biased;
             () = seat.displaced.notified() => break,
             (r, up) = &mut reading => {
-                let Some(ComponentUp::Ack(ack)) = up else {
-                    break;
-                };
-                match exchange.ack(desired, &ack) {
-                    Acked::Resend => resend = true,
-                    Acked::Refused => break,
-                    Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => {}
+                match up {
+                    Some(ComponentUp::Ack(ack)) => match exchange.ack(desired, &ack) {
+                        Acked::Resend => resend = true,
+                        Acked::Refused => break,
+                        Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => {}
+                    },
+                    Some(ComponentUp::Graph(_)) => {}
+                    None => break,
                 }
                 reading.set(read_one(r, bounds));
             }
@@ -193,7 +194,11 @@ async fn serve_seated(
                 if std::mem::take(&mut resend) {
                     pending = Some(Arc::clone(&state));
                 } else {
-                    let reply = ComponentReply::Beat { epoch: state.epoch, generation: state.generation };
+                    let reply = ComponentReply::Beat {
+                        epoch: state.epoch,
+                        generation: state.generation,
+                        graph: None,
+                    };
                     if write_reply(&mut w, &reply, bounds.io).await.is_none() {
                         break;
                     }
@@ -490,6 +495,24 @@ mod tests {
             received: generation,
             applied: maknae_proto::desired::Applied::Through(generation),
         })
+    }
+
+    #[tokio::test]
+    async fn a_graph_report_leaves_the_session_open() {
+        let f = fixture();
+        let helper = as_helper(nobody());
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let serving = serve_connection(theirs, &f.channel, &helper, bounds(), &f.links, None);
+        let client = async {
+            assert_eq!(state_of(&mut ours).await.generation, 0);
+            up(&mut ours, &ComponentUp::Graph(Default::default())).await;
+            let next = tokio::time::timeout(Duration::from_millis(300), reply(&mut ours)).await;
+            assert!(next.is_err(), "open and unanswered: {next:?}");
+            site(&f.links);
+            assert_eq!(state_of(&mut ours).await.generation, 1);
+            ours.shutdown().await.unwrap();
+        };
+        tokio::join!(serving, client);
     }
 
     #[tokio::test]
@@ -821,7 +844,8 @@ mod tests {
                 reply(&mut ours).await,
                 ComponentReply::Beat {
                     epoch: lost.epoch,
-                    generation: 1
+                    generation: 1,
+                    graph: None,
                 }
             );
             ours.shutdown().await.unwrap();

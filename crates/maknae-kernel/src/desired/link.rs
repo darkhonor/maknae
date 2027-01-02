@@ -486,14 +486,17 @@ async fn session(
         tokio::select! {
             biased;
             (r, up) = &mut reading => {
-                let Some(StandingUp::Ack(ack)) = up else {
+                let Some(up) = up else {
                     return ended(heard);
                 };
                 heard = true;
-                match exchange.ack(desired, &ack) {
-                    Acked::Resend => resend = true,
-                    Acked::Refused => return Ended::Heard,
-                    Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => {}
+                match up {
+                    StandingUp::Ack(ack) => match exchange.ack(desired, &ack) {
+                        Acked::Resend => resend = true,
+                        Acked::Refused => return Ended::Heard,
+                        Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => {}
+                    },
+                    StandingUp::Graph(_) => {}
                 }
                 reading = Box::pin(read_one(r));
             }
@@ -510,7 +513,11 @@ async fn session(
             _ = beat.tick() => {
                 let down = match std::mem::take(&mut resend) {
                     true => whole(&state),
-                    false => StandingDown::Beat { epoch: state.epoch, generation: state.generation },
+                    false => StandingDown::Beat {
+                        epoch: state.epoch,
+                        generation: state.generation,
+                        graph: None,
+                    },
                 };
                 if !send(&mut w, &down).await {
                     return ended(heard);

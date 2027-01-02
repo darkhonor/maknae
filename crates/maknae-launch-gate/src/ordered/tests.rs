@@ -1796,6 +1796,7 @@ async fn ack<S: AsyncRead + Unpin>(control: &mut S) -> Ack {
     .expect("an ack frame");
     match up {
         StandingUp::Ack(ack) => ack,
+        StandingUp::Graph(report) => panic!("{report:?}"),
     }
 }
 
@@ -2024,6 +2025,7 @@ async fn a_second_control_session_displaces_the_first() {
         &StandingDown::Beat {
             epoch: 7,
             generation: 1,
+            graph: None,
         },
     )
     .await
@@ -2333,6 +2335,7 @@ async fn a_launch_that_will_not_end_is_reported_still_running() {
     let beat = StandingDown::Beat {
         epoch: 7,
         generation: 1,
+        graph: None,
     };
     let between = Duration::from_secs(7);
     for _ in 0..4 {

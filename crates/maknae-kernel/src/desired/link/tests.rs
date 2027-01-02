@@ -151,7 +151,11 @@ impl Member {
 
     async fn beat(&mut self) -> (u64, u64) {
         match self.down().await {
-            StandingDown::Beat { epoch, generation } => (epoch, generation),
+            StandingDown::Beat {
+                epoch,
+                generation,
+                graph: None,
+            } => (epoch, generation),
             other => panic!("{other:?} where a beat was due"),
         }
     }
@@ -821,6 +825,19 @@ async fn an_ack_from_another_epoch_has_the_state_sent_again_and_retires_nothing(
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_graph_report_leaves_the_session_open() {
+    let (dial, mut rx) = Dial::new();
+    let k = kit(&[(Component::Egress, dial)]);
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    m.state().await;
+    let report = StandingUp::Graph(Default::default());
+    write_framed(&mut m.io, &report).await.unwrap();
+    m.beat().await;
+    m.beat().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_this_runs_answer_for_the_generation_last_received_can_be_late() {
     let (mut k, _dial, mut m, s) = egress_with_a_cut().await;
     let earlier = s.generation;
@@ -829,7 +846,10 @@ async fn only_this_runs_answer_for_the_generation_last_received_can_be_late() {
     let s = loop {
         match m.down().await {
             StandingDown::State(s) if s.stopped.contains(&Resource::Task(run(2))) => break s,
-            StandingDown::State(_) | StandingDown::Beat { .. } | StandingDown::CrlPart(_) => {}
+            StandingDown::State(_)
+            | StandingDown::Beat { .. }
+            | StandingDown::CrlPart(_)
+            | StandingDown::GraphPart(_) => {}
         }
     };
     let g = s.generation;
@@ -862,7 +882,10 @@ async fn an_applied_later_than_thirty_seconds_is_recorded_once() {
     let s = loop {
         match m.down().await {
             StandingDown::State(s) if s.stopped == vec![Resource::Task(run(2))] => break s,
-            StandingDown::State(_) | StandingDown::Beat { .. } | StandingDown::CrlPart(_) => {}
+            StandingDown::State(_)
+            | StandingDown::Beat { .. }
+            | StandingDown::CrlPart(_)
+            | StandingDown::GraphPart(_) => {}
         }
     };
     let g = s.generation;
@@ -2194,7 +2217,10 @@ async fn a_still_running_answer_naming_a_run_not_published_to_its_component_open
             StandingDown::State(s) if s.generation == k.desired.generation(&Component::Egress) => {
                 break s.generation
             }
-            StandingDown::State(_) | StandingDown::Beat { .. } | StandingDown::CrlPart(_) => {}
+            StandingDown::State(_)
+            | StandingDown::Beat { .. }
+            | StandingDown::CrlPart(_)
+            | StandingDown::GraphPart(_) => {}
         }
     };
     while k.desired.owes(&Component::Egress) {

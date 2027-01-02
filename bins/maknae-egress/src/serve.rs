@@ -3413,6 +3413,7 @@ mod tests {
                 let beat = StandingDown::Beat {
                     epoch: 7,
                     generation: 1,
+                    graph: None,
                 };
                 let still = Applied::Failed {
                     generation: 1,

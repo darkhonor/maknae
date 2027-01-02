@@ -475,7 +475,9 @@ pub async fn send_state(
         let mut frame = vec![0u8; 4 + len];
         frame[..4].copy_from_slice(&prefix);
         link.read_exact(&mut frame[4..]).await.unwrap();
-        let ComponentUp::Ack(ack) = decode_frame::<ComponentUp>(&frame).unwrap();
+        let ComponentUp::Ack(ack) = decode_frame::<ComponentUp>(&frame).unwrap() else {
+            panic!("a graph report from a helper sent no graph")
+        };
         if ack.applied == Applied::Through(generation) {
             return;
         }

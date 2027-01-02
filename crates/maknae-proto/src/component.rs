@@ -1,7 +1,8 @@
 //! The component socket's frames (#772), a person's helper's stop state (#875), and the launch
 //! failure types an ordered launch carries (#831, #848).
-use crate::desired::{self, Ack, State};
+use crate::desired::{self, Ack, GraphReport, GraphVersion, State};
 use crate::launch_wire::Framed;
+use crate::{Bytes, TaskSignature};
 use serde::{de, Deserialize, Deserializer, Serialize};
 
 pub const REPORT_TEXT_MAX: usize = 512;
@@ -10,9 +11,28 @@ pub const COMPONENT_FRAME_MAX: usize = 1024;
 pub const COMPONENT_REPLY_MAX: usize = COMPONENT_FRAME_MAX + desired::CRL_PART_MAX;
 pub const COMPONENT_SOCKET: &str = "/run/maknae/component.sock";
 pub const GRAPH_SIGNING_CONTEXT: &[u8] = b"maknae.component.graph.v1\0";
+/// A 1 MiB graph, its signature and the CBOR around them.
+pub const SIGNED_GRAPH_MAX: usize = (1 << 20) + crate::TASK_SIGNATURE_MAX_BYTES + 128;
 
 pub fn graph_signing_bytes(graph: &[u8]) -> Vec<u8> {
     [GRAPH_SIGNING_CONTEXT, graph].concat()
+}
+
+pub fn person_graph_name(uid: u32) -> String {
+    format!("person-{uid}")
+}
+
+/// A graph as `maknaed` signed it, sent whole in parts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedGraphFrame {
+    pub graph: Bytes,
+    pub signature: TaskSignature,
+}
+
+impl Framed for SignedGraphFrame {
+    const NAME: &'static str = "component graph";
+    const MAX: usize = SIGNED_GRAPH_MAX;
 }
 
 /// At most [`REPORT_TEXT_MAX`] bytes with no control character; it renders `{:?}`.
@@ -115,8 +135,14 @@ impl RuntimeStep {
 #[serde(deny_unknown_fields)]
 pub enum ComponentReply {
     State(State<desired::Resource>),
-    Beat { epoch: u64, generation: u64 },
+    Beat {
+        epoch: u64,
+        generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        graph: Option<GraphVersion>,
+    },
     CrlPart(desired::CrlPart),
+    GraphPart(desired::CrlPart),
 }
 
 /// What a member sends up the component socket.
@@ -124,6 +150,7 @@ pub enum ComponentReply {
 #[serde(deny_unknown_fields)]
 pub enum ComponentUp {
     Ack(Ack),
+    Graph(GraphReport),
 }
 
 impl Framed for ComponentUp {
@@ -138,7 +165,7 @@ impl Framed for ComponentReply {
         match self {
             ComponentReply::State(state) => state.over_bound(),
             ComponentReply::Beat { .. } => None,
-            ComponentReply::CrlPart(part) => part.over_bound(),
+            ComponentReply::CrlPart(part) | ComponentReply::GraphPart(part) => part.over_bound(),
         }
     }
 }
@@ -183,6 +210,7 @@ mod tests {
         let beat = ComponentReply::Beat {
             epoch: u64::MAX,
             generation: u64::MAX,
+            graph: Some(desired::GraphVersion::from([0xff; 48])),
         };
         for reply in [state, beat] {
             let frame = encode_frame(&reply).unwrap();
@@ -220,9 +248,76 @@ mod tests {
         assert_eq!(decode_frame::<ComponentReply>(&frame).unwrap(), at);
         let over = encode_frame(&part(desired::CRL_PART_MAX + 1)).unwrap_err();
         assert!(
-            format!("{over:?}").contains("a CRL part over its bound"),
+            format!("{over:?}").contains("a part over its bound"),
             "{over:?}"
         );
+    }
+
+    #[test]
+    fn a_beat_that_names_no_graph_encodes_as_it_did() {
+        use ciborium::Value;
+        let beat = ComponentReply::Beat {
+            epoch: 9,
+            generation: 4,
+            graph: None,
+        };
+        let map = |entries: Vec<(&str, Value)>| {
+            Value::Map(entries.into_iter().map(|(k, v)| (k.into(), v)).collect())
+        };
+        let fields = map(vec![("epoch", 9.into()), ("generation", 4.into())]);
+        let mut without = Vec::new();
+        ciborium::into_writer(&map(vec![("Beat", fields)]), &mut without).unwrap();
+        let frame = encode_frame(&beat).unwrap();
+        assert_eq!(frame[4..], without[..]);
+        assert_eq!(decode_frame::<ComponentReply>(&frame).unwrap(), beat);
+    }
+
+    fn signed_graph(graph: usize) -> SignedGraphFrame {
+        let filled = |len| crate::Bytes::new(vec![0xa5; len].into());
+        let alg = "a".repeat(64);
+        let each = (crate::TASK_SIGNATURE_MAX_BYTES - alg.len()) / 4;
+        let rest = crate::TASK_SIGNATURE_MAX_BYTES - alg.len() - 3 * each;
+        SignedGraphFrame {
+            graph: filled(graph),
+            signature: crate::TaskSignature {
+                alg,
+                leaf: filled(each),
+                chain: vec![filled(each), filled(each)],
+                sig: filled(rest),
+            },
+        }
+    }
+
+    #[test]
+    fn a_signed_graph_at_its_bounds_fits_its_frame_and_a_larger_one_is_refused() {
+        assert_eq!(SIGNED_GRAPH_MAX, 1_081_472);
+        let widest = signed_graph(1 << 20);
+        let frame = encode_frame(&widest).unwrap();
+        assert!(frame.len() - 4 <= SIGNED_GRAPH_MAX, "{}", frame.len());
+        assert_eq!(decode_frame::<SignedGraphFrame>(&frame).unwrap(), widest);
+
+        let prefix = |len: usize| u32::try_from(len).unwrap().to_be_bytes();
+        assert_eq!(
+            frame_len::<SignedGraphFrame>(prefix(SIGNED_GRAPH_MAX)).unwrap(),
+            SIGNED_GRAPH_MAX
+        );
+        assert!(frame_len::<SignedGraphFrame>(prefix(SIGNED_GRAPH_MAX + 1)).is_err());
+        assert!(encode_frame(&signed_graph(SIGNED_GRAPH_MAX)).is_err());
+
+        let mut stray: ciborium::Value = ciborium::from_reader(&frame[4..]).unwrap();
+        let ciborium::Value::Map(fields) = &mut stray else {
+            panic!("a map")
+        };
+        fields.push(("sentinel".into(), 1.into()));
+        let mut body = Vec::new();
+        ciborium::into_writer(&stray, &mut body).unwrap();
+        assert!(ciborium::from_reader::<SignedGraphFrame, _>(body.as_slice()).is_err());
+    }
+
+    #[test]
+    fn a_persons_graph_is_named_for_its_uid() {
+        assert_eq!(person_graph_name(0), "person-0");
+        assert_eq!(person_graph_name(u32::MAX), "person-4294967295");
     }
 
     #[test]

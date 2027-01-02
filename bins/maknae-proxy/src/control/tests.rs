@@ -313,6 +313,7 @@ fn a_lost_ack_is_answered_again_on_the_next_beat() {
             .send(&StandingDown::Beat {
                 epoch: 7,
                 generation: 4,
+                graph: None,
             })
             .await;
         answers.push(kernel.ack().await);
@@ -375,6 +376,7 @@ fn applied_waits_until_every_covered_ticket_is_released() {
             .send(&StandingDown::Beat {
                 epoch: 7,
                 generation: 1,
+                graph: None,
             })
             .await;
         assert_eq!(

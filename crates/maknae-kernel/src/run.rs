@@ -43573,7 +43573,9 @@ mod task_sweep_tests {
             StandingDown::State(s) => {
                 assert_eq!(s.stopped, [Resource::Agent("hobi".into())]);
             }
-            other @ (StandingDown::Beat { .. } | StandingDown::CrlPart(_)) => panic!("{other:?}"),
+            other @ (StandingDown::Beat { .. }
+            | StandingDown::CrlPart(_)
+            | StandingDown::GraphPart(_)) => panic!("{other:?}"),
         }
     }
 
@@ -43630,7 +43632,8 @@ mod task_sweep_tests {
                         break list;
                     }
                 }
-                StandingDown::State(_) | StandingDown::Beat { .. } => {}
+                StandingDown::State(_) | StandingDown::Beat { .. } | StandingDown::GraphPart(_) => {
+                }
             }
         };
         assert_eq!(r.crl.bytes().as_deref(), Some(sent.as_slice()));

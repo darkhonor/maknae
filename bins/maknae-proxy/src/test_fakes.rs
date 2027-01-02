@@ -195,6 +195,7 @@ impl Session {
             maknae_vault::framed::read_framed::<maknae_proto::desired::StandingUp, _>(&mut self.0);
         match tokio::time::timeout(Duration::from_secs(10), read).await {
             Ok(Ok(maknae_proto::desired::StandingUp::Ack(ack))) => Some(ack),
+            Ok(Ok(maknae_proto::desired::StandingUp::Graph(report))) => panic!("{report:?}"),
             Ok(Err(_)) | Err(_) => None,
         }
     }

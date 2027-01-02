@@ -155,6 +155,7 @@ fn beat() -> StandingDown {
     StandingDown::Beat {
         epoch: E,
         generation: 0,
+        graph: None,
     }
 }
 
@@ -201,6 +202,7 @@ impl Kernel {
             .unwrap();
         match up {
             StandingUp::Ack(ack) => ack,
+            StandingUp::Graph(report) => panic!("{report:?}"),
         }
     }
 
@@ -1108,6 +1110,19 @@ fn listing(first: u16, count: u16) -> Vec<u8> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_graph_part_draws_no_answer_and_the_session_goes_on() {
+    let (seat, fake) = (Arc::new(Seat::new()), Fake::new());
+    let mut k = session(&seat, &fake);
+    k.send(StandingDown::GraphPart(CrlPart {
+        index: 0,
+        last: false,
+        bytes: maknae_proto::Bytes::new(vec![7; 16].into()),
+    }))
+    .await;
+    assert_eq!(k.exchange(state(E, 1)).await, ack(E, 1, Applied::Nothing));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_list_sent_in_parts_is_installed_whole_and_no_part_is_answered() {
     let der = listing(1, 1000);
     let parts = parts_of(&der);
@@ -1170,7 +1185,9 @@ fn a_dropped_list_is_named_once_at_its_last_part_and_a_restart_is_not() {
         .into_iter()
         .map(|down| match down {
             StandingDown::CrlPart(part) => part,
-            StandingDown::State(_) | StandingDown::Beat { .. } => unreachable!(),
+            StandingDown::State(_) | StandingDown::Beat { .. } | StandingDown::GraphPart(_) => {
+                unreachable!()
+            }
         })
         .collect();
     assert!(parts.len() > 4, "{}", parts.len());

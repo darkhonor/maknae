@@ -466,6 +466,7 @@ where
                         }
                         continue;
                     }
+                    Read::Frame(StandingDown::GraphPart(_)) => continue,
                     Read::Frame(StandingDown::Beat { .. }) => {
                         let running = match in_hand {
                             Some(_) => Some(None),

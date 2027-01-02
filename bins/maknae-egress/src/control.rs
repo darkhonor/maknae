@@ -1552,7 +1552,9 @@ mod tests {
             });
             write_framed(&mut session, &state).await.unwrap();
             loop {
-                let StandingUp::Ack(ack) = read_framed(&mut session).await.unwrap();
+                let StandingUp::Ack(ack) = read_framed(&mut session).await.unwrap() else {
+                    panic!("a graph report from a member sent no graph")
+                };
                 if ack.applied == maknae_proto::desired::Applied::Through(1) {
                     break;
                 }

@@ -21,6 +21,27 @@ pub const STANDING_DOWN_MAX: usize =
 pub const STANDING_UP_MAX: usize = 135;
 /// The most of the kernel's revocation list one [`CrlPart`] carries.
 pub const CRL_PART_MAX: usize = 8 * 1024;
+/// How long after a beat that named it a held graph stays valid.
+pub const GRAPH_VALID_FOR: Duration = Duration::from_secs(90);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct GraphVersion(pub crate::wire::CatalogDigest);
+
+impl From<[u8; 48]> for GraphVersion {
+    fn from(digest: [u8; 48]) -> Self {
+        GraphVersion(crate::wire::CatalogDigest(digest))
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received: Option<GraphVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<GraphVersion>,
+}
 
 fn checked_agent_id<E: de::Error>(id: String) -> Result<String, E> {
     match (1..=AGENT_ID_MAX_BYTES).contains(&id.len()) {
@@ -229,11 +250,11 @@ fn part_bytes<'de, D: Deserializer<'de>>(d: D) -> Result<Bytes, D::Error> {
     let bytes = Bytes::deserialize(d)?;
     match bytes.0.len() <= CRL_PART_MAX {
         true => Ok(bytes),
-        false => Err(de::Error::custom(CRL_PART_OVER)),
+        false => Err(de::Error::custom(PART_OVER)),
     }
 }
 
-const CRL_PART_OVER: &str = "a CRL part over its bound";
+const PART_OVER: &str = "a part over its bound";
 
 /// One part of the kernel's revocation list: parts 0 to the one marked `last`, in order, are the
 /// whole list.
@@ -260,7 +281,7 @@ impl CrlPart {
     }
 
     pub(crate) fn over_bound(&self) -> Option<&'static str> {
-        (self.bytes.0.len() > CRL_PART_MAX).then_some(CRL_PART_OVER)
+        (self.bytes.0.len() > CRL_PART_MAX).then_some(PART_OVER)
     }
 }
 
@@ -268,14 +289,21 @@ impl CrlPart {
 #[serde(deny_unknown_fields)]
 pub enum StandingDown {
     State(State<Resource>),
-    Beat { epoch: u64, generation: u64 },
+    Beat {
+        epoch: u64,
+        generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        graph: Option<GraphVersion>,
+    },
     CrlPart(CrlPart),
+    GraphPart(CrlPart),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum StandingUp {
     Ack(Ack),
+    Graph(GraphReport),
 }
 
 impl Framed for StandingDown {
@@ -285,7 +313,7 @@ impl Framed for StandingDown {
         match self {
             StandingDown::State(state) => state.over_bound(),
             StandingDown::Beat { .. } => None,
-            StandingDown::CrlPart(part) => part.over_bound(),
+            StandingDown::CrlPart(part) | StandingDown::GraphPart(part) => part.over_bound(),
         }
     }
 }
@@ -298,7 +326,7 @@ impl Framed for StandingUp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::component::ComponentReply;
+    use crate::component::{ComponentReply, ComponentUp};
     use crate::launch_wire::{decode_frame, encode_frame, frame_len};
     use crate::{
         control_state_cap, decode_control_down, encode_control_down, ControlDown, ProtoCodecError,
@@ -488,6 +516,7 @@ mod tests {
         assert_eq!(APPLY_WITHIN, Duration::from_secs(30));
         assert_eq!((AGENT_STOPPED_MAX, MEMBER_STOPPED_MAX), (258, 4096));
         assert_eq!((STANDING_DOWN_MAX, STANDING_UP_MAX), (172_086, 135));
+        assert_eq!(GRAPH_VALID_FOR, Duration::from_secs(90));
         use ResourceKind::*;
         assert_eq!(
             [Task, Agent, User, Site].map(ResourceKind::as_str),
@@ -639,22 +668,22 @@ mod tests {
         let over = part(CRL_PART_MAX + 1);
         refused(
             encode_frame(&StandingDown::CrlPart(over.clone())),
-            "a CRL part over its bound",
+            "a part over its bound",
         );
         refused(
             encode_control_down(&ControlDown::CrlPart(over.clone())),
-            "a CRL part over its bound",
+            "a part over its bound",
         );
         let body = encoded(&StandingDown::CrlPart(over.clone()));
         let mut frame = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
         frame.extend(body);
         refused(
             decode_frame::<StandingDown>(&frame),
-            "a CRL part over its bound",
+            "a part over its bound",
         );
         refused(
             decode_control_down(&encoded(&ControlDown::CrlPart(over))),
-            "a CRL part over its bound",
+            "a part over its bound",
         );
     }
 
@@ -754,6 +783,123 @@ mod tests {
         assert_eq!(ciborium::from_reader::<StandingUp, _>(before).unwrap(), up);
     }
 
+    fn version() -> GraphVersion {
+        GraphVersion::from([0xab; 48])
+    }
+
+    fn widest_report() -> GraphReport {
+        GraphReport {
+            received: Some(version()),
+            applied: Some(version()),
+        }
+    }
+
+    fn prefixed(body: Vec<u8>) -> Vec<u8> {
+        let mut frame = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        frame.extend(body);
+        frame
+    }
+
+    fn beat_fields() -> Vec<(&'static str, Value)> {
+        vec![("epoch", 9.into()), ("generation", 4.into())]
+    }
+
+    #[test]
+    fn a_beat_that_names_no_graph_encodes_as_it_did() {
+        let beat = StandingDown::Beat {
+            epoch: 9,
+            generation: 4,
+            graph: None,
+        };
+        let without = encoded(&map(vec![("Beat", map(beat_fields()))]));
+        assert_eq!(encoded(&beat), without);
+        assert_eq!(
+            decode_frame::<StandingDown>(&prefixed(without)).unwrap(),
+            beat
+        );
+    }
+
+    #[test]
+    fn a_beat_names_a_graph_version_and_takes_no_other_field() {
+        let named = || {
+            let mut fields = beat_fields();
+            fields.push(("graph", Value::Bytes(vec![0xab; 48])));
+            fields
+        };
+        let beat = |v| map(vec![("Beat", v)]);
+        let member = StandingDown::Beat {
+            epoch: 9,
+            generation: 4,
+            graph: Some(version()),
+        };
+        let component = ComponentReply::Beat {
+            epoch: 9,
+            generation: 4,
+            graph: Some(version()),
+        };
+        assert_eq!(encoded(&member), encoded(&beat(map(named()))));
+        assert_eq!(encoded(&component), encoded(&member));
+        let frame = encode_frame(&member).unwrap();
+        assert_eq!(decode_frame::<StandingDown>(&frame).unwrap(), member);
+        let frame = encode_frame(&component).unwrap();
+        assert_eq!(decode_frame::<ComponentReply>(&frame).unwrap(), component);
+
+        assert!(!reads::<StandingDown>(&beat(with_stray(named()))));
+        assert!(!reads::<ComponentReply>(&beat(with_stray(named()))));
+        let mut short = beat_fields();
+        short.push(("graph", Value::Bytes(vec![0xab; 47])));
+        assert!(!reads::<StandingDown>(&beat(map(short))));
+    }
+
+    #[test]
+    fn a_graph_part_at_its_bound_fits_both_lanes_and_one_byte_over_is_refused() {
+        let member = StandingDown::GraphPart(part(CRL_PART_MAX));
+        let frame = encode_frame(&member).unwrap();
+        assert!(frame.len() - 4 <= STANDING_DOWN_MAX);
+        assert_eq!(decode_frame::<StandingDown>(&frame).unwrap(), member);
+        let component = ComponentReply::GraphPart(part(CRL_PART_MAX));
+        let frame = encode_frame(&component).unwrap();
+        assert!(frame.len() - 4 <= crate::component::COMPONENT_REPLY_MAX);
+        assert_eq!(decode_frame::<ComponentReply>(&frame).unwrap(), component);
+
+        let over = part(CRL_PART_MAX + 1);
+        let member = StandingDown::GraphPart(over.clone());
+        let component = ComponentReply::GraphPart(over);
+        refused(encode_frame(&member), "a part over its bound");
+        refused(encode_frame(&component), "a part over its bound");
+        refused(
+            decode_frame::<StandingDown>(&prefixed(encoded(&member))),
+            "a part over its bound",
+        );
+        refused(
+            decode_frame::<ComponentReply>(&prefixed(encoded(&component))),
+            "a part over its bound",
+        );
+    }
+
+    #[test]
+    fn the_widest_graph_report_fits_both_up_caps() {
+        let member = StandingUp::Graph(widest_report());
+        let frame = encode_frame(&member).unwrap();
+        assert!(frame.len() - 4 <= STANDING_UP_MAX, "{}", frame.len());
+        assert_eq!(decode_frame::<StandingUp>(&frame).unwrap(), member);
+        let component = ComponentUp::Graph(widest_report());
+        let frame = encode_frame(&component).unwrap();
+        assert!(frame.len() - 4 <= crate::component::COMPONENT_FRAME_MAX);
+        assert_eq!(decode_frame::<ComponentUp>(&frame).unwrap(), component);
+
+        let graph = |v| map(vec![("Graph", v)]);
+        let bare = encoded(&graph(map(Vec::new())));
+        let empty = GraphReport::default();
+        assert_eq!(encoded(&StandingUp::Graph(empty)), bare);
+        assert_eq!(encoded(&ComponentUp::Graph(empty)), bare);
+        assert_eq!(
+            decode_frame::<StandingUp>(&prefixed(bare)).unwrap(),
+            StandingUp::Graph(empty)
+        );
+        assert!(!reads::<StandingUp>(&graph(with_stray(Vec::new()))));
+    }
+
     #[test]
     fn every_standing_frame_round_trips_and_the_widest_answer_is_its_cap() {
         let mut longest = 0;
@@ -763,6 +909,10 @@ mod tests {
             longest = longest.max(frame.len() - 4);
             assert_eq!(decode_frame::<StandingUp>(&frame).unwrap(), up);
         }
+        let report = StandingUp::Graph(widest_report());
+        let frame = encode_frame(&report).unwrap();
+        longest = longest.max(frame.len() - 4);
+        assert_eq!(decode_frame::<StandingUp>(&frame).unwrap(), report);
         assert_eq!(longest, STANDING_UP_MAX);
         let past = u32::try_from(STANDING_UP_MAX + 1).unwrap().to_be_bytes();
         assert!(frame_len::<StandingUp>(past).is_err());
@@ -771,7 +921,14 @@ mod tests {
             StandingDown::Beat {
                 epoch: u64::MAX,
                 generation: 1,
+                graph: None,
             },
+            StandingDown::Beat {
+                epoch: u64::MAX,
+                generation: u64::MAX,
+                graph: Some(version()),
+            },
+            StandingDown::GraphPart(part(CRL_PART_MAX)),
             StandingDown::State(State {
                 epoch: 1,
                 generation: 2,
