@@ -378,6 +378,7 @@ impl Egress for SocketEgress {
             EgressSocketReply::Stopped => Err(EgressFailure::Stopped),
             EgressSocketReply::StoppedInFlight => Err(EgressFailure::StoppedInFlight),
             EgressSocketReply::AtCapacity => Err(EgressFailure::DeputyAtCapacity),
+            EgressSocketReply::Graph(r) => Err(EgressFailure::Graph(r)),
             EgressSocketReply::Mint(_) | EgressSocketReply::Reach(_) => Err(Self::after_send(
                 Self::transport(maknae_proto::ProtoCodecError::Decode(
                     "a credential reply to a prompt frame".into(),
@@ -402,7 +403,7 @@ pub enum ReachOutcome {
 pub enum Unanswered {
     /// The deputy answered the generic `AtCapacity` before reading the frame.
     AtCapacity,
-    /// Nothing reached the deputy: no socket, no deputy, or a peer that is not it.
+    /// Nothing was sent: no socket, no deputy, a peer that is not it, or a graph refusal.
     NotSent(String),
     /// The frame left and no reach reply came back.
     Unknown(String),
@@ -433,6 +434,7 @@ impl Unanswered {
             EgressFailure::DeadlineExpired => Self::Unknown("the socket wait expired".into()),
             EgressFailure::DeputyAtCapacity => Self::AtCapacity,
             EgressFailure::Stopped => Self::Stopped(EGRESS_STOPPED),
+            EgressFailure::Graph(r) => Self::NotSent(crate::egress::graph_reason(&r).0),
             EgressFailure::RefusedBeforeSend
             | EgressFailure::StoppedInFlight
             | EgressFailure::KernelAtCapacity
@@ -474,6 +476,9 @@ impl ReachEgress for SocketEgress {
             }
             Ok(EgressSocketReply::StoppedInFlight) => {
                 ReachOutcome::Unanswered(Unanswered::Unknown("egress stopped it in flight".into()))
+            }
+            Ok(EgressSocketReply::Graph(r)) => {
+                ReachOutcome::Unanswered(Unanswered::of(EgressFailure::Graph(r)))
             }
             Ok(
                 EgressSocketReply::Prompt(_)
@@ -1116,6 +1121,46 @@ mod tests {
         );
         assert_eq!(crate::egress::stop_cause(&f), Some(EGRESS_STOPPED));
         assert!(seen.load(Ordering::SeqCst) > 0);
+    }
+
+    fn graph_refusals() -> [maknae_proto::GraphRefusal; 3] {
+        let v = maknae_proto::desired::GraphVersion::from([0xc4; 48]);
+        [
+            maknae_proto::GraphRefusal::NotListed { graph: v },
+            maknae_proto::GraphRefusal::Unconfirmed { held: Some(v) },
+            maknae_proto::GraphRefusal::Unconfirmed { held: None },
+        ]
+    }
+
+    #[test]
+    fn a_prompt_the_egress_daemons_graph_refuses_fails_with_that_refusal() {
+        for refusal in graph_refusals() {
+            let d = tempfile::tempdir_in("/tmp").unwrap();
+            let (path, seen) = fake_deputy(d.path(), Some(EgressSocketReply::Graph(refusal)));
+            let me = nix::unistd::getuid().as_raw();
+            let e = SocketEgress::new(path, me, Duration::from_secs(2), 64 * 1024);
+            let intent = crate::egress::DurableEgressIntent::canned_for_test();
+            assert_eq!(
+                e.send(&intent, req()).unwrap_err(),
+                EgressFailure::Graph(refusal)
+            );
+            assert!(seen.load(Ordering::SeqCst) > 0);
+        }
+    }
+
+    #[test]
+    fn a_reach_the_egress_daemons_graph_refuses_is_not_sent_for_its_reason() {
+        for refusal in graph_refusals() {
+            let (why, _) = crate::egress::graph_refusal(&EgressFailure::Graph(refusal)).unwrap();
+            let want = Unanswered::NotSent(why.clone());
+            assert_eq!(
+                reach_through(EgressSocketReply::Graph(refusal)),
+                ReachOutcome::Unanswered(want.clone())
+            );
+            assert_eq!(Unanswered::of(EgressFailure::Graph(refusal)), want);
+            assert_eq!(want.trail(), format!("reach not sent: {why}"));
+            assert!(why.starts_with("egress: "), "{why}");
+        }
     }
 
     #[test]

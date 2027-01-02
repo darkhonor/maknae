@@ -1001,7 +1001,7 @@ mod tests {
                 .map(StandingDown::GraphPart)
                 .collect()
         };
-        let (proxy, theirs) = ca.kernel_graph("maknae-proxy", TRUST_DOMAIN, 1);
+        let (proxy, theirs) = ca.kernel_graph("maknae-proxy", TRUST_DOMAIN, 1, &[]);
         for part in sent(proxy) {
             write_framed(&mut session, &part).await.unwrap();
         }
@@ -1011,7 +1011,7 @@ mod tests {
         };
         let up = read_framed::<StandingUp, _>(&mut session).await.unwrap();
         assert_eq!(up, StandingUp::Graph(refused));
-        let (egress, own) = ca.kernel_graph("maknae-egress", TRUST_DOMAIN, 1);
+        let (egress, own) = ca.kernel_graph("maknae-egress", TRUST_DOMAIN, 1, &[]);
         for part in sent(egress) {
             write_framed(&mut session, &part).await.unwrap();
         }
@@ -1541,6 +1541,23 @@ mod tests {
         }
 
         fn revoke_all(&self, _: maknae_deputy::mint::minter::LiveTokens) {}
+    }
+
+    #[test]
+    fn a_revoke_is_answered_with_no_policy_graph_held() {
+        let rig = Rig::new();
+        assert_eq!(
+            rig.graph().report(),
+            maknae_proto::desired::GraphReport::default()
+        );
+        let (replies, _) = rig.ordered(
+            Some(Arc::new(Gone(deploy()))),
+            vec![(rig.kernel(), order())],
+        );
+        assert_eq!(
+            replies,
+            vec![Some(EgressOrderReply::Revoke(RevokeReply::AlreadyGone))]
+        );
     }
 
     #[test]

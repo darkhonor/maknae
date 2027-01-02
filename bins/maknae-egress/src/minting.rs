@@ -16,6 +16,7 @@ use maknae_deputy::mint::signer::{ServiceSigner, SignError, VaultLogin, VaultSig
 use maknae_io::MaknaeSecret;
 use maknae_proto::{MintRefusal, MintReply, RevokeReply, RevokeRequest};
 use maknae_seal::SealPrivateKey;
+use maknae_vault::graph_hold::GraphHold;
 use maknae_vault::{VaultApi, VaultError};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
@@ -223,6 +224,8 @@ pub struct Wiring {
     pub egress_dir: PathBuf,
     pub rt: tokio::runtime::Handle,
     pub turns: Turns,
+    pub graph: Arc<GraphHold>,
+    pub graph_within: Duration,
 }
 
 pub fn frames(minting: Minting, w: Wiring) -> Frames {
@@ -240,13 +243,16 @@ fn frames_journaled(minting: Minting, w: Wiring, journal: Journal) -> Frames {
         opener: w.opener,
         github,
         bounds: w.bounds,
-        rt: w.rt,
+        rt: w.rt.clone(),
         journal,
     });
     Frames {
         mint,
         reach: Arc::new(reach),
         turns: w.turns,
+        graph: w.graph,
+        rt: w.rt,
+        graph_within: w.graph_within,
     }
 }
 
@@ -506,6 +512,8 @@ mod tests {
             egress_dir: egress.path().to_owned(),
             rt: rt.handle().clone(),
             turns: Turns::default(),
+            graph: Arc::clone(&crate::test_frames::Graphs::none().hold),
+            graph_within: Duration::ZERO,
         };
         (frames_journaled(minting, w, record), egress)
     }

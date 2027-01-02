@@ -20,6 +20,7 @@ base64 = "=0.23.1"
 maknae-config = { path = "../maknae-config" }
 maknae-crypto = { path = "../maknae-crypto" }
 maknae-forge = { path = "../maknae-forge" }
+maknae-graph = { path = "../maknae-graph" }
 maknae-io = { path = "../maknae-io" }
 maknae-llm = { path = "../maknae-llm" }
 maknae-proto = { path = "../maknae-proto" }

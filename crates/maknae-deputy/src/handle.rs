@@ -7,20 +7,19 @@
 //! What is re-checked here and what is not: the key path is held inside
 //! `user_prefix` or `agent_prefix`, defence in depth that names a kernel bug (the binding bound is
 //! the unsealed wrapping token's creation-path check, which the seal's AAD also
-//! binds); the endpoint's
-//! scheme and host are NOT re-checked — that decision is the kernel's, the
-//! PDP, over root-owned configuration (`maknae-config`'s
-//! `endpoint_is_acceptable`: HTTPS anywhere, HTTP to loopback only), and the
-//! deputy originates nothing (ADR-0023 decision 3).
+//! binds). The provider's name and endpoint must equal an entry of the Egress Daemon's policy graph
+//! (ADR-0044). The endpoint's scheme is the kernel's check (`endpoint_is_acceptable`).
 
-use crate::unseal::{open_request, OpenRequest};
+use crate::unseal::{open_request, OpenRequest, DESTINATION_PREFIX};
 use maknae_config::EgressBounds;
+use maknae_graph::component::ComponentGraph;
 use maknae_proto::EgressFrameRequest;
 
 /// Why the deputy refused a frame. Each variant refuses rather than carrying
 /// on — there is no "carry on anyway" arm in `decide`.
 ///
-/// The kernel sees only `RefusedBeforeSend`; the variant goes to the deputy's stderr.
+/// The kernel sees `RefusedBeforeSend` for every variant but `NotInGraph`; the variant goes to the
+/// deputy's stderr.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// The frame named a Vault path outside both `user_prefix` and `agent_prefix`: defence in
@@ -54,6 +53,18 @@ pub enum Refusal {
     /// (`admitted_turns` refuses it at the PDP); a record must never call a
     /// transcript-shape fault "no text" (#241).
     TranscriptShape,
+    /// The Egress Daemon's policy graph does not list the frame's provider at the frame's
+    /// endpoint.
+    NotInGraph,
+}
+
+/// Whether `graph` lists the provider `req` names, at the endpoint `req` carries.
+pub fn listed(graph: &ComponentGraph, req: &EgressFrameRequest) -> bool {
+    let name = req.destination.strip_prefix(DESTINATION_PREFIX);
+    graph
+        .providers
+        .iter()
+        .any(|p| name == Some(p.name.as_str()) && p.endpoint == req.endpoint)
 }
 
 /// Proof that a frame passed admission.
@@ -100,6 +111,7 @@ impl<'a> Admitted<'a> {
 pub fn decide<'a>(
     req: &'a EgressFrameRequest,
     bounds: &'a EgressBounds,
+    graph: &ComponentGraph,
 ) -> Result<Admitted<'a>, Refusal> {
     if !maknae_proto::egress_frame_request_is_acceptable(req) {
         return Err(Refusal::MalformedFrame);
@@ -185,12 +197,16 @@ pub fn decide<'a>(
         return Err(Refusal::NoTextToSend);
     }
     let open = open_request(req, bounds)?;
+    if !listed(graph, req) {
+        return Err(Refusal::NotInGraph);
+    }
     Ok(Admitted { req, open })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maknae_graph::component::Provider;
     use maknae_proto::{ContentBlock, SecretText, Turn};
 
     const ALICE: &str = "maknae/users/alice/openai/personal";
@@ -249,14 +265,14 @@ mod tests {
 
     #[test]
     fn a_frame_within_bounds_is_accepted() {
-        assert!(decide(&req(ALICE), &bounds()).is_ok());
+        assert!(decide(&req(ALICE), &bounds(), &listing(&req(ALICE))).is_ok());
     }
 
     #[test]
     fn an_admitted_frame_carries_the_open_request_for_its_own_destination_and_mount() {
         let f = req(ALICE);
         let b = bounds();
-        let a = decide(&f, &b).unwrap();
+        let a = decide(&f, &b, &listing(&f)).unwrap();
         let o = a.open_request();
         assert_eq!(
             [o.provider, o.kv_mount, o.key_vault_path, o.key_field],
@@ -270,7 +286,7 @@ mod tests {
             let mut r = req(ALICE);
             r.destination = bad.into();
             assert_eq!(
-                decide(&r, &bounds()).map(|_| ()),
+                decide(&r, &bounds(), &listing(&r)).map(|_| ()),
                 Err(Refusal::MalformedFrame),
                 "{bad}"
             );
@@ -285,9 +301,68 @@ mod tests {
         // first, in their own test) that merely begin with, or miss, the prefix
         for bad in ["maknae/users-evil/alice/key", "other/key", "maknae/users"] {
             assert_eq!(
-                decide(&req(bad), &bounds()).unwrap_err(),
+                decide(&req(bad), &bounds(), &listing(&req(bad))).unwrap_err(),
                 Refusal::KeyPathOutsideBounds
             );
+        }
+    }
+
+    /// A graph listing `r`'s own provider at `r`'s own endpoint.
+    fn listing(r: &EgressFrameRequest) -> ComponentGraph {
+        lists(&[(r.destination.trim_start_matches("provider:"), &r.endpoint)])
+    }
+
+    fn lists(providers: &[(&str, &str)]) -> ComponentGraph {
+        ComponentGraph {
+            component: "maknae-egress".into(),
+            host: "sentinel-946".into(),
+            policy: [4; 48],
+            providers: providers
+                .iter()
+                .map(|(name, endpoint)| Provider {
+                    name: (*name).into(),
+                    endpoint: (*endpoint).into(),
+                })
+                .collect(),
+            tools: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_frame_is_admitted_only_when_its_graph_lists_its_provider_at_its_endpoint() {
+        let f = req(ALICE);
+        let at = "https://api.example.test/v1";
+        let other = "https://api.other.test/v1";
+        for (providers, admitted) in [
+            (vec![("openai", at)], true),
+            (vec![("anthropic", other), ("openai", at)], true),
+            (vec![("openai", other)], false),
+            (vec![("openai", "https://api.example.test/v1/")], false),
+            (vec![("openai", "HTTPS://api.example.test/v1")], false),
+            (vec![("anthropic", at)], false),
+            (vec![("OpenAI", at)], false),
+            (vec![("openai", other), ("anthropic", at)], false),
+            (vec![], false),
+        ] {
+            let graph = lists(&providers);
+            assert_eq!(listed(&graph, &f), admitted, "{providers:?}");
+            let decided = decide(&f, &bounds(), &graph).map(|_| ());
+            let want = if admitted {
+                Ok(())
+            } else {
+                Err(Refusal::NotInGraph)
+            };
+            assert_eq!(decided, want, "{providers:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_provider_destination_is_ever_listed() {
+        let mut f = req(ALICE);
+        let graph = lists(&[("openai", &f.endpoint.clone())]);
+        for destination in ["openai", "provider:openai:", "xprovider:openai", ""] {
+            f.destination = destination.into();
+            assert!(!listed(&graph, &f), "{destination}");
         }
     }
 
@@ -302,7 +377,11 @@ mod tests {
     fn a_key_path_within_either_prefix_is_accepted() {
         let b = with_agents();
         for ok in [ALICE, "maknae/agents/hobi/openai/hobi"] {
-            assert_eq!(decide(&req(ok), &b).map(|_| ()), Ok(()), "{ok}");
+            assert_eq!(
+                decide(&req(ok), &b, &listing(&req(ok))).map(|_| ()),
+                Ok(()),
+                "{ok}"
+            );
         }
     }
 
@@ -317,13 +396,18 @@ mod tests {
             "other/key",
         ] {
             assert_eq!(
-                decide(&req(bad), &b).map(|_| ()),
+                decide(&req(bad), &b, &listing(&req(bad))).map(|_| ()),
                 Err(Refusal::KeyPathOutsideBounds),
                 "{bad}"
             );
         }
         assert_eq!(
-            decide(&req("maknae/agents/hobi/openai/hobi"), &bounds()).map(|_| ()),
+            decide(
+                &req("maknae/agents/hobi/openai/hobi"),
+                &bounds(),
+                &listing(&req("maknae/agents/hobi/openai/hobi"))
+            )
+            .map(|_| ()),
             Err(Refusal::KeyPathOutsideBounds)
         );
     }
@@ -337,14 +421,14 @@ mod tests {
             let mut r = req(ALICE);
             r.key_field = bad.into();
             assert_eq!(
-                decide(&r, &bounds()).map(|_| ()),
+                decide(&r, &bounds(), &listing(&r)).map(|_| ()),
                 Err(Refusal::MalformedFrame),
                 "{bad}"
             );
         }
         let mut ok = req(ALICE);
         ok.key_field = "f".repeat(maknae_config::MAX_KEY_FIELD_BYTES);
-        assert!(decide(&ok, &bounds()).is_ok());
+        assert!(decide(&ok, &bounds(), &listing(&ok)).is_ok());
     }
 
     #[test]
@@ -354,14 +438,14 @@ mod tests {
             let mut r = req(ALICE);
             r.reasoning_effort = Some(bad.into());
             assert_eq!(
-                decide(&r, &bounds()).map(|_| ()),
+                decide(&r, &bounds(), &listing(&r)).map(|_| ()),
                 Err(Refusal::MalformedFrame),
                 "{bad}"
             );
         }
         let mut ok = req(ALICE);
         ok.reasoning_effort = Some("none".into());
-        assert!(decide(&ok, &bounds()).is_ok());
+        assert!(decide(&ok, &bounds(), &listing(&ok)).is_ok());
     }
 
     #[test]
@@ -369,19 +453,19 @@ mod tests {
         let mut zero = req(ALICE);
         zero.output_tokens = Some(0);
         assert_eq!(
-            decide(&zero, &bounds()).map(|_| ()),
+            decide(&zero, &bounds(), &listing(&zero)).map(|_| ()),
             Err(Refusal::MalformedFrame)
         );
         let mut orphan = req(ALICE);
         orphan.output_tokens_field = Some(maknae_proto::OutputTokensField::MaxTokens);
         assert_eq!(
-            decide(&orphan, &bounds()).map(|_| ()),
+            decide(&orphan, &bounds(), &listing(&orphan)).map(|_| ()),
             Err(Refusal::MalformedFrame)
         );
         let mut ok = req(ALICE);
         ok.output_tokens = Some(4_096);
         ok.output_tokens_field = Some(maknae_proto::OutputTokensField::MaxTokens);
-        assert!(decide(&ok, &bounds()).is_ok());
+        assert!(decide(&ok, &bounds(), &listing(&ok)).is_ok());
     }
 
     /// A dot-segment under the prefix passes the prefix test and would reach
@@ -394,7 +478,7 @@ mod tests {
             "maknae/users/alice//x",
         ] {
             assert_eq!(
-                decide(&req(bad), &bounds()).map(|_| ()),
+                decide(&req(bad), &bounds(), &listing(&req(bad))).map(|_| ()),
                 Err(Refusal::KeyPathMalformed),
                 "{bad}"
             );
@@ -405,7 +489,10 @@ mod tests {
     fn a_malformed_frame_is_refused_before_the_bounds_check() {
         let mut r = req(ALICE);
         r.turns.clear();
-        assert_eq!(decide(&r, &bounds()).unwrap_err(), Refusal::MalformedFrame);
+        assert_eq!(
+            decide(&r, &bounds(), &listing(&r)).unwrap_err(),
+            Refusal::MalformedFrame
+        );
     }
 
     /// #264 review rounds 2-4: THE PREAMBLE MUST NEVER BE THE WHOLE REQUEST.
@@ -550,7 +637,11 @@ mod tests {
         for (name, turns, want) in cases {
             let mut f = req(ALICE);
             f.turns = turns;
-            assert_eq!(decide(&f, &bounds()).unwrap_err(), want, "{name}");
+            assert_eq!(
+                decide(&f, &bounds(), &listing(&f)).unwrap_err(),
+                want,
+                "{name}"
+            );
         }
 
         // ADMITTED: one content-bearing block is enough, wherever it sits, and
@@ -590,7 +681,10 @@ mod tests {
         ] {
             let mut f = req(ALICE);
             f.turns = turns;
-            assert!(decide(&f, &bounds()).is_ok(), "{name} must be admitted");
+            assert!(
+                decide(&f, &bounds(), &listing(&f)).is_ok(),
+                "{name} must be admitted"
+            );
         }
     }
 
@@ -601,13 +695,13 @@ mod tests {
         f.deadline_ms = Some(
             b.call_timeout_ms + maknae_config::VAULT_CALLS_MS + maknae_config::DEADLINE_MARGIN_MS,
         );
-        assert!(decide(&f, &b).is_ok());
+        assert!(decide(&f, &b, &listing(&f)).is_ok());
         f.deadline_ms = Some(f.deadline_ms.unwrap() - 1);
         assert_eq!(
-            decide(&f, &b).err(),
+            decide(&f, &b, &listing(&f)).err(),
             Some(Refusal::CallTimeoutExceedsDeadline)
         );
         f.deadline_ms = None;
-        assert!(decide(&f, &b).is_ok());
+        assert!(decide(&f, &b, &listing(&f)).is_ok());
     }
 }

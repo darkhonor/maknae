@@ -458,7 +458,7 @@ mod tests {
         let _standing =
             Standing::connect(path, say, fake(), Crl::none(), Arc::clone(&graph), mine());
         let mut conn = accepted(&listener).await;
-        let (whole, v) = rig.ca().kernel_graph(&name, rig.trust_domain(), 1);
+        let (whole, v) = rig.ca().kernel_graph(&name, rig.trust_domain(), 1, &[]);
         let beat = ComponentReply::Beat {
             epoch: 9,
             generation: 0,

@@ -789,14 +789,16 @@ fn a_members_holder_takes_only_its_own_subjects_graph() {
     let hobi = graph_hold(&member, &helper("hobi"));
     let runner = PlaneSubject::Fixed(Plane::Runner(Audience::Agents));
     for other in [helper("jin"), runner] {
-        let (whole, v) = rig.ca.kernel_graph(&other.identity_name(), TRUST_DOMAIN, 1);
+        let (whole, v) = rig
+            .ca
+            .kernel_graph(&other.identity_name(), TRUST_DOMAIN, 1, &[]);
         let why = hobi.take(hobi.check(&whole));
         assert_eq!(why, Some("it is another component's graph"), "{other:?}");
         assert_eq!(hobi.report().received, Some(v));
         assert_eq!(hobi.report().applied, None);
     }
     let own = helper("hobi").identity_name();
-    let (whole, v) = rig.ca.kernel_graph(&own, TRUST_DOMAIN, 1);
+    let (whole, v) = rig.ca.kernel_graph(&own, TRUST_DOMAIN, 1, &[]);
     assert_eq!(hobi.take(hobi.check(&whole)), None);
     assert_eq!(hobi.report().applied, Some(v));
 }

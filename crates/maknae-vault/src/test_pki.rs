@@ -238,14 +238,27 @@ impl TestCa {
         self.leaf(&Plane::Kernel.uri_san(TRUST_DOMAIN), alg, years)
     }
 
-    /// A graph for `component` on `host` whose policy digest is `policy` repeated, whole as this
-    /// CA's kernel signs and sends it, and its version.
-    pub fn kernel_graph(&self, component: &str, host: &str, policy: u8) -> (Vec<u8>, GraphVersion) {
+    /// A graph for `component` on `host` whose policy digest is `policy` repeated, listing each
+    /// `(name, endpoint)` of `providers`, whole as this CA's kernel signs and sends it, and its
+    /// version.
+    pub fn kernel_graph(
+        &self,
+        component: &str,
+        host: &str,
+        policy: u8,
+        providers: &[(&str, &str)],
+    ) -> (Vec<u8>, GraphVersion) {
         let graph = maknae_graph::component::ComponentGraph {
             component: component.into(),
             host: host.into(),
             policy: [policy; 48],
-            providers: Vec::new(),
+            providers: providers
+                .iter()
+                .map(|(name, endpoint)| maknae_graph::component::Provider {
+                    name: (*name).into(),
+                    endpoint: (*endpoint).into(),
+                })
+                .collect(),
             tools: Vec::new(),
         };
         let bytes = maknae_graph::component::encode(&graph).unwrap();

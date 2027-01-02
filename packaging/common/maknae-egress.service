@@ -34,8 +34,8 @@ UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_prox
 # RestrictRealtime/SystemCallFilter/SystemCallArchitectures — and DID carry
 # MemoryDenyWriteExecute=, which maknaed records as a measured SIGSYS crash-loop
 # for aws-lc-fips; the deputy installs that same FIPS provider since #240b).
-# The deputy holds a credential and a route out and nothing else: it reads no
-# user files, writes no audit (the kernel does), and parses no policy.
+# The deputy reads no user files and no policy file, and writes no audit (the
+# kernel does). Its policy graph comes from maknaed and stays in memory.
 #   ProtectHome=yes    — not `read-only`: unlike maknaed (#77's read path) the
 #                        deputy has no business in any home directory at all.
 #   no ReadWritePaths  — maknaed needs /var/log/maknae for the audit sink; the

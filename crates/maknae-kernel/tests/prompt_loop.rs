@@ -2621,6 +2621,63 @@ async fn a_prompt_the_egress_daemon_stopped_before_its_send_is_recorded_as_nothi
 }
 
 #[tokio::test]
+async fn a_prompt_the_egress_daemons_graph_refuses_is_recorded_with_its_reason_and_version() {
+    let mut digest = [0x11; 48];
+    digest[..6].copy_from_slice(&[0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54]);
+    let v = maknae_proto::desired::GraphVersion::from(digest);
+    for (refusal, reason, posture, code) in [
+        (
+            maknae_proto::GraphRefusal::NotListed { graph: v },
+            "egress: the provider and address are not in its policy graph sha384:fedcba987654",
+            "unauthorized",
+            ProtoErrCode::Unauthorized,
+        ),
+        (
+            maknae_proto::GraphRefusal::Unconfirmed { held: Some(v) },
+            "egress: no confirmed policy graph (held sha384:fedcba987654)",
+            "unavailable",
+            ProtoErrCode::EgressUnavailable,
+        ),
+        (
+            maknae_proto::GraphRefusal::Unconfirmed { held: None },
+            "egress: no confirmed policy graph (held none)",
+            "unavailable",
+            ProtoErrCode::EgressUnavailable,
+        ),
+    ] {
+        let fx = Fixture::with_policy("prompt-graph-refused", "Read", GRANTED);
+        let records = Records::new(0);
+        let eg = During::failing(maknae_kernel::EgressFailure::Graph(refusal));
+        let resp = fx
+            .roundtrip(
+                prompt("hello"),
+                Arc::clone(&records),
+                Some("openai"),
+                eg.clone(),
+            )
+            .await
+            .expect("a refusal frame");
+        assert!(
+            matches!(resp.result, RespResult::Err(ref e) if e.code == code),
+            "{refusal:?}: {:?}",
+            resp.result
+        );
+        assert_eq!(eg.sends(), 1, "{refusal:?}");
+        let outcome = last_prompt_record(&records);
+        assert_eq!(
+            (
+                outcome.outcome.result.as_str(),
+                outcome.outcome.reason.as_str(),
+                outcome.outcome.posture.as_str()
+            ),
+            ("deny", reason, posture),
+            "{refusal:?}"
+        );
+        assert_eq!(outcome.egress.unwrap().status, EgressStatus::Failed);
+    }
+}
+
+#[tokio::test]
 async fn a_reply_that_landed_after_its_person_was_contained_is_neither_bound_nor_written() {
     let (fx, view) = viewed("prompt-contained-landed");
     let uid = fx.peer_uid;

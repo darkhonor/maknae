@@ -258,12 +258,12 @@ mod tests {
         let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
         let domain = maknae_vault::test_pki::TRUST_DOMAIN;
         let hold = person_graph(ca.trust(), domain, 1000);
-        let (theirs, v) = ca.kernel_graph("person-1001", domain, 1);
+        let (theirs, v) = ca.kernel_graph("person-1001", domain, 1, &[]);
         let why = hold.take(hold.check(&theirs));
         assert_eq!(why, Some("it is another component's graph"));
         assert_eq!(hold.report().received, Some(v));
         assert_eq!(hold.report().applied, None);
-        let (own, v) = ca.kernel_graph("person-1000", domain, 1);
+        let (own, v) = ca.kernel_graph("person-1000", domain, 1, &[]);
         assert_eq!(hold.take(hold.check(&own)), None);
         assert_eq!(hold.report().applied, Some(v));
     }

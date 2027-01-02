@@ -9,7 +9,7 @@ use std::fmt;
 use std::future::Future;
 use zeroize::Zeroizing;
 
-const DESTINATION_PREFIX: &str = "provider:";
+pub(crate) const DESTINATION_PREFIX: &str = "provider:";
 
 #[derive(Clone, Copy)]
 pub struct OpenRequest<'a> {

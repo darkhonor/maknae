@@ -36,7 +36,8 @@ pub const EGRESS_CONTROL_SOCKET: &str = match cfg!(target_os = "macos") {
     true => MACOS_EGRESS_CONTROL_SOCKET_PATH,
     false => EGRESS_CONTROL_SOCKET_PATH,
 };
-/// Headroom between the deputy's worst case and `egress.deadline_ms`.
+/// Headroom between the deputy's worst case and `egress.deadline_ms`; its wait for a policy graph
+/// comes out of this.
 pub const DEADLINE_MARGIN_MS: u64 = 100_000;
 /// The deputy's two Vault calls at `maknae_vault::VAULT_API_TIMEOUT` each.
 pub const VAULT_CALLS_MS: u64 = 60_000;

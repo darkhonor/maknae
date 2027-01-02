@@ -527,6 +527,8 @@ A provider answer that could not be used reaches you as a different line, in "Th
 | `role <role>: no rule for session.prompt` | the policy has no `session.prompt` grant for your role | step 4 (step 4a for a second user) |
 | `destination not allowlisted for role <role>: provider:<name>` | your role may prompt, but not to that provider | add `provider:<name>` to your role's `destinations` (step 4, 4a) |
 | `egress backend not ready` | the deputy's socket is not running | `sudo systemctl enable --now maknae-egress.socket`; on macOS, step 5's loop |
+| `egress: the provider and address are not in its policy graph sha384:…` | `maknaed` allowed the call, but the Egress Daemon's own list of approved providers, which `maknaed` sends it, does not have that name and address | retry; if it persists, look for `maknaed: graph:` in `maknaed`'s journal |
+| `egress: no confirmed policy graph (held …)` | the Egress Daemon has no current list from `maknaed`. You are told the model service is unavailable, not `PROMPT_REFUSED` | retry; if it persists, `maknae status` shows `graph:egress=behind`, or the Egress Daemon is not connected to `maknaed`: read both journals |
 | `prompt needs an active conversation` | the prompt named a conversation id the kernel does not hold | start `maknae -p` again; it opens a new conversation |
 | `conversation not active` | the conversation was closed: at the end of its run, by `maknae session close`, or by the idle sweep | start `maknae -p` again |
 | `conversation belongs to another subject` | the prompt named a conversation another user opened | start `maknae -p` again; the shipped CLI only names its own |

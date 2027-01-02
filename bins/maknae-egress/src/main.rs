@@ -4,23 +4,17 @@
 //! its seal key, its identity key, with which it asks `maknaed` for its
 //! `plane/egress` leaf at every start, its sockets and, when `minting.yaml` is
 //! configured, the `maknae-egress` AppRole it signs with Transit through
-//! (ADR-0038, ADR-0041). It holds
-//! no policy, no provider registry, no identity map, no audit sink. It makes
+//! (ADR-0038, ADR-0041). In memory it holds the policy graph `maknaed` signs for it, and refuses
+//! work that graph does not allow (ADR-0044). It holds no identity map and no audit sink. It makes
 //! no identity decision: the kernel decided who the subject is before the
 //! frame existed, and the `key_vault_path` it is handed carries the
 //! requester's user segment only so it can act on that user's behalf. It never
 //! originates a call of its own.
 //!
-//! **Amended 2026-09-21 by #264:** the binary also links `maknae-llm`'s
+//! The binary also links `maknae-llm`'s
 //! compiled-in core prompt and baseline tool definitions, and composes them
-//! into every outbound request (`call.rs`). That is not a walk-back of "no
-//! policy" above: those artifacts are policy **APPROVED at design time** —
-//! `include_str!`'d from reviewable text files, changed only by a reviewed
-//! commit — not policy **EVALUATED at runtime**. The deputy still decides
-//! nothing, holds no registry, and reads no configuration for them. The "no
-//! policy" clause is about runtime state and decisions, and that is unchanged.
-//! *(Recorded because misreading this exact clause as excluding the preamble
-//! cost a design round on #264 and needed a maintainer ruling to unwind.)*
+//! into every outbound request (`call.rs`). Those are approved at design time and
+//! changed only by a reviewed commit; no configuration is read for them.
 //!
 //! Thin by design (T3, the `bins/maknaed` precedent): the decision is in
 //! `handle`, the I/O in `serve`, the socket in `listen`.
@@ -145,18 +139,6 @@ fn main() {
         Err(e) => fail(format!("the kernel's admission: {e}")),
     };
     let bounds = Arc::new(bounds);
-    let turns = Turns::default();
-    let frames = minting::frames(
-        mint_state,
-        minting::Wiring {
-            own_key: key,
-            opener: Arc::clone(&opener),
-            bounds: Arc::clone(&bounds),
-            egress_dir: egress_dir.clone(),
-            rt: rt.handle().clone(),
-            turns,
-        },
-    );
 
     let (listener, control_socket) = match listen::from_init_system() {
         Ok(Some(l)) => (l.egress, control::ControlSocket::Inherited(l.control)),
@@ -200,6 +182,19 @@ fn main() {
         Ok(p) => p,
         Err(e) => fail(e),
     };
+    let frames = minting::frames(
+        mint_state,
+        minting::Wiring {
+            own_key: key,
+            opener: Arc::clone(&opener),
+            bounds: Arc::clone(&bounds),
+            egress_dir: egress_dir.clone(),
+            rt: rt.handle().clone(),
+            turns: Turns::default(),
+            graph: Arc::clone(&plane.graph),
+            graph_within: serve::GRAPH_WITHIN,
+        },
+    );
     let say: control::Say = Arc::new(|l: &str| eprintln!("maknae-egress: {l}"));
     let started = control::listening(&plane, control_socket, &say);
     let (control_listener, stop) =

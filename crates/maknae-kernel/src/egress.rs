@@ -18,7 +18,7 @@ use std::sync::Arc;
 pub struct EgressRequest {
     /// `provider:<name>`, per request (#240a I1).
     pub destination: String,
-    /// The admitted provider's endpoint, resolved by the kernel; the deputy parses no provider set.
+    /// The admitted provider's endpoint, resolved by the kernel.
     pub endpoint: String,
     pub model: String,
     /// Composed from the admitted choice and the session's subject, never from root configuration.
@@ -139,6 +139,8 @@ pub enum EgressFailure {
         defect: maknae_proto::ReplyDefect,
         usage: Option<maknae_proto::Usage>,
     },
+    /// The Egress Daemon's policy graph refused the call before any provider I/O: recorded `Failed`.
+    Graph(maknae_proto::GraphRefusal),
 }
 
 /// Proof of a durable intent. No public constructor: a value exists only
@@ -256,7 +258,8 @@ pub fn failure_is_unavailability(f: &EgressFailure) -> bool {
         EgressFailure::DeputyAtCapacity
         | EgressFailure::KernelAtCapacity
         | EgressFailure::CircuitOpen
-        | EgressFailure::DeputyUnreachable(_) => true,
+        | EgressFailure::DeputyUnreachable(_)
+        | EgressFailure::Graph(maknae_proto::GraphRefusal::Unconfirmed { .. }) => true,
         EgressFailure::NotConfigured
         | EgressFailure::Transport(_)
         | EgressFailure::DeadlineExpired
@@ -264,7 +267,8 @@ pub fn failure_is_unavailability(f: &EgressFailure) -> bool {
         | EgressFailure::RefusedBeforeSend
         | EgressFailure::Stopped
         | EgressFailure::StoppedInFlight
-        | EgressFailure::ReplyUnusable { .. } => false,
+        | EgressFailure::ReplyUnusable { .. }
+        | EgressFailure::Graph(maknae_proto::GraphRefusal::NotListed { .. }) => false,
     }
 }
 
@@ -283,8 +287,52 @@ pub fn stop_cause(f: &EgressFailure) -> Option<&'static str> {
         | EgressFailure::KernelAtCapacity
         | EgressFailure::CircuitOpen
         | EgressFailure::DeputyUnreachable(_)
+        | EgressFailure::ReplyUnusable { .. }
+        | EgressFailure::Graph(_) => None,
+    }
+}
+
+/// The outcome record's reason and posture for a call the Egress Daemon's graph refused.
+pub fn graph_refusal(f: &EgressFailure) -> Option<(String, &'static str)> {
+    match f {
+        EgressFailure::Graph(r) => Some(graph_reason(r)),
+        EgressFailure::NotConfigured
+        | EgressFailure::Transport(_)
+        | EgressFailure::DeadlineExpired
+        | EgressFailure::AfterSend(_)
+        | EgressFailure::RefusedBeforeSend
+        | EgressFailure::DeputyAtCapacity
+        | EgressFailure::KernelAtCapacity
+        | EgressFailure::CircuitOpen
+        | EgressFailure::DeputyUnreachable(_)
+        | EgressFailure::Stopped
+        | EgressFailure::StoppedInFlight
         | EgressFailure::ReplyUnusable { .. } => None,
     }
+}
+
+pub(crate) fn graph_reason(r: &maknae_proto::GraphRefusal) -> (String, &'static str) {
+    match r {
+        maknae_proto::GraphRefusal::NotListed { graph } => (
+            format!(
+                "egress: the provider and address are not in its policy graph {}",
+                graph_version(graph)
+            ),
+            "unauthorized",
+        ),
+        maknae_proto::GraphRefusal::Unconfirmed { held } => (
+            format!(
+                "egress: no confirmed policy graph (held {})",
+                held.as_ref().map_or_else(|| "none".into(), graph_version)
+            ),
+            "unavailable",
+        ),
+    }
+}
+
+fn graph_version(v: &maknae_proto::desired::GraphVersion) -> String {
+    let hex: String = v.0 .0[..6].iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha384:{hex}")
 }
 
 pub fn outcome_for_failure(f: &EgressFailure) -> SendOutcome {
@@ -303,7 +351,8 @@ pub fn outcome_for_failure(f: &EgressFailure) -> SendOutcome {
         | EgressFailure::DeputyAtCapacity
         | EgressFailure::KernelAtCapacity
         | EgressFailure::CircuitOpen
-        | EgressFailure::DeputyUnreachable(_) => SendOutcome::Failed,
+        | EgressFailure::DeputyUnreachable(_)
+        | EgressFailure::Graph(_) => SendOutcome::Failed,
     }
 }
 
@@ -1736,6 +1785,75 @@ mod tests {
             outcome_for_failure(&EgressFailure::DeputyAtCapacity),
             SendOutcome::Failed
         );
+    }
+
+    #[test]
+    fn a_graph_refusal_sent_nothing_and_only_an_unconfirmed_graph_is_unavailability() {
+        use maknae_proto::desired::GraphVersion;
+        use maknae_proto::GraphRefusal;
+        let v = GraphVersion::from([0xab; 48]);
+        for (refusal, unavailable) in [
+            (GraphRefusal::NotListed { graph: v }, false),
+            (GraphRefusal::Unconfirmed { held: Some(v) }, true),
+            (GraphRefusal::Unconfirmed { held: None }, true),
+        ] {
+            let f = EgressFailure::Graph(refusal);
+            assert_eq!(outcome_for_failure(&f), SendOutcome::Failed, "{f:?}");
+            assert_eq!(stop_cause(&f), None, "{f:?}");
+            assert!(!failure_counts_as_expiry(&f), "{f:?}");
+            assert_eq!(failure_is_unavailability(&f), unavailable, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn a_graph_refusal_names_its_reason_posture_and_the_graphs_version() {
+        use maknae_proto::desired::GraphVersion;
+        use maknae_proto::GraphRefusal;
+        let mut digest = [0xee; 48];
+        digest[..6].copy_from_slice(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xab]);
+        let v = GraphVersion::from(digest);
+        let cases = [
+            (
+                GraphRefusal::NotListed { graph: v },
+                "egress: the provider and address are not in its policy graph sha384:0123456789ab",
+                "unauthorized",
+            ),
+            (
+                GraphRefusal::Unconfirmed { held: Some(v) },
+                "egress: no confirmed policy graph (held sha384:0123456789ab)",
+                "unavailable",
+            ),
+            (
+                GraphRefusal::Unconfirmed { held: None },
+                "egress: no confirmed policy graph (held none)",
+                "unavailable",
+            ),
+        ];
+        for (refusal, reason, posture) in cases {
+            assert_eq!(
+                graph_refusal(&EgressFailure::Graph(refusal)),
+                Some((reason.to_string(), posture))
+            );
+        }
+        for f in [
+            EgressFailure::NotConfigured,
+            EgressFailure::Transport("x".into()),
+            EgressFailure::DeadlineExpired,
+            EgressFailure::AfterSend("x".into()),
+            EgressFailure::RefusedBeforeSend,
+            EgressFailure::DeputyAtCapacity,
+            EgressFailure::KernelAtCapacity,
+            EgressFailure::CircuitOpen,
+            EgressFailure::DeputyUnreachable("x".into()),
+            EgressFailure::Stopped,
+            EgressFailure::StoppedInFlight,
+            EgressFailure::ReplyUnusable {
+                defect: maknae_proto::ReplyDefect::Empty,
+                usage: None,
+            },
+        ] {
+            assert_eq!(graph_refusal(&f), None, "{f:?}");
+        }
     }
 
     /// Both refusals render by name — the account, and the resolver's reason.
