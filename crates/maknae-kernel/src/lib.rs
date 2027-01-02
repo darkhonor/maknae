@@ -165,4 +165,6 @@ pub use task_store::{Fail, ManualClock, MemTaskBlobs};
 pub static PRIVILEGED_MARKER: &[u8] = b"PRIVILEGED_MAKNAE_KERNEL";
 
 #[cfg(test)]
+mod outside_ca;
+#[cfg(test)]
 mod test_fixtures;
