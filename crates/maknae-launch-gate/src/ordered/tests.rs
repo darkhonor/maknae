@@ -1896,7 +1896,7 @@ async fn an_order_servers_control_session_fills_its_holder() {
     })
     .await;
     let mut control = h.control().await;
-    let (whole, v) = h.pki.int.kernel_graph(RUNNER, TD, 1);
+    let (whole, v) = h.pki.int.kernel_graph(RUNNER, TD, 1, &[]);
     let beat = StandingDown::Beat {
         epoch: 7,
         generation: 0,

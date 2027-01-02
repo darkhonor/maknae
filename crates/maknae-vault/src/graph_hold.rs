@@ -5,6 +5,8 @@ use crate::ControlTrust;
 use maknae_graph::component::ComponentGraph;
 use maknae_proto::desired::{GraphReport, GraphVersion, GRAPH_VALID_FOR};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 /// A checked whole, or the version it named, if any, and why it was refused.
@@ -16,6 +18,7 @@ pub struct GraphHold {
     trust_domain: String,
     component: String,
     held: Mutex<Held>,
+    changed: watch::Sender<()>,
 }
 
 #[derive(Debug, Default)]
@@ -43,6 +46,7 @@ impl GraphHold {
             trust_domain: trust_domain.into(),
             component: component.into(),
             held: Mutex::new(Held::default()),
+            changed: watch::Sender::new(()),
         })
     }
 
@@ -54,6 +58,7 @@ impl GraphHold {
     /// A beat: the version it named, from now, or none.
     pub fn named(&self, version: Option<GraphVersion>) {
         self.held().named = version.map(|v| (v, Instant::now()));
+        self.changed.send_replace(());
     }
 
     /// Checks one gathered whole; blocking, and stores nothing.
@@ -75,16 +80,19 @@ impl GraphHold {
 
     /// Holds a checked graph; a refusal keeps the graph held, and is returned.
     pub fn take(&self, checked: Checked) -> Option<&'static str> {
-        let mut held = self.held();
         match checked {
             Ok((version, graph)) => {
-                held.graph = Some((version, Arc::new(graph)));
-                held.received = Some(version);
+                {
+                    let mut held = self.held();
+                    held.graph = Some((version, Arc::new(graph)));
+                    held.received = Some(version);
+                }
+                self.changed.send_replace(());
                 None
             }
             Err((version, why)) => {
                 if version.is_some() {
-                    held.received = version;
+                    self.held().received = version;
                 }
                 Some(why)
             }
@@ -92,10 +100,40 @@ impl GraphHold {
     }
 
     pub fn valid(&self) -> Option<Arc<ComponentGraph>> {
+        self.versioned().map(|(_, graph)| graph)
+    }
+
+    fn versioned(&self) -> Option<(GraphVersion, Arc<ComponentGraph>)> {
         let held = self.held();
         let (version, graph) = held.graph.as_ref()?;
         let (named, at) = held.named?;
-        (named == *version && at.elapsed() < GRAPH_VALID_FOR).then(|| Arc::clone(graph))
+        (named == *version && at.elapsed() < GRAPH_VALID_FOR).then(|| (*version, Arc::clone(graph)))
+    }
+
+    /// The valid graph, once one `admits`; at the end of `within`, whatever graph is valid then.
+    pub async fn admitting(
+        &self,
+        within: Duration,
+        admits: impl Fn(&ComponentGraph) -> bool,
+    ) -> Option<(GraphVersion, Arc<ComponentGraph>)> {
+        let mut changed = self.changed.subscribe();
+        let until = Instant::now() + within;
+        loop {
+            match self.versioned() {
+                Some(valid) if admits(&valid.1) => return Some(valid),
+                _ => {}
+            }
+            tokio::select! {
+                _ = changed.changed() => {}
+                () = tokio::time::sleep_until(until) => return self.versioned(),
+            }
+        }
+    }
+
+    /// How many waits are in [`Self::admitting`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn waiting(&self) -> usize {
+        self.changed.receiver_count()
     }
 
     pub fn report(&self) -> GraphReport {
@@ -268,6 +306,107 @@ mod tests {
         let why = hold.take(hold.check(&wire(&theirs)));
         assert_eq!(why, Some("it is another component's graph"));
         assert_eq!(hold.report(), report(version(&theirs), old));
+    }
+
+    const WITHIN: Duration = Duration::from_secs(5);
+
+    fn waiting_for(
+        hold: &Arc<GraphHold>,
+        admits: fn(&ComponentGraph) -> bool,
+    ) -> tokio::task::JoinHandle<Option<(GraphVersion, Arc<ComponentGraph>)>> {
+        let hold = Arc::clone(hold);
+        tokio::spawn(async move { hold.admitting(WITHIN, admits).await })
+    }
+
+    fn lists_v2(g: &ComponentGraph) -> bool {
+        g.providers[0].endpoint.ends_with("/v2")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_valid_graph_it_admits_is_returned_at_once() {
+        let ca = TestCa::new(KEY);
+        let g = egress("https://api.sentinel-946.example/v1");
+        let (hold, v) = holding(&ca, EGRESS, &g);
+        hold.named(Some(v));
+        let start = Instant::now();
+        assert_eq!(
+            hold.admitting(WITHIN, |_| true).await,
+            Some((v, Arc::new(g)))
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_graph_is_not_admitted_and_a_later_beat_is() {
+        let ca = TestCa::new(KEY);
+        let g = egress("https://api.sentinel-946.example/v1");
+        let (hold, v) = holding(&ca, EGRESS, &g);
+        hold.named(Some(v));
+        tokio::time::advance(GRAPH_VALID_FOR).await;
+        assert_eq!(hold.admitting(WITHIN, |_| true).await, None, "expired");
+
+        let start = Instant::now();
+        let waiting = waiting_for(&hold, |_| true);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!waiting.is_finished());
+        assert_eq!(hold.waiting(), 1);
+        hold.named(Some(v));
+        assert_eq!(waiting.await.unwrap(), Some((v, Arc::new(g))));
+        assert!(start.elapsed() < WITHIN, "the beat woke the wait");
+        assert_eq!(hold.waiting(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_wakes_for_a_graph_its_beat_already_named() {
+        let ca = TestCa::new(KEY);
+        let (hold, v1) = holding(&ca, EGRESS, &egress("https://api.sentinel-946.example/v1"));
+        let next = egress("https://api.sentinel-946.example/v2");
+        let s = signed_by(&ca.kernel(KEY, None), &next);
+        hold.named(Some(version(&s)));
+        let start = Instant::now();
+        let waiting = waiting_for(&hold, lists_v2);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!waiting.is_finished());
+        assert_eq!(hold.take(hold.check(&wire(&s))), None);
+        assert_eq!(waiting.await.unwrap(), Some((version(&s), Arc::new(next))));
+        assert!(start.elapsed() < WITHIN, "the graph woke the wait");
+        assert_ne!(v1, version(&s));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_rereads_validity_after_a_graph_its_beat_has_not_named() {
+        let ca = TestCa::new(KEY);
+        let (hold, v1) = holding(&ca, EGRESS, &egress("https://api.sentinel-946.example/v1"));
+        hold.named(Some(v1));
+        let next = egress("https://api.sentinel-946.example/v2");
+        let s = signed_by(&ca.kernel(KEY, None), &next);
+        let start = Instant::now();
+        let waiting = waiting_for(&hold, lists_v2);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(hold.take(hold.check(&wire(&s))), None);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!waiting.is_finished(), "held, and no beat named it");
+        hold.named(Some(version(&s)));
+        assert_eq!(waiting.await.unwrap(), Some((version(&s), Arc::new(next))));
+        assert!(start.elapsed() < WITHIN, "the beat woke the wait");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn at_its_bound_a_wait_returns_the_valid_graph_it_did_not_admit_or_none() {
+        let ca = TestCa::new(KEY);
+        let g = egress("https://api.sentinel-946.example/v1");
+        let (hold, v) = holding(&ca, EGRESS, &g);
+        let start = Instant::now();
+        assert_eq!(hold.admitting(WITHIN, |_| true).await, None, "never named");
+        assert_eq!(start.elapsed(), WITHIN);
+        hold.named(Some(v));
+        let start = Instant::now();
+        assert_eq!(
+            hold.admitting(WITHIN, lists_v2).await,
+            Some((v, Arc::new(g)))
+        );
+        assert_eq!(start.elapsed(), WITHIN);
+        assert_eq!(hold.waiting(), 0);
     }
 
     #[test]

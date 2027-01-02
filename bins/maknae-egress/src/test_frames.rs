@@ -14,6 +14,107 @@ use std::sync::atomic::AtomicBool;
 
 pub(crate) const ALICE: &str = "maknae/users/alice/openai/personal";
 
+/// The runtime every served connection's graph wait is driven on.
+pub(crate) fn shared_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(runtime)
+}
+
+/// The Egress Daemon's graph holder under a test kernel, and how long a frame waits on it.
+pub(crate) struct Graphs {
+    ca: TestCa,
+    pub(crate) hold: Arc<maknae_vault::graph_hold::GraphHold>,
+    pub(crate) within: Duration,
+}
+
+impl Graphs {
+    /// A holder that has never held a graph.
+    pub(crate) fn none() -> Self {
+        maknae_crypto::init().unwrap();
+        let ca = TestCa::new(PlaneKey::MlDsa87);
+        let hold = maknae_vault::graph_hold::GraphHold::new(
+            ca.trust(),
+            maknae_vault::test_pki::TRUST_DOMAIN,
+            maknae_vault::Plane::Egress.identity_name(),
+        );
+        Self {
+            ca,
+            hold,
+            within: FRAME_IO_TIMEOUT,
+        }
+    }
+
+    /// A holder whose valid graph lists `providers`.
+    pub(crate) fn confirmed(providers: &[(&str, &str)]) -> Self {
+        let g = Self::none();
+        g.confirm(providers);
+        g
+    }
+
+    /// A holder whose valid graph lists `frame`'s provider at `frame`'s endpoint, if it names one.
+    pub(crate) fn listing(frame: &EgressFrame) -> Self {
+        match frame {
+            EgressFrame::Prompt(req) => Self::confirmed(&[(provider(req), &req.endpoint)]),
+            EgressFrame::Mint(_) | EgressFrame::Reach(_) => Self::confirmed(&[]),
+        }
+    }
+
+    /// [`Self::listing`] for a length-prefixed frame; bytes that are not one list nothing.
+    pub(crate) fn listing_prefixed(bytes: &[u8]) -> Self {
+        match bytes
+            .get(4..)
+            .and_then(|b| maknae_proto::decode_egress_frame(b).ok())
+        {
+            Some(frame) => Self::listing(&frame),
+            None => Self::confirmed(&[]),
+        }
+    }
+
+    pub(crate) fn within(self, within: Duration) -> Self {
+        Self { within, ..self }
+    }
+
+    /// Holds a graph listing `providers`, without a beat naming it.
+    pub(crate) fn hold(&self, providers: &[(&str, &str)]) -> GraphVersion {
+        let (whole, v) = self.ca.kernel_graph(
+            maknae_vault::Plane::Egress.identity_name(),
+            maknae_vault::test_pki::TRUST_DOMAIN,
+            1,
+            providers,
+        );
+        assert_eq!(self.hold.take(self.hold.check(&whole)), None);
+        v
+    }
+
+    /// Holds a graph listing `providers` and names it in a beat.
+    pub(crate) fn confirm(&self, providers: &[(&str, &str)]) -> GraphVersion {
+        let v = self.hold(providers);
+        self.hold.named(Some(v));
+        v
+    }
+
+    pub(crate) fn refs<'a>(
+        &'a self,
+        mint: Option<&'a dyn MintFrames>,
+        reach: &'a dyn ReachFrames,
+        turns: &'a Turns,
+    ) -> FrameRefs<'a> {
+        FrameRefs {
+            mint,
+            reach,
+            turns,
+            graph: &self.hold,
+            rt: shared_runtime().handle(),
+            graph_within: self.within,
+        }
+    }
+}
+
+/// The provider name a prompt frame's destination carries.
+pub(crate) fn provider(req: &EgressFrameRequest) -> &str {
+    req.destination.trim_start_matches("provider:")
+}
+
 /// A runtime connection threads can each `block_on`, as the daemon's is.
 pub(crate) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -199,6 +300,17 @@ pub(crate) fn served_frame_in(
     reach: &dyn ReachFrames,
     turns: &Turns,
 ) -> (Result<(), ServeError>, Option<EgressSocketReply>) {
+    served_frame_under(&Graphs::listing(frame), frame, minting, reach, turns)
+}
+
+/// One connection carrying `frame`, served against `turns`' stop state under `graphs`.
+pub(crate) fn served_frame_under(
+    graphs: &Graphs,
+    frame: &EgressFrame,
+    minting: Option<&dyn MintFrames>,
+    reach: &dyn ReachFrames,
+    turns: &Turns,
+) -> (Result<(), ServeError>, Option<EgressSocketReply>) {
     let (a, b) = UnixStream::pair().unwrap();
     let bytes = prefixed(&encoded_frame(frame));
     let h = std::thread::spawn(move || {
@@ -215,11 +327,7 @@ pub(crate) fn served_frame_in(
         &bounds(),
         FRAME_IO_TIMEOUT,
         &AtomicBool::new(false),
-        FrameRefs {
-            mint: minting,
-            reach,
-            turns,
-        },
+        graphs.refs(minting, reach, turns),
         canned,
     );
     let back = h.join().unwrap();
@@ -289,6 +397,7 @@ use crate::control::{serve, Control};
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rcgen::PKCS_ML_DSA_87;
 use maknae_crypto::rustls::pki_types::CertificateDer;
+use maknae_proto::desired::GraphVersion;
 use maknae_proto::launch_wire::{decode_frame, encode_frame};
 use maknae_proto::{EgressOrder, EgressOrderReply, RevokeRequest};
 use maknae_vault::test_pki::TestCa;

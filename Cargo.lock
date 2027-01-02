@@ -1347,6 +1347,7 @@ dependencies = [
  "maknae-config",
  "maknae-crypto",
  "maknae-forge",
+ "maknae-graph",
  "maknae-io",
  "maknae-llm",
  "maknae-proto",

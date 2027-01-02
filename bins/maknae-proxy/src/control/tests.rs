@@ -800,14 +800,14 @@ async fn the_proxy_holds_only_the_graph_named_for_it() {
         .await
         .unwrap(),
     );
-    let (egress, theirs) = ca.kernel_graph("maknae-egress", TRUST_DOMAIN, 1);
+    let (egress, theirs) = ca.kernel_graph("maknae-egress", TRUST_DOMAIN, 1, &[]);
     kernel.send_graph(&egress).await;
     let refused = GraphReport {
         received: Some(theirs),
         applied: None,
     };
     assert_eq!(kernel.report().await, Some(refused));
-    let (proxy, own) = ca.kernel_graph("maknae-proxy", TRUST_DOMAIN, 1);
+    let (proxy, own) = ca.kernel_graph("maknae-proxy", TRUST_DOMAIN, 1, &[]);
     kernel.send_graph(&proxy).await;
     let held = GraphReport {
         received: Some(own),

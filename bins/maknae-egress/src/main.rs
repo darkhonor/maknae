@@ -145,18 +145,6 @@ fn main() {
         Err(e) => fail(format!("the kernel's admission: {e}")),
     };
     let bounds = Arc::new(bounds);
-    let turns = Turns::default();
-    let frames = minting::frames(
-        mint_state,
-        minting::Wiring {
-            own_key: key,
-            opener: Arc::clone(&opener),
-            bounds: Arc::clone(&bounds),
-            egress_dir: egress_dir.clone(),
-            rt: rt.handle().clone(),
-            turns,
-        },
-    );
 
     let (listener, control_socket) = match listen::from_init_system() {
         Ok(Some(l)) => (l.egress, control::ControlSocket::Inherited(l.control)),
@@ -200,6 +188,19 @@ fn main() {
         Ok(p) => p,
         Err(e) => fail(e),
     };
+    let frames = minting::frames(
+        mint_state,
+        minting::Wiring {
+            own_key: key,
+            opener: Arc::clone(&opener),
+            bounds: Arc::clone(&bounds),
+            egress_dir: egress_dir.clone(),
+            rt: rt.handle().clone(),
+            turns: Turns::default(),
+            graph: Arc::clone(&plane.graph),
+            graph_within: serve::GRAPH_WITHIN,
+        },
+    );
     let say: control::Say = Arc::new(|l: &str| eprintln!("maknae-egress: {l}"));
     let started = control::listening(&plane, control_socket, &say);
     let (control_listener, stop) =

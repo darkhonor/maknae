@@ -1267,7 +1267,7 @@ fn a_dropped_list_is_named_once_at_its_last_part_and_a_restart_is_not() {
 
 /// A graph for `component` with policy `n`, in the parts the kernel sends, and its version.
 fn graph_for(component: &str, n: u8) -> (Vec<StandingDown>, GraphVersion) {
-    let (whole, version) = graph_ca().kernel_graph(component, TRUST_DOMAIN, n);
+    let (whole, version) = graph_ca().kernel_graph(component, TRUST_DOMAIN, n, &[]);
     let parts: Vec<StandingDown> = (0..)
         .map_while(|i| CrlPart::of(&whole, i))
         .map(StandingDown::GraphPart)

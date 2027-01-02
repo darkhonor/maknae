@@ -597,6 +597,20 @@ mod tests {
         f
     }
 
+    /// A graph listing `f`'s own provider at `f`'s own endpoint.
+    fn listing(f: &maknae_proto::EgressFrameRequest) -> maknae_graph::component::ComponentGraph {
+        maknae_graph::component::ComponentGraph {
+            component: "maknae-egress".into(),
+            host: "sentinel-946".into(),
+            policy: [4; 48],
+            providers: vec![maknae_graph::component::Provider {
+                name: f.destination.trim_start_matches("provider:").into(),
+                endpoint: f.endpoint.clone(),
+            }],
+            tools: Vec::new(),
+        }
+    }
+
     /// The whole deputy path, end to end against a loopback provider: admitted
     /// frame -> credential -> call -> reply. The prompt's TEXT must reach the
     /// provider, and the key must ride as a bearer header.
@@ -606,7 +620,7 @@ mod tests {
         let (url, h) = provider("200 OK", r#"{"choices":[{"message":{"content":"pong"}}]}"#).await;
         let f = frame_to(url);
         let b = bounds();
-        let admitted = crate::handle::decide(&f, &b).unwrap();
+        let admitted = crate::handle::decide(&f, &b, &listing(&f)).unwrap();
         let opener = Fixed("sk-test-not-real");
         let reply = fulfil(&admitted, &opener, CallBounds::default(), &mut |_| {})
             .await
@@ -660,7 +674,7 @@ mod tests {
             }],
         }];
         let b = bounds();
-        let admitted = crate::handle::decide(&f, &b).unwrap();
+        let admitted = crate::handle::decide(&f, &b, &listing(&f)).unwrap();
         let opener = Fixed("sk-test-not-real");
         let _ = fulfil(&admitted, &opener, CallBounds::default(), &mut |_| {})
             .await
@@ -719,7 +733,7 @@ mod tests {
             let mut f = frame_to(url);
             f.reasoning_effort = effort.map(str::to_string);
             let b = bounds();
-            let admitted = crate::handle::decide(&f, &b).unwrap();
+            let admitted = crate::handle::decide(&f, &b, &listing(&f)).unwrap();
             let opener = Fixed("sk-test-not-real");
             let _ = fulfil(&admitted, &opener, CallBounds::default(), &mut |_| {})
                 .await
@@ -762,7 +776,7 @@ mod tests {
         // Admitted: one content-bearing block is enough, and the blank is NOT
         // the deputy's to drop.
         let b = bounds();
-        let admitted = crate::handle::decide(&f, &b).unwrap();
+        let admitted = crate::handle::decide(&f, &b, &listing(&f)).unwrap();
         let opener = Fixed("sk-test-not-real");
         let _ = fulfil(&admitted, &opener, CallBounds::default(), &mut |_| {})
             .await
@@ -821,7 +835,7 @@ mod tests {
             },
         ];
         let b = bounds();
-        let admitted = crate::handle::decide(&f, &b).unwrap();
+        let admitted = crate::handle::decide(&f, &b, &listing(&f)).unwrap();
         let opener = Fixed("sk-test-not-real");
         fulfil(&admitted, &opener, CallBounds::default(), &mut |_| {})
             .await
@@ -849,7 +863,7 @@ mod tests {
         let (url, _h) = provider("401 Unauthorized", r#"{"error":"nope"}"#).await;
         let f = frame_to(url);
         let b = bounds();
-        let admitted = crate::handle::decide(&f, &b).unwrap();
+        let admitted = crate::handle::decide(&f, &b, &listing(&f)).unwrap();
         let opener = Fixed("sk-SECRET-VALUE");
         let e = fulfil(&admitted, &opener, CallBounds::default(), &mut |_| {})
             .await
@@ -882,7 +896,7 @@ mod tests {
         .await;
         let f = frame_to(url);
         let b = bounds();
-        let admitted = crate::handle::decide(&f, &b).unwrap();
+        let admitted = crate::handle::decide(&f, &b, &listing(&f)).unwrap();
         let opener = Fixed("sk-SECRET-VALUE");
         let e = fulfil(&admitted, &opener, CallBounds::default(), &mut |_| {})
             .await
@@ -928,7 +942,7 @@ mod tests {
             f.output_tokens = cap;
             f.output_tokens_field = field;
             let b = bounds();
-            let admitted = crate::handle::decide(&f, &b).unwrap();
+            let admitted = crate::handle::decide(&f, &b, &listing(&f)).unwrap();
             let opener = Fixed("sk-test-not-real");
             fulfil(&admitted, &opener, CallBounds::default(), &mut |_| {})
                 .await
@@ -954,7 +968,7 @@ mod tests {
             l.local_addr().unwrap()
         ));
         let b = bounds();
-        let admitted = crate::handle::decide(&f, &b).unwrap();
+        let admitted = crate::handle::decide(&f, &b, &listing(&f)).unwrap();
         let e = fulfil(
             &admitted,
             &Refuses(OpenFailure::WrongPath),
@@ -996,7 +1010,7 @@ mod tests {
         let (url, h) = provider("200 OK", r#"{"choices":[{"message":{"content":"pong"}}]}"#).await;
         let f = frame_to(url);
         let b = bounds();
-        let admitted = crate::handle::decide(&f, &b).unwrap();
+        let admitted = crate::handle::decide(&f, &b, &listing(&f)).unwrap();
         let opener = Recording {
             seen: std::sync::Mutex::new(vec![]),
         };
@@ -1029,7 +1043,7 @@ mod tests {
             let (url, _h) = provider(status, "SENTINEL-524 sk-SECRET-VALUE").await;
             let f = frame_to(url);
             let b = bounds();
-            let admitted = crate::handle::decide(&f, &b).unwrap();
+            let admitted = crate::handle::decide(&f, &b, &listing(&f)).unwrap();
             let e = fulfil(
                 &admitted,
                 &Fixed("sk-SECRET-VALUE"),
@@ -1105,7 +1119,7 @@ mod tests {
         let (url, h) = provider("200 OK", body).await;
         let f = frame_to(url);
         let b = bounds();
-        let admitted = crate::handle::decide(&f, &b).unwrap();
+        let admitted = crate::handle::decide(&f, &b, &listing(&f)).unwrap();
         let mut lines = Vec::new();
         let r = fulfil(
             &admitted,
@@ -1193,7 +1207,7 @@ mod tests {
             },
         ];
         let b = bounds();
-        let admitted = crate::handle::decide(&f, &b).unwrap();
+        let admitted = crate::handle::decide(&f, &b, &listing(&f)).unwrap();
         fulfil(
             &admitted,
             &Fixed("sk-test-not-real"),
@@ -1259,7 +1273,7 @@ mod tests {
             },
         ];
         let b = bounds();
-        let admitted = crate::handle::decide(&f, &b).unwrap();
+        let admitted = crate::handle::decide(&f, &b, &listing(&f)).unwrap();
         fulfil(
             &admitted,
             &Fixed("sk-test-not-real"),
@@ -1320,7 +1334,7 @@ mod tests {
             let (url, h) = provider("200 OK", WEB_CALL).await;
             let mut f = frame_to(url);
             f.web_tools = web_tools;
-            let admitted = crate::handle::decide(&f, &b).unwrap();
+            let admitted = crate::handle::decide(&f, &b, &listing(&f)).unwrap();
             let r = fulfil(
                 &admitted,
                 &Fixed("sk-test-not-real"),
@@ -1374,7 +1388,7 @@ mod tests {
         let (url, h) = provider("200 OK", FORM_CALL).await;
         let f = maknae_proto::EgressFrameRequest { endpoint: url, ..f };
         let b = bounds();
-        let admitted = crate::handle::decide(&f, &b).unwrap();
+        let admitted = crate::handle::decide(&f, &b, &listing(&f)).unwrap();
         let r = fulfil(
             &admitted,
             &Fixed("sk-test-not-real"),

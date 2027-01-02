@@ -19,15 +19,17 @@ use crate::capacity::{Slot, Slots};
 use crate::turns::{Turn, Turns};
 use maknae_config::{AgentId, EgressBounds, GithubAppConfig, MintingConfig};
 use maknae_deputy::call::{fulfil, CallBounds, FulfilError};
-use maknae_deputy::handle::{decide, Refusal};
+use maknae_deputy::handle::{decide, listed, Refusal};
 use maknae_deputy::mint::admit::{admit_mint, AdmittedMint};
 use maknae_deputy::mint::minter::{LiveTokens, MintOutcome};
 use maknae_deputy::unseal::{KeyOpener, OpenFailure};
 use maknae_proto::desired::WorkScope;
 use maknae_proto::{
-    EgressFrame, EgressFrameReply, EgressSocketReply, MintRefusal, MintReply, MintRequest,
-    ReachRefusal, ReachReply, ReachRequest, ReachSide, RevokeReply, RevokeRequest, TaskId,
+    EgressFrame, EgressFrameReply, EgressSocketReply, GraphRefusal, MintRefusal, MintReply,
+    MintRequest, ReachRefusal, ReachReply, ReachRequest, ReachSide, RevokeReply, RevokeRequest,
+    TaskId,
 };
+use maknae_vault::graph_hold::GraphHold;
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use std::future::Future;
 use std::io::{Read, Write};
@@ -49,6 +51,9 @@ pub const MAX_REQUEST_FRAME_BYTES: usize = maknae_proto::EGRESS_REQUEST_FRAME_MA
 /// writes its frame as soon as it connects, so only a stalled peer meets it.
 pub const FRAME_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a frame waits for a valid graph that allows its work.
+pub const GRAPH_WITHIN: Duration = Duration::from_secs(5);
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ServeError {
     /// The provider call failed after admission; the connection closes with no reply.
@@ -68,6 +73,8 @@ pub enum ServeError {
     Refused(Refusal),
     /// The frame's scope is held stopped, or a stop cut it.
     Stopped,
+    /// The Egress Daemon's policy graph refused the frame before any Vault, provider or forge I/O.
+    Graph(GraphRefusal),
 }
 
 /// Egress's minting, driven on the connection's own thread. Absent, every
@@ -204,6 +211,10 @@ pub struct Frames {
     pub mint: Option<Arc<dyn MintFrames>>,
     pub reach: Arc<dyn ReachFrames>,
     pub turns: Turns,
+    pub graph: Arc<GraphHold>,
+    /// Drives each connection's wait for its graph.
+    pub rt: tokio::runtime::Handle,
+    pub graph_within: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -211,6 +222,9 @@ pub struct FrameRefs<'a> {
     pub mint: Option<&'a dyn MintFrames>,
     pub reach: &'a dyn ReachFrames,
     pub turns: &'a Turns,
+    pub graph: &'a GraphHold,
+    pub rt: &'a tokio::runtime::Handle,
+    pub graph_within: Duration,
 }
 
 /// The provider call for `admitted`, on the connection's thread; a stop that cuts `turn` drops
@@ -320,6 +334,41 @@ where
             committed,
         );
     };
+    let cut = turn.cancelled();
+    let waited = block_on_connection(frames.rt, async {
+        tokio::select! {
+            biased;
+            () = cut => None,
+            valid = frames.graph.admitting(frames.graph_within, |g| match &frame {
+                EgressFrame::Prompt(req) => listed(g, req),
+                EgressFrame::Mint(_) | EgressFrame::Reach(_) => true,
+            }) => Some(valid),
+        }
+    });
+    let (version, graph) = match waited {
+        Some(Some(valid)) => valid,
+        Some(None) => {
+            let refused = GraphRefusal::Unconfirmed {
+                held: frames.graph.report().applied,
+            };
+            return refuse(
+                &mut stream,
+                &EgressSocketReply::Graph(refused),
+                ServeError::Graph(refused),
+                io_timeout,
+                committed,
+            );
+        }
+        None => {
+            return refuse(
+                &mut stream,
+                &EgressSocketReply::Stopped,
+                ServeError::Stopped,
+                io_timeout,
+                committed,
+            )
+        }
+    };
     let req = match frame {
         EgressFrame::Prompt(req) => req,
         EgressFrame::Mint(req) => {
@@ -345,8 +394,18 @@ where
             );
         }
     };
-    let admitted = match decide(&req, bounds) {
+    let admitted = match decide(&req, bounds, &graph) {
         Ok(a) => a,
+        Err(Refusal::NotInGraph) => {
+            let refused = GraphRefusal::NotListed { graph: version };
+            return refuse(
+                &mut stream,
+                &EgressSocketReply::Graph(refused),
+                ServeError::Graph(refused),
+                io_timeout,
+                committed,
+            );
+        }
         Err(r) => {
             return refuse_before_send(&mut stream, ServeError::Refused(r), io_timeout, committed)
         }
@@ -520,12 +579,15 @@ pub fn accept_loop<H>(
             continue;
         };
         let fallback = stream.try_clone();
-        let (bounds, handler, minting, reach, turns) = (
+        let (bounds, handler, minting, reach, turns, graph, rt, graph_within) = (
             Arc::clone(&bounds),
             Arc::clone(&handler),
             frames.mint.clone(),
             Arc::clone(&frames.reach),
             frames.turns.clone(),
+            Arc::clone(&frames.graph),
+            frames.rt.clone(),
+            frames.graph_within,
         );
         let spawned = spawn_contained(
             "maknae-egress-conn",
@@ -544,6 +606,9 @@ pub fn accept_loop<H>(
                         mint: minting.as_deref(),
                         reach: &*reach,
                         turns: &turns,
+                        graph: &graph,
+                        rt: &rt,
+                        graph_within,
                     },
                     |a, t| handler(a, t),
                 ) {
@@ -712,13 +777,15 @@ mod tests {
     }
     use crate::test_frames::{
         bounds, canned, encoded_frame, no_reach, prefixed, request, served_frame_reaching,
-        tasker_reach, CannedReach, ALICE,
+        tasker_reach, CannedReach, Graphs, ALICE,
     };
     use maknae_deputy::unseal::OpenRequest;
     use maknae_proto::{ContentBlock, EgressFrameRequest, ReplyDefect, SecretText};
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
 
     fn serve_one_unmarked<F>(
+        graphs: &Graphs,
         stream: UnixStream,
         expected_uid: u32,
         bounds: &EgressBounds,
@@ -737,13 +804,14 @@ mod tests {
             bounds,
             io_timeout,
             &AtomicBool::new(false),
-            FrameRefs {
-                mint: None,
-                reach: &no_reach(),
-                turns: &Turns::default(),
-            },
+            graphs.refs(None, &no_reach(), &Turns::default()),
             fulfil,
         )
+    }
+
+    /// A holder whose valid graph lists the provider `frame(ALICE)` names.
+    fn alices() -> Graphs {
+        Graphs::listing(&crate::test_frames::prompt_frame())
     }
 
     fn refuse_at_capacity(
@@ -796,6 +864,7 @@ mod tests {
             &Turn,
         ) -> Result<EgressFrameReply, ServeError>,
     {
+        let graphs = Graphs::listing_prefixed(&bytes);
         let (a, b) = UnixStream::pair().unwrap();
         let me = nix::unistd::getuid().as_raw();
         let h = std::thread::spawn(move || {
@@ -805,7 +874,7 @@ mod tests {
             c.read_to_end(&mut back).unwrap();
             back
         });
-        let out = serve_one_unmarked(b, me, &bounds(), FRAME_IO_TIMEOUT, fulfil);
+        let out = serve_one_unmarked(&graphs, b, me, &bounds(), FRAME_IO_TIMEOUT, fulfil);
         let back = h.join().unwrap();
         let reply = (!back.is_empty()).then(|| {
             let n = u32::from_be_bytes(back[..4].try_into().unwrap()) as usize;
@@ -832,6 +901,7 @@ mod tests {
         half_close: bool,
         expected_uid: u32,
     ) -> Result<(), ServeError> {
+        let graphs = Graphs::listing_prefixed(&bytes);
         let (a, b) = UnixStream::pair().unwrap();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let h = std::thread::spawn(move || {
@@ -843,7 +913,14 @@ mod tests {
             // Hold the socket open until the reader is done with it.
             let _ = done_rx.recv();
         });
-        let out = serve_one_unmarked(b, expected_uid, &bounds(), FRAME_IO_TIMEOUT, canned);
+        let out = serve_one_unmarked(
+            &graphs,
+            b,
+            expected_uid,
+            &bounds(),
+            FRAME_IO_TIMEOUT,
+            canned,
+        );
         let _ = done_tx.send(());
         h.join().unwrap();
         out
@@ -895,7 +972,14 @@ mod tests {
 
         let mut keep = b.try_clone().unwrap();
         assert_eq!(
-            serve_one_unmarked(b, me.wrapping_add(1), &bounds(), FRAME_IO_TIMEOUT, canned),
+            serve_one_unmarked(
+                &alices(),
+                b,
+                me.wrapping_add(1),
+                &bounds(),
+                FRAME_IO_TIMEOUT,
+                canned
+            ),
             Err(ServeError::WrongPeer)
         );
 
@@ -923,7 +1007,7 @@ mod tests {
             c.read_exact(&mut body).unwrap();
             maknae_proto::decode_egress_socket_reply(&body).unwrap()
         });
-        serve_one_unmarked(b, me, &bounds(), FRAME_IO_TIMEOUT, canned).unwrap();
+        serve_one_unmarked(&alices(), b, me, &bounds(), FRAME_IO_TIMEOUT, canned).unwrap();
         let reply = h.join().unwrap();
         assert_eq!(
             reply,
@@ -1030,6 +1114,7 @@ mod tests {
         let me = nix::unistd::getuid().as_raw();
         let slots = Slots::new(cap);
         let held = Arc::clone(&slots);
+        let graphs = alices();
         std::thread::spawn(move || {
             accept_loop(
                 l,
@@ -1041,6 +1126,9 @@ mod tests {
                     mint: None,
                     reach,
                     turns: Turns::default(),
+                    graph: Arc::clone(&graphs.hold),
+                    rt: crate::test_frames::shared_runtime().handle().clone(),
+                    graph_within: graphs.within,
                 },
                 Arc::new(handler),
             )
@@ -1355,7 +1443,7 @@ mod tests {
                 let out = if at_capacity {
                     refuse_at_capacity(b, me, bound)
                 } else {
-                    serve_one_unmarked(b, me, &bounds(), bound, canned)
+                    serve_one_unmarked(&alices(), b, me, &bounds(), bound, canned)
                 };
                 let _ = tx.send(out);
             });
@@ -1398,6 +1486,7 @@ mod tests {
                 }))
             };
             let _ = tx.send(serve_one_unmarked(
+                &alices(),
                 b,
                 me,
                 &bounds(),
@@ -1525,7 +1614,7 @@ mod tests {
                 let out = if at_capacity {
                     refuse_at_capacity(b, me, bound)
                 } else {
-                    serve_one_unmarked(b, me, &bounds(), bound, canned)
+                    serve_one_unmarked(&alices(), b, me, &bounds(), bound, canned)
                 };
                 let _ = tx.send(out);
             });
@@ -1839,6 +1928,21 @@ mod tests {
             &Turn,
         ) -> Result<EgressFrameReply, ServeError>,
     {
+        served_with_under(&Graphs::listing_prefixed(&bytes), bytes, turns, fulfil)
+    }
+
+    fn served_with_under<F>(
+        graphs: &Graphs,
+        bytes: Vec<u8>,
+        turns: &Turns,
+        fulfil: F,
+    ) -> (Result<(), ServeError>, Option<EgressSocketReply>)
+    where
+        F: FnOnce(
+            &maknae_deputy::handle::Admitted<'_>,
+            &Turn,
+        ) -> Result<EgressFrameReply, ServeError>,
+    {
         let (a, b) = UnixStream::pair().unwrap();
         let me = nix::unistd::getuid().as_raw();
         let h = std::thread::spawn(move || {
@@ -1854,11 +1958,7 @@ mod tests {
             &bounds(),
             FRAME_IO_TIMEOUT,
             &AtomicBool::new(false),
-            FrameRefs {
-                mint: None,
-                reach: &no_reach(),
-                turns,
-            },
+            graphs.refs(None, &no_reach(), turns),
             fulfil,
         );
         let back = h.join().unwrap();
@@ -2302,11 +2402,7 @@ mod tests {
                 &bounds(),
                 FRAME_IO_TIMEOUT,
                 &AtomicBool::new(false),
-                FrameRefs {
-                    mint: None,
-                    reach: &reach,
-                    turns: &Turns::default(),
-                },
+                Graphs::confirmed(&[]).refs(None, &reach, &Turns::default()),
                 |_, _| panic!("a reach frame reached the provider path"),
             ),
             Err(ServeError::WrongPeer)
@@ -2366,6 +2462,288 @@ mod tests {
         );
         assert_eq!(reach.calls(), 1);
         eventually("the reach frame kept its slot", || slots.in_use() == 0);
+    }
+
+    const AT: &str = "https://api.example.test/v1";
+    const ELSEWHERE: &str = "https://api.elsewhere.test/v1";
+
+    fn alices_bytes() -> Vec<u8> {
+        prefixed(&frame(ALICE))
+    }
+
+    /// A provider call that counts itself, then answers the canned reply.
+    fn counted(
+        calls: &AtomicUsize,
+    ) -> impl FnOnce(
+        &maknae_deputy::handle::Admitted<'_>,
+        &Turn,
+    ) -> Result<EgressFrameReply, ServeError>
+           + '_ {
+        move |a, t| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            canned(a, t)
+        }
+    }
+
+    fn not_listed(graph: maknae_proto::desired::GraphVersion) -> GraphRefusal {
+        GraphRefusal::NotListed { graph }
+    }
+
+    /// A wait far longer than any test's bound on its answer.
+    const LONG: Duration = Duration::from_secs(60);
+
+    /// `serve`'s result, which must come well inside [`LONG`].
+    fn promptly<T: Send>(serve: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || tx.send(serve()));
+            rx.recv_timeout(Duration::from_secs(20))
+                .expect("the frame waited for a graph it already had")
+        })
+    }
+
+    #[test]
+    fn a_prompt_is_called_only_when_its_graph_lists_its_provider_at_its_address() {
+        assert_eq!(request(ALICE).destination, "provider:openai");
+        assert_eq!(request(ALICE).endpoint, AT);
+        for (providers, listed) in [
+            (vec![("openai", AT)], true),
+            (vec![("openai", ELSEWHERE)], false),
+            (vec![("anthropic", AT)], false),
+        ] {
+            let graphs = Graphs::none().within(if listed { LONG } else { Duration::ZERO });
+            let v = graphs.confirm(&providers);
+            let calls = AtomicUsize::new(0);
+            let served = promptly(|| {
+                served_with_under(&graphs, alices_bytes(), &Turns::default(), counted(&calls))
+            });
+            let want = if listed {
+                (Ok(()), Some(crate::test_frames::canned_reply()))
+            } else {
+                (
+                    Err(ServeError::Graph(not_listed(v))),
+                    Some(EgressSocketReply::Graph(not_listed(v))),
+                )
+            };
+            assert_eq!(served, want, "{providers:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(listed));
+        }
+    }
+
+    #[test]
+    fn a_provider_removed_from_the_graph_is_refused_though_the_frame_is_well_formed() {
+        let graphs = Graphs::none().within(Duration::ZERO);
+        graphs.confirm(&[("openai", AT)]);
+        let calls = AtomicUsize::new(0);
+        let (out, _) =
+            served_with_under(&graphs, alices_bytes(), &Turns::default(), counted(&calls));
+        assert_eq!(out, Ok(()));
+        let removed = graphs.confirm(&[("anthropic", ELSEWHERE)]);
+        let served = served_with_under(&graphs, alices_bytes(), &Turns::default(), counted(&calls));
+        assert_eq!(
+            served,
+            (
+                Err(ServeError::Graph(not_listed(removed))),
+                Some(EgressSocketReply::Graph(not_listed(removed)))
+            )
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_key_path_outside_the_bounds_is_refused_though_the_graph_lists_the_provider() {
+        let graphs = Graphs::confirmed(&[("openai", AT)]);
+        let calls = AtomicUsize::new(0);
+        let served = served_with_under(
+            &graphs,
+            prefixed(&frame("maknae/users-evil/alice/key")),
+            &Turns::default(),
+            counted(&calls),
+        );
+        assert_eq!(
+            served,
+            (
+                Err(ServeError::Refused(Refusal::KeyPathOutsideBounds)),
+                Some(EgressSocketReply::RefusedBeforeSend)
+            )
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Counts every call into minting; minting answers none of them.
+    struct Untouched(AtomicUsize);
+
+    impl MintFrames for Untouched {
+        fn config(&self) -> Result<&MintingConfig, &'static str> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err("sentinel-946: minting was reached")
+        }
+
+        fn mint(&self, _: &AdmittedMint<'_>, _: &dyn Fn() -> bool) -> (MintOutcome, LiveTokens) {
+            unreachable!("minting's config refuses first")
+        }
+
+        fn revoke(&self, _: &RevokeRequest, _: &AgentId, _: &GithubAppConfig) -> RevokeReply {
+            unreachable!("a revoke is a control order")
+        }
+
+        fn revoke_all(&self, _: LiveTokens) {}
+    }
+
+    fn mint_frame() -> EgressFrame {
+        EgressFrame::Mint(maknae_proto::MintRequest {
+            task: crate::test_frames::coders_task(),
+            agent: "coder".into(),
+            scope: crate::test_frames::coders_task_scope(),
+            class: "github".into(),
+            kind: "github-app-installation".into(),
+            app: "maknae-bot".into(),
+            sets: vec![],
+        })
+    }
+
+    #[test]
+    fn with_no_confirmed_graph_no_frame_reaches_a_provider_the_vault_or_a_forge() {
+        let unheld = || Graphs::none().within(Duration::ZERO);
+        let unnamed = || {
+            let g = Graphs::none().within(Duration::ZERO);
+            let v = g.hold(&[("openai", AT)]);
+            (g, Some(v))
+        };
+        for (graphs, held) in [(unheld(), None), unnamed()] {
+            let refused = GraphRefusal::Unconfirmed { held };
+            let want = (
+                Err(ServeError::Graph(refused)),
+                Some(EgressSocketReply::Graph(refused)),
+            );
+            let calls = AtomicUsize::new(0);
+            let prompt =
+                served_with_under(&graphs, alices_bytes(), &Turns::default(), counted(&calls));
+            assert_eq!(prompt, want, "prompt, held {held:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+            let minting = Untouched(AtomicUsize::new(0));
+            let reach = CannedReach::answering(|| ReachReply::NoForgeCredential);
+            for frame in [mint_frame(), EgressFrame::Reach(tasker_reach("github.com"))] {
+                let served = crate::test_frames::served_frame_under(
+                    &graphs,
+                    &frame,
+                    Some(&minting),
+                    &reach,
+                    &Turns::default(),
+                );
+                assert_eq!(served, want, "{frame:?}, held {held:?}");
+            }
+            assert_eq!(minting.0.load(Ordering::SeqCst), 0);
+            assert_eq!(reach.calls(), 0);
+        }
+    }
+
+    #[test]
+    fn with_a_confirmed_graph_a_mint_or_reach_frame_is_served_whatever_it_lists() {
+        let graphs = Graphs::confirmed(&[]).within(LONG);
+        let minting = Untouched(AtomicUsize::new(0));
+        let reach = CannedReach::answering(|| ReachReply::NoForgeCredential);
+        for frame in [mint_frame(), EgressFrame::Reach(tasker_reach("github.com"))] {
+            let (out, _) = promptly(|| {
+                crate::test_frames::served_frame_under(
+                    &graphs,
+                    &frame,
+                    Some(&minting),
+                    &reach,
+                    &Turns::default(),
+                )
+            });
+            assert_eq!(out, Ok(()), "{frame:?}");
+        }
+        assert_eq!(minting.0.load(Ordering::SeqCst), 1);
+        assert_eq!(reach.calls(), 1);
+    }
+
+    /// Serves Alice's prompt on its own thread under `graphs`, once the test's `during` has run
+    /// against the wait it is in.
+    fn served_while_waiting(
+        graphs: &Graphs,
+        turns: &Turns,
+        during: impl FnOnce() + Send,
+    ) -> ((Result<(), ServeError>, Option<EgressSocketReply>), usize) {
+        let calls = AtomicUsize::new(0);
+        let served = promptly(|| {
+            std::thread::scope(|scope| {
+                let serving = scope
+                    .spawn(|| served_with_under(graphs, alices_bytes(), turns, counted(&calls)));
+                eventually("the prompt never waited for its graph", || {
+                    graphs.hold.waiting() == 1
+                });
+                during();
+                serving.join().unwrap()
+            })
+        });
+        (served, calls.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn a_graph_that_comes_to_list_the_provider_during_the_wait_admits_the_prompt() {
+        for listed_then in [false, true] {
+            let graphs = Graphs::none().within(LONG);
+            if listed_then {
+                graphs.confirm(&[("openai", ELSEWHERE)]);
+            }
+            let (served, calls) = served_while_waiting(&graphs, &Turns::default(), || {
+                graphs.confirm(&[("openai", AT)]);
+            });
+            assert_eq!(
+                served,
+                (Ok(()), Some(crate::test_frames::canned_reply())),
+                "{listed_then}"
+            );
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn a_graph_replaced_during_the_wait_by_one_without_the_provider_refuses_with_its_version() {
+        let graphs = Graphs::none().within(Duration::from_secs(2));
+        graphs.confirm(&[("openai", ELSEWHERE)]);
+        let mut replaced = None;
+        let (served, calls) = served_while_waiting(&graphs, &Turns::default(), || {
+            replaced = Some(graphs.confirm(&[("anthropic", AT)]));
+        });
+        let refused = not_listed(replaced.unwrap());
+        assert_eq!(
+            served,
+            (
+                Err(ServeError::Graph(refused)),
+                Some(EgressSocketReply::Graph(refused))
+            )
+        );
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn a_stop_during_the_graph_wait_is_answered_stopped_and_nothing_is_called() {
+        let graphs = Graphs::none().within(LONG);
+        let turns = Turns::default();
+        let (served, calls) = served_while_waiting(&graphs, &turns, || {
+            assert_eq!(turns.replace(vec![Resource::User(1000)]), 1);
+        });
+        assert_eq!(
+            served,
+            (Err(ServeError::Stopped), Some(EgressSocketReply::Stopped))
+        );
+        assert_eq!(calls, 0);
+        assert_eq!(graphs.hold.waiting(), 0);
+    }
+
+    #[test]
+    fn a_running_call_outlives_its_graph() {
+        let graphs = Graphs::confirmed(&[("openai", AT)]);
+        let served = served_with_under(&graphs, alices_bytes(), &Turns::default(), |a, t| {
+            graphs.hold.named(None);
+            assert_eq!(graphs.hold.valid(), None);
+            canned(a, t)
+        });
+        assert_eq!(served, (Ok(()), Some(crate::test_frames::canned_reply())));
     }
 
     mod minting {
@@ -2704,11 +3082,7 @@ mod tests {
                 &bounds(),
                 FRAME_IO_TIMEOUT,
                 &AtomicBool::new(false),
-                FrameRefs {
-                    mint: Some(m),
-                    reach: &no_reach(),
-                    turns,
-                },
+                Graphs::confirmed(&[]).refs(Some(m), &no_reach(), turns),
                 |_, _| panic!("a credential frame reached the provider path"),
             );
             let _ = done_tx.send(());
@@ -3198,11 +3572,7 @@ mod tests {
                 &bounds(),
                 FRAME_IO_TIMEOUT,
                 &AtomicBool::new(false),
-                FrameRefs {
-                    mint: Some(&m),
-                    reach: &no_reach(),
-                    turns: &turns,
-                },
+                Graphs::confirmed(&[]).refs(Some(&m), &no_reach(), &turns),
                 |_, _| panic!("a credential frame reached the provider path"),
             );
             let (cut, back) = peer.join().unwrap();
