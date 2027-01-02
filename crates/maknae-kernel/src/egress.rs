@@ -18,7 +18,7 @@ use std::sync::Arc;
 pub struct EgressRequest {
     /// `provider:<name>`, per request (#240a I1).
     pub destination: String,
-    /// The admitted provider's endpoint, resolved by the kernel; the deputy parses no provider set.
+    /// The admitted provider's endpoint, resolved by the kernel.
     pub endpoint: String,
     pub model: String,
     /// Composed from the admitted choice and the session's subject, never from root configuration.

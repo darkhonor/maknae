@@ -226,7 +226,7 @@ label = "the member's stop state on its standing session: on connect, on each ch
 status = "live"
 evidence = "crates/maknae-kernel/src/desired/link.rs · crates/maknae-vault/src/standing.rs · crates/maknae-launch-gate/src/ordered.rs · crates/maknae-kernel/src/component_socket.rs"
 sees = "epoch, generation and the entries that cover what it runs; its own policy graph, signed by maknaed (#944)"
-note = "An agent's helper and the runners on their order sockets; a person's helper on component.sock. The graph follows the state, the beat and any revocation list part, so a stop never waits behind it. Nothing refuses work from the graph yet."
+note = "An agent's helper and the runners on their order sockets; a person's helper on component.sock. The graph follows the state, the beat and any revocation list part, so a stop never waits behind it. No helper or runner refuses work from its graph yet."
 
 [[step]]
 id = "helper-ack"

@@ -11,7 +11,7 @@
 //! requester's user segment only so it can act on that user's behalf. It never
 //! originates a call of its own.
 //!
-//! **Amended 2026-09-21 by #264:** the binary also links `maknae-llm`'s
+//! The binary also links `maknae-llm`'s
 //! compiled-in core prompt and baseline tool definitions, and composes them
 //! into every outbound request (`call.rs`). Those are approved at design time and
 //! changed only by a reviewed commit; no configuration is read for them.

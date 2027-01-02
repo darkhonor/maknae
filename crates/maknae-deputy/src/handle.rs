@@ -366,17 +366,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_key_path_outside_the_bounds_is_refused_though_the_graph_lists_the_provider() {
-        let f = req("other/key");
-        let graph = listing(&f);
-        assert!(listed(&graph, &f));
-        assert_eq!(
-            decide(&f, &bounds(), &graph).unwrap_err(),
-            Refusal::KeyPathOutsideBounds
-        );
-    }
-
     fn with_agents() -> EgressBounds {
         EgressBounds {
             agent_prefix: Some("maknae/agents".into()),

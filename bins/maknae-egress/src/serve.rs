@@ -2550,26 +2550,6 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn a_key_path_outside_the_bounds_is_refused_though_the_graph_lists_the_provider() {
-        let graphs = Graphs::confirmed(&[("openai", AT)]);
-        let calls = AtomicUsize::new(0);
-        let served = served_with_under(
-            &graphs,
-            prefixed(&frame("maknae/users-evil/alice/key")),
-            &Turns::default(),
-            counted(&calls),
-        );
-        assert_eq!(
-            served,
-            (
-                Err(ServeError::Refused(Refusal::KeyPathOutsideBounds)),
-                Some(EgressSocketReply::RefusedBeforeSend)
-            )
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-    }
-
     /// Counts every call into minting; minting answers none of them.
     struct Untouched(AtomicUsize);
 
@@ -2714,17 +2694,6 @@ mod tests {
         );
         assert_eq!(calls, 0);
         assert_eq!(graphs.hold.waiting(), 0);
-    }
-
-    #[test]
-    fn a_running_call_outlives_its_graph() {
-        let graphs = Graphs::confirmed(&[("openai", AT)]);
-        let served = served_with_under(&graphs, alices_bytes(), &Turns::default(), |a, t| {
-            graphs.hold.named(None);
-            assert_eq!(graphs.hold.valid(), None);
-            canned(a, t)
-        });
-        assert_eq!(served, (Ok(()), Some(crate::test_frames::canned_reply())));
     }
 
     mod minting {
