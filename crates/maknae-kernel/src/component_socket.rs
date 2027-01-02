@@ -201,7 +201,7 @@ async fn serve_seated(
                     },
                     Some(ComponentUp::Graph(report)) => {
                         if let Some(line) = sending.reported(report) {
-                            eprintln!("{line}");
+                            crate::run::journal(line);
                         }
                     }
                     None => break,
@@ -684,6 +684,80 @@ mod tests {
             ours.shutdown().await.unwrap();
         };
         tokio::join!(serving, client);
+    }
+
+    /// A helper's stop state that takes every state it is given.
+    struct Takes;
+
+    impl maknae_vault::standing::Apply for Takes {
+        fn apply(
+            &self,
+            _: State<Resource>,
+        ) -> maknae_vault::standing::BoxFuture<'_, Result<(), maknae_proto::desired::ApplyFailure>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn settled(&self) -> bool {
+            true
+        }
+
+        fn stop_everything(&self) -> maknae_vault::standing::BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+
+        fn running(&self) -> Vec<maknae_proto::desired::TaskRun> {
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_persons_real_helper_holds_its_graph_and_status_says_current() {
+        let f = fixture();
+        let uid = nobody();
+        let (ca, v) = person_wanting(&f.links, uid, 10_000);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let _serving = maknae_launch_gate::AbortOnDrop::spawn(serve_component(
+            listener,
+            Arc::new(f.channel),
+            as_helper(uid),
+            bounds(),
+            4,
+            Arc::clone(&f.links),
+        ));
+        let name = person_graph_name(uid);
+        let graph = maknae_vault::graph_hold::GraphHold::new(ca.trust(), TRUST_DOMAIN, &name);
+        let _helper = maknae_launch_gate::report::Standing::connect(
+            path,
+            Arc::new(|line: &str| panic!("the helper said: {line}")),
+            Arc::new(Takes),
+            maknae_vault::Crl::none(),
+            Arc::clone(&graph),
+            maknae_launch_gate::report::served_by(maknae_io::effective_uid()),
+        );
+        let lines = || f.links.desired().control_view();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while graph.valid().is_none()
+                || lines().last().map(String::as_str) != Some("graph_people=1/1")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{:?} {:?}", graph.report(), lines()));
+        assert_eq!(graph.valid().map(|g| g.component.clone()), Some(name));
+        assert_eq!(graph.report().applied, Some(v));
+        assert_eq!(
+            lines(),
+            [
+                "members=0",
+                "lost=0",
+                "kernel_channel=ok",
+                "graph_people=1/1"
+            ]
+        );
     }
 
     #[tokio::test]

@@ -520,7 +520,7 @@ async fn session(
                     },
                     StandingUp::Graph(report) => {
                         if let Some(line) = sending.reported(report) {
-                            eprintln!("{line}");
+                            crate::run::journal(line);
                         }
                     }
                 }

@@ -1490,6 +1490,13 @@ impl Desired {
         &self.graphs
     }
 
+    /// `admin.status`'s control lines: the link counts, then the graph lines.
+    pub fn control_view(&self) -> Vec<String> {
+        let mut lines = self.status.view();
+        lines.extend(self.graphs.view());
+        lines
+    }
+
     /// What a request from `agent` other than its poll, on a connection opened at `opened`,
     /// acts under: a stop of the whole site or agent it acknowledged by then while that stop is
     /// still in force, else the acknowledged run of the task it cites, unless that task's

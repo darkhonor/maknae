@@ -1915,6 +1915,15 @@ Some things can still happen after a stop:
 | `egress` | the Egress Daemon |
 | `proxy` | `maknae-proxy` |
 
+The same line then says which components hold the policy graph `maknaed` sent them for the accepted policy ([ADR-0044](../design/adr/ADR-0044-component-policy-graphs.md)): `graph:<name>=<current|behind>` for each of `egress`, `proxy`, `runner-people` and `runner-agents` the host runs, then `graph_agents=<current>/<held>` for agents' launch helpers and `graph_people=<current>/<held>` for people's, each only when there is one. For example, `control: members=4, lost=0, kernel_channel=ok, graph:egress=current, graph:proxy=behind, graph_agents=1/1` on a rootless host with one agent. A component is `current` when it reported holding the graph `maknaed` wants it to hold; anything else is `behind`, including the time between an accepted change and the new graph arriving. An agent or a person is never named. A person's launch helper is counted in `graph_people` while it is connected, and is still not a member. No component refuses work from its graph yet. The journal says why one is behind:
+
+| Line | Meaning |
+|---|---|
+| `maknaed: graph: <name> cannot be built for policy <12 hex>: <error>` | the graph cannot be built, for example because it is over 1 MiB; `maknaed` names no version to that component until the next accepted change |
+| `maknaed: graph: <name> received graph <12 hex> and did not apply it` | the component refused the graph; its own journal says why, as `maknae-vault: the kernel's policy graph was dropped (<why>); the graph held stays` |
+
+Here `<name>` is `maknae-egress`, `maknae-proxy`, `maknae-tool-run-people`, `maknae-tool-run-agents`, `maknae-helper-<id>` or `person-<uid>`. Each line is written once for each component and version.
+
 ```bash
 sudo jq -c 'select(.event=="control") | {ts, action, reason: .outcome.reason, control}' /var/log/maknae/audit.jsonl | tail -n 20
 ```

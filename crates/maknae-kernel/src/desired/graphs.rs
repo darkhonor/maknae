@@ -285,10 +285,43 @@ impl Graphs {
     pub(crate) async fn build(self: Arc<Self>) {
         loop {
             for line in self.build_pending().await {
-                eprintln!("{line}");
+                crate::run::journal(line);
             }
             self.woken.notified().await;
         }
+    }
+
+    /// `admin.status`'s graph lines: each fixed component by name, agents' and people's helpers
+    /// only as counts of those current.
+    pub(crate) fn view(&self) -> Vec<String> {
+        let held = self.lock();
+        let mut lines = Vec::new();
+        let (mut agents, mut people) = ((0, 0), (0, 0));
+        for (c, entry) in &held.members {
+            let wanted = entry.wanted.borrow().as_ref().map(|b| b.version);
+            let current = wanted.is_some()
+                && entry
+                    .session
+                    .is_some_and(|(_, report)| report.applied == wanted);
+            let tally = match c {
+                Component::Agent { .. } => continue,
+                Component::Helper { .. } => &mut agents,
+                Component::PersonHelper(_) => &mut people,
+                Component::Runner(_) | Component::Egress | Component::Proxy => {
+                    let word = if current { "current" } else { "behind" };
+                    lines.push(format!("graph:{}={word}", c.name()));
+                    continue;
+                }
+            };
+            tally.0 += usize::from(current);
+            tally.1 += 1;
+        }
+        for (name, (current, of)) in [("graph_agents", agents), ("graph_people", people)] {
+            if of > 0 {
+                lines.push(format!("{name}={current}/{of}"));
+            }
+        }
+        lines
     }
 
     #[cfg(test)]
@@ -930,5 +963,68 @@ mod tests {
             None,
             "a closed session's report is forgotten"
         );
+    }
+
+    fn applied(v: GraphVersion) -> GraphReport {
+        GraphReport {
+            received: Some(v),
+            applied: Some(v),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_view_says_which_components_are_current_and_only_counts_agents_and_people() {
+        let fx = Fx::new("view");
+        assert_eq!(fx.graphs.view(), Vec::<String>::new());
+        fx.graphs.hold(&[Component::Egress].into());
+        assert_eq!(fx.graphs.view(), ["graph:egress=behind"]);
+        let suga = Component::Helper {
+            agent: agent("suga"),
+            uid: 2003,
+        };
+        let other = Component::PersonHelper(PERSON + 1);
+        let mut all = members();
+        all.extend([suga.clone(), other.clone()]);
+        fx.graphs.hold(&all);
+        assert_eq!(fx.graphs.build_pending().await, Vec::<String>::new());
+        let v = |c: &Component| fx.version(c).unwrap();
+        let old = v(&Component::Egress);
+        let open = |c: &Component, report: Option<GraphReport>| {
+            let mut s = Sending::new(&fx.graphs, c);
+            s.want(fx.built(c));
+            if let Some(r) = report {
+                s.reported(r);
+            }
+            s
+        };
+        let _sessions = [
+            open(&Component::Egress, Some(applied(old))),
+            open(&Component::Proxy, Some(refused(v(&Component::Proxy)))),
+            open(&Component::Runner(Audience::People), None),
+            open(&helper("hobi"), Some(applied(v(&helper("hobi"))))),
+            open(&suga, None),
+            open(
+                &Component::PersonHelper(PERSON),
+                Some(applied(v(&Component::PersonHelper(PERSON)))),
+            ),
+            open(&other, Some(applied(old))),
+        ];
+        let lines = fx.graphs.view();
+        assert_eq!(
+            lines,
+            [
+                "graph:runner-people=behind",
+                "graph:runner-agents=behind",
+                "graph:egress=current",
+                "graph:proxy=behind",
+                "graph_agents=1/2",
+                "graph_people=1/2",
+            ]
+        );
+        for line in &lines {
+            for named in ["hobi", "suga", "1000", "1001", "2001", "2003"] {
+                assert!(!line.contains(named), "{line}");
+            }
+        }
     }
 }

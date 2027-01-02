@@ -2910,7 +2910,7 @@ async fn serve_connection<S, E, P>(
                         .as_ref()
                         .map(|k| k.containment.lines(k.identity.contained()))
                         .unwrap_or_default(),
-                    control: agents.desired.status().view(),
+                    control: agents.desired.control_view(),
                     liveness: agents.liveness.view(),
                     incidents: agents.desired.open_incidents(),
                     notices: agents.desired.open_notices(),
@@ -27290,6 +27290,88 @@ mod reload_fixture {
 
     pub(super) use crate::test_fixtures::write_0640;
 
+    /// The reply to `verb` asked by `uid` as `user` through the handler, the fixture's PDP and
+    /// its reload turn, and the request records.
+    pub(super) async fn asked(
+        fx: &Fx,
+        uid: u32,
+        user: &str,
+        verb: Verb,
+    ) -> (RespResult, Vec<AuditRecord>) {
+        let user = user.to_string();
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let body = maknae_proto::encode_request(&maknae_proto::Request {
+            task: None,
+            protocol_version: PROTOCOL_VERSION,
+            verb: verb.clone(),
+        })
+        .unwrap();
+        maknae_proto::write_frame(&mut client, maknae_proto::class_of(&verb), &body)
+            .await
+            .unwrap();
+        let emit = Arc::new(crate::desired::Kept::default());
+        let authorizer = Arc::clone(&fx.reloader.authorizer);
+        let backend = Arc::new(maknae_security::guarded_backend_name(&*authorizer));
+        let agents = fx.reloader.agent_admission(
+            Arc::new(crate::task::UnverifiedSigner),
+            crate::egress_socket::no_reach("no egress socket in this test"),
+            &maknae_config::ProxyConfig {
+                socket_path: maknae_config::default_proxy_socket_path(),
+                address: None,
+                max_identities: 64,
+                max_identities_per_subject: 64,
+            },
+        );
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            handle(
+                server,
+                Some("spiffe://d/plane/cli".to_string()),
+                SessionRecord::for_test(uid, Some(user.clone())).into(),
+                FactsGate::allow_as(Some(user), None),
+                Arc::clone(&emit),
+                maknae_config::transport_from_section(None).unwrap(),
+                serde_json::json!({}),
+                authorizer,
+                Arc::new(crate::live::LiveConfig::new(ConfigView::default(), None)),
+                backend,
+                Arc::new("US".to_string()),
+                Arc::new("ml-dsa-87".to_string()),
+                Arc::new(None),
+                crate::egress::unavailable_egress(),
+                Duration::from_secs(10),
+                maknae_io::DelegatedFds::new(1),
+                Arc::clone(&fx.reloader) as Arc<dyn AdminOps>,
+                Arc::new(crate::conversation::mem_store::MemStore::default()),
+                agents,
+            ),
+        )
+        .await
+        .expect("the request is served");
+        let caps = maknae_proto::FrameCaps {
+            control: 1 << 20,
+            attempt: 1 << 20,
+            prompt: 1 << 20,
+            launch_input: 0,
+        };
+        let (_, reply) = tokio::time::timeout(
+            Duration::from_secs(10),
+            maknae_proto::read_frame_zeroizing(&mut client, &caps),
+        )
+        .await
+        .expect("a reply in time")
+        .expect("a reply");
+        let records = emit
+            .records()
+            .into_iter()
+            .filter(|r| r.event == "request")
+            .collect();
+        (
+            maknae_proto::decode_response(&reply).unwrap().result,
+            records,
+        )
+    }
+
     pub(super) async fn fixture(tag: &str, authz: &str, bindings: Option<&str>) -> Fx {
         fixture_gated(tag, authz, bindings, None).await
     }
@@ -42174,6 +42256,249 @@ mod agent_listener_tests {
             stop_listening(p.run).await;
         }
     }
+    mod graph_status {
+        use super::*;
+        use crate::desired::link::{StandingDial, StandingIo};
+        use crate::desired::Component;
+        use maknae_graph::component::decode;
+        use maknae_proto::desired::{ApplyFailure, Resource, State};
+        use maknae_vault::graph_hold::GraphHold;
+        use maknae_vault::standing::{serve_standing, Apply, Seat};
+        use maknae_vault::test_pki::{TestCa, TRUST_DOMAIN};
+
+        const KEY: maknae_crypto::plane_key::PlaneKey = maknae_crypto::plane_key::PlaneKey::MlDsa87;
+        const STATUS_TO_ADMIN: &str =
+            "schema_version: 1\nroles:\n  admin:\n    allow: [\"admin.status\"]\n";
+        const ROOT_ADMIN_OTHER: &str =
+            "schema_version: 1\nbindings:\n  admin: [\"root\"]\n  guest: []\n";
+
+        /// A member's stop state that takes every state it is given, and records what it stopped.
+        #[derive(Default)]
+        struct Takes(std::sync::Mutex<Vec<Vec<Resource>>>);
+
+        impl Apply for Takes {
+            fn apply(
+                &self,
+                state: State<Resource>,
+            ) -> maknae_vault::standing::BoxFuture<'_, Result<(), ApplyFailure>> {
+                self.0.lock().unwrap().push(state.stopped);
+                Box::pin(async { Ok(()) })
+            }
+
+            fn settled(&self) -> bool {
+                true
+            }
+
+            fn stop_everything(&self) -> maknae_vault::standing::BoxFuture<'_, ()> {
+                Box::pin(async {})
+            }
+
+            fn running(&self) -> Vec<maknae_proto::desired::TaskRun> {
+                Vec::new()
+            }
+        }
+
+        /// A member's end: each connection read past its opening, then served by a standing
+        /// session over the member's own holder.
+        struct Member {
+            egress: bool,
+            seat: Arc<Seat>,
+            apply: Arc<Takes>,
+            graph: Arc<GraphHold>,
+        }
+
+        impl StandingDial for Member {
+            fn open(&self) -> crate::launch_order::BoxFuture<'_, Result<StandingIo, String>> {
+                let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+                let egress = self.egress;
+                let seat = Arc::clone(&self.seat);
+                let apply: Arc<dyn Apply> = Arc::clone(&self.apply) as _;
+                let graph = Arc::clone(&self.graph);
+                tokio::spawn(async move {
+                    if egress {
+                        maknae_vault::framed::read_framed::<maknae_proto::EgressOrder, _>(
+                            &mut theirs,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    let crl = maknae_vault::Crl::none();
+                    serve_standing(theirs, &seat, apply, &crl, &graph, Duration::from_secs(5))
+                        .await;
+                });
+                Box::pin(async move { Ok(Box::new(ours) as StandingIo) })
+            }
+        }
+
+        fn member(c: &Component, trust: Arc<maknae_vault::ControlTrust>) -> Arc<Member> {
+            let name = match c {
+                Component::Egress => "maknae-egress",
+                Component::Proxy => "maknae-proxy",
+                other => panic!("no member end for {other:?}"),
+            };
+            Arc::new(Member {
+                egress: *c == Component::Egress,
+                seat: Arc::new(Seat::new()),
+                apply: Arc::default(),
+                graph: GraphHold::new(trust, TRUST_DOMAIN, name),
+            })
+        }
+
+        /// The fixture with `members` linked, its graphs served and signed by `ca`'s kernel.
+        async fn linked(tag: &str, members: &[(Component, Arc<Member>)], ca: &TestCa) -> Fx {
+            let dials = members
+                .iter()
+                .map(|(c, m)| (c.clone(), Arc::clone(m) as Arc<dyn StandingDial>))
+                .collect();
+            let fx = fixture_with(
+                tag,
+                Opts {
+                    authz: STATUS_TO_ADMIN,
+                    dials,
+                    ..Opts::default()
+                },
+            )
+            .await;
+            let kernel = ca.kernel(KEY, None);
+            let graphs = fx.reloader.desired.graphs();
+            graphs.sign_with(Arc::new(move || Some(kernel.clone())));
+            let runs = fx.reloader.baseline.current().accepted.clone();
+            graphs.serve(TRUST_DOMAIN, runs, fx.composition().policy_read());
+            fx.reloader.links.follow();
+            fx
+        }
+
+        async fn built(fx: &Fx) -> Vec<String> {
+            fx.reloader.desired.graphs().build_pending().await
+        }
+
+        fn wanted(fx: &Fx, c: &Component) -> Arc<crate::desired::graphs::Built> {
+            let wanted = fx.reloader.desired.graphs().wanted(c).unwrap();
+            let built = wanted.borrow().clone();
+            built.expect("a graph is wanted")
+        }
+
+        fn policy_of(fx: &Fx, c: &Component) -> [u8; 48] {
+            decode(&wanted(fx, c).bytes).unwrap().policy
+        }
+
+        fn holds(m: &Member, policy: [u8; 48]) -> bool {
+            m.graph.valid().is_some_and(|g| g.policy == policy)
+        }
+
+        async fn control(fx: &Fx) -> Vec<String> {
+            match asked(fx, 0, "root", Verb::AdminStatus).await.0 {
+                RespResult::Ok(Payload::Status(s)) => s.control,
+                other => panic!("not a status: {other:?}"),
+            }
+        }
+
+        fn shows(fx: &Fx, line: &str) -> bool {
+            fx.reloader.desired.control_view().iter().any(|l| l == line)
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_accepted_policy_change_reaches_each_member_and_status_shows_it() {
+            let ca = TestCa::new(KEY);
+            let egress = member(&Component::Egress, ca.trust());
+            let proxy = member(&Component::Proxy, ca.trust());
+            let fx = linked(
+                "graph-status-reaches",
+                &[
+                    (Component::Egress, Arc::clone(&egress)),
+                    (Component::Proxy, Arc::clone(&proxy)),
+                ],
+                &ca,
+            )
+            .await;
+            assert_eq!(built(&fx).await, Vec::<String>::new());
+            let boot = policy_of(&fx, &Component::Egress);
+            until("each member holds the boot graph", || {
+                holds(&egress, boot) && holds(&proxy, boot)
+            })
+            .await;
+            until("status shows each current", || {
+                shows(&fx, "graph:egress=current") && shows(&fx, "graph:proxy=current")
+            })
+            .await;
+            fx.write_bindings(ROOT_ADMIN_OTHER);
+            reload(&fx).await;
+            let lines = control(&fx).await;
+            for line in ["graph:egress=behind", "graph:proxy=behind"] {
+                assert!(lines.iter().any(|l| l == line), "{line}: {lines:?}");
+            }
+            assert_eq!(built(&fx).await, Vec::<String>::new());
+            let changed = policy_of(&fx, &Component::Egress);
+            assert_ne!(changed, boot);
+            until("each member holds the new graph", || {
+                holds(&egress, changed) && holds(&proxy, changed)
+            })
+            .await;
+            until("status shows each current again", || {
+                shows(&fx, "graph:egress=current") && shows(&fx, "graph:proxy=current")
+            })
+            .await;
+            let lines = control(&fx).await;
+            for line in ["graph:egress=current", "graph:proxy=current"] {
+                assert!(lines.iter().any(|l| l == line), "{line}: {lines:?}");
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_member_that_refuses_its_graph_is_shown_behind_and_journalled_once() {
+            let ca = TestCa::new(KEY);
+            let egress = member(&Component::Egress, TestCa::new(KEY).trust());
+            let fx = linked(
+                "graph-status-refused",
+                &[(Component::Egress, Arc::clone(&egress))],
+                &ca,
+            )
+            .await;
+            let (_, from) = journal_capture::since(usize::MAX, "");
+            assert_eq!(built(&fx).await, Vec::<String>::new());
+            let version = wanted(&fx, &Component::Egress).version;
+            let line = format!(
+                "maknaed: graph: maknae-egress received graph {} and did not apply it",
+                maknae_graph::identity::hex(&version.0 .0)
+                    .chars()
+                    .take(12)
+                    .collect::<String>()
+            );
+            until("the refusal is journalled", || {
+                !journal_capture::since(from, &line).0.is_empty()
+            })
+            .await;
+            assert_eq!(egress.graph.report().received, Some(version));
+            assert!(egress.graph.valid().is_none());
+            let lines = control(&fx).await;
+            assert!(
+                lines.iter().any(|l| l == "graph:egress=behind"),
+                "{lines:?}"
+            );
+            fx.reloader.desired.inject_site(true);
+            published(&fx);
+            let due = [(
+                Component::Egress,
+                fx.reloader.desired.generation(&Component::Egress),
+            )]
+            .into();
+            assert!(
+                fx.reloader
+                    .desired
+                    .applied_within(&due, Duration::from_secs(10))
+                    .await,
+                "the stop state is acknowledged"
+            );
+            assert!(egress
+                .apply
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|stopped| stopped.contains(&Resource::Site)));
+            assert_eq!(journal_capture::since(from, &line).0, [line]);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -44932,81 +45257,10 @@ mod cert_tests {
     /// The reply to `serial` asked by `uid` through the handler, the fixture's PDP and its
     /// reload turn, and the request records.
     async fn ask(fx: &Fx, uid: u32, serial: &[u8]) -> (RespResult, Vec<AuditRecord>) {
-        let user = name_of(uid).to_string();
         let verb = Verb::AdminCertRevoke {
             serial: maknae_proto::Bytes::new(serial.to_vec().into()),
         };
-        let (mut client, server) = tokio::io::duplex(1 << 20);
-        let body = maknae_proto::encode_request(&maknae_proto::Request {
-            task: None,
-            protocol_version: PROTOCOL_VERSION,
-            verb: verb.clone(),
-        })
-        .unwrap();
-        maknae_proto::write_frame(&mut client, maknae_proto::class_of(&verb), &body)
-            .await
-            .unwrap();
-        let emit = Arc::new(crate::desired::Kept::default());
-        let authorizer = Arc::clone(&fx.reloader.authorizer);
-        let backend = Arc::new(maknae_security::guarded_backend_name(&*authorizer));
-        let agents = fx.reloader.agent_admission(
-            Arc::new(crate::task::UnverifiedSigner),
-            crate::egress_socket::no_reach("no egress socket in this test"),
-            &maknae_config::ProxyConfig {
-                socket_path: maknae_config::default_proxy_socket_path(),
-                address: None,
-                max_identities: 64,
-                max_identities_per_subject: 64,
-            },
-        );
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            handle(
-                server,
-                Some("spiffe://d/plane/cli".to_string()),
-                SessionRecord::for_test(uid, Some(user.clone())).into(),
-                FactsGate::allow_as(Some(user), None),
-                Arc::clone(&emit),
-                maknae_config::transport_from_section(None).unwrap(),
-                serde_json::json!({}),
-                authorizer,
-                Arc::new(crate::live::LiveConfig::new(ConfigView::default(), None)),
-                backend,
-                Arc::new("US".to_string()),
-                Arc::new("ml-dsa-87".to_string()),
-                Arc::new(None),
-                crate::egress::unavailable_egress(),
-                Duration::from_secs(10),
-                maknae_io::DelegatedFds::new(1),
-                Arc::clone(&fx.reloader) as Arc<dyn AdminOps>,
-                Arc::new(crate::conversation::mem_store::MemStore::default()),
-                agents,
-            ),
-        )
-        .await
-        .expect("the request is served");
-        let caps = maknae_proto::FrameCaps {
-            control: 1 << 20,
-            attempt: 1 << 20,
-            prompt: 1 << 20,
-            launch_input: 0,
-        };
-        let (_, reply) = tokio::time::timeout(
-            Duration::from_secs(10),
-            maknae_proto::read_frame_zeroizing(&mut client, &caps),
-        )
-        .await
-        .expect("a reply in time")
-        .expect("a reply");
-        let records = emit
-            .records()
-            .into_iter()
-            .filter(|r| r.event == "request")
-            .collect();
-        (
-            maknae_proto::decode_response(&reply).unwrap().result,
-            records,
-        )
+        asked(fx, uid, name_of(uid), verb).await
     }
 
     fn revoked_until(result: &RespResult) -> u64 {
